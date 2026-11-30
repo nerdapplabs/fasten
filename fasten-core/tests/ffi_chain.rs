@@ -139,21 +139,34 @@ fn array(rows: &[String]) -> String {
 /// The ABI seals to the same hash as the crate, given the same salt.
 #[test]
 fn seal_matches_the_crate() {
-    let row = wire(1, "e1", "n", r#"{"k":"v"}"#).replace(r#""detail":"#, r#""detail_salt":"00ff","detail":"#);
+    let salt = "0f".repeat(32);
+    let row = with_salt(&wire(1, "e1", "n", r#"{"k":"v"}"#), &salt);
     let sealed = parse(&seal("genesis", &row));
     let expected = chain::seal("genesis", &ChainRow::from_json(&row).unwrap()).unwrap();
     assert_eq!(sealed["hash"], expected.hash.as_str());
     assert_eq!(sealed["detail_commitment"], expected.detail_commitment.unwrap().as_str());
     assert_eq!(sealed["canonical_form_id"], "2");
     assert_eq!(sealed["prev_hash"], "genesis");
-    assert_eq!(sealed["detail_salt"], "00ff");
+    assert_eq!(sealed["detail_salt"], salt.as_str());
 }
 
-/// Sealing draws a salt when the row has none.
+fn with_salt(row: &str, salt: &str) -> String {
+    row.replace(r#""detail":"#, &format!(r#""detail_salt":"{salt}","detail":"#))
+}
+
+/// Sealing draws a salt when the row has none, and keeps only one in the
+/// form the SDKs draw: 64 lowercase hex digits.
 #[test]
 fn seal_draws_a_salt() {
     let sealed = parse(&seal("genesis", &wire(1, "e1", "n", "{}")));
-    assert_eq!(sealed["detail_salt"].as_str().unwrap().len(), 64);
+    let drawn = sealed["detail_salt"].as_str().unwrap();
+    assert!(drawn.len() == 64 && drawn.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{drawn}");
+
+    for bad in ["00ff".to_string(), "AB".repeat(32), "g".repeat(64), "ab".repeat(33)] {
+        let row = with_salt(&wire(1, "e1", "n", "{}"), &bad);
+        let (rc, msg) = call(|o, e| unsafe { fasten_chain_seal(cs("genesis").as_ptr(), cs(&row).as_ptr(), o, e) }).unwrap_err();
+        assert_eq!((rc, msg.as_str()), (FastenErrorCode::ErrBadJson, r#"row JSON: row field "detail_salt": not 64 lowercase hex digits"#), "{bad}");
+    }
 }
 
 /// Each awkward token leaves the seal as it went in, and the sealed row
@@ -327,7 +340,7 @@ fn insert_returns_the_stored_row(h: &Handle) {
     // A different event under a stored id is refused with the output pointer,
     // and ignored without it.
     let (rc, msg) = insert(h, &wire(0, "a-1", "a", r#"{"k":99}"#)).unwrap_err();
-    assert_eq!(rc, FastenErrorCode::ErrBackend, "{msg}");
+    assert_eq!(rc, FastenErrorCode::ErrRowRejected, "{msg}");
     let ignored = status(|e| unsafe { fasten_store_insert(h.0, cs(&wire(0, "a-1", "a", r#"{"k":99}"#)).as_ptr(), null_mut(), e) });
     assert_eq!(ignored, Ok(String::new()));
 
@@ -349,7 +362,7 @@ fn insert_returns_the_stored_row(h: &Handle) {
     let back = parse(&insert(h, &own).unwrap());
     assert_eq!((back["monotonic_seq"].clone(), back["hash"].as_str().unwrap()), (json!(1), hash_of(&own).as_str()));
     let other = own.replace(&hash_of(&own)[..8], "00000000");
-    assert_eq!(insert(h, &other).unwrap_err().0, FastenErrorCode::ErrBackend);
+    assert_eq!(insert(h, &other).unwrap_err().0, FastenErrorCode::ErrRowRejected);
 }
 
 /// A row sealed over the ABI goes in with `insert_sealed` and comes back
@@ -362,10 +375,13 @@ fn sealed_rows_round_trip(h: &Handle) {
     // Again is a no-op; a different hash under the id is refused.
     assert!(status(|e| unsafe { fasten_store_insert_sealed(h.0, cs(&rows[0]).as_ptr(), 1, e) }).is_ok());
     let other = rows[0].replace(&hash_of(&rows[0])[..8], "00000000");
-    assert_eq!(status(|e| unsafe { fasten_store_insert_sealed(h.0, cs(&other).as_ptr(), 1, e) }).unwrap_err().0, FastenErrorCode::ErrBackend);
+    assert_eq!(status(|e| unsafe { fasten_store_insert_sealed(h.0, cs(&other).as_ptr(), 1, e) }).unwrap_err().0, FastenErrorCode::ErrRowRejected);
     // An unsealed row is refused.
     let unsealed = wire(9, "b-9", "b", "{}");
-    assert_eq!(status(|e| unsafe { fasten_store_insert_sealed(h.0, cs(&unsealed).as_ptr(), 0, e) }).unwrap_err().0, FastenErrorCode::ErrBackend);
+    assert_eq!(status(|e| unsafe { fasten_store_insert_sealed(h.0, cs(&unsealed).as_ptr(), 0, e) }).unwrap_err().0, FastenErrorCode::ErrRowRejected);
+    // Another row at a taken seq is a clash, which stays a backend error.
+    let clash = seal("genesis", &wire(1, "b-x", "b", "{}"));
+    assert_eq!(status(|e| unsafe { fasten_store_insert_sealed(h.0, cs(&clash).as_ptr(), 0, e) }).unwrap_err().0, FastenErrorCode::ErrBackend);
 
     let back: Vec<String> = chain_rows(h).into_iter().filter(|r| r.contains(r#""source_node_id":"b""#)).collect();
     assert_eq!(back.len(), 2);

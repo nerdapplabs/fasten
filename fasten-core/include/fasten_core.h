@@ -127,7 +127,7 @@ void fasten_store_close(FastenStore* store);
  * unless out_row_json is set (see below). A repeated id with monotonic_seq 0 keeps the first row's seq and chain
  * fields. Pass out_row_json to get the row as stored, with the seq and
  * chain fields the store gave it. A row with monotonic_seq 0 must have
- * origin_id equal to id; any other is refused.
+ * origin_id equal to id; any other is FASTEN_ERR_ROW_REJECTED.
  *
  * monotonic_seq 0 means "allocate": the store assigns the next seq for the
  * row's source_node_id and seals the row into the node's hash chain, inside
@@ -156,7 +156,7 @@ void fasten_store_close(FastenStore* store);
  *                 seq comes back as given. With it set, a different event
  *                 already stored under the id, or for a row with its own
  *                 seq a stored row at another seq or with another hash, is
- *                 FASTEN_ERR_BACKEND rather than ignored. A callback store
+ *                 FASTEN_ERR_ROW_REJECTED rather than ignored. A callback store
  *                 cannot return rows: it fails with FASTEN_ERR_BACKEND and
  *                 the row is not passed to the callback.
  * @param out_err  Set on error; may be NULL.
@@ -375,7 +375,7 @@ FastenErrorCode fasten_store_redact_rows(
  * otherwise), and is set only on FASTEN_OK. A row or batch that is not the
  * JSON a function takes is FASTEN_ERR_BAD_JSON. A row a store refuses, such
  * as an unsealed row or a timestamp that is not RFC 3339, is
- * FASTEN_ERR_BACKEND.
+ * FASTEN_ERR_ROW_REJECTED: sending it again cannot succeed.
  *
  * Encodings fasten_chain_verify accepts
  * -------------------------------------
@@ -407,8 +407,10 @@ FastenErrorCode fasten_store_redact_rows(
  *
  * Sets canonical_form_id to "2", prev_hash, detail_commitment and hash, and
  * keeps a non-empty detail_salt so a row seals again to the same hash;
- * without one a new salt is drawn. monotonic_seq is hashed as the row
- * carries it: set it first, to one more than the node's highest seq.
+ * without one a new salt is drawn. A kept salt must be 32 bytes as 64
+ * lowercase hex digits, as every SDK draws it (spec §1.4); any other is
+ * FASTEN_ERR_BAD_JSON. monotonic_seq is hashed as the row carries it: set
+ * it first, to one more than the node's highest seq.
  *
  * @param prev_hash     Hash of the node's last sealed row, or "genesis".
  * @param row_json      The row to seal.
@@ -462,8 +464,8 @@ FastenErrorCode fasten_chain_verify(
  * checked here: verify the batch first, or use
  * fasten_store_ingest_replicated(). A row whose id is stored with the same
  * hash is a no-op, even if its unhashed fields differ; another hash under a
- * stored id, or a (source_node_id, monotonic_seq) clash, is
- * FASTEN_ERR_BACKEND.
+ * stored id is FASTEN_ERR_ROW_REJECTED, and a (source_node_id,
+ * monotonic_seq) clash is FASTEN_ERR_BACKEND.
  *
  * @param pii_in_detail  The row's flag, which the hash does not cover; a
  *                       pii_in_detail key in row_json is ignored.
@@ -994,6 +996,7 @@ void fasten_drainer_close(FastenStore* store);
 #define FASTEN_ERR_DOMAIN_MISMATCH 8  /**< Meta.domain disagrees with domain arg.   */
 #define FASTEN_ERR_DUPLICATE_CODE  9  /**< Code already registered.                 */
 #define FASTEN_ERR_DRAINER_STOPPED 10 /**< Drainer stopping; row was not queued.    */
+#define FASTEN_ERR_ROW_REJECTED    11 /**< Store refused the row; do not retry it.  */
 
 #ifdef __cplusplus
 }

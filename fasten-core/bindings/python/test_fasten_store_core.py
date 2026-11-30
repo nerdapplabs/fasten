@@ -1,5 +1,5 @@
 """
-Tests for the Python binding  (fasten-core/bindings/python/fasten_core.py).
+Tests for the Python binding (fasten-core/bindings/python/fasten_store_core.py).
 
 Requires libfasten_core to be built:
     cd fasten/fasten-core && cargo build --release --features all
@@ -7,7 +7,7 @@ Requires libfasten_core to be built:
 Skip gracefully when the library is absent so CI passes on the Rust-only job.
 
 Run:
-    PYTHONPATH=. pytest test_fasten_core.py -v
+    PYTHONPATH=. pytest test_fasten_store_core.py -v
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ import pytest
 # Library availability guard
 
 try:
-    from fasten_core import FastenStore, FastenStoreError
+    from fasten_store_core import FastenStore, FastenStoreError
     _LIB_AVAILABLE = True
 except (ImportError, OSError):
     _LIB_AVAILABLE = False

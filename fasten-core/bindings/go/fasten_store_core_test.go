@@ -1,10 +1,10 @@
-// Tests for the Go binding (fasten_core.go).
+// Tests for the Go binding (fasten_store_core.go).
 //
 // Requires libfasten_core at link time:
 //
 //	cd fasten/fasten-core && cargo build --release --features all
 //	cd bindings/go
-//	CGO_LDFLAGS="-L../../../../target/release" go test -v ./...
+//	CGO_CFLAGS="-I../../include" CGO_LDFLAGS="-L../../target/release -lfasten_core" go test -v ./...
 //
 // PostgreSQL tests are skipped when FASTEN_TEST_POSTGRES_DSN is absent.
 package fastenstore_test
@@ -14,7 +14,7 @@ import (
 	"os"
 	"testing"
 
-	fastenstore "."
+	fastenstore "github.com/nerdapplabs/fasten/fasten-core/bindings/go"
 )
 
 // Helpers

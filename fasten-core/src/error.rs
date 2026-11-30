@@ -173,6 +173,7 @@ pub enum FastenErrorCode {
     ErrDomainMismatch = 8, // Meta.domain disagrees with register(domain, ...)
     ErrDuplicateCode  = 9, // duplicate code already registered
     ErrDrainerStopped = 10, // drainer is stopping; the row was not queued
+    ErrRowRejected  = 11,  // the store refused the row itself; retrying cannot help
     ErrUnknown      = 99,  // internal panic or unexpected error
 }
 
@@ -201,7 +202,7 @@ impl From<&Error> for FastenErrorCode {
             // The patterns arrive as a JSON argument and fail its validation.
             Error::InvalidPattern(..)  => FastenErrorCode::ErrBadJson,
             Error::Store(_)            => FastenErrorCode::ErrBackend,
-            Error::RowRejected(_)      => FastenErrorCode::ErrBackend,
+            Error::RowRejected(_)      => FastenErrorCode::ErrRowRejected,
             Error::Seal(_)             => FastenErrorCode::ErrBackend,
             Error::BadRow(_)           => FastenErrorCode::ErrBadJson,
             #[cfg(feature = "sqlite")]
@@ -225,5 +226,15 @@ mod tests {
         assert_eq!(code(ChainError::Random("no entropy".into())), FastenErrorCode::ErrBackend);
         assert_eq!(code(ChainError::Field("row", "not an object")), FastenErrorCode::ErrBadJson);
         assert_eq!(code(ChainError::Json { at: 0, what: "x" }), FastenErrorCode::ErrBadJson);
+    }
+
+    /// A caller can tell a row that will never be stored from a failure
+    /// worth retrying. A seq clash stays a backend error: on an allocated
+    /// row it is a race that a retry wins.
+    #[test]
+    fn a_refused_row_has_its_own_code() {
+        assert_eq!(FastenErrorCode::from(&Error::RowRejected("r".into())), FastenErrorCode::ErrRowRejected);
+        assert_eq!(FastenErrorCode::ErrRowRejected as i32, 11);
+        assert_eq!(FastenErrorCode::from(&Error::SeqClash("s".into())), FastenErrorCode::ErrBackend);
     }
 }

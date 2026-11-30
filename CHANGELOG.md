@@ -18,6 +18,12 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `fasten_store_chain_tips` and `fasten_store_list_unshipped_sealed`.
 - Rows cross these functions as JSON with every `detail` number token kept
   as hashed, so `75.0` stays `75.0` and long integers keep every digit.
+- fasten-core: a store that refuses a row itself, for example a different
+  row under a stored id, returns the new `FASTEN_ERR_ROW_REJECTED` (11)
+  instead of `FASTEN_ERR_BACKEND`, so a caller can stop retrying it.
+- fasten-core and Rust: sealing a row that carries its own `detail_salt`
+  requires the spec's form, 64 lowercase hex digits, as every SDK draws.
+  Any other salt is refused rather than kept.
 - **Breaking:** `fasten_store_insert` takes an `out_row_json` argument
   before `out_err`. Pass NULL to keep the old behaviour, or a pointer to get
   the row as stored, with the seq and hash the store gave it. With a
