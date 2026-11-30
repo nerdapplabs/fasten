@@ -30,7 +30,7 @@ from typing import Any, Callable, Iterator, Optional
 from . import core_ffi as _ffi
 from .attrs import AuditRow
 from .canonical_ts import canonical_now
-from .chain import ChainVerifyResult, _canonical_json, _row_hash, seal, verify_chain
+from .chain import ChainInputError, ChainVerifyResult, seal, verify_chain
 from .codes import Severity, meta_of
 from .context import current_request_id, mint_id
 from .redact import Redactor, describe_error, redacted_json
@@ -44,8 +44,6 @@ __all__ = [
     "FastenConfig",
     "verify_chain",
     "seal",
-    "_row_hash",
-    "_canonical_json",
 ]
 
 
@@ -302,6 +300,8 @@ def _rejects_row(exc: BaseException) -> bool:
     psycopg raise the DB-API DataError / IntegrityError for that; psycopg
     also gives the SQLSTATE, which covers errors it files under
     OperationalError, such as a value too long for an index."""
+    if isinstance(exc, ChainInputError):
+        return True  # core cannot seal the row as it is
     sqlstate = getattr(exc, "sqlstate", None)
     if isinstance(sqlstate, str) and sqlstate[:2] in _REJECTING_SQLSTATE_CLASSES:
         return True

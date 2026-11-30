@@ -139,6 +139,14 @@ def _configure(lib: ctypes.CDLL) -> None:
     lib.fasten_store_close.restype  = None
     lib.fasten_store_close.argtypes = [vp]
 
+    lib.fasten_chain_seal.restype  = c_int
+    lib.fasten_chain_seal.argtypes = [
+        c_char_p, c_char_p, ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p)]
+
+    lib.fasten_chain_verify.restype  = c_int
+    lib.fasten_chain_verify.argtypes = [
+        c_char_p, c_char_p, c_int, ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p)]
+
 
 _lib: Optional[ctypes.CDLL] = None
 
@@ -194,13 +202,17 @@ def _call_no_out(fn: Any, *args: Any) -> None:
 
 # Catalog error codes from FastenErrorCode in fasten-core/src/error.rs.
 _CATALOG_CODES = {6, 7, 8, 9}
+# FastenErrorCode::ErrBadJson: an argument is not the JSON the call takes.
+ERR_BAD_JSON = 3
 
 
 def _rc_to_error(rc: int, msg: str) -> Exception:
+    """The exception for a nonzero return code, with the code as ``rc`` so a
+    caller can tell the causes apart."""
     from .codes import AuditCatalogError
-    if rc in _CATALOG_CODES:
-        return AuditCatalogError(msg)
-    return RuntimeError(msg)
+    err: Exception = AuditCatalogError(msg) if rc in _CATALOG_CODES else RuntimeError(msg)
+    err.rc = rc  # type: ignore[attr-defined]
+    return err
 
 
 def redact_json(in_json: str) -> str:
@@ -349,3 +361,16 @@ def drainer_close(handle: ctypes.c_void_p) -> None:
 
 def store_close(handle: ctypes.c_void_p) -> None:
     get_lib().fasten_store_close(handle)
+
+
+def chain_seal(prev_hash: str, row_json: str) -> str:
+    """The row in ``row_json`` sealed after ``prev_hash``, as JSON."""
+    lib = get_lib()
+    return _call_out_str(lib.fasten_chain_seal, prev_hash.encode(), row_json.encode())
+
+
+def chain_verify(rows_json: str, checkpoints_json: Optional[str], partial: bool) -> str:
+    """The verify result for a JSON array of rows, as a JSON object."""
+    lib = get_lib()
+    cps = checkpoints_json.encode() if checkpoints_json is not None else None
+    return _call_out_str(lib.fasten_chain_verify, rows_json.encode(), cps, int(partial))

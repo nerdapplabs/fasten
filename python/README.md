@@ -177,15 +177,19 @@ retired, `fasten.flush()` and `fasten.close()` wait for its rows too.
 
 `verify_chain` checks the hash chain over a set of rows and reports the
 first break: an edited, inserted, deleted or reordered row
-([spec §3](https://github.com/nerdapplabs/fasten/blob/main/spec/chain-replication.md#3-verification)). Chains sealed by
-the Python and Go SDKs verify in either.
+([spec §3](https://github.com/nerdapplabs/fasten/blob/main/spec/chain-replication.md#3-verification)). Sealing and
+verification run in libfasten_core, so a chain verifies the same in every
+SDK. `ok` is also true when no row was sealed, so read it with
+`sealed_rows`.
 
 ```python
 from fasten import verify_chain
 
 result = verify_chain(store.query(limit=10_000))
 if not result.ok:
-    print(result.first_break_at, result.reason)
+    print(result.first_break_node, result.first_break_at, result.reason)
+elif result.sealed_rows == 0:
+    print("nothing sealed, nothing checked")
 ```
 
 ## Chain checkpoints

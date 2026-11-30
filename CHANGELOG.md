@@ -38,6 +38,24 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   pointer, a different row already stored under that id is an error instead
   of being ignored.
 
+### Changed: Python seals and verifies the chain in fasten-core
+
+- Python: `seal` and `verify_chain` call fasten-core instead of hashing in
+  Python, so they give the same result as every other SDK. Hashes are
+  unchanged, and rows Python sealed before still verify, except one sealed
+  with an empty `prev_hash` or `wire_version`, which fasten-core reads as
+  "genesis" and "1".
+- Python: `ChainVerifyResult` has `sealed_rows`, the number of rows with a
+  hash, and `first_break_node`, the node the first break is on. `ok` is also
+  true when nothing was sealed, so read it with `sealed_rows`.
+- Python: `seal` and `verify_chain` raise `ChainInputError`, a `ValueError`,
+  for a row fasten-core cannot take as it is: a field of the wrong type, a
+  negative `monotonic_seq`, a `detail_salt` that is not 64 lowercase hex
+  digits, an empty `prev_hash` (seal only), or `detail` nested past the
+  limit. `emit` in queue mode drops such a row at once instead of retrying
+  it, and `ingest_replicated` reports it as a break at its seq, storing the
+  rows before it.
+
 ### Added: an option to redact card numbers sent as numbers
 
 - With the option on, a detail value that is a number with no fractional
