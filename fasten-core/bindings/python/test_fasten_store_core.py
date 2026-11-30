@@ -6,7 +6,7 @@ Requires libfasten_core to be built:
 
 Skip gracefully when the library is absent so CI passes on the Rust-only job.
 
-Run:
+Run, from fasten-core/bindings/python:
     PYTHONPATH=. pytest test_fasten_store_core.py -v
 """
 

@@ -48,8 +48,8 @@ def _find_lib() -> str:
     candidates = [
         Path(__file__).parent / _lib_name(),
         # 3. Cargo release build (dev / CI)
-        Path(__file__).parents[3] / "target" / "release" / _lib_name(),
-        Path(__file__).parents[3] / "target" / "debug" / _lib_name(),
+        Path(__file__).parents[2] / "target" / "release" / _lib_name(),
+        Path(__file__).parents[2] / "target" / "debug" / _lib_name(),
     ]
     for p in candidates:
         if p.exists():

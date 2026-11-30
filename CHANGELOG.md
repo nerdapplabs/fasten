@@ -20,10 +20,13 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   as hashed, so `75.0` stays `75.0` and long integers keep every digit.
 - fasten-core: a store that refuses a row itself, for example a different
   row under a stored id, returns the new `FASTEN_ERR_ROW_REJECTED` (11)
-  instead of `FASTEN_ERR_BACKEND`, so a caller can stop retrying it.
-- fasten-core and Rust: sealing a row that carries its own `detail_salt`
-  requires the spec's form, 64 lowercase hex digits, as every SDK draws.
-  Any other salt is refused rather than kept.
+  instead of `FASTEN_ERR_BACKEND`, and so does a callback store when the
+  callback returns `FASTEN_INSERT_REJECTED`. A caller can stop retrying it.
+  Some permanent failures still return `FASTEN_ERR_BACKEND`; the header
+  lists them.
+- fasten-core: sealing a row that carries its own `detail_salt` requires 64
+  lowercase hex digits (32 bytes, as every SDK draws them). Any other salt
+  is refused rather than kept.
 - **Breaking:** `fasten_store_insert` takes an `out_row_json` argument
   before `out_err`. Pass NULL to keep the old behaviour, or a pointer to get
   the row as stored, with the seq and hash the store gave it. With a

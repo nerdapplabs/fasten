@@ -363,6 +363,13 @@ fn insert_returns_the_stored_row(h: &Handle) {
     assert_eq!((back["monotonic_seq"].clone(), back["hash"].as_str().unwrap()), (json!(1), hash_of(&own).as_str()));
     let other = own.replace(&hash_of(&own)[..8], "00000000");
     assert_eq!(insert(h, &other).unwrap_err().0, FastenErrorCode::ErrRowRejected);
+
+    // A row this node did not originate is refused, with or without the
+    // output pointer.
+    let foreign = wire(0, "a-9", "a", "{}").replace(r#""origin_id":"a-9""#, r#""origin_id":"elsewhere""#);
+    assert_eq!(insert(h, &foreign).unwrap_err().0, FastenErrorCode::ErrRowRejected);
+    let without = status(|e| unsafe { fasten_store_insert(h.0, cs(&foreign).as_ptr(), null_mut(), e) });
+    assert_eq!(without.unwrap_err().0, FastenErrorCode::ErrRowRejected);
 }
 
 /// A row sealed over the ABI goes in with `insert_sealed` and comes back
@@ -379,6 +386,9 @@ fn sealed_rows_round_trip(h: &Handle) {
     // An unsealed row is refused.
     let unsealed = wire(9, "b-9", "b", "{}");
     assert_eq!(status(|e| unsafe { fasten_store_insert_sealed(h.0, cs(&unsealed).as_ptr(), 0, e) }).unwrap_err().0, FastenErrorCode::ErrRowRejected);
+    // So is a timestamp that is not RFC 3339.
+    let undated = seal("genesis", &wire(1, "b-t", "bt", "{}")).replace("2026-01-01T00:00:01.000000Z", "yesterday");
+    assert_eq!(status(|e| unsafe { fasten_store_insert_sealed(h.0, cs(&undated).as_ptr(), 0, e) }).unwrap_err().0, FastenErrorCode::ErrRowRejected);
     // Another row at a taken seq is a clash, which stays a backend error.
     let clash = seal("genesis", &wire(1, "b-x", "b", "{}"));
     assert_eq!(status(|e| unsafe { fasten_store_insert_sealed(h.0, cs(&clash).as_ptr(), 0, e) }).unwrap_err().0, FastenErrorCode::ErrBackend);
@@ -441,6 +451,12 @@ fn rows_replicate(src: &Handle, dst: &Handle) {
     // With no result pointer nothing is stored.
     let no_out = status(|e| unsafe { fasten_store_ingest_replicated(dst.0, cs(&array(&mine)).as_ptr(), null(), null_mut(), e) });
     assert_eq!(no_out.unwrap_err().0, FastenErrorCode::ErrNullArg);
+    assert!(stored().is_empty());
+
+    // A timestamp the stores cannot hold refuses the whole batch.
+    let mut undated = mine.clone();
+    undated[1] = undated[1].replace("2026-01-01T00:00:02.000000Z", "yesterday");
+    assert_eq!(ingest(&undated, None).unwrap_err().0, FastenErrorCode::ErrRowRejected);
     assert!(stored().is_empty());
 
     // This node's own rows never arrive by replication.
@@ -518,6 +534,28 @@ fn callback_store_cannot_return_rows() {
     assert_eq!(insert(&h, &row).unwrap_err(), (FastenErrorCode::ErrBackend, "insert_stored is not supported by this store".into()));
     assert!(status(|e| unsafe { fasten_store_insert(h.0, cs(&row).as_ptr(), null_mut(), e) }).is_ok());
     assert_eq!(call(|o, e| unsafe { fasten_store_chain_tips(h.0, o, e) }).unwrap_err().0, FastenErrorCode::ErrBackend);
+}
+
+/// A callback's FASTEN_INSERT_REJECTED (any negative rc) is a refused row;
+/// a positive rc is a failure worth retrying.
+#[test]
+fn callback_rejection_is_a_refused_row() {
+    unsafe extern "C" fn refuse(_: *const c_char, _: *mut c_void) -> i32 {
+        -1
+    }
+    unsafe extern "C" fn fail(_: *const c_char, _: *mut c_void) -> i32 {
+        2
+    }
+    let row = wire(0, "e1", "n", "{}");
+    let insert_with = |f: InsertFn| {
+        let h = Handle(unsafe { fasten_store_from_callback(Some(f), null_mut(), null_mut()) });
+        status(|e| unsafe { fasten_store_insert(h.0, cs(&row).as_ptr(), null_mut(), e) }).unwrap_err().0
+    };
+    assert_eq!(insert_with(refuse), FastenErrorCode::ErrRowRejected);
+    assert_eq!(insert_with(fail), FastenErrorCode::ErrBackend);
+    // With the output pointer the refusing callback is never called.
+    let h = Handle(unsafe { fasten_store_from_callback(Some(refuse), null_mut(), null_mut()) });
+    assert_eq!(insert(&h, &row).unwrap_err().0, FastenErrorCode::ErrBackend);
 }
 
 #[cfg(feature = "postgres")]

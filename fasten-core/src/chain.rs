@@ -1045,9 +1045,10 @@ fn new_detail_salt() -> Result<String, ChainError> {
 /// Overwrites `canonical_form_id` (the current form), `prev_hash`,
 /// `detail_commitment` and `hash`. A non-empty `detail_salt` is kept, so a
 /// row can be sealed again to the same hash; otherwise a new one is drawn.
-/// A kept salt must be what every SDK draws (spec 1.4): 32 bytes as 64
-/// lowercase hex digits. A shorter or guessable one would let the
-/// commitment be searched for the detail it hides.
+/// A kept salt must be 64 lowercase hex digits: the 32 random bytes of
+/// spec 1.4, written as every SDK draws them. A shorter one would let the
+/// commitment be searched for the detail it hides; only the length and
+/// form are checked, not that the bytes are random.
 /// `monotonic_seq` is hashed as the row carries it: set it before sealing,
 /// to one more than the highest seq on the node.
 pub fn seal(prev_hash: &str, row: &ChainRow) -> Result<ChainRow, ChainError> {

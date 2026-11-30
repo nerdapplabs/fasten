@@ -4,7 +4,7 @@
 //
 //	cd fasten/fasten-core && cargo build --release --features all
 //	cd bindings/go
-//	CGO_CFLAGS="-I../../include" CGO_LDFLAGS="-L../../target/release -lfasten_core" go test -v ./...
+//	CGO_LDFLAGS="-L../../target/release" LD_LIBRARY_PATH=../../target/release go test -v ./...
 //
 // PostgreSQL tests are skipped when FASTEN_TEST_POSTGRES_DSN is absent.
 package fastenstore_test
