@@ -13,6 +13,12 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   position. Go's unique constraint on `(source_node_id, monotonic_seq)` is
   now part of a table it creates, and an existing table's indexes are left
   as they are. A table with no index on those columns gets a plain one.
+- Go: a Postgres audit table whose `timestamp` and `shipped_at` columns are
+  text, as the Python SDK and fasten-core create them, keeps those columns.
+  Go used to convert them to `TIMESTAMPTZ` when it opened the table, after
+  which fasten-core could no longer read or write it. Go now reads and writes
+  text timestamps in the same form the other SDKs use. Tables Go creates
+  still use `TIMESTAMPTZ`.
 
 ### Added: an option to redact card numbers sent as numbers
 
