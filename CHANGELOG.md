@@ -6,6 +6,14 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed: Go opens audit tables another SDK created
+
+- Go: opening an audit table the Python SDK created no longer fails on a
+  unique index when the table holds more than one row without a chain
+  position. Go's unique constraint on `(source_node_id, monotonic_seq)` is
+  now part of a table it creates, and an existing table's indexes are left
+  as they are. A table with no index on those columns gets a plain one.
+
 ### Added: an option to redact card numbers sent as numbers
 
 - With the option on, a detail value that is a number with no fractional

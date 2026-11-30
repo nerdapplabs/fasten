@@ -100,35 +100,43 @@ CREATE TABLE IF NOT EXISTS %s (
     prev_hash      TEXT NOT NULL DEFAULT '',
     canonical_form_id TEXT NOT NULL DEFAULT '1',
     detail_salt       TEXT NOT NULL DEFAULT '',
-    detail_commitment TEXT NOT NULL DEFAULT ''
+    detail_commitment TEXT NOT NULL DEFAULT '',
+    -- One node, one chain (spec §2). A duplicate seq fails on insert instead
+    -- of showing up later in verify_chain as tampering. Declared with the
+    -- table, under fasten-core's name, so only a table this store creates
+    -- has it.
+    CONSTRAINT uq_%s_node_seq UNIQUE (source_node_id, monotonic_seq)
 );
 CREATE INDEX IF NOT EXISTS idx_%s_req ON %s(request_id);
 CREATE INDEX IF NOT EXISTS idx_%s_code ON %s(code);
 CREATE INDEX IF NOT EXISTS idx_%s_ts ON %s(timestamp);
 CREATE INDEX IF NOT EXISTS idx_%s_seq ON %s(monotonic_seq);
--- One node, one chain (spec §2). A duplicate seq fails on insert instead of
--- showing up later in verify_chain as tampering.
-CREATE UNIQUE INDEX IF NOT EXISTS uq_%s_node_seq ON %s(source_node_id, monotonic_seq);
 CREATE INDEX IF NOT EXISTS idx_%s_unshipped ON %s(shipped_at) WHERE shipped_at IS NULL;
 `, s.table,
+		s.bare,          // uq_<t>_node_seq
 		s.bare, s.table, // idx_<t>_req
 		s.bare, s.table, // idx_<t>_code
 		s.bare, s.table, // idx_<t>_ts
 		s.bare, s.table, // idx_<t>_seq
-		s.bare, s.table, // uq_<t>_node_seq
 		s.bare, s.table, // idx_<t>_unshipped
 	)
 	if _, err := s.db.Exec(ddl); err != nil {
 		return err
 	}
+	if err := s.nodeSeqIndex(); err != nil {
+		return err
+	}
 
-	lookupSchema := "public"
+	// An unqualified table is in current_schema(), where CREATE TABLE put it.
+	// Unquoted identifiers fold to lower case.
+	var lookupSchema any
 	if s.schema != "" {
-		lookupSchema = s.schema
+		lookupSchema = strings.ToLower(s.schema)
 	}
 	rows, err := s.db.Query(
-		`SELECT column_name, data_type FROM information_schema.columns WHERE table_name=$1 AND table_schema=$2`,
-		s.bare, lookupSchema,
+		`SELECT column_name, data_type FROM information_schema.columns
+		 WHERE table_name = $1 AND table_schema = COALESCE($2, current_schema())`,
+		strings.ToLower(s.bare), lookupSchema,
 	)
 	if err != nil {
 		return err
@@ -195,6 +203,28 @@ CREATE INDEX IF NOT EXISTS idx_%s_unshipped ON %s(shipped_at) WHERE shipped_at I
 	}
 
 	return nil
+}
+
+// nodeSeqIndex gives a table this store did not create (another SDK's, or
+// one from before the unique constraint) a plain index on
+// (source_node_id, monotonic_seq) when it has none, as fasten-core and the JS
+// store do. It is not unique: such a table may already repeat a seq on a node
+// (Python's unchained rows all sit at seq 0), so it is never upgraded.
+// Indexes are matched on their columns, so a name Postgres shortened to 63
+// bytes still counts; a partial or invalid index does not.
+func (s *PostgresStore) nodeSeqIndex() error {
+	var has bool
+	if err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM pg_index i
+		WHERE i.indrelid = to_regclass($1) AND i.indpred IS NULL AND i.indisvalid
+		  AND i.indkey[0] = (SELECT attnum FROM pg_attribute WHERE attrelid = i.indrelid AND attname = 'source_node_id')
+		  AND i.indkey[1] = (SELECT attnum FROM pg_attribute WHERE attrelid = i.indrelid AND attname = 'monotonic_seq'))`,
+		s.table).Scan(&has); err != nil || has {
+		return err
+	}
+	_, err := s.db.Exec(fmt.Sprintf(
+		`CREATE INDEX IF NOT EXISTS idx_%s_node_seq ON %s(source_node_id, monotonic_seq)`,
+		s.bare, s.table))
+	return err
 }
 
 // pgAuditCols is auditCols (store.go) for Postgres, where timestamp and

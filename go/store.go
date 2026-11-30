@@ -127,15 +127,16 @@ CREATE TABLE IF NOT EXISTS %s (
     prev_hash     TEXT NOT NULL DEFAULT '',
     canonical_form_id TEXT NOT NULL DEFAULT '1',
     detail_salt       TEXT NOT NULL DEFAULT '',
-    detail_commitment TEXT NOT NULL DEFAULT ''
+    detail_commitment TEXT NOT NULL DEFAULT '',
+    -- One node, one chain (spec §2). A duplicate seq fails on insert instead
+    -- of showing up later in verify_chain as tampering. Declared with the
+    -- table, as fasten-core does, so only a table this store creates has it.
+    UNIQUE (source_node_id, monotonic_seq)
 );
 CREATE INDEX IF NOT EXISTS idx_%s_req ON %s(request_id);
 CREATE INDEX IF NOT EXISTS idx_%s_code ON %s(code);
 CREATE INDEX IF NOT EXISTS idx_%s_ts ON %s(timestamp);
 CREATE INDEX IF NOT EXISTS idx_%s_seq ON %s(monotonic_seq);
--- One node, one chain (spec §2). A duplicate seq fails on insert instead of
--- showing up later in verify_chain as tampering.
-CREATE UNIQUE INDEX IF NOT EXISTS uq_%s_node_seq ON %s(source_node_id, monotonic_seq);
 CREATE INDEX IF NOT EXISTS idx_%s_unshipped ON %s(shipped_at) WHERE shipped_at IS NULL;
 `, s.table,
 		s.table, s.table,
@@ -143,9 +144,11 @@ CREATE INDEX IF NOT EXISTS idx_%s_unshipped ON %s(shipped_at) WHERE shipped_at I
 		s.table, s.table,
 		s.table, s.table,
 		s.table, s.table,
-		s.table, s.table, // uq_<table>_node_seq
 	)
 	if _, err := s.db.Exec(ddl); err != nil {
+		return err
+	}
+	if err := s.nodeSeqIndex(); err != nil {
 		return err
 	}
 
@@ -186,6 +189,27 @@ CREATE INDEX IF NOT EXISTS idx_%s_unshipped ON %s(shipped_at) WHERE shipped_at I
 		}
 	}
 	return nil
+}
+
+// nodeSeqIndex gives a table this store did not create (another SDK's, or
+// one from before the unique constraint) a plain index on
+// (source_node_id, monotonic_seq) when it has none, as fasten-core and the JS
+// store do. It is not unique: such a table may already repeat a seq on a node
+// (Python's unchained rows all sit at seq 0), so it is never upgraded. A
+// partial index does not count.
+func (s *SQLiteStore) nodeSeqIndex() error {
+	var has bool
+	if err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM pragma_index_list(?, 'main') l
+		WHERE l.partial = 0
+		  AND (SELECT name FROM pragma_index_info(l.name, 'main') WHERE seqno = 0) = 'source_node_id'
+		  AND (SELECT name FROM pragma_index_info(l.name, 'main') WHERE seqno = 1) = 'monotonic_seq')`,
+		s.table).Scan(&has); err != nil || has {
+		return err
+	}
+	_, err := s.db.Exec(fmt.Sprintf(
+		"CREATE INDEX IF NOT EXISTS idx_%s_node_seq ON %s(source_node_id, monotonic_seq)",
+		s.table, s.table))
+	return err
 }
 
 // existingColumns returns the table's column names.

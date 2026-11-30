@@ -908,7 +908,7 @@ fn migrate(
                 pii_in_detail   SMALLINT    NOT NULL DEFAULT 0,
                 shipped_at      TEXT,
                 {chain}PRIMARY KEY (id),
-                -- Same name as the Go store's index, so Go skips creating it.
+                -- The Go store declares the same constraint under this name.
                 CONSTRAINT uq_{bare}_node_seq UNIQUE (source_node_id, monotonic_seq)
             )"
         ),
