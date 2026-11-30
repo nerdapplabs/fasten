@@ -5,6 +5,8 @@ final class StdoutTransport: @unchecked Sendable {
     private let lock = Lock()
     /// Where lines go; tests swap it to capture output.
     var write: (String) -> Void = { print($0) }
+    /// Where a line that could not be written is reported; tests swap it too.
+    var warn: (String) -> Void = { fputs($0 + "\n", stderr) }
     private let encoder: JSONEncoder = {
         let e = JSONEncoder()
         e.outputFormatting = [.sortedKeys]
@@ -12,8 +14,17 @@ final class StdoutTransport: @unchecked Sendable {
     }()
 
     func emit(_ row: AuditRow) {
-        guard let data = try? encoder.encode(row),
-              let line = String(data: data, encoding: .utf8) else { return }
+        let body: String
+        do {
+            body = String(decoding: try encoder.encode(row), as: UTF8.self)
+        } catch {
+            // e.g. a NaN or infinite number in detail, which JSON cannot hold.
+            warn("fasten: audit row \(row.id) not written to stdout: \(error)")
+            return
+        }
+        // shape is a wire field, not a column, so it is added to the line
+        // rather than to AuditRow. The row's own encoding is left as it is.
+        let line = "{\"shape\":\"audit\"," + body.dropFirst()
         lock.withLock { write(line) }
     }
 
@@ -27,12 +38,24 @@ final class StdoutTransport: @unchecked Sendable {
         ]
         if let s = serviceID  { obj["service_id"] = s }
         if let n = nodeID     { obj["node_id"]    = n }
-        if let r = requestID  { obj["request_id"] = r }
+        obj["request_id"] = requestID ?? NSNull()
+        // A caller's request_id field wins, as in the other SDKs.
         obj.merge(fields) { _, new in new }
 
-        guard let data = try? JSONSerialization.data(withJSONObject: redact(obj),
-                                                     options: [.sortedKeys]),
-              let line = String(data: data, encoding: .utf8) else { return }
+        var out = redact(obj)
+        // shape names the stream, so a caller field cannot replace it (as in Go).
+        out["shape"] = "sys"
+        // JSONSerialization raises, rather than throws, on a value that is not
+        // JSON (a Date, a struct), so check first.
+        guard JSONSerialization.isValidJSONObject(out),
+              let data = try? JSONSerialization.data(withJSONObject: out, options: [.sortedKeys])
+        else {
+            // The redacted event, since a secret can be in the event itself.
+            let shown = out["event"] as? String ?? "?"
+            warn("fasten: log line \(shown) not written to stdout: a field is not a JSON value")
+            return
+        }
+        let line = String(decoding: data, as: UTF8.self)
         lock.withLock { write(line) }
     }
 }

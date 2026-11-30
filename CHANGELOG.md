@@ -6,6 +6,19 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed: Swift ids and stdout lines match the other SDKs
+
+- Swift: audit row ids are `evt-` plus 20 hex characters, as the row schema
+  requires. They had 16, so Swift rows failed schema validation.
+- Swift: `Fasten.mintID()` returns a 12-character hex request id, the same
+  form the other SDKs mint. It returned an `evt-` id before.
+- Swift: stdout lines carry `shape` (`audit` or `sys`), and log lines always
+  carry `request_id`, null when none is set.
+- Swift: a line that cannot be written to stdout, such as an audit row with
+  a NaN in its detail, is reported on stderr instead of dropped without a
+  word. A log field that is not a JSON value no longer crashes the process
+  on Apple platforms.
+
 ### Added: an option to redact card numbers sent as numbers
 
 - With the option on, a detail value that is a number with no fractional

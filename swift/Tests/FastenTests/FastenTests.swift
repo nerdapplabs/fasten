@@ -302,8 +302,92 @@ final class ContextTests: XCTestCase {
     override func setUp() { Fasten._resetForTests() }
 
     func testMintIDFormat() {
+        // mintID() is a request id: 12 hex characters, as in the other SDKs.
         let id = Fasten.mintID()
-        XCTAssertTrue(id.hasPrefix("evt-"))
+        XCTAssertNotNil(id.range(of: "^[0-9a-f]{12}$", options: .regularExpression), id)
+    }
+
+    func testEventIDFormat() {
+        // spec/row-schema.json pins id and origin_id to this pattern; it is the
+        // dedup key when rows replicate.
+        let id = _mintEventID()
+        XCTAssertNotNil(id.range(of: "^evt-[0-9a-f]{20}$", options: .regularExpression), id)
+    }
+
+    // Captures the stdout lines an Engine writes, parsed as JSON objects.
+    private func capturingEngine() -> (Engine, () throws -> [[String: Any]]) {
+        let engine = Engine()
+        let lock = Lock()
+        var lines: [String] = []
+        engine.transport.write = { line in lock.withLock { lines.append(line) } }
+        engine.configure(serviceID: "svc", nodeID: "node")
+        CodeRegistry.shared.register("ctxtest", ["CTX_TEST_EVENT": Meta(
+            id: "CTX_TEST_EVENT", domain: "ctxtest", category: "c", action: "a",
+            description: "d", emitter: "e")])
+        addTeardownBlock { CodeRegistry.shared.clear() }
+        return (engine, {
+            try lock.withLock { lines }.map {
+                try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any])
+            }
+        })
+    }
+
+    func testStdoutLinesCarryShapeAndIDs() throws {
+        let (engine, rows) = capturingEngine()
+        try engine.emit(code: "CTX_TEST_EVENT", target: "x", actor: "a")
+        engine.log(level: "info", event: "e", fields: [:])
+
+        let all = try rows()
+        let audit = try XCTUnwrap(all.first { $0["code"] as? String == "CTX_TEST_EVENT" })
+        XCTAssertEqual(audit["shape"] as? String, "audit")
+        XCTAssertNotNil((audit["id"] as? String)?.range(of: "^evt-[0-9a-f]{20}$", options: .regularExpression))
+        XCTAssertEqual(audit["origin_id"] as? String, audit["id"] as? String)
+        XCTAssertNotNil((audit["request_id"] as? String)?.range(of: "^[0-9a-f]{12}$", options: .regularExpression))
+        let sys = try XCTUnwrap(all.first { $0["event"] as? String == "e" })
+        XCTAssertEqual(sys["shape"] as? String, "sys")
+        XCTAssertTrue(sys["request_id"] is NSNull)
+    }
+
+    func testScopedRequestIDReachesBothLines() throws {
+        let (engine, rows) = capturingEngine()
+        let scope = RequestScope(id: "abcdef012345")
+        try engine.emit(code: "CTX_TEST_EVENT", target: "x", actor: "a")
+        engine.log(level: "info", event: "e", fields: [:])
+        scope.end()
+
+        let all = try rows()
+        let audit = try XCTUnwrap(all.first { $0["code"] as? String == "CTX_TEST_EVENT" })
+        let sys = try XCTUnwrap(all.first { $0["event"] as? String == "e" })
+        XCTAssertEqual(audit["request_id"] as? String, "abcdef012345")
+        XCTAssertEqual(sys["request_id"] as? String, "abcdef012345")
+    }
+
+    func testUnwritableLinesAreReported() throws {
+        let (engine, rows) = capturingEngine()
+        let lock = Lock()
+        var warnings: [String] = []
+        engine.transport.warn = { w in lock.withLock { warnings.append(w) } }
+        try engine.emit(code: "CTX_TEST_EVENT", target: "x", actor: "a",
+                        detail: ["reading": Double.nan])
+        engine.log(level: "info", event: "e", fields: ["at": Date()])
+
+        let all = try rows()
+        XCTAssertNil(all.first { $0["code"] as? String == "CTX_TEST_EVENT" })
+        XCTAssertNil(all.first { $0["event"] as? String == "e" })
+        let w = lock.withLock { warnings }
+        XCTAssertEqual(w.count, 2, "\(w)")
+        XCTAssertTrue(w.contains { $0.hasPrefix("fasten: audit row evt-") }, "\(w)")
+        XCTAssertTrue(w.contains { $0.hasPrefix("fasten: log line e ") }, "\(w)")
+    }
+
+    func testCallerFieldsOnALogLine() throws {
+        // A caller's request_id wins, as in the other SDKs; shape does not.
+        let (engine, rows) = capturingEngine()
+        engine.log(level: "info", event: "e", fields: ["request_id": "job-123", "shape": "x"])
+
+        let sys = try XCTUnwrap(try rows().first { $0["event"] as? String == "e" })
+        XCTAssertEqual(sys["request_id"] as? String, "job-123")
+        XCTAssertEqual(sys["shape"] as? String, "sys")
     }
 
     func testRequestScopeSetsCurrent() {
