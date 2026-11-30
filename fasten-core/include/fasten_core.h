@@ -414,6 +414,8 @@ FastenErrorCode fasten_store_redact_rows(
  * it first, to one more than the node's highest seq.
  *
  * @param prev_hash     Hash of the node's last sealed row, or "genesis".
+ *                      Empty is FASTEN_ERR_BAD_JSON: a row read back
+ *                      with an empty prev_hash links to "genesis".
  * @param row_json      The row to seal.
  * @param out_row_json  On success: the sealed row. Free with
  *                      fasten_store_free_str().

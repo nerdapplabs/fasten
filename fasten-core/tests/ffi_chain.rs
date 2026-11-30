@@ -169,6 +169,17 @@ fn seal_draws_a_salt() {
     }
 }
 
+/// An empty prev_hash reads back as "genesis", so a row sealed over it could
+/// never verify: sealing refuses it.
+#[test]
+fn seal_refuses_an_empty_prev_hash() {
+    let row = wire(1, "e1", "n", "{}");
+    let (rc, msg) = call(|o, e| unsafe { fasten_chain_seal(cs("").as_ptr(), cs(&row).as_ptr(), o, e) }).unwrap_err();
+    assert_eq!(rc, FastenErrorCode::ErrBadJson);
+    assert!(msg.contains(r#"row field "prev_hash""#), "{msg}");
+    assert!(verify(&format!("[{}]", seal("genesis", &row)), None, false)["ok"] == true);
+}
+
 /// Each awkward token leaves the seal as it went in, and the sealed row
 /// verifies after another trip through the ABI.
 #[test]

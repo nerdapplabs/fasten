@@ -26,7 +26,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   lists them.
 - fasten-core: sealing a row that carries its own `detail_salt` requires 64
   lowercase hex digits (32 bytes, as every SDK draws them). Any other salt
-  is refused rather than kept.
+  is refused rather than kept. An empty `prev_hash` is refused too: a row
+  read back with one links to "genesis", so it could never verify.
 - **Breaking:** `fasten_store_insert` takes an `out_row_json` argument
   before `out_err`. Pass NULL to keep the old behaviour, or a pointer to get
   the row as stored, with the seq and hash the store gave it. With a

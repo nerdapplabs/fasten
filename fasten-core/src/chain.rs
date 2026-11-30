@@ -1051,7 +1051,14 @@ fn new_detail_salt() -> Result<String, ChainError> {
 /// form are checked, not that the bytes are random.
 /// `monotonic_seq` is hashed as the row carries it: set it before sealing,
 /// to one more than the highest seq on the node.
+///
+/// `prev_hash` is the previous row's hash, or [`GENESIS`] for a node's
+/// first row. An empty one is refused: a row is read back with an empty
+/// `prev_hash` as "genesis", so a row sealed over "" could never verify.
 pub fn seal(prev_hash: &str, row: &ChainRow) -> Result<ChainRow, ChainError> {
+    if prev_hash.is_empty() {
+        return Err(ChainError::Field("prev_hash", "empty; a node's first row links to \"genesis\""));
+    }
     let salt = match row.detail_salt.as_deref() {
         Some(salt) if !salt.is_empty() => {
             if !crate::checkpoint::is_sha256_hex(salt) {
