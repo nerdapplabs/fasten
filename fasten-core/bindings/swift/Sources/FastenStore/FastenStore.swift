@@ -94,7 +94,7 @@ public final class FastenStore {
     /// Insert from a pre-serialised JSON string.
     public func insertJSON(_ json: String) throws {
         var errPtr: UnsafeMutablePointer<CChar>? = nil
-        let rc = try withHandle { fasten_store_insert($0, json, &errPtr) }
+        let rc = try withHandle { fasten_store_insert($0, json, nil, &errPtr) }
         guard rc == FASTEN_OK else {
             let msg = errPtr.map { String(cString: $0) } ?? "insert failed"
             errPtr.map { fasten_store_free_str($0) }

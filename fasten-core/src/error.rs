@@ -128,6 +128,20 @@ pub enum Error {
     /// was stored. The drainer retries the row.
     #[error("seal: {0}")]
     Seal(String),
+
+    /// A row, checkpoint or batch argument is not the JSON the call takes.
+    /// Read with the chain's own parser, so number tokens stay exact.
+    #[error("row JSON: {0}")]
+    BadRow(String),
+}
+
+impl From<crate::chain::ChainError> for Error {
+    fn from(e: crate::chain::ChainError) -> Self {
+        match e {
+            crate::chain::ChainError::Random(m) => Error::Seal(m),
+            other => Error::BadRow(other.to_string()),
+        }
+    }
 }
 
 /// A replicated batch with a row the stores cannot hold is refused whole.
@@ -189,10 +203,27 @@ impl From<&Error> for FastenErrorCode {
             Error::Store(_)            => FastenErrorCode::ErrBackend,
             Error::RowRejected(_)      => FastenErrorCode::ErrBackend,
             Error::Seal(_)             => FastenErrorCode::ErrBackend,
+            Error::BadRow(_)           => FastenErrorCode::ErrBadJson,
             #[cfg(feature = "sqlite")]
             Error::Sqlite(_)           => FastenErrorCode::ErrBackend,
             #[cfg(feature = "postgres")]
             Error::Postgres(_)         => FastenErrorCode::ErrBackend,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chain::ChainError;
+
+    /// A salt that cannot be drawn is the library's failure, not the
+    /// caller's input; anything else the chain parser refuses is.
+    #[test]
+    fn chain_errors_map_to_their_codes() {
+        let code = |e: ChainError| FastenErrorCode::from(&Error::from(e));
+        assert_eq!(code(ChainError::Random("no entropy".into())), FastenErrorCode::ErrBackend);
+        assert_eq!(code(ChainError::Field("row", "not an object")), FastenErrorCode::ErrBadJson);
+        assert_eq!(code(ChainError::Json { at: 0, what: "x" }), FastenErrorCode::ErrBadJson);
     }
 }

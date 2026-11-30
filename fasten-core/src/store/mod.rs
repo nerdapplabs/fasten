@@ -242,6 +242,18 @@ pub trait Store: Send + Sync {
     /// [`Store::insert_sealed`].
     fn insert(&self, row: &Row) -> Result<(), Error>;
 
+    /// Insert `row` as [`Store::insert`] does and return it as stored: with
+    /// the seq and chain fields the store gave it. A row with a seq of its
+    /// own is returned as given.
+    ///
+    /// When a row with this id is already stored, nothing is written. If
+    /// the stored row is the same event (and, for a row with its own seq,
+    /// at that seq with that hash), `row` comes back with the stored seq
+    /// and chain fields; otherwise the error is `RowRejected`.
+    fn insert_stored(&self, _row: &Row) -> Result<Row, Error> {
+        Err(Error::Unsupported("insert_stored"))
+    }
+
     /// Persist a sealed row from elsewhere exactly as it was sealed: every
     /// field as given, and `detail` as the text of `row.detail`
     /// ([`crate::chain::Json`]'s `Display`), so each number token and string

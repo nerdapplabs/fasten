@@ -6,6 +6,24 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ## [Unreleased]
 
+### Added: sealing and verifying the chain over the fasten-core C ABI
+
+- fasten-core: `fasten_chain_seal` seals a row and `fasten_chain_verify`
+  verifies rows and checkpoints, returning `sealed_rows` with the verdict so
+  a chain with nothing sealed is not read as verified. The header lists the
+  older encodings verify accepts.
+- fasten-core: the store's sealed-row methods are exported:
+  `fasten_store_insert_sealed`, `fasten_store_insert_replicated`,
+  `fasten_store_ingest_replicated`, `fasten_store_chain_rows`,
+  `fasten_store_chain_tips` and `fasten_store_list_unshipped_sealed`.
+- Rows cross these functions as JSON with every `detail` number token kept
+  as hashed, so `75.0` stays `75.0` and long integers keep every digit.
+- **Breaking:** `fasten_store_insert` takes an `out_row_json` argument
+  before `out_err`. Pass NULL to keep the old behaviour, or a pointer to get
+  the row as stored, with the seq and hash the store gave it. With a
+  pointer, a different row already stored under that id is an error instead
+  of being ignored.
+
 ### Added: an option to redact card numbers sent as numbers
 
 - With the option on, a detail value that is a number with no fractional

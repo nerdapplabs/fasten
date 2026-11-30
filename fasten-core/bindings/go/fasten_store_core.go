@@ -91,7 +91,7 @@ func (s *Store) InsertJSON(rowJSON string) error {
 	defer C.free(unsafe.Pointer(cJSON))
 
 	var outErr *C.char
-	rc := C.fasten_store_insert(s.handle, cJSON, &outErr)
+	rc := C.fasten_store_insert(s.handle, cJSON, nil, &outErr)
 	if rc != 0 {
 		return takeError(outErr)
 	}

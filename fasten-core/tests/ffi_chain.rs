@@ -1,0 +1,556 @@
+//! The chain over the C ABI, called through the declarations in
+//! `include/fasten_core.h`: sealing and verifying rows, and the store
+//! functions that read and write sealed rows. Rows cross as JSON text, so
+//! these tests also check that `detail` number tokens survive each trip.
+//!
+//! The Postgres tests need `FASTEN_TEST_POSTGRES_DSN`. Without it they
+//! return early, unless `FASTEN_REQUIRE_POSTGRES=1`, which makes them fail.
+
+#![cfg(feature = "sqlite")]
+
+use std::ffi::{c_void, CStr, CString};
+use std::os::raw::{c_char, c_int};
+use std::ptr::{null, null_mut};
+
+use fasten_core::chain::{self, ChainRow};
+use fasten_core::FastenErrorCode;
+use serde_json::{json, Value};
+
+#[repr(C)]
+struct FastenStore {
+    _private: [u8; 0],
+}
+
+type InsertFn = unsafe extern "C" fn(*const c_char, *mut c_void) -> i32;
+
+extern "C" {
+    fn fasten_store_open(backend: *const c_char, connstr: *const c_char, table: *const c_char, out_err: *mut *mut c_char) -> *mut FastenStore;
+    fn fasten_store_from_callback(f: Option<InsertFn>, ud: *mut c_void, out_err: *mut *mut c_char) -> *mut FastenStore;
+    fn fasten_store_close(store: *mut FastenStore);
+    fn fasten_store_free_str(s: *mut c_char);
+    fn fasten_store_insert(store: *mut FastenStore, row_json: *const c_char, out_row_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_chain_seal(prev_hash: *const c_char, row_json: *const c_char, out_row_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_chain_verify(rows_json: *const c_char, checkpoints_json: *const c_char, partial: c_int, out_result_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_store_insert_sealed(store: *mut FastenStore, row_json: *const c_char, pii_in_detail: c_int, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_store_insert_replicated(store: *mut FastenStore, row_json: *const c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_store_ingest_replicated(store: *mut FastenStore, rows_json: *const c_char, local_node_id: *const c_char, out_result_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_store_chain_rows(store: *mut FastenStore, filter_json: *const c_char, out_rows_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_store_chain_tips(store: *mut FastenStore, out_tips_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_store_list_unshipped_sealed(store: *mut FastenStore, limit: u32, service_id: *const c_char, source_node_id: *const c_char, out_rows_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
+}
+
+type Out = Result<String, (FastenErrorCode, String)>;
+
+fn cs(s: &str) -> CString {
+    CString::new(s).unwrap()
+}
+
+/// Run a call with an output string and an error string, taking both.
+fn call(f: impl FnOnce(*mut *mut c_char, *mut *mut c_char) -> FastenErrorCode) -> Out {
+    let mut out: *mut c_char = null_mut();
+    let mut err: *mut c_char = null_mut();
+    let rc = f(&mut out, &mut err);
+    let take = |p: *mut c_char| {
+        if p.is_null() {
+            return None;
+        }
+        let s = unsafe { CStr::from_ptr(p) }.to_str().unwrap().to_owned();
+        unsafe { fasten_store_free_str(p) };
+        Some(s)
+    };
+    let (out, err) = (take(out), take(err));
+    if rc == FastenErrorCode::Ok {
+        assert!(err.is_none());
+        Ok(out.unwrap_or_default())
+    } else {
+        assert!(out.is_none(), "output set on failure");
+        Err((rc, err.unwrap_or_default()))
+    }
+}
+
+/// A call with only an error string.
+fn status(f: impl FnOnce(*mut *mut c_char) -> FastenErrorCode) -> Out {
+    call(|_, err| f(err))
+}
+
+fn parse(text: &str) -> Value {
+    serde_json::from_str(text).unwrap()
+}
+
+/// The hash of a row, read with the chain's parser: `serde_json` refuses the
+/// unpaired surrogate in [`AWKWARD_DETAIL`].
+fn hash_of(row: &str) -> String {
+    ChainRow::from_json(row).unwrap().hash
+}
+
+/// An awkward detail: a float with a zero fraction, an integer past 2^53,
+/// one past 64 bits, negative zero and an escaped unpaired surrogate. A
+/// reader that holds numbers as f64 loses the first two; `serde_json` loses
+/// the last three.
+const AWKWARD_DETAIL: &str =
+    r#"{"f":75.0,"big":9007199254740993,"huge":123456789012345678901234567890,"neg":-0,"s":"\udcff"}"#;
+
+/// Each awkward value as it must appear in any row text that carries it.
+const TOKENS: [&str; 5] =
+    [r#""f":75.0"#, r#""big":9007199254740993"#, r#""huge":123456789012345678901234567890"#, r#""neg":-0"#, r#""s":"\udcff""#];
+
+fn assert_tokens(row: &str) {
+    for token in TOKENS {
+        assert!(row.contains(token), "{token} lost: {row}");
+    }
+}
+
+fn wire(seq: u64, id: &str, node: &str, detail: &str) -> String {
+    format!(
+        r#"{{"wire_version":"1","id":"{id}","origin_id":"{id}","monotonic_seq":{seq},"timestamp":"2026-01-01T00:00:{:02}.000000Z","code":"USER_LOGIN","action":"a","severity":"info","service_id":"svc","source_node_id":"{node}","actor":"u","actor_kind":"user","target":"t","category":"c","domain":"d","method":"sdk","request_id":"r","detail":{detail}}}"#,
+        seq % 60
+    )
+}
+
+fn seal(prev: &str, row: &str) -> String {
+    call(|out, err| unsafe { fasten_chain_seal(cs(prev).as_ptr(), cs(row).as_ptr(), out, err) }).unwrap()
+}
+
+fn verify(rows: &str, checkpoints: Option<&str>, partial: bool) -> Value {
+    let cp = checkpoints.map(cs);
+    let out = call(|out, err| unsafe {
+        fasten_chain_verify(cs(rows).as_ptr(), cp.as_ref().map_or(null(), |c| c.as_ptr()), c_int::from(partial), out, err)
+    });
+    parse(&out.unwrap())
+}
+
+fn sealed_chain(node: &str, n: u64, detail: &str) -> Vec<String> {
+    let mut prev = "genesis".to_string();
+    (1..=n)
+        .map(|seq| {
+            let row = seal(&prev, &wire(seq, &format!("{node}-{seq}"), node, detail));
+            prev = hash_of(&row);
+            row
+        })
+        .collect()
+}
+
+fn array(rows: &[String]) -> String {
+    format!("[{}]", rows.join(","))
+}
+
+// ── fasten_chain_seal / fasten_chain_verify ──────────────────────────────────
+
+/// The ABI seals to the same hash as the crate, given the same salt.
+#[test]
+fn seal_matches_the_crate() {
+    let row = wire(1, "e1", "n", r#"{"k":"v"}"#).replace(r#""detail":"#, r#""detail_salt":"00ff","detail":"#);
+    let sealed = parse(&seal("genesis", &row));
+    let expected = chain::seal("genesis", &ChainRow::from_json(&row).unwrap()).unwrap();
+    assert_eq!(sealed["hash"], expected.hash.as_str());
+    assert_eq!(sealed["detail_commitment"], expected.detail_commitment.unwrap().as_str());
+    assert_eq!(sealed["canonical_form_id"], "2");
+    assert_eq!(sealed["prev_hash"], "genesis");
+    assert_eq!(sealed["detail_salt"], "00ff");
+}
+
+/// Sealing draws a salt when the row has none.
+#[test]
+fn seal_draws_a_salt() {
+    let sealed = parse(&seal("genesis", &wire(1, "e1", "n", "{}")));
+    assert_eq!(sealed["detail_salt"].as_str().unwrap().len(), 64);
+}
+
+/// Each awkward token leaves the seal as it went in, and the sealed row
+/// verifies after another trip through the ABI.
+#[test]
+fn seal_and_verify_keep_number_tokens() {
+    let rows = sealed_chain("n", 2, AWKWARD_DETAIL);
+    rows.iter().for_each(|r| assert_tokens(r));
+    let r = verify(&array(&rows), None, false);
+    assert_eq!(r, json!({"ok": true, "total_rows": 2, "sealed_rows": 2, "first_break_at": null, "first_break_node": null, "reason": null}));
+}
+
+/// The ABI result matches the crate's for rows of two nodes, shuffled, with
+/// a break on each: the lower seq is reported, whichever node it is on.
+#[test]
+fn verify_matches_the_crate() {
+    let mut a = sealed_chain("a", 4, r#"{"k":"v"}"#);
+    let mut b = sealed_chain("b", 3, r#"{"k":"v"}"#);
+    a[2] = a[2].replace(r#""actor":"u""#, r#""actor":"m""#);
+    b[1] = b[1].replace(r#""actor":"u""#, r#""actor":"m""#);
+    let rows = vec![a[3].clone(), b[2].clone(), a[0].clone(), b[1].clone(), a[2].clone(), b[0].clone(), a[1].clone()];
+    let parsed: Vec<_> = rows.iter().map(|r| ChainRow::from_json(r).unwrap()).collect();
+    let expected = chain::verify_chain(&parsed);
+    let r = verify(&array(&rows), None, false);
+    assert_eq!(r["ok"], false);
+    assert_eq!(r["first_break_at"], 2);
+    assert_eq!(r["first_break_node"], "b");
+    assert_eq!(r["ok"], expected.ok);
+    assert_eq!(r["sealed_rows"], expected.sealed_rows);
+    assert_eq!(r["total_rows"], expected.total_rows);
+    assert_eq!(r["first_break_at"], expected.first_break_at.unwrap());
+    assert_eq!(r["first_break_node"], expected.first_break_node.unwrap().as_str());
+    assert_eq!(r["reason"], expected.reason.unwrap().as_str());
+}
+
+#[test]
+fn verify_reports_a_break() {
+    let mut rows = sealed_chain("n", 3, AWKWARD_DETAIL);
+    // 75.0 and 75 are different tokens, so a different detail.
+    rows[1] = rows[1].replace("75.0", "75");
+    let r = verify(&array(&rows), None, false);
+    assert_eq!(r["ok"], false);
+    assert_eq!(r["first_break_at"], 2);
+    assert_eq!(r["first_break_node"], "n");
+    assert_eq!(r["reason"], "row n-2: detail does not match its commitment");
+    assert_eq!(r["sealed_rows"], 3);
+}
+
+/// `ok` with nothing sealed: `sealed_rows` says nothing was checked.
+#[test]
+fn verify_counts_unsealed_rows() {
+    let r = verify(&format!("[{}]", wire(1, "e1", "n", "{}")), None, false);
+    assert_eq!(r["ok"], true);
+    assert_eq!(r["sealed_rows"], 0);
+    assert_eq!(r["total_rows"], 1);
+    assert_eq!(verify("[]", None, false)["ok"], true);
+}
+
+#[test]
+fn verify_checks_checkpoints() {
+    let rows = array(&sealed_chain("n", 2, "{}"));
+    let tip = parse(&sealed_chain("n", 2, "{}")[1]);
+    let on = |node: &str, seq: u64, hash: &str| {
+        json!([{"source_node_id": node, "monotonic_seq": seq, "hash": hash, "anchored_at": "2026-01-02T00:00:00.000000Z"}]).to_string()
+    };
+    let at = |seq: u64, hash: &str| on("n", seq, hash);
+    let real_tip = parse(&rows)[1]["hash"].as_str().unwrap().to_string();
+    assert_eq!(verify(&rows, Some(&at(2, &real_tip)), false)["ok"], true);
+    assert_eq!(verify(&rows, Some(&at(2, &real_tip)), true)["ok"], true);
+
+    // A tip from a different chain at the same seq breaks for a page too.
+    let wrong = at(2, tip["hash"].as_str().unwrap());
+    for partial in [false, true] {
+        let r = verify(&rows, Some(&wrong), partial);
+        assert_eq!(r["ok"], false, "partial={partial}");
+        assert_eq!(r["first_break_at"], 2);
+        assert_eq!(r["first_break_node"], "n");
+        assert_eq!(r["reason"], "row n-2: hash differs from checkpoint at seq 2");
+    }
+
+    // Above the newest row: a cut-off tail for the whole chain, skipped for a page.
+    let beyond = at(5, &real_tip);
+    let r = verify(&rows, Some(&beyond), false);
+    assert_eq!((r["ok"].clone(), r["first_break_node"].clone()), (json!(false), json!("n")));
+    assert_eq!(r["reason"], "node 'n': chain ends at seq 2 before checkpoint at seq 5");
+    assert_eq!(verify(&rows, Some(&beyond), true)["ok"], true);
+
+    // A checkpointed node with no rows: missing for the whole chain, outside a page.
+    let absent = on("zz", 1, &real_tip);
+    let r = verify(&rows, Some(&absent), false);
+    assert_eq!((r["ok"].clone(), r["first_break_node"].clone()), (json!(false), json!("zz")));
+    assert_eq!(r["reason"], "node 'zz': no rows, but checkpointed at seq 1");
+    assert_eq!(verify(&rows, Some(&absent), true)["ok"], true);
+}
+
+#[test]
+fn chain_calls_refuse_bad_arguments() {
+    let row = wire(1, "e1", "n", "{}");
+    let bad_json = |r: Out| assert_eq!(r.unwrap_err().0, FastenErrorCode::ErrBadJson);
+    let null_arg = |r: Out| assert_eq!(r.unwrap_err().0, FastenErrorCode::ErrNullArg);
+
+    bad_json(call(|o, e| unsafe { fasten_chain_seal(cs("genesis").as_ptr(), cs("{").as_ptr(), o, e) }));
+    bad_json(call(|o, e| unsafe { fasten_chain_seal(cs("genesis").as_ptr(), cs("[]").as_ptr(), o, e) }));
+    bad_json(call(|o, e| unsafe { fasten_chain_seal(cs("genesis").as_ptr(), cs(r#"{"id":"x"}"#).as_ptr(), o, e) }));
+    null_arg(call(|o, e| unsafe { fasten_chain_seal(null(), cs(&row).as_ptr(), o, e) }));
+    null_arg(call(|o, e| unsafe { fasten_chain_seal(cs("genesis").as_ptr(), null(), o, e) }));
+    null_arg(status(|e| unsafe { fasten_chain_seal(cs("genesis").as_ptr(), cs(&row).as_ptr(), null_mut(), e) }));
+
+    bad_json(call(|o, e| unsafe { fasten_chain_verify(cs(&row).as_ptr(), null(), 0, o, e) }));
+    bad_json(call(|o, e| unsafe { fasten_chain_verify(cs("[1]").as_ptr(), null(), 0, o, e) }));
+    bad_json(call(|o, e| unsafe { fasten_chain_verify(cs("[]").as_ptr(), cs(r#"[{"x":1}]"#).as_ptr(), 0, o, e) }));
+    null_arg(call(|o, e| unsafe { fasten_chain_verify(null(), null(), 0, o, e) }));
+    null_arg(status(|e| unsafe { fasten_chain_verify(cs("[]").as_ptr(), null(), 0, null_mut(), e) }));
+    let err = call(|o, e| unsafe { fasten_chain_seal(cs("genesis").as_ptr(), cs(r#"{"id":"x"}"#).as_ptr(), o, e) }).unwrap_err();
+    assert_eq!(err.1, r#"row JSON: row field "monotonic_seq": missing"#);
+}
+
+// ── Store functions, on each backend ─────────────────────────────────────────
+
+struct Handle(*mut FastenStore);
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        unsafe { fasten_store_close(self.0) };
+    }
+}
+
+fn open(backend: &str, connstr: &str, table: &str) -> Handle {
+    let mut err: *mut c_char = null_mut();
+    let h = unsafe { fasten_store_open(cs(backend).as_ptr(), cs(connstr).as_ptr(), cs(table).as_ptr(), &mut err) };
+    assert!(!h.is_null(), "open {backend}");
+    Handle(h)
+}
+
+fn insert(h: &Handle, row: &str) -> Out {
+    call(|o, e| unsafe { fasten_store_insert(h.0, cs(row).as_ptr(), o, e) })
+}
+
+fn chain_rows(h: &Handle) -> Vec<String> {
+    let out = call(|o, e| unsafe { fasten_store_chain_rows(h.0, null(), o, e) }).unwrap();
+    // Split the array back into row texts with the crate's parser, which keeps tokens.
+    match chain::Json::parse(&out).unwrap() {
+        chain::Json::Array(items) => items.iter().map(ToString::to_string).collect(),
+        other => panic!("not an array: {other}"),
+    }
+}
+
+fn unshipped(h: &Handle, origin: Option<(&str, &str)>) -> Out {
+    let (svc, node) = (origin.map(|o| cs(o.0)), origin.map(|o| cs(o.1)));
+    call(|o, e| unsafe {
+        fasten_store_list_unshipped_sealed(
+            h.0, 0, svc.as_ref().map_or(null(), |c| c.as_ptr()), node.as_ref().map_or(null(), |c| c.as_ptr()), o, e,
+        )
+    })
+}
+
+/// Insert with `out_row_json`: the store allocates, seals and returns the row.
+fn insert_returns_the_stored_row(h: &Handle) {
+    let first = parse(&insert(h, &wire(0, "a-1", "a", r#"{"k":1}"#)).unwrap());
+    let second = parse(&insert(h, &wire(0, "a-2", "a", r#"{"k":2}"#)).unwrap());
+    assert_eq!(first["monotonic_seq"], 1);
+    assert_eq!(first["canonical_form_id"], "2");
+    assert_eq!(first["prev_hash"], "genesis");
+    assert_eq!(second["monotonic_seq"], 2);
+    assert_eq!(second["prev_hash"], first["hash"]);
+    assert_eq!(first["hash"].as_str().unwrap().len(), 64);
+
+    // A retry comes back as first stored.
+    let again = parse(&insert(h, &wire(0, "a-1", "a", r#"{"k":1}"#)).unwrap());
+    assert_eq!((again["monotonic_seq"].clone(), again["hash"].clone()), (json!(1), first["hash"].clone()));
+    // A different event under a stored id is refused with the output pointer,
+    // and ignored without it.
+    let (rc, msg) = insert(h, &wire(0, "a-1", "a", r#"{"k":99}"#)).unwrap_err();
+    assert_eq!(rc, FastenErrorCode::ErrBackend, "{msg}");
+    let ignored = status(|e| unsafe { fasten_store_insert(h.0, cs(&wire(0, "a-1", "a", r#"{"k":99}"#)).as_ptr(), null_mut(), e) });
+    assert_eq!(ignored, Ok(String::new()));
+
+    // The returned rows are the sealed rows: they verify, and match the store.
+    assert!(first["detail_salt"].is_string() && first["detail_commitment"].is_string());
+    let returned = verify(&format!("[{first},{second}]"), None, false);
+    assert_eq!((returned["ok"].clone(), returned["sealed_rows"].clone()), (json!(true), json!(2)));
+    let rows = chain_rows(h);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(hash_of(&rows[0]), first["hash"].as_str().unwrap());
+    assert_eq!(hash_of(&rows[1]), second["hash"].as_str().unwrap());
+    assert_eq!(verify(&array(&rows), None, false)["sealed_rows"], 2);
+    let tips = call(|o, e| unsafe { fasten_store_chain_tips(h.0, o, e) }).unwrap();
+    assert_eq!(parse(&tips), json!([{"source_node_id": "a", "monotonic_seq": 2, "hash": second["hash"]}]));
+
+    // A row with its own seq comes back as given; another hash under its id
+    // is refused.
+    let own = sealed_chain("a2", 1, r#"{"k":3}"#).remove(0);
+    let back = parse(&insert(h, &own).unwrap());
+    assert_eq!((back["monotonic_seq"].clone(), back["hash"].as_str().unwrap()), (json!(1), hash_of(&own).as_str()));
+    let other = own.replace(&hash_of(&own)[..8], "00000000");
+    assert_eq!(insert(h, &other).unwrap_err().0, FastenErrorCode::ErrBackend);
+}
+
+/// A row sealed over the ABI goes in with `insert_sealed` and comes back
+/// from `chain_rows` with every token, still verifying.
+fn sealed_rows_round_trip(h: &Handle) {
+    let rows = sealed_chain("b", 2, AWKWARD_DETAIL);
+    for row in &rows {
+        assert_eq!(status(|e| unsafe { fasten_store_insert_sealed(h.0, cs(row).as_ptr(), 1, e) }), Ok(String::new()));
+    }
+    // Again is a no-op; a different hash under the id is refused.
+    assert!(status(|e| unsafe { fasten_store_insert_sealed(h.0, cs(&rows[0]).as_ptr(), 1, e) }).is_ok());
+    let other = rows[0].replace(&hash_of(&rows[0])[..8], "00000000");
+    assert_eq!(status(|e| unsafe { fasten_store_insert_sealed(h.0, cs(&other).as_ptr(), 1, e) }).unwrap_err().0, FastenErrorCode::ErrBackend);
+    // An unsealed row is refused.
+    let unsealed = wire(9, "b-9", "b", "{}");
+    assert_eq!(status(|e| unsafe { fasten_store_insert_sealed(h.0, cs(&unsealed).as_ptr(), 0, e) }).unwrap_err().0, FastenErrorCode::ErrBackend);
+
+    let back: Vec<String> = chain_rows(h).into_iter().filter(|r| r.contains(r#""source_node_id":"b""#)).collect();
+    assert_eq!(back.len(), 2);
+    for (sent, got) in rows.iter().zip(&back) {
+        assert_eq!(hash_of(sent), hash_of(got));
+        assert_tokens(got);
+    }
+    let r = verify(&array(&back), None, false);
+    assert_eq!((r["ok"].clone(), r["sealed_rows"].clone()), (json!(true), json!(2)));
+
+    // The flag is stored from the argument, and the rows ship with it.
+    let chain::Json::Array(listed) = chain::Json::parse(&unshipped(h, Some(("svc", "b"))).unwrap()).unwrap() else {
+        panic!("not an array");
+    };
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().all(|r| r.get("pii_in_detail") == Some(&chain::Json::Bool(true))));
+    listed.iter().for_each(|r| assert_tokens(&r.to_string()));
+
+    // A flag in the row text is ignored: the argument, 0, is stored.
+    let flagged = sealed_chain("b0", 1, "{}")[0].replacen('{', r#"{"pii_in_detail":true,"#, 1);
+    assert!(status(|e| unsafe { fasten_store_insert_sealed(h.0, cs(&flagged).as_ptr(), 0, e) }).is_ok());
+    assert_eq!(parse(&unshipped(h, Some(("svc", "b0"))).unwrap())[0]["pii_in_detail"], false);
+}
+
+/// The texts of a JSON array of rows, split with the chain's parser.
+fn items(array: &str) -> Vec<String> {
+    match chain::Json::parse(array).unwrap() {
+        chain::Json::Array(items) => items.iter().map(ToString::to_string).collect(),
+        other => panic!("not an array: {other}"),
+    }
+}
+
+/// Rows listed for shipping from one store ingest into another with every
+/// token intact, a break is reported at its seq with the prefix kept, and
+/// the local node's own rows are refused.
+fn rows_replicate(src: &Handle, dst: &Handle) {
+    for row in sealed_chain("c", 5, AWKWARD_DETAIL) {
+        assert!(status(|e| unsafe { fasten_store_insert_sealed(src.0, cs(&row).as_ptr(), 0, e) }).is_ok());
+    }
+    insert(src, &wire(0, "o-1", "other", "{}")).unwrap();
+    assert_eq!(items(&unshipped(src, None).unwrap()).len(), 6);
+    assert_eq!(items(&unshipped(src, Some(("", ""))).unwrap()).len(), 6);
+    let mine = items(&unshipped(src, Some(("svc", "c"))).unwrap());
+    assert_eq!(mine.len(), 5);
+    mine.iter().for_each(|r| assert_tokens(r));
+    assert_eq!(unshipped(src, Some(("svc", "nobody"))).unwrap(), "[]");
+
+    let ingest = |rows: &[String], local: Option<&str>| {
+        let local = local.map(cs);
+        call(|o, e| unsafe {
+            fasten_store_ingest_replicated(dst.0, cs(&array(rows)).as_ptr(), local.as_ref().map_or(null(), |c| c.as_ptr()), o, e)
+        })
+        .map(|s| parse(&s))
+    };
+    let stored = || chain_rows(dst).iter().map(|r| ChainRow::from_json(r).unwrap().id).collect::<Vec<_>>();
+
+    // With no result pointer nothing is stored.
+    let no_out = status(|e| unsafe { fasten_store_ingest_replicated(dst.0, cs(&array(&mine)).as_ptr(), null(), null_mut(), e) });
+    assert_eq!(no_out.unwrap_err().0, FastenErrorCode::ErrNullArg);
+    assert!(stored().is_empty());
+
+    // This node's own rows never arrive by replication.
+    let refused = ingest(&mine, Some("c")).unwrap();
+    assert_eq!(refused, json!({"inserted": 0, "rejected_from_seq": 1, "reason": "row c-1: source_node_id 'c' is this node"}));
+
+    // A break is reported at its seq, not its place in the batch, and the
+    // rows before it are kept.
+    assert_eq!(ingest(&mine[..2], None).unwrap(), json!({"inserted": 2, "rejected_from_seq": null, "reason": null}));
+    let mut tail = mine[2..].to_vec();
+    tail[2] = tail[2].replace(r#""actor":"u""#, r#""actor":"m""#);
+    let cut = ingest(&tail, None).unwrap();
+    assert_eq!(cut, json!({"inserted": 2, "rejected_from_seq": 5, "reason": "row c-5: hash mismatch"}));
+    assert_eq!(stored(), ["c-1", "c-2", "c-3", "c-4"]);
+
+    // A re-delivered row counts as inserted.
+    assert_eq!(ingest(&mine, None).unwrap(), json!({"inserted": 5, "rejected_from_seq": null, "reason": null}));
+    let landed = chain_rows(dst);
+    for (sent, got) in mine.iter().zip(&landed) {
+        assert_eq!(hash_of(sent), hash_of(got));
+        assert_tokens(got);
+    }
+    let r = verify(&array(&landed), None, false);
+    assert_eq!((r["ok"].clone(), r["sealed_rows"].clone()), (json!(true), json!(5)));
+
+    // insert_replicated takes the flag from the row.
+    let row = sealed_chain("d", 1, "{}")[0].replacen('{', r#"{"pii_in_detail":true,"#, 1);
+    assert!(status(|e| unsafe { fasten_store_insert_replicated(dst.0, cs(&row).as_ptr(), e) }).is_ok());
+    let listed = parse(&unshipped(dst, Some(("svc", "d"))).unwrap());
+    assert_eq!(listed[0]["pii_in_detail"], true);
+}
+
+fn store_calls_refuse_bad_arguments(h: &Handle) {
+    let null_arg = |r: Out| assert_eq!(r.unwrap_err().0, FastenErrorCode::ErrNullArg);
+    let bad_json = |r: Out| assert_eq!(r.unwrap_err().0, FastenErrorCode::ErrBadJson);
+    null_arg(unshipped_half(h));
+    // Empty is unset, so half an identity is refused however it is left out.
+    null_arg(unshipped(h, Some(("svc", ""))));
+    null_arg(unshipped(h, Some(("", "a"))));
+    null_arg(status(|e| unsafe { fasten_store_list_unshipped_sealed(h.0, 0, null(), null(), null_mut(), e) }));
+    null_arg(status(|e| unsafe { fasten_store_chain_rows(h.0, null(), null_mut(), e) }));
+    null_arg(status(|e| unsafe { fasten_store_chain_tips(h.0, null_mut(), e) }));
+    null_arg(status(|e| unsafe { fasten_store_ingest_replicated(h.0, cs("[]").as_ptr(), null(), null_mut(), e) }));
+    null_arg(call(|o, e| unsafe { fasten_store_chain_tips(null_mut(), o, e) }));
+    null_arg(status(|e| unsafe { fasten_store_insert_sealed(null_mut(), cs("{}").as_ptr(), 0, e) }));
+    bad_json(status(|e| unsafe { fasten_store_insert_sealed(h.0, cs("{").as_ptr(), 0, e) }));
+    bad_json(status(|e| unsafe { fasten_store_insert_replicated(h.0, cs(r#"{"monotonic_seq":1,"pii_in_detail":"yes"}"#).as_ptr(), e) }));
+    bad_json(call(|o, e| unsafe { fasten_store_ingest_replicated(h.0, cs("{}").as_ptr(), null(), o, e) }));
+    bad_json(call(|o, e| unsafe { fasten_store_chain_rows(h.0, cs(r#"{"nope":1}"#).as_ptr(), o, e) }));
+}
+
+/// A service id without a node id.
+fn unshipped_half(h: &Handle) -> Out {
+    call(|o, e| unsafe { fasten_store_list_unshipped_sealed(h.0, 0, cs("svc").as_ptr(), null(), o, e) })
+}
+
+#[test]
+fn sqlite_store_chain_calls() {
+    let h = open("sqlite", ":memory:", "audit_log");
+    insert_returns_the_stored_row(&h);
+    sealed_rows_round_trip(&h);
+    store_calls_refuse_bad_arguments(&h);
+    rows_replicate(&open("sqlite", ":memory:", "audit_log"), &open("sqlite", ":memory:", "audit_log"));
+}
+
+/// A callback store cannot return rows: insert with `out_row_json` fails
+/// and the row never reaches the callback.
+#[test]
+fn callback_store_cannot_return_rows() {
+    unsafe extern "C" fn ok(_: *const c_char, _: *mut c_void) -> i32 {
+        0
+    }
+    let h = Handle(unsafe { fasten_store_from_callback(Some(ok), null_mut(), null_mut()) });
+    let row = wire(0, "e1", "n", "{}");
+    assert_eq!(insert(&h, &row).unwrap_err(), (FastenErrorCode::ErrBackend, "insert_stored is not supported by this store".into()));
+    assert!(status(|e| unsafe { fasten_store_insert(h.0, cs(&row).as_ptr(), null_mut(), e) }).is_ok());
+    assert_eq!(call(|o, e| unsafe { fasten_store_chain_tips(h.0, o, e) }).unwrap_err().0, FastenErrorCode::ErrBackend);
+}
+
+#[cfg(feature = "postgres")]
+mod postgres {
+    use super::*;
+    use fasten_core::store::postgres::connect_client;
+
+    fn dsn() -> Option<String> {
+        let dsn = std::env::var("FASTEN_TEST_POSTGRES_DSN").ok().filter(|d| !d.is_empty());
+        assert!(
+            dsn.is_some() || std::env::var("FASTEN_REQUIRE_POSTGRES").as_deref() != Ok("1"),
+            "FASTEN_REQUIRE_POSTGRES=1 but FASTEN_TEST_POSTGRES_DSN is not set"
+        );
+        dsn
+    }
+
+    /// Tables named for this run, dropped at the end.
+    struct Tables(String, Vec<String>);
+
+    impl Tables {
+        fn name(&mut self, prefix: &str) -> String {
+            use std::hash::{BuildHasher, Hasher};
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_u32(std::process::id());
+            let name = format!("{prefix}_{}", h.finish() & 0xff_ffff);
+            self.1.push(name.clone());
+            name
+        }
+    }
+
+    impl Drop for Tables {
+        fn drop(&mut self) {
+            if let Ok(mut c) = connect_client(&self.0) {
+                for t in &self.1 {
+                    let _ = c.batch_execute(&format!("DROP TABLE IF EXISTS {t}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn postgres_store_chain_calls() {
+        let Some(dsn) = dsn() else { return };
+        let mut t = Tables(dsn.clone(), Vec::new());
+        let (a, b, c) = (t.name("ffi_chain_a"), t.name("ffi_chain_b"), t.name("ffi_chain_c"));
+        let h = open("postgres", &dsn, &a);
+        insert_returns_the_stored_row(&h);
+        sealed_rows_round_trip(&h);
+        store_calls_refuse_bad_arguments(&h);
+        rows_replicate(&open("postgres", &dsn, &b), &open("postgres", &dsn, &c));
+    }
+}

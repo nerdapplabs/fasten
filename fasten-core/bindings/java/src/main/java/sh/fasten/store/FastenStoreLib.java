@@ -33,7 +33,7 @@ interface FastenStoreLib extends Library {
         PointerByReference outErr
     );
 
-    int fasten_store_insert(Pointer store, String rowJson, PointerByReference outErr);
+    int fasten_store_insert(Pointer store, String rowJson, PointerByReference outRowJson, PointerByReference outErr);
 
     int fasten_store_ping(Pointer store, PointerByReference outErr);
 

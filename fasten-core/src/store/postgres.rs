@@ -359,18 +359,6 @@ impl PostgresStore {
         }
     }
 
-    /// Insert `row` as [`Store::insert`] does and return it as stored: with
-    /// the seq and chain fields the store gave it. A row with a seq of its
-    /// own is returned as given.
-    ///
-    /// When a row with this id is already stored, nothing is written. If
-    /// the stored row is the same event (and, for a row with its own seq,
-    /// at that seq with that hash), `row` comes back with the stored seq
-    /// and chain fields; otherwise the error is `RowRejected`.
-    pub fn insert_stored(&self, row: &Row) -> Result<Row, Error> {
-        self.put(row, None)?.stored(row)
-    }
-
     /// Write `row`, with `detail` as the text of its detail column or, when
     /// `None`, `row.detail` as `serde_json` renders it. A stored id is left
     /// as it is.
@@ -483,6 +471,10 @@ impl PostgresStore {
 impl Store for PostgresStore {
     fn insert(&self, row: &Row) -> Result<(), Error> {
         self.put(row, None).map(|_| ())
+    }
+
+    fn insert_stored(&self, row: &Row) -> Result<Row, Error> {
+        self.put(row, None)?.stored(row)
     }
 
     fn insert_sealed(&self, row: &ChainRow, pii_in_detail: bool) -> Result<(), Error> {

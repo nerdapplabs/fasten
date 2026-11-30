@@ -74,7 +74,7 @@ _ffi.cdef("""
         const char* table,
         char**      out_err
     );
-    int  fasten_store_insert(FastenStore* store, const char* row_json, char** out_err);
+    int  fasten_store_insert(FastenStore* store, const char* row_json, char** out_row_json, char** out_err);
     int  fasten_store_ping  (FastenStore* store, char** out_err);
     void fasten_store_close (FastenStore* store);
     void fasten_store_free_str(char* s);
@@ -143,7 +143,7 @@ class FastenStore:
         """Insert one audit row (dict matching the fasten wire schema)."""
         row_json = json.dumps(row, separators=(",", ":")).encode()
         out_err_p = _ffi.new("char*[1]", [_ffi.NULL])
-        rc = _lib.fasten_store_insert(self._handle, row_json, out_err_p)
+        rc = _lib.fasten_store_insert(self._handle, row_json, _ffi.NULL, out_err_p)
         if rc != 0:
             raise FastenStoreError(_take_error(out_err_p))
 
@@ -151,7 +151,7 @@ class FastenStore:
         """Insert from a pre-serialised JSON string."""
         out_err_p = _ffi.new("char*[1]", [_ffi.NULL])
         rc = _lib.fasten_store_insert(
-            self._handle, row_json.encode(), out_err_p
+            self._handle, row_json.encode(), _ffi.NULL, out_err_p
         )
         if rc != 0:
             raise FastenStoreError(_take_error(out_err_p))

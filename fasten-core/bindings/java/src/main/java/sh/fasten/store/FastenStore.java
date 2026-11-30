@@ -81,7 +81,7 @@ public final class FastenStore implements AutoCloseable {
      */
     public void insertJson(String rowJson) {
         var errRef = new PointerByReference(Pointer.NULL);
-        int rc = LIB.fasten_store_insert(handle, rowJson, errRef);
+        int rc = LIB.fasten_store_insert(handle, rowJson, null, errRef);
         if (rc != 0) {
             throw new FastenStoreException(takeError(errRef));
         }

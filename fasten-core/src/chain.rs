@@ -790,6 +790,56 @@ impl ChainRow {
         Ok(out)
     }
 
+    /// The row as a wire-format JSON object, which [`ChainRow::from_json`]
+    /// reads back to the same row, but for the defaults it fills in (an
+    /// empty `prev_hash` reads as "genesis", an empty `wire_version` as
+    /// "1"). `detail` keeps its number tokens; a missing salt or commitment
+    /// is left out.
+    pub fn to_value(&self) -> Json {
+        let text = |s: &str| Json::String(s.into());
+        let opt = |s: &Option<String>| s.as_deref().map_or(Json::Null, text);
+        let mut m: BTreeMap<JsonString, Json> = [
+            ("wire_version", text(&self.wire_version)),
+            ("id", text(&self.id)),
+            ("origin_id", text(&self.origin_id)),
+            ("monotonic_seq", Json::Number(self.monotonic_seq.to_string())),
+            ("timestamp", text(&self.timestamp)),
+            ("code", text(&self.code)),
+            ("action", text(&self.action)),
+            ("severity", text(&self.severity)),
+            ("service_id", text(&self.service_id)),
+            ("source_node_id", text(&self.source_node_id)),
+            ("tenant_id", opt(&self.tenant_id)),
+            ("actor", text(&self.actor)),
+            ("actor_kind", text(&self.actor_kind)),
+            ("target", text(&self.target)),
+            ("category", text(&self.category)),
+            ("domain", text(&self.domain)),
+            ("method", text(&self.method)),
+            ("request_id", text(&self.request_id)),
+            ("detail", self.detail.clone()),
+            ("shipped_at", opt(&self.shipped_at)),
+            ("canonical_form_id", text(&self.canonical_form_id)),
+            ("prev_hash", text(&self.prev_hash)),
+            ("hash", text(&self.hash)),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.into(), v))
+        .collect();
+        if let Some(salt) = &self.detail_salt {
+            m.insert("detail_salt".into(), text(salt));
+        }
+        if let Some(commitment) = &self.detail_commitment {
+            m.insert("detail_commitment".into(), text(commitment));
+        }
+        Json::Object(m)
+    }
+
+    /// [`ChainRow::to_value`] as one line of JSON text.
+    pub fn to_json(&self) -> String {
+        self.to_value().to_string()
+    }
+
     /// Copy the chain fields of this row onto `row`. An empty salt or
     /// commitment is copied as `None`.
     pub fn stamp(&self, row: &mut Row) {

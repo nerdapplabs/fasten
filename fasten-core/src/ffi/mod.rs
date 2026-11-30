@@ -12,6 +12,7 @@
 
 mod util;
 pub(crate) mod catalog;
+pub(crate) mod chain;
 pub(crate) mod drainer;
 pub(crate) mod redact;
 
@@ -193,15 +194,19 @@ pub unsafe extern "C" fn fasten_store_open(
 /// `monotonic_seq` 0 means the store allocates the next seq for the node and
 /// seals the row into the node's hash chain.
 ///
-/// `handle`:    handle returned by `fasten_store_open`; must be non-null.
-/// `row_json`:  UTF-8 JSON object matching the fasten wire schema.
-/// `out_err`:   set on error; may be NULL.
+/// `handle`:        handle returned by `fasten_store_open`; must be non-null.
+/// `row_json`:      UTF-8 JSON object matching the fasten wire schema.
+/// `out_row_json`:  NULL for a status only. Otherwise set to the row as
+///                  stored (`Store::insert_stored`), and a different row
+///                  already stored under the id is an error.
+/// `out_err`:       set on error; may be NULL.
 ///
 /// Returns `FASTEN_OK` (0) on success, an error code otherwise.
 #[no_mangle]
 pub unsafe extern "C" fn fasten_store_insert(
     handle: *mut FastenStoreHandle,
     row_json: *const c_char,
+    out_row_json: *mut *mut c_char,
     out_err: *mut *mut c_char,
 ) -> FastenErrorCode {
     let r = guarded(|| {
@@ -209,10 +214,24 @@ pub unsafe extern "C" fn fasten_store_insert(
         let json_str = read_req(row_json)?;
         let row: Row = serde_json::from_str(json_str)?;
         // `h` keeps close from freeing the handle until this returns.
-        h.store.insert(&row)?;
-        Ok(())
+        if out_row_json.is_null() {
+            h.store.insert(&row)?;
+            return Ok(None);
+        }
+        Ok(Some(serde_json::to_string(&h.store.insert_stored(&row)?)?))
     });
-    result_to_rc(r, out_err)
+    match r {
+        Ok(stored) => {
+            if let Some(json) = stored {
+                set_error(out_row_json, &json);
+            }
+            FastenErrorCode::Ok
+        }
+        Err((code, msg)) => {
+            set_error(out_err, &msg);
+            code
+        }
+    }
 }
 
 /// Verify the backend is reachable (lightweight `SELECT 1`).
@@ -715,7 +734,7 @@ mod tests {
                 "actor": "u", "actor_kind": "user", "target": "t", "category": "c",
                 "domain": "d", "method": "sdk", "request_id": "r", "detail": {"email": "x"},
             });
-            let rc = fasten_store_insert(h, cs(&row.to_string()).as_ptr(), &mut err);
+            let rc = fasten_store_insert(h, cs(&row.to_string()).as_ptr(), std::ptr::null_mut(), &mut err);
             assert_eq!(rc, FastenErrorCode::Ok);
 
             let mut out: *mut c_char = std::ptr::null_mut();
@@ -767,7 +786,7 @@ mod tests {
                 "method": "sdk", "request_id": "r", "detail": {},
             });
             row.as_object_mut().unwrap().extend(chain.as_object().unwrap().clone());
-            let rc = fasten_store_insert(h, cs(&row.to_string()).as_ptr(), &mut err);
+            let rc = fasten_store_insert(h, cs(&row.to_string()).as_ptr(), std::ptr::null_mut(), &mut err);
             assert_eq!(rc, FastenErrorCode::Ok);
 
             let mut out: *mut c_char = std::ptr::null_mut();
@@ -809,7 +828,7 @@ mod tests {
         let addr = h as usize;
         let row = CString::new(serde_json::to_string(&Row::default()).unwrap()).unwrap();
         let t = std::thread::spawn(move || unsafe {
-            fasten_store_insert(addr as *mut FastenStoreHandle, row.as_ptr(), std::ptr::null_mut())
+            fasten_store_insert(addr as *mut FastenStoreHandle, row.as_ptr(), std::ptr::null_mut(), std::ptr::null_mut())
         });
         while !SLOW_ENTERED.load(Ordering::SeqCst) {
             std::thread::yield_now();
@@ -839,7 +858,7 @@ mod tests {
             let addr = h as usize;
             let row = CString::new(serde_json::to_string(&Row::default()).unwrap()).unwrap();
             let insert = std::thread::spawn(move || {
-                fasten_store_insert(addr as *mut FastenStoreHandle, row.as_ptr(), std::ptr::null_mut())
+                fasten_store_insert(addr as *mut FastenStoreHandle, row.as_ptr(), std::ptr::null_mut(), std::ptr::null_mut())
             });
             while !GATE_ENTERED.load(Ordering::SeqCst) {
                 std::thread::yield_now();
