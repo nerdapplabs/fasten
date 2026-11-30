@@ -180,6 +180,25 @@ fn seal_refuses_an_empty_prev_hash() {
     assert!(verify(&format!("[{}]", seal("genesis", &row)), None, false)["ok"] == true);
 }
 
+/// A row as deeply nested as sealing allows also verifies and ingests in a
+/// batch, where it sits one level down; one level deeper does not seal.
+#[test]
+fn a_row_that_seals_verifies_in_a_batch() {
+    let nested = |levels: usize| format!("{}0{}", "[".repeat(levels), "]".repeat(levels));
+    let sealed = seal("genesis", &wire(1, "deep-1", "deep", &nested(127)));
+    let r = verify(&format!("[{sealed}]"), None, false);
+    assert_eq!((r["ok"].clone(), r["sealed_rows"].clone()), (json!(true), json!(1)));
+
+    let h = open("sqlite", ":memory:", "audit_log");
+    let out = call(|o, e| unsafe { fasten_store_ingest_replicated(h.0, cs(&format!("[{sealed}]")).as_ptr(), null(), o, e) });
+    assert_eq!(parse(&out.unwrap())["inserted"], 1);
+
+    let too_deep = wire(1, "deep-2", "deep", &nested(128));
+    let (rc, msg) = call(|o, e| unsafe { fasten_chain_seal(cs("genesis").as_ptr(), cs(&too_deep).as_ptr(), o, e) }).unwrap_err();
+    assert_eq!(rc, FastenErrorCode::ErrBadJson);
+    assert!(msg.contains("nested too deeply"), "{msg}");
+}
+
 /// Each awkward token leaves the seal as it went in, and the sealed row
 /// verifies after another trip through the ABI.
 #[test]

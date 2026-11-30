@@ -43,12 +43,10 @@ where
     }
 }
 
-/// A JSON array of values, read with the chain's parser.
+/// A JSON array of rows, read with the chain's parser, each row allowed the
+/// nesting `fasten_chain_seal` allows it on its own.
 fn array(text: &str) -> Result<Vec<Json>, Error> {
-    match Json::parse(text)? {
-        Json::Array(items) => Ok(items),
-        _ => Err(Error::BadRow("expected a JSON array".into())),
-    }
+    Ok(Json::parse_list(text)?)
 }
 
 fn rows_json(rows: impl Iterator<Item = Json>) -> String {

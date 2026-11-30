@@ -184,6 +184,23 @@ impl Json {
         Ok(value)
     }
 
+    /// Parse a JSON array of values, such as a batch of rows, as [`Json::parse`]
+    /// does, with each item nested no deeper than it may be on its own: a row
+    /// that seals on its own then verifies in a batch.
+    pub fn parse_list(text: &str) -> Result<Vec<Json>, ChainError> {
+        let mut p = Parser { src: text, pos: 0 };
+        p.skip_ws();
+        if p.peek() != Some(b'[') {
+            return Err(p.err("expected a JSON array"));
+        }
+        let items = p.items(0)?;
+        p.skip_ws();
+        if p.pos != text.len() {
+            return Err(p.err("trailing characters"));
+        }
+        Ok(items)
+    }
+
     /// The value for `key` when this is an object that has it.
     pub fn get(&self, key: &str) -> Option<&Json> {
         match self {
@@ -311,21 +328,26 @@ impl Parser<'_> {
     }
 
     fn array(&mut self, depth: usize) -> Result<Json, ChainError> {
+        self.items(depth + 1).map(Json::Array)
+    }
+
+    // The items of the array at `pos`, each parsed at `depth`.
+    fn items(&mut self, depth: usize) -> Result<Vec<Json>, ChainError> {
         self.pos += 1;
         let mut items = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.pos += 1;
-            return Ok(Json::Array(items));
+            return Ok(items);
         }
         loop {
-            items.push(self.value(depth + 1)?);
+            items.push(self.value(depth)?);
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
                 Some(b']') => {
                     self.pos += 1;
-                    return Ok(Json::Array(items));
+                    return Ok(items);
                 }
                 _ => return Err(self.err("expected ',' or ']'")),
             }
