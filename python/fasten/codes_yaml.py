@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import logging
 import re
-import threading
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +39,7 @@ from .codes import (
     Meta,
     RetentionClass,
     Severity,
+    _lock,
     _registry,
 )
 
@@ -56,7 +56,6 @@ _loaded_paths: list[Path] = []
 _yaml_codes: set[str] = set()
 # Code id to the file it came from, to catch one id in two files.
 _yaml_code_origins: dict[str, Path] = {}
-_lock = threading.Lock()
 
 
 def _yaml_loader() -> Any:
@@ -227,15 +226,13 @@ def reload() -> None:
 
     fresh_yaml, fresh_origins = _build_registry_from_paths(list(_loaded_paths))
 
-    # _lock serialises load() and reload(); register() does not take it.
+    # The registry's lock, so meta_of() and register() wait for the swap.
     with _lock:
         programmatic = {
             k: v for k, v in _registry.items() if k not in _yaml_codes
         }
         new_registry = {**programmatic, **fresh_yaml}
 
-        # meta_of() reads without the lock, so an emit() running during
-        # clear() and update() can briefly see an unknown code.
         _registry.clear()
         _registry.update(new_registry)
         _yaml_codes.clear()

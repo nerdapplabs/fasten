@@ -6,6 +6,15 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed: Python catalog reads during a reload
+
+- Python: an `emit` that runs while `fasten.codes.reload()` swaps the yaml
+  catalog no longer sees a registered code as unknown, and a code passed to
+  `register()` during a reload is no longer dropped, and `dump()` no longer
+  fails with "dictionary changed size during iteration". A process forked
+  while another thread was reading or changing the catalog no longer hangs
+  on its first `emit`.
+
 ### Added: an option to redact card numbers sent as numbers
 
 - With the option on, a detail value that is a number with no fractional

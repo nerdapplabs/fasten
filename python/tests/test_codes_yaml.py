@@ -301,3 +301,184 @@ def test_load_passthrough_keys_through_an_anchor(tmp_path, clean_yaml_paths):
     p.write_text("domain: user\ncodes:\n  USER_A:\n    pii_in_detail: true\n    detail_passthrough_keys: &pt [tenant, region]\n  USER_B:\n    pii_in_detail: true\n    detail_passthrough_keys: *pt\n")
     load(str(p))
     assert registry()["USER_B"].detail_passthrough_keys == ("tenant", "region")
+
+
+
+# The registry's lock: readers and register() wait for a reload's swap.
+
+def _meta():
+    from fasten.codes import Meta
+    return Meta(domain="fleet", category="c", action="a", severity=Severity.INFO,
+                description="d", emitter="e")
+
+
+def _code(prefix: str) -> str:
+    # fasten-core keeps a registered code for the whole process.
+    import uuid
+    return f"{prefix}_{uuid.uuid4().hex[:8].upper()}"
+
+
+def _in_thread(fn):
+    """Start ``fn`` in a daemon thread; the returned function joins it and
+    returns its result, or raises what it raised."""
+    import threading
+    out: list = []
+
+    def call():
+        try:
+            out.append(fn())
+        except BaseException as e:  # noqa: BLE001 - handed back to the test
+            out.append(e)
+
+    t = threading.Thread(target=call, daemon=True)
+    t.start()
+
+    def result():
+        t.join(5)
+        assert not t.is_alive(), "the thread did not finish"
+        if isinstance(out[0], BaseException):
+            raise out[0]
+        return out[0]
+    return t, result
+
+
+def _waits_for_the_lock(fn):
+    """Whether ``fn`` waited while the registry lock was held, and what it
+    returned once the lock was released."""
+    from fasten.codes import _lock
+    with _lock:
+        t, result = _in_thread(fn)
+        t.join(0.2)
+        waited = t.is_alive()
+    return waited, result()
+
+
+def test_readers_wait_for_the_registry_lock(fasten_yaml, clean_yaml_paths):
+    from fasten.codes import dump, meta_of
+    load(str(fasten_yaml))
+    for fn in (lambda: meta_of("FLEET_NODE_REGISTERED"), registry, dump):
+        waited, result = _waits_for_the_lock(fn)
+        assert waited, fn
+        assert result
+
+
+def test_register_waits_for_the_registry_lock(clean_yaml_paths):
+    from fasten.codes import meta_of, register
+    code = _code("FLEET_LOCKED")
+    waited, _ = _waits_for_the_lock(lambda: register("fleet", {code: _meta()}))
+    assert waited
+    assert meta_of(code) is not None
+
+
+def test_load_holds_the_lock_while_it_changes_the_registry(fasten_yaml, clean_yaml_paths, monkeypatch):
+    import fasten.codes_yaml as cy
+    from fasten.codes import _lock
+    held = []
+
+    class Spy(set):
+        def update(self, *args):
+            held.append(_lock.locked())
+            super().update(*args)
+
+    monkeypatch.setattr(cy, "_yaml_codes", Spy(cy._yaml_codes))
+    load(str(fasten_yaml))
+    assert held == [True]
+
+
+def test_a_register_during_a_reload_is_kept(fasten_yaml, clean_yaml_paths, monkeypatch):
+    """reload() takes a snapshot of the registered codes, then swaps in the
+    new catalog. A register() that lands in between is lost unless both
+    happen under the lock it waits on."""
+    import threading
+
+    import fasten.codes_yaml as cy
+    from fasten import core_ffi
+    from fasten.codes import meta_of, register
+    load(str(fasten_yaml))
+    code = _code("FLEET_MID_RELOAD")
+    in_core = threading.Event()
+    real_register = core_ffi.register_codes
+
+    def register_codes(*args):
+        real_register(*args)
+        in_core.set()  # register() is now about to take the registry lock
+
+    monkeypatch.setattr(core_ffi, "register_codes", register_codes)
+    started = []
+
+    class Spy(set):
+        def __contains__(self, key):
+            if not started:
+                started.append(_in_thread(lambda: register("fleet", {code: _meta()})))
+                assert in_core.wait(5)
+                threading.Event().wait(0.05)
+            return super().__contains__(key)
+
+    monkeypatch.setattr(cy, "_yaml_codes", Spy(cy._yaml_codes))
+    reload()
+    started[0][1]()
+    assert meta_of(code) is not None
+
+
+def test_a_reload_never_shows_a_reader_a_missing_code(fasten_yaml, clean_yaml_paths):
+    import threading
+
+    from fasten.codes import dump, meta_of
+    load(str(fasten_yaml))
+    stop = threading.Event()
+    misses, errors = [], []
+
+    def read():
+        while not stop.is_set():
+            try:
+                if meta_of("FLEET_NODE_REGISTERED") is None:
+                    misses.append(1)
+                dump()
+            except Exception as e:  # noqa: BLE001 - every failure is reported
+                errors.append(e)
+
+    readers = [threading.Thread(target=read, daemon=True) for _ in range(4)]
+    for t in readers:
+        t.start()
+    try:
+        for _ in range(300):
+            reload()
+    finally:
+        stop.set()
+        for t in readers:
+            t.join(5)
+    assert not any(t.is_alive() for t in readers)
+    assert (misses, errors) == ([], [])
+
+
+@pytest.mark.skipif(not hasattr(__import__("os"), "fork"), reason="needs fork")
+def test_a_fork_while_the_lock_is_held_leaves_the_child_able_to_read(fasten_yaml, clean_yaml_paths):
+    """A child forked while another thread holds the registry lock can still
+    read the catalog: the fork waits for the lock instead of copying it held."""
+    import os
+    import threading
+
+    from fasten.codes import _lock, meta_of
+    load(str(fasten_yaml))
+    holding, release = threading.Event(), threading.Event()
+
+    def hold():
+        with _lock:
+            holding.set()
+            release.wait(5)
+
+    holder = threading.Thread(target=hold, daemon=True)
+    holder.start()
+    assert holding.wait(5)
+    threading.Timer(0.1, release.set).start()
+    pid = os.fork()
+    if pid == 0:
+        import signal
+        signal.alarm(5)  # a child stuck on the lock dies instead of hanging the test
+        try:
+            ok = meta_of("FLEET_NODE_REGISTERED") is not None
+        finally:
+            os._exit(0 if ok else 1)
+    _, status = os.waitpid(pid, 0)
+    holder.join(5)
+    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
