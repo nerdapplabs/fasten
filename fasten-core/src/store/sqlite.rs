@@ -17,7 +17,7 @@ use crate::{
 use super::{
     at_seq_sql, chain_row, chain_tips_sql, check_originated, column_seq, non_empty, purge_cutoff, purge_sql,
     sealed_at, sealed_columns, seq_taken, tip_sql, AuditQuery, AuditSearch, Outcome, RedactGate, RedactionCandidates,
-    select_list, Source, Store, CHAIN_COLUMNS, SELECT_COLUMNS,
+    missing_required, select_list, Source, Store, CHAIN_COLUMNS, SELECT_COLUMNS,
 };
 
 /// Row columns a table the Python store created lacks. `migrate` adds them
@@ -39,6 +39,28 @@ impl std::fmt::Debug for SqliteStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SqliteStore").field("table", &self.table).finish_non_exhaustive()
     }
+}
+
+/// Whether `e` is `SQLite` failing to create the files a WAL read needs,
+/// as on read-only media.
+fn cannot_create_sidecars(e: &Error) -> bool {
+    matches!(e, Error::Sqlite(rusqlite::Error::SqliteFailure(f, _))
+        if matches!(f.code, rusqlite::ErrorCode::ReadOnly | rusqlite::ErrorCode::CannotOpen))
+}
+
+/// Whether `path` is a WAL database that no writer has open: its header says
+/// WAL, and there is no `-wal` file, which a WAL connection keeps while it is
+/// open, and no `-journal` file, which a rollback writer or a crashed one
+/// leaves. Only then may it be read immutable, without locks.
+fn quiet_wal_database(path: &str) -> bool {
+    use std::io::Read;
+    let mut header = [0u8; 20];
+    let wal = std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut header)).is_ok()
+        && header.starts_with(b"SQLite format 3\0")
+        && header[18] == 2
+        && header[19] == 2;
+    let absent = |suffix: &str| !std::path::Path::new(&format!("{path}{suffix}")).exists();
+    wal && absent("-wal") && absent("-journal")
 }
 
 /// `file:` URI opening the plain path `path` read-only and immutable, or
@@ -180,34 +202,46 @@ impl SqliteStore {
 
     /// Open an existing audit table read-only: the database is not
     /// modified and `SQLite` refuses every write. A missing file or table is
-    /// an error. A column a current store would add is read as its default,
-    /// so a table another SDK created reads as it is.
+    /// an error, and so is a table that is not an audit table. A column a
+    /// current store would add is read as its default, so a table another
+    /// SDK created reads as it is. The columns are read at open: reopen after
+    /// a writer adds some.
     ///
-    /// With no `-wal` file beside it, no writer has the database open, and
-    /// it is opened immutable: no `-wal` or `-shm` file is created, and it
-    /// opens on read-only media. With one, a writer may be running, so it is
-    /// opened to see that writer's commits, and `SQLite` keeps the `-shm`
-    /// file it needs.
+    /// It opens with `SQLite`'s usual locking, so it waits out a writer's
+    /// commit and rolls back a crashed writer's journal before it reads. On a
+    /// WAL database `SQLite` may create the `-wal` and `-shm` files that takes.
+    /// Where it cannot, on read-only media, a WAL database that no writer has
+    /// open (no `-wal` or `-journal` file) is opened immutable instead.
     pub fn open_readonly(path: &str, table: &str) -> Result<Self, Error> {
         validate_table_name(table)?;
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let target = match immutable_uri(path) {
-            Some(_) if !std::path::Path::new(path).exists() => {
-                return Err(Error::Store(format!("{path}: no such database file")));
-            }
-            Some(uri) if !std::path::Path::new(&format!("{path}-wal")).exists() => uri,
-            _ => path.to_owned(),
+        if immutable_uri(path).is_some() && !std::path::Path::new(path).exists() {
+            return Err(Error::Store(format!("{path}: no such database file")));
+        }
+        let open = |target: &str| -> Result<(Connection, Vec<String>), Error> {
+            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            let conn = Connection::open_with_flags(target, flags)?;
+            conn.busy_timeout(Duration::from_secs(5))?;
+            let have = Self::table_columns(&conn, table)?;
+            Ok((conn, have))
         };
-        let conn = Connection::open_with_flags(&target, flags)?;
-        conn.busy_timeout(Duration::from_secs(5))?;
-        let have = Self::table_columns(&conn, table)?;
+        let (conn, have) = match open(path) {
+            Err(e) if cannot_create_sidecars(&e) && quiet_wal_database(path) => {
+                let uri = immutable_uri(path).ok_or(e)?;
+                open(&uri)?
+            }
+            other => other?,
+        };
         if have.is_empty() {
             return Err(Error::Store(format!("table {table} does not exist")));
         }
+        let has = |c: &str| have.iter().any(|h| h.eq_ignore_ascii_case(c));
         let addable: Vec<_> = ROW_COLUMNS.into_iter().chain(CHAIN_COLUMNS).collect();
-        let columns = select_list(&addable, |c| have.iter().any(|h| h.eq_ignore_ascii_case(c)), |_| None);
-        let has_hash = have.iter().any(|h| h.eq_ignore_ascii_case("hash"));
-        Ok(Self { insert_sql: build_insert_sql(table), table: table.to_owned(), conn: Mutex::new(conn), columns, has_hash })
+        let missing = missing_required(&addable, has);
+        if !missing.is_empty() {
+            return Err(Error::Store(format!("{table} is not an audit table: no {}", missing.join(", "))));
+        }
+        let columns = select_list(&addable, has, |_| None);
+        Ok(Self { insert_sql: build_insert_sql(table), table: table.to_owned(), conn: Mutex::new(conn), columns, has_hash: has("hash") })
     }
 
     /// The columns `table` has; none when it does not exist.
@@ -1040,6 +1074,31 @@ fn row_from_sqlite(r: &rusqlite::Row) -> rusqlite::Result<Row> {
 mod tests {
     use super::*;
     use crate::row::Row;
+
+    /// Only a WAL database with no -wal or -journal file beside it may be
+    /// read immutable: a rollback database, a running writer or a crashed
+    /// one's journal all need SQLite's locks.
+    #[test]
+    fn only_a_quiet_wal_database_may_be_read_immutable() {
+        let dir = std::env::temp_dir().join(format!("fasten-quiet-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wal = dir.join("wal.db").to_str().unwrap().to_owned();
+        let rollback = dir.join("rollback.db").to_str().unwrap().to_owned();
+        drop(SqliteStore::open(&wal, "audit_log", true).unwrap());
+        drop(SqliteStore::open(&rollback, "audit_log", false).unwrap());
+
+        assert!(quiet_wal_database(&wal));
+        assert!(!quiet_wal_database(&rollback));
+        assert!(!quiet_wal_database(dir.join("missing.db").to_str().unwrap()));
+        for suffix in ["-wal", "-journal"] {
+            let side = format!("{wal}{suffix}");
+            std::fs::write(&side, b"").unwrap();
+            assert!(!quiet_wal_database(&wal), "{suffix}");
+            std::fs::remove_file(&side).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn make_row(id: &str, code: &str) -> Row {
         Row {

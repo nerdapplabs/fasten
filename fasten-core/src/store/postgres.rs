@@ -16,7 +16,7 @@ use crate::{
 use super::{
     at_seq_sql, chain_row, chain_tips_sql, check_originated, column_seq, non_empty, purge_cutoff, purge_sql,
     sealed_at, sealed_columns, seq_taken, stored_seq, tip_sql, Outcome, RedactGate, RedactionCandidates, Store,
-    select_list, CHAIN_COLUMNS,
+    missing_required, select_list, CHAIN_COLUMNS,
 };
 
 // The live connection and its prepared INSERT. When the connection is lost,
@@ -318,7 +318,9 @@ impl PostgresStore {
 
     /// Connect to an existing audit table read-only: nothing is created or
     /// altered, and the session refuses every write. A missing table is an
-    /// error. A column a current store would add is read as its default, and
+    /// error, as is one this role may not read (Postgres's own message) or one
+    /// that is not an audit table. The columns are read at connect: connect
+    /// again after a writer adds some. A column a current store would add is read as its default, and
     /// a TIMESTAMPTZ `timestamp` or `shipped_at`, as in Go's own tables, is
     /// read in the canonical text form, so a table another SDK created reads
     /// as it is.
@@ -330,7 +332,19 @@ impl PostgresStore {
         let mut client = inner.client;
         let types = column_types(&mut client, bare, schema)?;
         if types.is_empty() {
-            return Err(Error::Store(format!("table {table} does not exist")));
+            // information_schema leaves out a table this role may not read:
+            // let Postgres say whether it is missing or not granted.
+            let why = match client.batch_execute(&format!("SELECT 1 FROM {table} LIMIT 0")) {
+                Err(e) if e.code() == Some(&pg::error::SqlState::UNDEFINED_TABLE) => "does not exist".to_owned(),
+                Err(e) => format!("cannot be read: {}", e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_owned())),
+                Ok(()) => "has no columns this role can see".to_owned(),
+            };
+            return Err(Error::Store(format!("table {table} {why}")));
+        }
+        let addable: Vec<_> = ROW_COLUMNS.into_iter().chain(CHAIN_COLUMNS).collect();
+        let missing = missing_required(&addable, |c| types.iter().any(|(n, _)| n == c));
+        if !missing.is_empty() {
+            return Err(Error::Store(format!("{table} is not an audit table: no {}", missing.join(", "))));
         }
         Ok(Self::new(Inner { client, stmt: None }, table, dsn, insert_sql, true, &types))
     }

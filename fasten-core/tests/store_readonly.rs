@@ -14,7 +14,8 @@ use fasten_core::replication::ReplicatedRow;
 use fasten_core::{Filter, Row, SqliteStore, Store};
 
 /// A sealed chain on `node`, as another SDK would have stored it: the second
-/// row shipped a microsecond past midnight, the third on a whole second.
+/// row shipped a microsecond past midnight; the third row's timestamp is on a
+/// whole second.
 fn chain(node: &str) -> Vec<ChainRow> {
     let mut prev = "genesis".to_string();
     (1..=3u64)
@@ -194,18 +195,45 @@ fn sqlite_wal_database_reads_alongside_a_writer() {
     assert_writes_refused(&reader, &rows);
 }
 
-/// With the writer closed there is no -wal file, and a read leaves no -wal
-/// or -shm file behind: the database is opened immutable.
+/// With the writer closed, a read leaves the database file as it was.
 #[test]
-fn sqlite_closed_wal_database_reads_without_creating_files() {
+fn sqlite_closed_wal_database_reads_without_changing_it() {
     let dir = TempDir::new("closed");
     let path = dir.file("audit.db");
-    drop(SqliteStore::open(&path, "audit_log", true).unwrap());
-    let before = std::fs::read_dir(&dir.0).unwrap().count();
+    let writer = SqliteStore::open(&path, "audit_log", true).unwrap();
+    writer.insert(&a_row("w-1")).unwrap();
+    drop(writer);
+    let before = std::fs::read(&path).unwrap();
     let reader = SqliteStore::open_readonly(&path, "audit_log").unwrap();
-    assert_eq!(reader.count(&Filter::default()).unwrap(), 0);
+    assert_eq!(reader.count(&Filter::default()).unwrap(), 1);
     drop(reader);
-    assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), before);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+/// A writer in rollback-journal mode leaves no -wal file. The reader still
+/// takes SQLite's locks, so it sees each commit the writer makes.
+#[test]
+fn sqlite_reads_alongside_a_rollback_journal_writer() {
+    let dir = TempDir::new("rollback");
+    let path = dir.file("audit.db");
+    let writer = SqliteStore::open(&path, "audit_log", false).unwrap();
+    writer.insert(&a_row("w-1")).unwrap();
+    let reader = SqliteStore::open_readonly(&path, "audit_log").unwrap();
+    assert_eq!(reader.count(&Filter::default()).unwrap(), 1);
+    writer.insert(&a_row("w-2")).unwrap();
+    assert_eq!(reader.count(&Filter::default()).unwrap(), 2);
+    assert!(verify_chain(&reader.chain_rows(&Filter::default()).unwrap()).ok);
+}
+
+/// A table without the audit columns, such as a mistyped name that matches
+/// another table, is refused rather than read as an empty chain.
+#[test]
+fn sqlite_table_that_is_not_an_audit_table_is_refused() {
+    let dir = TempDir::new("notaudit");
+    let path = dir.file("audit.db");
+    rusqlite::Connection::open(&path).unwrap().execute_batch("CREATE TABLE users (id TEXT, name TEXT)").unwrap();
+    let err = SqliteStore::open_readonly(&path, "users").unwrap_err().to_string();
+    assert!(err.starts_with("users is not an audit table: no origin_id, monotonic_seq, timestamp"), "{err}");
 }
 
 /// A table from before the chain, and one from before the committed detail:
@@ -427,6 +455,33 @@ mod postgres {
         assert_eq!(ended, 1);
         assert_eq!(store.chain_rows(&Filter::default()).unwrap().len(), rows.len());
         assert_writes_refused(&store, &rows);
+    }
+
+    #[test]
+    fn postgres_table_that_is_not_an_audit_table_is_refused() {
+        let Some(dsn) = dsn() else { return };
+        let t = Table::new(&dsn, "ro_users");
+        connect_client(&dsn).unwrap().batch_execute(&format!("CREATE TABLE {} (id TEXT, name TEXT)", t.name)).unwrap();
+        let err = PostgresStore::connect_readonly(&dsn, &t.name).unwrap_err().to_string();
+        assert!(err.starts_with(&format!("{} is not an audit table: no origin_id", t.name)), "{err}");
+    }
+
+    /// A role without a grant on the table gets Postgres's permission error,
+    /// not "does not exist".
+    #[test]
+    fn postgres_table_the_role_may_not_read_says_so() {
+        let Some(dsn) = dsn() else { return };
+        let t = Table::new(&dsn, "ro_grant");
+        create_and_fill(&t, "", "TEXT", &chain("gr"));
+        let role = format!("{}_role", t.name);
+        let mut admin = connect_client(&dsn).unwrap();
+        admin.batch_execute(&format!("CREATE ROLE {role} LOGIN PASSWORD 'pw'")).unwrap();
+        let (scheme, rest) = dsn.split_once("://").unwrap();
+        let host = rest.split_once('@').unwrap().1;
+        let as_role = format!("{scheme}://{role}:pw@{host}");
+        let err = PostgresStore::connect_readonly(&as_role, &t.name).map(|_| ()).unwrap_err().to_string();
+        let _ = admin.batch_execute(&format!("DROP ROLE {role}"));
+        assert!(err.contains("permission denied"), "{err}");
     }
 
     /// A schema-qualified name in another case finds the table.

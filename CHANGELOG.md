@@ -43,7 +43,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - fasten-core: `fasten_store_open_readonly` opens an existing table without
   creating or altering anything, and every write through it fails, so a
   verifier or an auditor can run with read-only credentials. A missing file
-  or table is an error rather than a new empty table.
+  or table is an error rather than a new empty table, and so is a table
+  without the audit columns or, on PostgreSQL, one the role may not read.
 - fasten-core: opened read-only, a table another SDK created reads as it
   is: a column fasten-core would add, such as `wire_version` and
   `pii_in_detail` on a Python table, reads as its default.

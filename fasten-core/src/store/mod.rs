@@ -621,6 +621,16 @@ pub(crate) const SELECT_COLUMNS: &str = "id,wire_version,origin_id,monotonic_seq
      request_id,detail,pii_in_detail,shipped_at,\
      prev_hash,hash,canonical_form_id,detail_salt,detail_commitment";
 
+/// The columns of [`SELECT_COLUMNS`] that `has` lacks and that cannot be
+/// read as a default: a table without them is not an audit table.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn missing_required(addable: &[(&str, &str)], has: impl Fn(&str) -> bool) -> Vec<&'static str> {
+    SELECT_COLUMNS
+        .split(',')
+        .filter(|col| !addable.iter().any(|(name, _)| name == col) && !has(col))
+        .collect()
+}
+
 /// [`SELECT_COLUMNS`] for a table as it is. A column in `addable` (the
 /// columns `migrate` would add, with their DDL) that the table lacks is read
 /// as its default, so a store that may not alter the table can still read
