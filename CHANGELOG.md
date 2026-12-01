@@ -18,6 +18,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `fasten_store_chain_tips` and `fasten_store_list_unshipped_sealed`.
 - Rows cross these functions as JSON with every `detail` number token kept
   as hashed, so `75.0` stays `75.0` and long integers keep every digit.
+- fasten-core: `fasten_store_ingest_replicated` reports a row it cannot read
+  (a field of the wrong type, say) as a break at that row's seq, storing the
+  rows below it, as Python's ingest does. A row whose `monotonic_seq` cannot
+  be read still refuses the batch.
 - fasten-core: a store that refuses a row itself, for example a different
   row under a stored id, returns the new `FASTEN_ERR_ROW_REJECTED` (11)
   instead of `FASTEN_ERR_BACKEND`, and so does a callback store when the

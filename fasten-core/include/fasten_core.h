@@ -497,9 +497,11 @@ FastenErrorCode fasten_store_insert_replicated(
  *
  * A break is reported in the result, not as an error. The result is a JSON
  * object: {"inserted", "rejected_from_seq", "reason"}; the last two are null
- * when the whole batch was stored. An error normally means nothing was
- * stored, but one after a lost connection can leave the batch stored;
- * sending it again is safe.
+ * when the whole batch was stored. A row that cannot be read (a field of the
+ * wrong type, say) is a break at its seq, like a row that does not verify;
+ * one whose monotonic_seq cannot be read refuses the batch. An error
+ * normally means nothing was stored, but one after a lost connection can
+ * leave the batch stored; sending it again is safe.
  *
  * @param rows_json        JSON array of rows, each with its pii_in_detail.
  * @param local_node_id    This node's source_node_id, whose rows a batch

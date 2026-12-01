@@ -165,13 +165,49 @@ pub unsafe extern "C" fn fasten_store_ingest_replicated(
 ) -> FastenErrorCode {
     json_out(out_result_json, out_err, || {
         let h = enter(handle)?;
-        let rows = array(read_req(rows_json)?)?
-            .iter()
-            .map(ReplicatedRow::from_value)
-            .collect::<Result<Vec<_>, _>>()?;
+        let (rows, unreadable) = readable_rows(&array(read_req(rows_json)?)?)?;
         let local = read_opt(local_node_id)?;
-        Ok(ingest_result_json(&h.store.ingest_replicated(&rows, local)?))
+        let result = h.store.ingest_replicated(&rows, local)?;
+        Ok(ingest_result_json(&match unreadable {
+            Some((seq, reason)) if result.rejected_from_seq.is_none() => {
+                IngestResult::cut(result.inserted, seq, reason)
+            }
+            _ => result,
+        }))
     })
+}
+
+/// A row ingest could not read: its seq and why.
+type Unreadable = (u64, String);
+
+/// The rows below the first one, by seq, that cannot be read, and that row
+/// as `(seq, reason)`: ingest reports it as the break, as it would a row
+/// that does not verify, and keeps the rows below. A row whose seq cannot be
+/// read refuses the batch, since there is no seq to resync from.
+fn readable_rows(values: &[Json]) -> Result<(Vec<ReplicatedRow>, Option<Unreadable>), Error> {
+    let mut rows = Vec::with_capacity(values.len());
+    let mut first: Option<Unreadable> = None;
+    for v in values {
+        match ReplicatedRow::from_value(v) {
+            Ok(row) => rows.push(row),
+            Err(e) => {
+                let Some(seq) = (match v.get("monotonic_seq") {
+                    Some(Json::Number(tok)) => tok.parse::<u64>().ok(),
+                    _ => None,
+                }) else {
+                    return Err(e.into());
+                };
+                if first.as_ref().is_none_or(|(at, _)| seq < *at) {
+                    let id = v.get("id").and_then(Json::as_str).unwrap_or("?");
+                    first = Some((seq, format!("row {id}: {e}")));
+                }
+            }
+        }
+    }
+    if let Some((at, _)) = &first {
+        rows.retain(|r| r.row.monotonic_seq < *at);
+    }
+    Ok((rows, first))
 }
 
 /// `Store::chain_rows`.

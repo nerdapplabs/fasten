@@ -199,6 +199,29 @@ fn a_row_that_seals_verifies_in_a_batch() {
     assert!(msg.contains("nested too deeply"), "{msg}");
 }
 
+/// A row that cannot be read is a break at its seq, with the rows below it
+/// stored, as a row that does not verify is. One with no readable seq
+/// refuses the batch.
+#[test]
+fn ingest_breaks_at_an_unreadable_row() {
+    let h = open("sqlite", ":memory:", "audit_log");
+    let ingest = |rows: &[String]| {
+        call(|o, e| unsafe { fasten_store_ingest_replicated(h.0, cs(&array(rows)).as_ptr(), null(), o, e) })
+    };
+    let mut rows = sealed_chain("u", 4, "{}");
+    rows[2] = rows[2].replace(r#""actor_kind":"user""#, r#""actor_kind":5"#);
+    let mut no_seq = rows.clone();
+    no_seq[3] = no_seq[3].replace(r#""monotonic_seq":4"#, r#""monotonic_seq":-4"#);
+    assert_eq!(ingest(&no_seq).unwrap_err().0, FastenErrorCode::ErrBadJson);
+
+    rows.reverse();  // by seq, not by place in the batch
+    let r = parse(&ingest(&rows).unwrap());
+    assert_eq!((r["inserted"].clone(), r["rejected_from_seq"].clone()), (json!(2), json!(3)));
+    assert_eq!(r["reason"], json!(r#"row u-3: row field "actor_kind": not a string"#));
+    let stored: Vec<_> = chain_rows(&h).iter().map(|r| ChainRow::from_json(r).unwrap().id).collect();
+    assert_eq!(stored, ["u-1", "u-2"]);
+}
+
 /// Each awkward token leaves the seal as it went in, and the sealed row
 /// verifies after another trip through the ABI.
 #[test]
