@@ -30,7 +30,9 @@ become unknown to emit(). Stored rows with that code are still readable.
 from __future__ import annotations
 
 import logging
+import os
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +58,16 @@ _loaded_paths: list[Path] = []
 _yaml_codes: set[str] = set()
 # Code id to the file it came from, to catch one id in two files.
 _yaml_code_origins: dict[str, Path] = {}
+
+# One load() or reload() at a time, from reading the paths to the swap, so a
+# reload cannot drop a file loaded while it parsed, nor commit an older parse
+# after a newer one. Files are parsed under it but outside _lock, so an emit
+# waits only for the swap. Taken before _lock, and held across a fork for the
+# same reason _lock is.
+_write_lock = threading.Lock()
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(before=_write_lock.acquire, after_in_parent=_write_lock.release,
+                        after_in_child=_write_lock.release)
 
 
 def _yaml_loader() -> Any:
@@ -190,7 +202,11 @@ def load(path: str | Path) -> None:
     Raises AuditCatalogError if a code is invalid, already loaded from another
     file, or already added with register().
     """
-    p = Path(path)
+    with _write_lock:
+        _load(Path(path))
+
+
+def _load(p: Path) -> None:
     fresh_yaml, _fresh_origins = _build_registry_from_paths([p])
 
     with _lock:
@@ -221,6 +237,11 @@ def reload() -> None:
     On any error the old catalog stays and the error is raised. Codes removed
     from the files are dropped; codes added with register() are kept.
     """
+    with _write_lock:
+        _reload()
+
+
+def _reload() -> None:
     if not _loaded_paths:
         return
 

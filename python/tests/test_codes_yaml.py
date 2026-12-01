@@ -342,6 +342,17 @@ def _in_thread(fn):
     return t, result
 
 
+def _held_by_another_thread(lock) -> bool:
+    import threading
+    got = []
+    t = threading.Thread(target=lambda: got.append(lock.acquire(blocking=False)))
+    t.start()
+    t.join(5)
+    if got[0]:
+        lock.release()
+    return not got[0]
+
+
 def _waits_for_the_lock(fn):
     """Whether ``fn`` waited while the registry lock was held, and what it
     returned once the lock was released."""
@@ -377,7 +388,7 @@ def test_load_holds_the_lock_while_it_changes_the_registry(fasten_yaml, clean_ya
 
     class Spy(set):
         def update(self, *args):
-            held.append(_lock.locked())
+            held.append(_held_by_another_thread(_lock))
             super().update(*args)
 
     monkeypatch.setattr(cy, "_yaml_codes", Spy(cy._yaml_codes))
@@ -387,37 +398,85 @@ def test_load_holds_the_lock_while_it_changes_the_registry(fasten_yaml, clean_ya
 
 def test_a_register_during_a_reload_is_kept(fasten_yaml, clean_yaml_paths, monkeypatch):
     """reload() takes a snapshot of the registered codes, then swaps in the
-    new catalog. A register() that lands in between is lost unless both
-    happen under the lock it waits on."""
-    import threading
-
+    new catalog. A register() that arrives in between waits for the swap,
+    so the snapshot cannot drop it."""
     import fasten.codes_yaml as cy
-    from fasten import core_ffi
     from fasten.codes import meta_of, register
     load(str(fasten_yaml))
     code = _code("FLEET_MID_RELOAD")
-    in_core = threading.Event()
-    real_register = core_ffi.register_codes
-
-    def register_codes(*args):
-        real_register(*args)
-        in_core.set()  # register() is now about to take the registry lock
-
-    monkeypatch.setattr(core_ffi, "register_codes", register_codes)
     started = []
 
     class Spy(set):
         def __contains__(self, key):
             if not started:
                 started.append(_in_thread(lambda: register("fleet", {code: _meta()})))
-                assert in_core.wait(5)
-                threading.Event().wait(0.05)
+                started[0][0].join(0.1)
+                assert started[0][0].is_alive(), "register() did not wait for the swap"
             return super().__contains__(key)
 
     monkeypatch.setattr(cy, "_yaml_codes", Spy(cy._yaml_codes))
     reload()
     started[0][1]()
     assert meta_of(code) is not None
+
+
+def test_a_load_during_a_reload_is_kept(fasten_yaml, tmp_path, clean_yaml_paths, monkeypatch):
+    """A load() while reload() parses must not be dropped by the reload's
+    swap, which rebuilds the yaml codes from the files it read."""
+    import fasten.codes_yaml as cy
+    from fasten.codes import meta_of
+    load(str(fasten_yaml))
+    extra = tmp_path / "extra.codes.yaml"
+    extra.write_text(textwrap.dedent("""\
+        domain: extra
+        emitter: extra-service
+        codes:
+          EXTRA_ADDED_MID_RELOAD:
+            category: c
+            action: a
+            severity: info
+            description: Loaded while a reload parsed
+    """))
+    real_build = cy._build_registry_from_paths
+    first, started = [True], []
+
+    def build(paths):
+        if first:  # the reload's parse
+            first.clear()
+            started.append(_in_thread(lambda: load(str(extra))))
+            started[0][0].join(0.1)
+        return real_build(paths)
+
+    monkeypatch.setattr(cy, "_build_registry_from_paths", build)
+    reload()
+    started[0][1]()
+    assert meta_of("EXTRA_ADDED_MID_RELOAD") is not None
+    assert meta_of("FLEET_NODE_REGISTERED") is not None
+    assert extra in cy._loaded_paths
+
+
+def test_register_refuses_a_code_loaded_from_yaml(fasten_yaml, clean_yaml_paths):
+    """Yaml codes are not in fasten-core, so it would accept one; a reload
+    would then put the yaml entry back over it."""
+    from fasten.codes import meta_of, register
+    load(str(fasten_yaml))
+    with pytest.raises(AuditCatalogError, match="already loaded from a catalog file"):
+        register("fleet", {"FLEET_NODE_REGISTERED": _meta()})
+    assert meta_of("FLEET_NODE_REGISTERED").emitter == "fleet-service"
+
+
+def test_a_reader_inside_the_lock_can_read_again(fasten_yaml, clean_yaml_paths):
+    """A signal handler that emits while its thread is inside meta_of() must
+    not wait on itself."""
+    from fasten.codes import _lock, meta_of
+    load(str(fasten_yaml))
+
+    def nested():
+        with _lock:
+            return meta_of("FLEET_NODE_REGISTERED")
+
+    _, result = _in_thread(nested)
+    assert result() is not None
 
 
 def test_a_reload_never_shows_a_reader_a_missing_code(fasten_yaml, clean_yaml_paths):
