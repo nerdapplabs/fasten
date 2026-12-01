@@ -90,6 +90,16 @@ func main() {
 The audit row and the sys log line go to stdout with the same `request_id`.
 The audit row is also stored in `./fasten-audit.db`.
 
+To send the lines somewhere else, such as a file or a log shipper, pass a
+function that takes each line: one JSON object, without a newline. It runs
+on the thread that wrote the row. If it fails, only that line is lost; the
+row is still stored. It must be safe for concurrent use. SDK self-reports
+stay on stderr.
+
+```go
+fasten.Init(fasten.Config{ServiceID: "api", NodeID: "node-1", Output: shipper.Send})
+```
+
 ## Worked example: net/http service
 
 A minimal HTTP service with `X-Request-ID` propagation and one audit row per

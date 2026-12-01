@@ -282,6 +282,7 @@ func (e *Engine) Init(cfg Config) error {
 	x.bootRequestID = MintSentinel("boot", serviceID)
 	x.APIStore = cfg.APIStore
 	x.SyslogStore = cfg.SyslogStore
+	x.output = cfg.Output
 	prevX, pushed := e.swapTransport(x)
 	e.warnUnreadDSNEnv()
 	e.storeMu.Lock()
@@ -961,11 +962,12 @@ func (e *Engine) LogSys(ctx context.Context, level, event string, kv []any) {
 	// persistent store. PushSyslog would redact anyway; scrub the local
 	// copy up front so the stdout NDJSON also sees the redacted form.
 	row = SyslogRow(e.redactDetail(row))
-	if x := e.xport.Load(); x != nil {
+	x := e.xport.Load()
+	if x != nil {
 		x.PushSyslog(row)
 	}
 	if b, err := marshalWithShape(row, "sys"); err == nil {
-		fmt.Println(string(b))
+		x.writeLine(string(b))
 	}
 }
 

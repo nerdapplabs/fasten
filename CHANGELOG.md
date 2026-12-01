@@ -6,6 +6,20 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ## [Unreleased]
 
+### Added: an option to send fasten's output lines somewhere other than stdout
+
+- All SDKs: a new option takes a function that receives each NDJSON line
+  fasten would write to stdout (audit rows and the sys and api lines written
+  through fasten), one JSON object per call without a newline. Without it,
+  lines go to stdout as before. If the function throws (or panics, in Go
+  and Rust), only that line is lost; the row is still stored.
+- Python `fasten.init(output=...)`, Go `Config.Output`, JS
+  `init({ output })`, Rust `Config::output`, C++ `Config::output`, Swift
+  `Fasten.configure(output:)`. SDK self-reports stay on stderr, except in
+  Swift, which writes its own events to stdout and so to the function.
+- Rust: a closed stdout no longer panics the caller on a sys line; the line
+  is dropped and stderr says so once.
+
 ### Added: an option to redact card numbers sent as numbers
 
 - With the option on, a detail value that is a number with no fractional

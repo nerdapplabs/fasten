@@ -142,6 +142,13 @@ export interface InitOptions {
 	 * read from FASTEN_REDACT_NUMBERS (1, true, yes or on). Off by default.
 	 */
 	redactNumbers?: boolean;
+	/**
+	 * Receives each NDJSON line instead of stdout: audit rows and the sys and
+	 * api lines written through fasten, one JSON object per call without a
+	 * newline. A throw costs only that line and is logged as
+	 * audit_stdout_failed. SDK self-reports still go to stderr.
+	 */
+	output?: ((line: string) => void) | null;
 	auditStoreFailureStrategy?: "queue" | "raise";
 	/** Warning threshold for the queue; 0 or unset means 100. */
 	queueCapacity?: number;

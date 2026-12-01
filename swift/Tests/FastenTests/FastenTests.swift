@@ -855,3 +855,101 @@ final class LogTests: FastenTestCase {
         XCTAssertTrue(out.contains("\"event\""), out)
     }
 }
+
+/// configure(output:) receives each NDJSON line instead of stdout, one JSON
+/// object per call without a newline.
+final class OutputTests: FastenTestCase {
+    override func setUp() { Fasten._resetForTests() }
+    override func tearDown() { Fasten._resetForTests() }
+
+    private final class Sink: @unchecked Sendable {
+        private let lock = Lock()
+        private var lines: [String] = []
+        func add(_ line: String) { lock.withLock { lines.append(line) } }
+        var all: [String] { lock.withLock { lines } }
+        var objects: [[String: Any]] {
+            all.compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+        }
+    }
+
+    private func registerCode() {
+        Fasten.register("user", codes: [
+            "USER_CREATED": Meta(id: "USER_CREATED", domain: "user", category: "account",
+                                 action: "create", description: "Test", emitter: "test"),
+        ])
+    }
+
+    func testAuditLogAndOwnEventsGoToTheOutputNotStdout() throws {
+        registerCode()
+        let sink = Sink()
+        let printed = Sink()
+        _defaultEngine.transport.write = { printed.add($0) }
+        defer { _defaultEngine.transport.write = { print($0) } }
+        try Fasten.configure(serviceID: "svc", nodeID: "node", store: MemoryStore(),
+                             strategy: .raise, output: { sink.add($0) })
+        try Fasten.emit("USER_CREATED", target: "u-1", actor: "admin")
+        Fasten.log.info("worker.tick")
+        let objects = sink.objects
+        XCTAssertEqual(objects.count, sink.all.count, "every line is one JSON object")
+        XCTAssertFalse(sink.all.contains { $0.hasSuffix("\n") })
+        XCTAssertTrue(objects.contains { $0["code"] as? String == "USER_CREATED" }, "\(sink.all)")
+        XCTAssertTrue(objects.contains { $0["event"] as? String == "worker.tick" }, "\(sink.all)")
+        // Swift writes its own events to stdout, so they reach the output.
+        XCTAssertTrue(objects.contains { $0["event"] as? String == "audit_chain_unavailable" }, "\(sink.all)")
+        XCTAssertEqual(printed.all, [], "nothing reached stdout")
+    }
+
+    func testAnOutputThatLogsThroughFastenDoesNotDeadlock() throws {
+        let sink = Sink()
+        try Fasten.configure(serviceID: "svc", nodeID: "node", output: { line in
+            sink.add(line)
+            if line.contains("\"outer\"") { Fasten.log.info("inner") }
+        })
+        let done = expectation(description: "logged")
+        DispatchQueue.global().async {
+            Fasten.log.info("outer")
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 5)
+        XCTAssertTrue(sink.all.contains { $0.contains("\"inner\"") }, "\(sink.all)")
+    }
+
+    func testThreadsEmittingAtOnceEachGetTheirLines() throws {
+        registerCode()
+        let sink = Sink()
+        try Fasten.configure(serviceID: "svc", nodeID: "node", store: MemoryStore(),
+                             strategy: .raise, output: { sink.add($0) })
+        DispatchQueue.concurrentPerform(iterations: 200) { _ in
+            try? Fasten.emit("USER_CREATED", target: "u", actor: "admin")
+        }
+        XCTAssertEqual(sink.objects.filter { $0["code"] as? String == "USER_CREATED" }.count, 200)
+    }
+
+    func testConfiguringAgainWithoutAnOutputGoesBackToStdout() throws {
+        let sink = Sink()
+        let engine = Engine()
+        engine.configure(serviceID: "svc", nodeID: "node", output: { sink.add($0) })
+        engine.log(level: "info", event: "first", fields: [:])
+        let seen = sink.all.count
+        XCTAssertGreaterThan(seen, 0)
+        engine.configure(serviceID: "svc", nodeID: "node")
+        let captured = Sink()
+        engine.transport.write = { captured.add($0) }
+        engine.log(level: "info", event: "second", fields: [:])
+        XCTAssertEqual(sink.all.count, seen, "no line reached the old output")
+        XCTAssertTrue(captured.all.contains { $0.contains("\"second\"") })
+    }
+
+    func testResetDropsTheOutput() {
+        let sink = Sink()
+        let engine = Engine()
+        engine.configure(serviceID: "svc", nodeID: "node", output: { sink.add($0) })
+        let seen = sink.all.count
+        engine.reset()
+        let captured = Sink()
+        engine.transport.write = { captured.add($0) }
+        engine.log(level: "info", event: "after_reset", fields: [:])
+        XCTAssertEqual(sink.all.count, seen)
+        XCTAssertTrue(captured.all.contains { $0.contains("\"after_reset\"") })
+    }
+}

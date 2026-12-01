@@ -3,8 +3,26 @@ import Foundation
 /// Writes audit rows and log lines to stdout as NDJSON, one object per line.
 final class StdoutTransport: @unchecked Sendable {
     private let lock = Lock()
-    /// Where lines go; tests swap it to capture output.
+    /// Where lines go without an output; tests swap it to capture them.
     var write: (String) -> Void = { print($0) }
+    /// `configure(output:)`: receives each line in place of `write`.
+    private var output: (@Sendable (String) -> Void)?
+
+    /// Send each line to `output`, or back to `write` when nil. Swapped
+    /// under the lock, so a line being written goes to one or the other.
+    func setOutput(_ output: (@Sendable (String) -> Void)?) {
+        lock.withLock { self.output = output }
+    }
+
+    // The output runs outside the lock, so it can log through fasten and a
+    // slow one does not hold up other threads.
+    private func put(_ line: String) {
+        if let output = lock.withLock({ output }) {
+            output(line)
+        } else {
+            lock.withLock { write(line) }
+        }
+    }
     private let encoder: JSONEncoder = {
         let e = JSONEncoder()
         e.outputFormatting = [.sortedKeys]
@@ -14,7 +32,7 @@ final class StdoutTransport: @unchecked Sendable {
     func emit(_ row: AuditRow) {
         guard let data = try? encoder.encode(row),
               let line = String(data: data, encoding: .utf8) else { return }
-        lock.withLock { write(line) }
+        put(line)
     }
 
     func log(level: String, event: String, serviceID: String?, nodeID: String?,
@@ -33,7 +51,7 @@ final class StdoutTransport: @unchecked Sendable {
         guard let data = try? JSONSerialization.data(withJSONObject: redact(obj),
                                                      options: [.sortedKeys]),
               let line = String(data: data, encoding: .utf8) else { return }
-        lock.withLock { write(line) }
+        put(line)
     }
 }
 

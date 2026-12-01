@@ -951,6 +951,9 @@ pub(crate) fn row_from_replicated(r: &ReplicatedRow) -> Result<Row, Error> {
     })
 }
 
+/// Receives each NDJSON line in place of stdout; see [`Config::output`].
+pub type Output = Arc<dyn Fn(&str) + Send + Sync>;
+
 #[derive(Clone, Default)]
 pub struct Config {
     pub service_id: String,
@@ -964,6 +967,14 @@ pub struct Config {
     /// floats) against the card rule: a match becomes `"***CC***"`. None
     /// reads `FASTEN_REDACT_NUMBERS` (1, true, yes or on); off by default.
     pub redact_numbers: Option<bool>,
+    /// Receives each NDJSON line instead of stdout: audit rows and the sys
+    /// and api lines written through fasten, one JSON object per call
+    /// without a newline. It runs on the thread that wrote the row, so it
+    /// must be safe to call from several at once. A panic is caught and
+    /// costs only that line (the panic hook still runs, and a build with
+    /// `panic = "abort"` aborts). SDK self-reports still go to stderr. None
+    /// writes to stdout.
+    pub output: Option<Output>,
     /// Durable audit store. With `audit_store_failure_strategy = "queue"`,
     /// `EmitBuilder::submit()` puts rows on a bounded in-memory queue that is
     /// drained in the background.
@@ -1146,7 +1157,7 @@ impl EmitBuilder {
         // Write stdout first: enqueue() blocks while the queue is full, and
         // in raise mode the insert may fail. Either way the row should
         // still reach the log stream.
-        Self::write_audit_stdout(&row);
+        Self::write_audit_stdout(&row, cfg.output.as_ref());
 
         let strategy = cfg
             .audit_store_failure_strategy
@@ -1167,7 +1178,7 @@ impl EmitBuilder {
             } else if let Some(s) = cfg.audit_store.as_ref() {
                 // No drainer installed; insert synchronously rather than
                 // drop the row.
-                return Ok(match crate::engine::store_row(&**s, &row) {
+                return Ok(match crate::engine::store_row(&**s, &row, cfg.output.as_ref()) {
                     Ok(stored) => stored,
                     Err(e) => {
                         engine.fallback_failed(&row, e);
@@ -1176,7 +1187,8 @@ impl EmitBuilder {
                 });
             }
         } else if let Some(s) = cfg.audit_store.as_ref() {
-            return crate::engine::store_row(&**s, &row).map_err(|e| AuditStoreError { source: e });
+            return crate::engine::store_row(&**s, &row, cfg.output.as_ref())
+                .map_err(|e| AuditStoreError { source: e });
         }
         Ok(row)
     }
@@ -1247,21 +1259,24 @@ impl EmitBuilder {
     /// Write `row` to stdout as an audit line. A row that cannot be
     /// serialised or written is reported as `audit_stdout_failed` on stderr
     /// and the caller carries on: by then the row may already be stored.
-    pub(crate) fn write_audit_stdout(row: &Row) {
+    pub(crate) fn write_audit_stdout(row: &Row, output: Option<&Output>) {
         #[cfg(test)]
         if crate::engine::stdout_closed_for(&row.service_id) {
-            return Self::write_audit_line(row, &mut crate::engine::ClosedPipe);
+            return Self::write_audit_line(row, &mut |line: &str| {
+                use std::io::Write as _;
+                writeln!(crate::engine::ClosedPipe, "{line}")
+            });
         }
-        Self::write_audit_line(row, &mut std::io::stdout().lock());
+        Self::write_audit_line(row, &mut |line: &str| crate::engine::write_line(output, line));
     }
 
-    pub(crate) fn write_audit_line(row: &Row, out: &mut dyn std::io::Write) {
+    pub(crate) fn write_audit_line(row: &Row, out: &mut dyn FnMut(&str) -> std::io::Result<()>) {
         let written = match serde_json::to_value(row) {
             Ok(mut payload) => {
                 if let serde_json::Value::Object(map) = &mut payload {
                     map.insert("shape".into(), serde_json::Value::String("audit".into()));
                 }
-                let written = writeln!(out, "{payload}").map_err(|_| "Io");
+                let written = out(&payload.to_string()).map_err(|_| "Io");
                 #[cfg(test)]
                 if written.is_ok() {
                     crate::engine::AUDIT_STDOUT.lock().unwrap_or_else(|e| e.into_inner()).push(payload);
@@ -1920,8 +1935,8 @@ mod tests {
         let store = SealingStore::default();
         let cfg = chain_config("svc-seal-again", Arc::new(SealingStore::default()), "raise");
         let row = EmitBuilder::new("SEAL_AGAIN", "t").build_row(&cfg).unwrap();
-        let first = engine::store_row(&store, &row).unwrap();
-        let again = engine::store_row(&store, &row).unwrap();
+        let first = engine::store_row(&store, &row, None).unwrap();
+        let again = engine::store_row(&store, &row, None).unwrap();
         assert_eq!((again.monotonic_seq, &again.hash), (1, &first.hash));
         let lines = audit_lines(&row.id);
         assert_eq!(lines.len(), 2);
@@ -2655,6 +2670,152 @@ mod tests {
             .collect();
         assert_eq!(events, vec![serde_json::json!("app_event")]);
         assert_eq!(sys_events("svc-streams", "audit_chain_unavailable"), 1);
+        e.reset_for_tests();
+    }
+
+    fn output_code() {
+        register(
+            "output_t".into(),
+            [(
+                "OUTPUT_T".into(),
+                Meta {
+                    domain: "output_t".into(),
+                    category: "x".into(),
+                    action: "x".into(),
+                    severity: Severity::Info,
+                    description: "x".into(),
+                    emitter: "t".into(),
+                    ..Default::default()
+                },
+            )],
+        )
+        .ok();
+    }
+
+    type Lines = Arc<std::sync::Mutex<Vec<String>>>;
+
+    fn line_sink() -> (Lines, Output) {
+        let lines: Lines = Arc::default();
+        let sink = lines.clone();
+        (lines, Arc::new(move |l: &str| sink.lock().unwrap().push(l.to_string())))
+    }
+
+    fn parsed(lines: &Lines) -> Vec<serde_json::Value> {
+        lines
+            .lock()
+            .unwrap()
+            .iter()
+            .inspect(|l| assert!(!l.ends_with('\n'), "{l}"))
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    fn real_stdout_for(service_id: &str) -> Vec<String> {
+        let tag = format!("\"service_id\":\"{service_id}\"");
+        engine::REAL_STDOUT.lock().unwrap().iter().filter(|l| l.contains(&tag)).cloned().collect()
+    }
+
+    // Config::output receives each NDJSON line instead of stdout: audit rows
+    // (unsealed, then sealed) and the sys and api lines written through fasten.
+    #[test]
+    fn output_receives_audit_sys_and_api_lines() {
+        output_code();
+        let (lines, output) = line_sink();
+        let e = Engine::new();
+        let store = Arc::new(SealingStore::default());
+        e.init(Config { output: Some(output), ..chain_config("svc-output", store, "raise") }).unwrap();
+        let row = EmitBuilder::new("OUTPUT_T", "u-1").submit_to(&e).unwrap();
+        e.log_sys("info", "worker_tick", serde_json::json!({"n": 1}));
+        e.log_api(serde_json::json!({"method": "GET", "path": "/x", "status": 200}));
+        let got = parsed(&lines);
+        let shapes: Vec<&str> = got.iter().map(|v| v["shape"].as_str().unwrap()).collect();
+        assert_eq!(shapes, ["audit", "audit", "sys", "api"]);
+        assert_eq!((&got[0]["id"], &got[1]["id"]), (&row.id.as_str().into(), &row.id.as_str().into()));
+        assert_eq!((got[0]["hash"].as_str(), got[1]["hash"].as_str().map(str::len)), (Some(""), Some(64)));
+        assert_eq!(got[2]["event"], "worker_tick");
+        assert_eq!(real_stdout_for("svc-output"), Vec::<String>::new());
+        e.reset_for_tests();
+    }
+
+    // In queue mode the drainer thread writes the sealed line to the output.
+    #[test]
+    fn the_drainer_writes_the_sealed_line_to_the_output() {
+        output_code();
+        let (lines, output) = line_sink();
+        let e = Engine::new();
+        let store = Arc::new(SealingStore::default());
+        e.init(Config { output: Some(output), ..chain_config("svc-output-queue", store, "queue") }).unwrap();
+        let row = EmitBuilder::new("OUTPUT_T", "u-1").submit_to(&e).unwrap();
+        assert!(e.flush(Duration::from_secs(5)));
+        let sealed: Vec<_> = parsed(&lines)
+            .into_iter()
+            .filter(|v| v["shape"] == "audit" && v["id"] == row.id.as_str() && v["hash"] != "")
+            .collect();
+        assert_eq!(sealed.len(), 1);
+        assert_eq!(real_stdout_for("svc-output-queue"), Vec::<String>::new());
+        e.reset_for_tests();
+    }
+
+    // A panicking output costs only the line: the row is still stored, each
+    // lost audit line is reported, and a lost sys line is said once.
+    #[test]
+    fn a_panicking_output_costs_only_the_line() {
+        output_code();
+        let e = Engine::new();
+        let store = Arc::new(SealingStore::default());
+        e.init(Config {
+            output: Some(Arc::new(|_: &str| panic!("sink down"))),
+            ..chain_config("svc-output-panic", store.clone(), "raise")
+        })
+        .unwrap();
+        engine::LOG_LINE_FAILED.store(false, std::sync::atomic::Ordering::Relaxed);
+        let row = EmitBuilder::new("OUTPUT_T", "u-1").submit_to(&e).unwrap();
+        assert_eq!(store.rows.lock().unwrap().iter().map(|r| r.id.clone()).collect::<Vec<_>>(), std::slice::from_ref(&row.id));
+        let failed = sys_lines("svc-output-panic", "audit_stdout_failed");
+        assert_eq!(failed.iter().map(|l| l["sealed"].clone()).collect::<Vec<_>>(), [serde_json::json!(false), serde_json::json!(true)]);
+        e.log_sys("info", "still_logging", serde_json::json!({}));
+        assert!(engine::LOG_LINE_FAILED.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(real_stdout_for("svc-output-panic"), Vec::<String>::new());
+        e.reset_for_tests();
+    }
+
+    #[test]
+    fn init_again_without_output_goes_back_to_stdout() {
+        let (lines, output) = line_sink();
+        let e = Engine::new();
+        let cfg = |output| Config { service_id: "svc-output-reinit".into(), node_id: "n".into(), output, ..Default::default() };
+        e.init(cfg(Some(output))).unwrap();
+        e.log_sys("info", "first", serde_json::json!({}));
+        let seen = lines.lock().unwrap().len();
+        e.init(cfg(None)).unwrap();
+        e.log_sys("info", "second", serde_json::json!({}));
+        assert_eq!(lines.lock().unwrap().len(), seen);
+        // Without a store each init reports audit_chain_unavailable, on stderr.
+        assert_eq!(sys_events("svc-output-reinit", "audit_chain_unavailable"), 2);
+        assert!(!lines.lock().unwrap().iter().any(|l| l.contains("audit_chain_unavailable")));
+        assert!(real_stdout_for("svc-output-reinit").iter().any(|l| l.contains("\"second\"")));
+        e.reset_for_tests();
+    }
+
+    #[test]
+    fn threads_emitting_at_once_each_get_their_lines() {
+        output_code();
+        let (lines, output) = line_sink();
+        let e = Engine::new();
+        let store = Arc::new(SealingStore::default());
+        e.init(Config { output: Some(output), ..chain_config("svc-output-threads", store, "raise") }).unwrap();
+        let (threads, each) = (8, 25);
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    for _ in 0..each {
+                        EmitBuilder::new("OUTPUT_T", "u").submit_to(&e).unwrap();
+                    }
+                });
+            }
+        });
+        let audit = parsed(&lines).iter().filter(|v| v["shape"] == "audit").count();
+        assert_eq!(audit, 2 * threads * each);
         e.reset_for_tests();
     }
 }

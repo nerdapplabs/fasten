@@ -355,6 +355,17 @@ export {
 // such as EPIPE is logged rather than crashing the process.
 const _watched = new WeakSet();
 
+// A sys line the output function could not take is said once per process
+// on stderr; audit and api lines are logged as audit_stdout_failed.
+let _outputFailed = false;
+function _warnOutputFailed(err) {
+	if (_outputFailed) return;
+	_outputFailed = true;
+	process.stderr.write(
+		`fasten: output write failed (${err?.name ?? "Error"}); rows are still stored\n`,
+	);
+}
+
 // Whether `store` seals the rows it stores (spec §2.1). A store opts in
 // with a seals() method that returns true.
 function _seals(store) {
@@ -381,6 +392,7 @@ const _EMPTY_CONFIG = Object.freeze({
 	extraRedactKeys: [],
 	redactReplacement: null,
 	redactNumbers: false,
+	output: null,
 	failureStrategy: "queue",
 });
 
@@ -484,6 +496,11 @@ export class Engine {
 	#abandoned = new Set();
 
 	init(opts = {}) {
+		if (opts.output != null && typeof opts.output !== "function") {
+			throw new TypeError(
+				"fasten.init: output must be a function taking one line",
+			);
+		}
 		this.#warnUnknownDsnEnv();
 		const envExtra = (process.env.FASTEN_REDACT_KEYS ?? "")
 			.split(",")
@@ -564,6 +581,7 @@ export class Engine {
 			// Numbers with no fractional part get the card rule; off by default.
 			redactNumbers:
 				opts.redactNumbers ?? ["1", "true", "yes", "on"].includes(envNumbers),
+			output: opts.output ?? null,
 			failureStrategy: strategy,
 		};
 		// A gap in the previous store's history says nothing about another.
@@ -794,9 +812,19 @@ export class Engine {
 		this._writeStdout(_sealedLine(row), { row_id: row.id, sealed: true });
 	}
 
-	// Write one line to stdout. A failed write is logged as
-	// audit_stdout_failed with `fields`, never thrown.
+	// Write one line to stdout, or to the output function given to init()
+	// without its newline. A failed write is logged as audit_stdout_failed
+	// with `fields`, never thrown.
 	_writeStdout(line, fields) {
+		const output = this.#config.output;
+		if (output) {
+			try {
+				output(line.endsWith("\n") ? line.slice(0, -1) : line);
+			} catch (err) {
+				this._stdoutFailed(err, fields);
+			}
+			return;
+		}
 		const stream = process.stdout;
 		if (!_watched.has(stream)) {
 			_watched.add(stream);
@@ -1273,7 +1301,17 @@ export class Engine {
 				out = { ...head, ...out };
 			}
 		}
-		stream.write(`${JSON.stringify(out, bigintReplacer)}\n`);
+		const text = `${JSON.stringify(out, bigintReplacer)}\n`;
+		const output = stream === process.stdout ? this.#config.output : null;
+		if (output) {
+			try {
+				output(text.slice(0, -1));
+			} catch (err) {
+				_warnOutputFailed(err);
+			}
+		} else {
+			stream.write(text);
+		}
 		// The redacted line, without its shape, is the stored row.
 		if (this.#streams) {
 			const { shape: _shape, ...row } = out;

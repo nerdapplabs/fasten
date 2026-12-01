@@ -470,6 +470,13 @@ type Config struct {
 	// on); off by default.
 	RedactNumbers *bool
 
+	// Output, when set, receives each NDJSON line instead of stdout: audit
+	// rows and the sys lines written through fasten, one JSON object per
+	// call without a newline. It runs on the goroutine that wrote the row,
+	// so it must be safe for concurrent use. A panic costs only that line.
+	// SDK self-reports still go to stderr.
+	Output func(line string)
+
 	AuditStoreFailureStrategy string        // "queue" (default) | "raise"
 	QueueCapacity             int           // default 100
 	QueueRetryInitial         time.Duration // default 100 * time.Millisecond

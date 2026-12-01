@@ -124,6 +124,18 @@ fasten::ShutdownGuard guard;   // runs before store is destroyed
 
 Both lines go to stdout as NDJSON with the same `request_id`.
 
+To send the lines somewhere else, such as a file or a log shipper, pass a
+function that takes each line: one JSON object, without a newline. It runs
+on the thread that wrote the row. If it fails, only that line is lost; the
+row is still stored. It must be safe to call from several threads. SDK
+self-reports stay on stderr.
+
+```cpp
+fasten::Config cfg{"api", "node-1"};
+cfg.output = [](const std::string& line) { shipper.send(line); };
+fasten::init(cfg);
+```
+
 ## Worked examples
 
 Two complete examples are in [`examples/`](examples/):

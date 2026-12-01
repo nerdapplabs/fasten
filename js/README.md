@@ -57,6 +57,15 @@ await fasten.close();   // on shutdown: store pending audit rows, stop the drain
 
 Both lines go to stdout as NDJSON with the same `request_id`.
 
+To send the lines somewhere else, such as a file or a log shipper, pass a
+function that takes each line: one JSON object, without a newline. It runs
+on the thread that wrote the row. If it fails, only that line is lost; the
+row is still stored. SDK self-reports stay on stderr.
+
+```js
+init({ serviceId: 'api', nodeId: 'node-1', output: (line) => shipper.send(line) });
+```
+
 ## Worked example: node:http service
 
 A minimal HTTP service with `X-Request-ID` propagation and one audit row per
