@@ -55,6 +55,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   limit. `emit` in queue mode drops such a row at once instead of retrying
   it, and `ingest_replicated` reports it as a break at its seq, storing the
   rows before it.
+- Python: `/audit/doctor` reports `chain.verified` and `breaks` as `null`
+  when no row in the sample is sealed, as JS does, instead of `true` over rows
+  nothing checked. The chain block has `sealed_rows`, the number checked,
+  and keeps `chain_unavailable` once the check has run.
 
 ### Added: an option to redact card numbers sent as numbers
 
