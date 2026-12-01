@@ -16,23 +16,29 @@ use crate::{
 use super::{
     at_seq_sql, chain_row, chain_tips_sql, check_originated, column_seq, non_empty, purge_cutoff, purge_sql,
     sealed_at, sealed_columns, seq_taken, stored_seq, tip_sql, Outcome, RedactGate, RedactionCandidates, Store,
-    CHAIN_COLUMNS, SELECT_COLUMNS,
+    select_list, CHAIN_COLUMNS,
 };
 
 // The live connection and its prepared INSERT. When the connection is lost,
 // `with_reconnect` replaces the whole Inner. The INSERT is prepared once per
-// connection so hot audit paths skip the parse and plan step.
+// connection so hot audit paths skip the parse and plan step. A read-only
+// store has none: its session refuses writes, and a table another SDK
+// created may lack columns the INSERT names.
 
 struct Inner {
     client: pg::Client,
-    stmt: pg::Statement,
+    stmt: Option<pg::Statement>,
 }
 
 impl Inner {
-    fn connect(dsn: &str, insert_sql: &str) -> Result<Self, Error> {
+    fn connect(dsn: &str, insert_sql: &str, readonly: bool) -> Result<Self, Error> {
         let mut client = connect_client(dsn)?;
+        if readonly {
+            client.batch_execute("SET default_transaction_read_only = on")?;
+            return Ok(Self { client, stmt: None });
+        }
         let stmt = client.prepare(insert_sql)?;
-        Ok(Self { client, stmt })
+        Ok(Self { client, stmt: Some(stmt) })
     }
 }
 
@@ -266,6 +272,10 @@ pub struct PostgresStore {
     bare: String,          // bare name used for index identifiers
     dsn: String,           // retained for reconnect
     insert_sql: String,    // retained for re-prepare after reconnect
+    readonly: bool,
+    columns: String,       // the select list for this table (see `select_list`)
+    ts_tz: bool,           // `timestamp` is TIMESTAMPTZ, as in Go's own tables
+    has_hash: bool,        // the table has chain columns
 }
 
 impl std::fmt::Debug for PostgresStore {
@@ -301,15 +311,68 @@ impl PostgresStore {
 
         let mut client = connect_client(dsn)?;
         migrate(&mut client, table, bare, schema)?;
+        let types = column_types(&mut client, bare, schema)?;
         let stmt = client.prepare(&insert_sql)?;
+        Ok(Self::new(Inner { client, stmt: Some(stmt) }, table, dsn, insert_sql, false, &types))
+    }
 
-        Ok(Self {
-            inner: Mutex::new(Inner { client, stmt }),
+    /// Connect to an existing audit table read-only: nothing is created or
+    /// altered, and the session refuses every write. A missing table is an
+    /// error. A column a current store would add is read as its default, and
+    /// a TIMESTAMPTZ `timestamp` or `shipped_at`, as in Go's own tables, is
+    /// read in the canonical text form, so a table another SDK created reads
+    /// as it is.
+    pub fn connect_readonly(dsn: &str, table: &str) -> Result<Self, Error> {
+        validate_table_name(table)?;
+        let (schema, bare) = split_table(table);
+        let insert_sql = build_insert_sql(table);
+        let inner = Inner::connect(dsn, &insert_sql, true)?;
+        let mut client = inner.client;
+        let types = column_types(&mut client, bare, schema)?;
+        if types.is_empty() {
+            return Err(Error::Store(format!("table {table} does not exist")));
+        }
+        Ok(Self::new(Inner { client, stmt: None }, table, dsn, insert_sql, true, &types))
+    }
+
+    fn new(inner: Inner, table: &str, dsn: &str, insert_sql: String, readonly: bool, types: &[(String, String)]) -> Self {
+        let tz = |col: &str| types.iter().any(|(n, t)| n == col && t == "timestamp with time zone");
+        let addable: Vec<_> = ROW_COLUMNS.into_iter().chain(CHAIN_COLUMNS).collect();
+        let columns = select_list(
+            &addable,
+            |c| types.iter().any(|(n, _)| n == c),
+            |c| {
+                (matches!(c, "timestamp" | "shipped_at") && tz(c))
+                    .then(|| format!("to_char({c} AT TIME ZONE 'UTC', '{CANONICAL_TS}') AS {c}"))
+            },
+        );
+        let (_, bare) = split_table(table);
+        Self {
+            inner: Mutex::new(inner),
             table: table.to_owned(),
             bare: bare.to_owned(),
             dsn: dsn.to_owned(),
             insert_sql,
-        })
+            readonly,
+            columns,
+            ts_tz: tz("timestamp"),
+            has_hash: types.iter().any(|(n, _)| n == "hash"),
+        }
+    }
+
+    fn read_only(&self) -> Error {
+        Error::Store(format!("{} was opened read-only", self.table))
+    }
+
+    /// Refuse a write on a read-only store here, not only in the session:
+    /// behind a transaction-mode pooler the session setting may not apply.
+    fn writable(&self) -> Result<(), Error> {
+        if self.readonly { Err(self.read_only()) } else { Ok(()) }
+    }
+
+    /// `$n` for a timestamp cutoff, cast when the column is TIMESTAMPTZ.
+    fn ts_param(&self, n: usize) -> String {
+        if self.ts_tz { format!("${n}::text::timestamptz") } else { format!("${n}") }
     }
 
     /// Run `f` against the live connection; when the connection is lost
@@ -328,11 +391,11 @@ impl PostgresStore {
     {
         let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.client.is_closed() {
-            *guard = Inner::connect(&self.dsn, &self.insert_sql)?;
+            *guard = Inner::connect(&self.dsn, &self.insert_sql, self.readonly)?;
         }
         match f(&mut guard) {
             Err(Error::Postgres(ref e)) if connection_lost(e) || guard.client.is_closed() => {
-                *guard = Inner::connect(&self.dsn, &self.insert_sql)?;
+                *guard = Inner::connect(&self.dsn, &self.insert_sql, self.readonly)?;
                 f(&mut guard)
             }
             other => other,
@@ -349,7 +412,7 @@ impl PostgresStore {
     {
         let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.client.is_closed() || guard.client.is_valid(VALID_TIMEOUT).is_err() {
-            *guard = Inner::connect(&self.dsn, &self.insert_sql)?;
+            *guard = Inner::connect(&self.dsn, &self.insert_sql, self.readonly)?;
         }
         match f(&mut guard) {
             Err(Error::Postgres(ref e)) if connection_lost(e) || guard.client.is_closed() => Err(Error::Store(format!(
@@ -363,6 +426,7 @@ impl PostgresStore {
     /// `None`, `row.detail` as `serde_json` renders it. A stored id is left
     /// as it is.
     fn put(&self, row: &Row, detail: Option<&str>) -> Result<Outcome, Error> {
+        let cols = &self.columns;
         let rendered;
         let detail = if let Some(text) = detail {
             text
@@ -377,7 +441,7 @@ impl PostgresStore {
         // own seq takes it too, or it could take the seq a seq-0 insert
         // has just picked and make that insert fail.
         let node_lock = "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))";
-        let held_sql = format!("SELECT {SELECT_COLUMNS} FROM {} WHERE id = $1", self.table);
+        let held_sql = format!("SELECT {cols} FROM {} WHERE id = $1", self.table);
         let seq_sql = format!(
             "SELECT COALESCE(MAX(monotonic_seq), 0) + 1 FROM {} WHERE source_node_id = $1",
             self.table
@@ -386,6 +450,7 @@ impl PostgresStore {
         let at_seq_sql = at_seq_sql(&self.table, "$1", "$2");
         self.with_reconnect(|inner| {
             let Inner { client, stmt } = inner;
+            let stmt = stmt.as_ref().ok_or_else(|| self.read_only())?;
             let mut tx = client.transaction()?;
             tx.execute(node_lock, &[&row.source_node_id])?;
             // A retry after a lost commit ack must not take a new seq.
@@ -427,9 +492,10 @@ impl PostgresStore {
 
     /// The rows matching `filter`, ordered by `order`.
     fn select(&self, filter: &Filter, order: &str) -> Result<Vec<pg::Row>, Error> {
-        let (where_clause, mut all_params) = build_filter_where(filter);
+        let cols = &self.columns;
+        let (where_clause, mut all_params) = build_filter_where(filter, self.ts_tz)?;
         let mut sql = format!(
-            "SELECT {SELECT_COLUMNS} FROM {}{} ORDER BY {order}",
+            "SELECT {cols} FROM {}{} ORDER BY {order}",
             self.table, where_clause
         );
         if filter.limit > 0 {
@@ -501,6 +567,9 @@ impl Store for PostgresStore {
     }
 
     fn chain_tips(&self) -> Result<Vec<ChainTip>, Error> {
+        if !self.has_hash {
+            return Ok(vec![]); // a table from before the chain has no sealed row
+        }
         let sql = chain_tips_sql(&self.table);
         self.with_reconnect(|inner| inner.client.query(sql.as_str(), &[]).map_err(Error::Postgres))?
             .iter()
@@ -517,7 +586,7 @@ impl Store for PostgresStore {
     }
 
     fn count(&self, filter: &Filter) -> Result<u64, Error> {
-        let (where_clause, all_params) = build_filter_where(filter);
+        let (where_clause, all_params) = build_filter_where(filter, self.ts_tz)?;
         let sql = format!("SELECT COUNT(*) FROM {}{}", self.table, where_clause);
         let params_refs: Vec<&(dyn ToSql + Sync)> =
             all_params.iter().map(AsRef::as_ref).collect();
@@ -533,9 +602,10 @@ impl Store for PostgresStore {
     }
 
     fn list_unshipped(&self, limit: u32) -> Result<Vec<Row>, Error> {
+        let cols = &self.columns;
         let effective: i64 = if limit == 0 { i64::MAX } else { i64::from(limit) };
         let sql = format!(
-            "SELECT {SELECT_COLUMNS} FROM {} \
+            "SELECT {cols} FROM {} \
              WHERE shipped_at IS NULL ORDER BY monotonic_seq ASC LIMIT $1",
             self.table
         );
@@ -553,17 +623,18 @@ impl Store for PostgresStore {
         limit: u32,
         origin: Option<(&str, &str)>,
     ) -> Result<Vec<ReplicatedRow>, Error> {
+        let cols = &self.columns;
         let limit: i64 = if limit == 0 { i64::MAX } else { i64::from(limit) };
         let t = &self.table;
         let rows = if let Some((service_id, node)) = origin {
             let sql = format!(
-                "SELECT {SELECT_COLUMNS} FROM {t} WHERE shipped_at IS NULL AND service_id = $1 \
+                "SELECT {cols} FROM {t} WHERE shipped_at IS NULL AND service_id = $1 \
                  AND source_node_id = $2 AND origin_id = id ORDER BY monotonic_seq ASC LIMIT $3"
             );
             self.with_reconnect(|inner| Ok(inner.client.query(sql.as_str(), &[&service_id, &node, &limit])?))?
         } else {
             let sql = format!(
-                "SELECT {SELECT_COLUMNS} FROM {t} WHERE shipped_at IS NULL ORDER BY monotonic_seq ASC LIMIT $1"
+                "SELECT {cols} FROM {t} WHERE shipped_at IS NULL ORDER BY monotonic_seq ASC LIMIT $1"
             );
             self.with_reconnect(|inner| Ok(inner.client.query(sql.as_str(), &[&limit])?))?
         };
@@ -584,6 +655,7 @@ impl Store for PostgresStore {
             |verified| {
                 self.with_reconnect(|inner| {
                     let Inner { client, stmt } = inner;
+                    let stmt = stmt.as_ref().ok_or_else(|| self.read_only())?;
                     let mut tx = client.transaction()?;
                     // The lock allocation takes, in sorted node order so two
                     // ingests cannot deadlock.
@@ -606,6 +678,7 @@ impl Store for PostgresStore {
     }
 
     fn mark_shipped(&self, ids: &[String]) -> Result<(), Error> {
+        self.writable()?;
         if ids.is_empty() {
             return Ok(());
         }
@@ -627,8 +700,9 @@ impl Store for PostgresStore {
     }
 
     fn purge(&self, before: &str, respect_unshipped: bool) -> Result<u64, Error> {
+        self.writable()?;
         let before = purge_cutoff(before)?;
-        let sql = purge_sql(&self.table, "$1", respect_unshipped, true);
+        let sql = purge_sql(&self.table, &self.ts_param(1), respect_unshipped, true);
         // Not run again after a lost connection: the DELETE may have
         // committed, and a second run would return only what it deleted.
         self.once("purge", |inner| {
@@ -666,8 +740,9 @@ impl Store for PostgresStore {
         self.with_reconnect(|inner| {
             let gate = self.redact_gate(&mut inner.client)?;
             let base = format!(
-                "FROM {} WHERE timestamp < $1 AND code = ANY($2) AND detail <> 'null'",
-                self.table
+                "FROM {} WHERE timestamp < {} AND code = ANY($2) AND detail <> 'null'",
+                self.table,
+                self.ts_param(1)
             );
             let allowed = gate.allowed();
             // REPEATABLE READ so the list and the count see the same rows.
@@ -704,6 +779,7 @@ impl Store for PostgresStore {
     }
 
     fn redact_rows(&self, ids: &[String]) -> Result<Vec<String>, Error> {
+        self.writable()?;
         if ids.is_empty() {
             return Ok(vec![]);
         }
@@ -940,6 +1016,25 @@ fn migrate(
     Ok(())
 }
 
+/// Each column of the table and its type, as `information_schema` names it;
+/// none when the table does not exist.
+fn column_types(
+    client: &mut impl pg::GenericClient,
+    bare: &str,
+    schema: Option<&str>,
+) -> Result<Vec<(String, String)>, Error> {
+    // Unquoted identifiers fold to lower case.
+    let rows = client.query(
+        "SELECT column_name::text, data_type::text FROM information_schema.columns \
+         WHERE table_schema = COALESCE($1, current_schema()) AND table_name = $2",
+        &[&schema.map(str::to_lowercase), &bare.to_lowercase()],
+    )?;
+    Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
+}
+
+/// `to_char` pattern for the canonical timestamp (spec 4.3).
+const CANONICAL_TS: &str = "YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"";
+
 /// Row columns a table the Python store created lacks. `migrate` adds them
 /// with the chain columns.
 const ROW_COLUMNS: [(&str, &str); 2] =
@@ -1014,7 +1109,12 @@ fn build_insert_sql(table: &str) -> String {
 
 /// Build `" WHERE col = $1 AND ..."` and matching params for the Postgres
 /// extended-query protocol.  Params are assigned `$N` starting at 1.
-fn build_filter_where(f: &Filter) -> (String, Vec<Box<dyn ToSql + Sync>>) {
+fn build_filter_where(f: &Filter, ts_tz: bool) -> Result<(String, Vec<Box<dyn ToSql + Sync>>), Error> {
+    // A bound compared with a TIMESTAMPTZ column is cast to it, after it is
+    // made a canonical UTC time here: Postgres would read a bound without a
+    // zone in the session's zone, and take words such as 'now'.
+    let cast = if ts_tz { "::text::timestamptz" } else { "" };
+    let bound = |v: &String| if ts_tz { purge_cutoff(v) } else { Ok(v.clone()) };
     let mut parts: Vec<String> = Vec::new();
     let mut params: Vec<Box<dyn ToSql + Sync>> = Vec::new();
     let mut n: u32 = 1;
@@ -1040,13 +1140,13 @@ fn build_filter_where(f: &Filter) -> (String, Vec<Box<dyn ToSql + Sync>>) {
         n += 1;
     }
     if let Some(ref v) = f.since {
-        parts.push(format!("timestamp >= ${n}"));
-        params.push(Box::new(v.clone()));
+        parts.push(format!("timestamp >= ${n}{cast}"));
+        params.push(Box::new(bound(v)?));
         n += 1;
     }
     if let Some(ref v) = f.until {
-        parts.push(format!("timestamp <= ${n}"));
-        params.push(Box::new(v.clone()));
+        parts.push(format!("timestamp <= ${n}{cast}"));
+        params.push(Box::new(bound(v)?));
         n += 1;
     }
     let _ = n;
@@ -1056,7 +1156,7 @@ fn build_filter_where(f: &Filter) -> (String, Vec<Box<dyn ToSql + Sync>>) {
     } else {
         format!(" WHERE {}", parts.join(" AND "))
     };
-    (clause, params)
+    Ok((clause, params))
 }
 
 /// Column `idx` of `r`, which belongs to the row or node `owner` names. A

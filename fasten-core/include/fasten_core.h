@@ -108,6 +108,38 @@ FastenStore* fasten_store_open(
 );
 
 /**
+ * Open an existing audit table read-only, as a verifier or an auditor with
+ * read-only credentials needs.
+ *
+ * Nothing is created or altered: no database file, schema, table, column
+ * or index, and every write through the handle fails. A missing file or
+ * table is an error, not an empty table.
+ *
+ * SQLite: with no -wal file beside the database, no writer has it open, and
+ * it is opened immutable, so no -wal or -shm file is created and it opens on
+ * read-only media. With one, a writer may be running; it is opened to see
+ * that writer's commits, and SQLite keeps the -shm file it needs, which
+ * takes a writable directory or an existing -shm file.
+ * PostgreSQL: the session is set to default_transaction_read_only, and the
+ * store refuses writes itself as well, since a transaction-mode pooler may
+ * not keep a session setting.
+ *
+ * A table another SDK created reads as it is: a column a current store
+ * would add (wire_version, pii_in_detail, the chain columns) is read as its
+ * default, and a TIMESTAMPTZ timestamp or shipped_at, as in the Go SDK's
+ * own PostgreSQL tables, is read in the canonical form
+ * YYYY-MM-DDTHH:MM:SS.ffffffZ, the form Go hashed.
+ *
+ * Arguments, ownership and result as for fasten_store_open().
+ */
+FastenStore* fasten_store_open_readonly(
+    const char* backend,
+    const char* connstr,
+    const char* table,
+    char**      out_err
+);
+
+/**
  * Close the store and release all associated resources.
  *
  * Stops any drainer, refuses new calls on the handle, and waits for calls

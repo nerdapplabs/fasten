@@ -38,6 +38,21 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   pointer, a different row already stored under that id is an error instead
   of being ignored.
 
+### Added: opening an audit table read-only in fasten-core
+
+- fasten-core: `fasten_store_open_readonly` opens an existing table without
+  creating or altering anything, and every write through it fails, so a
+  verifier or an auditor can run with read-only credentials. A missing file
+  or table is an error rather than a new empty table.
+- fasten-core: opened read-only, a table another SDK created reads as it
+  is: a column fasten-core would add, such as `wire_version` and
+  `pii_in_detail` on a Python table, reads as its default.
+- fasten-core: a TIMESTAMPTZ `timestamp` or `shipped_at`, as in the Go
+  SDK's PostgreSQL tables, reads in the canonical form Go hashed. On such a
+  table `since`/`until` filters, the purge cutoff and the redaction cutoff
+  compare it as a UTC time, whatever the session's time zone. Writing rows
+  to such a table is still not supported.
+
 ### Added: an option to redact card numbers sent as numbers
 
 - With the option on, a detail value that is a number with no fractional
