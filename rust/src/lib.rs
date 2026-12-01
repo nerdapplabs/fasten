@@ -970,7 +970,8 @@ pub struct Config {
     /// Receives each NDJSON line instead of stdout: audit rows and the sys
     /// and api lines written through fasten, one JSON object per call
     /// without a newline. It runs on the thread that wrote the row, so it
-    /// must be safe to call from several at once. A panic is caught and
+    /// must be safe to call from several at once, and fast: in queue mode a
+    /// slow one holds up the background writer. A panic is caught and
     /// costs only that line (the panic hook still runs, and a build with
     /// `panic = "abort"` aborts). SDK self-reports still go to stderr. None
     /// writes to stdout.

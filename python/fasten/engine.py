@@ -1122,12 +1122,15 @@ class Engine:
             store.insert(row)
             return row
         sealed = allocate(row)
+        self._write_sealed(sealed, stdout)
+        return sealed
+
+    def _write_sealed(self, sealed: AuditRow, stdout: Any) -> None:
         if stdout is not None and sealed.hash:
             try:
                 stdout.write_audit(sealed.to_dict())
             except Exception as e:  # noqa: BLE001 — the row is stored; don't report it as failed
                 self._note_lost_stdout_line("sealed", sealed.id, e)
-        return sealed
 
     def _note_lost_stdout_line(self, which: str, row_id: str, exc: BaseException) -> None:
         """Log a lost audit stdout line at most once per interval: with stdout
@@ -1239,7 +1242,9 @@ class Engine:
                     return 0
                 entry[1] += 1
                 with d.insert_lock:
-                    self._allocate_and_store(entry[0], store, d.stdout)
+                    sealed = self._allocate_and_store(entry[0], store, None)
+                # After the lock: the output may block, or fork.
+                self._write_sealed(sealed, d.stdout)
                 with d.lock:
                     pending.pop(row_id, None)
                     # close() gave up on this call and reported the row lost.

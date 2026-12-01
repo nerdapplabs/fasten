@@ -145,8 +145,10 @@ export interface InitOptions {
 	/**
 	 * Receives each NDJSON line instead of stdout: audit rows and the sys and
 	 * api lines written through fasten, one JSON object per call without a
-	 * newline. A throw costs only that line and is logged as
-	 * audit_stdout_failed. SDK self-reports still go to stderr.
+	 * newline. A throw costs only that line: a lost audit or api line is
+	 * logged as audit_stdout_failed, a lost sys line is said once on stderr.
+	 * It runs inside the call that wrote the line, so keep it fast. SDK
+	 * self-reports still go to stderr.
 	 */
 	output?: ((line: string) => void) | null;
 	auditStoreFailureStrategy?: "queue" | "raise";

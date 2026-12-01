@@ -65,8 +65,9 @@ final class Engine: @unchecked Sendable {
             if let old { retiring.append(old) }
             return (old, old?.unstoredTotal ?? 0)
         }
-        // After the swap: setting it waits for a line being written, which
-        // may itself be waiting for the swap.
+        // After the swap: setting it waits for a line being written to
+        // stdout, which holds the transport lock and may be waiting for the
+        // swap.
         transport.setOutput(output)
         log(level: "error", event: "audit_chain_unavailable", fields: [
             "store":  store.map { "\(type(of: $0))" } ?? "none",

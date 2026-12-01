@@ -94,7 +94,8 @@ To send the lines somewhere else, such as a file or a log shipper, pass a
 function that takes each line: one JSON object, without a newline. It runs
 on the thread that wrote the row. If it fails, only that line is lost; the
 row is still stored. It must be safe for concurrent use. SDK self-reports
-stay on stderr.
+stay on stderr. Keep it fast: a slow one holds up the background writer, and
+once the queue is full, every emit.
 
 ```go
 fasten.Init(fasten.Config{ServiceID: "api", NodeID: "node-1", Output: shipper.Send})

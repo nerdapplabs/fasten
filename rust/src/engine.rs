@@ -897,7 +897,8 @@ fn write_log_line(output: Option<&crate::Output>, line: &str) {
     if let Err(e) = write_line(output, line) {
         if !LOG_LINE_FAILED.swap(true, Ordering::Relaxed) {
             use std::io::Write as _;
-            let _ = writeln!(std::io::stderr().lock(), "fasten: output write failed ({e}); rows are still stored");
+            let to = if output.is_some() { "output" } else { "stdout" };
+            let _ = writeln!(std::io::stderr().lock(), "fasten: {to} write failed ({e}); rows are still stored");
         }
     }
 }

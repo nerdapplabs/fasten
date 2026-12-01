@@ -279,6 +279,14 @@ Rust adds `service_id`. Python logs a failed unsealed or sealed line to its own
 logger instead, at most once a minute, naming a row and counting the lines
 lost since the last report, and Go does not report a failed stdout write.
 
+Each SDK can send these lines to an `output` function in place of stdout.
+A failed call is reported as a failed stdout write is, with two additions:
+Go and C++ say a panicking or throwing function once on stderr, and Python,
+JS and Rust say a failed sys or api line once on stderr. The function runs
+on the thread that wrote the line, which for a sealed line can be the
+drainer thread, so a slow one stalls the drainer as a slow stdout consumer
+would (§4).
+
 ---
 
 ## §5 `queue_stats()` shape

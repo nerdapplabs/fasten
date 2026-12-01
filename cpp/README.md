@@ -128,7 +128,8 @@ To send the lines somewhere else, such as a file or a log shipper, pass a
 function that takes each line: one JSON object, without a newline. It runs
 on the thread that wrote the row. If it fails, only that line is lost; the
 row is still stored. It must be safe to call from several threads. SDK
-self-reports stay on stderr.
+self-reports stay on stderr. Keep it fast: it runs inside the call that
+wrote the line.
 
 ```cpp
 fasten::Config cfg{"api", "node-1"};

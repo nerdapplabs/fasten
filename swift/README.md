@@ -72,7 +72,8 @@ The audit row is also stored in the `audit_log` table of
 To send the lines somewhere else, such as a file or a log shipper, pass a
 function that takes each line: one JSON object, without a newline. It runs
 on the thread that wrote the row, and receives every line the SDK would
-print, its own events included.
+print, its own events included. Keep it fast: a slow one holds up the thread
+that wrote the line.
 
 ```swift
 try Fasten.configure(serviceID: "api", nodeID: "node-1", output: { shipper.send($0) })
