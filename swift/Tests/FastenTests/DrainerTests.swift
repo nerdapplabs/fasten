@@ -88,7 +88,7 @@ private func row(_ id: String) -> AuditRow {
              prevHash: "", hash: "")
 }
 
-final class DrainerConformanceTests: XCTestCase {
+final class DrainerConformanceTests: FastenTestCase {
     override func setUp() {
         Fasten._resetForTests()
         Fasten.register("user", codes: codes)
@@ -404,7 +404,7 @@ final class DrainerConformanceTests: XCTestCase {
     }
 }
 
-final class DrainerStopTests: XCTestCase {
+final class DrainerStopTests: FastenTestCase {
     override func setUp() {
         Fasten._resetForTests()
         Fasten.register("user", codes: codes)
