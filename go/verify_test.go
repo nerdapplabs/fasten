@@ -43,7 +43,7 @@ func TestVerifyChain_WholeNumberFloatVector(t *testing.T) {
 //	import sys; sys.path.insert(0, '.')
 //	from datetime import datetime, timezone
 //	from fasten.attrs import AuditRow
-//	from fasten.chain import _row_hash
+//	from tests._chain_oracle import _row_hash
 //	row = AuditRow(
 //	    id='evt-abc123', origin_id='evt-abc123', monotonic_seq=1,
 //	    timestamp=datetime(2026,6,15,10,30,45,123456, tzinfo=timezone.utc),

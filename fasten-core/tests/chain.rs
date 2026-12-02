@@ -693,7 +693,7 @@ fn rust_sealed_vector_is_stable() {
 
 // --- strings and numbers Python stores that plain JSON parsers refuse ---
 
-// Expected text and hashes are CPython 3.12's, from python/fasten/chain.py:
+// Expected text and hashes are CPython 3.12's, from python/tests/_chain_oracle.py:
 // json.loads of the detail text, sealed with the salt shown.
 const PY_SURROGATE_DETAIL: &str = r#"{"name": "\udcff.txt", "\ud800": 1, "": 2, "\ue000": 3, "\ud83d\ude00": 4, "pair": "\ud83d\ude00", "tail": "a\udfffb"}"#;
 const PY_SURROGATE_CANONICAL: &str = r#"{"":2,"name":"\udcff.txt","pair":"\ud83d\ude00","tail":"a\udfffb","\ud800":1,"\ue000":3,"\ud83d\ude00":4}"#;

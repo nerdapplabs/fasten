@@ -15,16 +15,15 @@ import pytest
 
 from fasten.attrs import AuditRow
 from fasten.canonical_ts import parse_canonical
-from fasten.chain import (
+from fasten.chain import redact, seal, verify_chain
+
+from ._chain_oracle import (
     _canonical_json,
     _canonical_json_raw_del,
     _detail_commitment,
     _row_hash_form_1,
     _row_hash_form_2,
     detail_commitment,
-    redact,
-    seal,
-    verify_chain,
 )
 
 # A fixed row so hashes are reproducible across languages.
@@ -44,14 +43,10 @@ def _row(seq: int = 1, detail=None) -> AuditRow:
 
 
 def _seal2(prev: str, row: AuditRow, salt: str | None = None) -> AuditRow:
-    """Seal explicitly under form "2".
-
-    seal() stamps CURRENT_CANONICAL_FORM_ID, which may be gated to "1" until
-    the store has detail_salt / detail_commitment columns. These tests use
-    form "2" directly so they do not depend on that gate.
-    """
+    """Seal under form "2" with the oracle's hash, independent of seal()."""
     import secrets
-    from fasten.chain import _row_hash_form_2
+
+    from ._chain_oracle import _row_hash_form_2
     salt = salt or secrets.token_hex(32)
     r = dataclasses.replace(row, canonical_form_id="2", prev_hash=prev,
                             detail_salt=salt)
@@ -107,7 +102,7 @@ def test_form_1_hash_ignores_commitment_fields():
 
 
 def test_form_1_rows_still_verify():
-    from fasten.chain import _row_hash
+    from ._chain_oracle import _row_hash
     r = dataclasses.replace(_row(), canonical_form_id="1", prev_hash="genesis")
     r = dataclasses.replace(r, hash=_row_hash(r.to_dict()))
     assert verify_chain([r]).ok
@@ -215,7 +210,7 @@ def test_form_2_golden_vector():
     commitment = detail_commitment(VECTOR_SALT, row.detail)
     row = dataclasses.replace(row, detail_commitment=commitment)
 
-    from fasten.chain import _row_hash_form_2
+    from ._chain_oracle import _row_hash_form_2
     computed = _row_hash_form_2(row.to_dict())
 
     # Redaction must not change it.
@@ -246,6 +241,7 @@ def test_redacted_row_round_trips_through_sqlite():
     still verify after the round trip."""
     import os
     import tempfile
+
     from fasten.store.sqlite import SQLiteStore
 
     store = SQLiteStore(path=os.path.join(tempfile.mkdtemp(), "audit.db"),
@@ -265,7 +261,8 @@ def test_form_2_hashes_the_wire_timestamp_verbatim():
     conversion is added to form "2".
     """
     import hashlib
-    from fasten.chain import _FORM_2_EXCLUDED, _canonical_json, _row_hash_form_2
+
+    from ._chain_oracle import _FORM_2_EXCLUDED, _canonical_json, _row_hash_form_2
 
     row = _seal2("genesis", _row(), salt=VECTOR_SALT)
     d = row.to_dict()
@@ -306,7 +303,8 @@ def test_pre_upgrade_form_1_rows_still_verify():
     verify_chain falls back to the legacy spelling for form "1" only.
     """
     import hashlib
-    from fasten.chain import _FORM_1_EXCLUDED, _canonical_json
+
+    from ._chain_oracle import _FORM_1_EXCLUDED, _canonical_json
 
     row = dataclasses.replace(_row(), canonical_form_id="1", prev_hash="genesis")
     legacy = hashlib.sha256(_canonical_json(
@@ -321,7 +319,8 @@ def test_pre_upgrade_form_1_rows_still_verify():
 def test_legacy_fallback_does_not_weaken_tamper_detection():
     """The fallback must accept only the legacy SPELLING, not arbitrary edits."""
     import hashlib
-    from fasten.chain import _FORM_1_EXCLUDED, _canonical_json
+
+    from ._chain_oracle import _FORM_1_EXCLUDED, _canonical_json
 
     row = dataclasses.replace(_row(), canonical_form_id="1", prev_hash="genesis")
     legacy = hashlib.sha256(_canonical_json(
@@ -635,8 +634,9 @@ def test_legacy_fallback_reproduces_a_real_pre_fix_release_hash():
     If this fails, the fallback has stopped accepting real legacy rows. Fix the
     fallback; do not update the constant.
     """
-    from fasten.chain import _row_hash_form_1_legacy_z
     import sys
+
+    from ._chain_oracle import _row_hash_form_1_legacy_z
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
     from gen_cross_sdk_vectors import FROZEN_PREFIX_ROW
 

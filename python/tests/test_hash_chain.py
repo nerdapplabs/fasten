@@ -6,8 +6,8 @@ import re
 
 import fasten
 from fasten import verify_chain
-from fasten.engine import _row_hash
 
+from ._chain_oracle import _row_hash
 
 # Basic emission
 
@@ -38,7 +38,7 @@ def test_hash_excludes_hash_field(initialized):
     # The hash field is not part of its own preimage. Emitted rows are form
     # "2": the preimage is to_dict() minus _FORM_2_EXCLUDED, with
     # detail_commitment in place of detail and the timestamp as serialised.
-    from fasten.chain import _FORM_2_EXCLUDED
+    from ._chain_oracle import _FORM_2_EXCLUDED
     d = {k: v for k, v in row.to_dict().items() if k not in _FORM_2_EXCLUDED}
     expected = hashlib.sha256(
         json.dumps(d, sort_keys=True, separators=(',', ':'), default=str).encode()
@@ -85,6 +85,8 @@ def test_verify_chain_detects_prev_hash_break(initialized):
     patched = dataclasses.replace(patched, hash=recomputed)
     result = verify_chain([rows[0], patched])
     assert result.ok is False
+    assert result.first_break_at == patched.monotonic_seq
+    assert result.reason == f"row {patched.id}: prev_hash does not match preceding row {rows[0].id}"
 
 
 def test_verify_chain_rows_out_of_order(initialized):

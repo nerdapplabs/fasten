@@ -25,6 +25,7 @@ type InsertFn = unsafe extern "C" fn(*const c_char, *mut c_void) -> i32;
 
 extern "C" {
     fn fasten_store_open(backend: *const c_char, connstr: *const c_char, table: *const c_char, out_err: *mut *mut c_char) -> *mut FastenStore;
+    fn fasten_store_open_readonly(backend: *const c_char, connstr: *const c_char, table: *const c_char, out_err: *mut *mut c_char) -> *mut FastenStore;
     fn fasten_store_from_callback(f: Option<InsertFn>, ud: *mut c_void, out_err: *mut *mut c_char) -> *mut FastenStore;
     fn fasten_store_close(store: *mut FastenStore);
     fn fasten_store_free_str(s: *mut c_char);
@@ -594,6 +595,36 @@ fn sqlite_store_chain_calls() {
     sealed_rows_round_trip(&h);
     store_calls_refuse_bad_arguments(&h);
     rows_replicate(&open("sqlite", ":memory:", "audit_log"), &open("sqlite", ":memory:", "audit_log"));
+}
+
+/// A verifier opens an existing table read-only over the ABI, reads and
+/// verifies its chain, and cannot write; a missing table is an error.
+#[test]
+fn readonly_open_reads_and_verifies_and_refuses_writes() {
+    let dir = std::env::temp_dir().join(format!("fasten-ffi-ro-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("audit.db").to_str().unwrap().to_string();
+    let writer = open("sqlite", &path, "audit_log");
+    insert(&writer, &wire(0, "w-1", "n", r#"{"k":1.5}"#)).unwrap();
+    insert(&writer, &wire(0, "w-2", "n", "{}")).unwrap();
+
+    let mut err: *mut c_char = null_mut();
+    let h = unsafe { fasten_store_open_readonly(cs("sqlite").as_ptr(), cs(&path).as_ptr(), cs("audit_log").as_ptr(), &mut err) };
+    assert!(!h.is_null());
+    let reader = Handle(h);
+    let rows = chain_rows(&reader);
+    let r = verify(&array(&rows), None, false);
+    assert_eq!((r["ok"].clone(), r["sealed_rows"].clone()), (json!(true), json!(2)));
+    assert!(insert(&reader, &wire(0, "w-3", "n", "{}")).is_err());
+    assert_eq!(chain_rows(&reader).len(), 2);
+
+    let missing = unsafe { fasten_store_open_readonly(cs("sqlite").as_ptr(), cs(&path).as_ptr(), cs("other").as_ptr(), &mut err) };
+    assert!(missing.is_null());
+    assert_eq!(unsafe { CStr::from_ptr(err) }.to_str().unwrap(), "table other does not exist");
+    unsafe { fasten_store_free_str(err) };
+    drop((reader, writer));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A callback store cannot return rows: insert with `out_row_json` fails

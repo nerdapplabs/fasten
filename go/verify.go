@@ -300,7 +300,8 @@ func hashMatches(row Row, formID string, canon func(any) []byte) bool {
 	return row.ShippedAt != nil && slices.Contains(rowHashesOverShippedAt(row, formID, canon), row.Hash)
 }
 
-// rowHashPyCompat reproduces Python fasten.chain._row_hash byte-for-byte:
+// rowHashPyCompat reproduces the Python SDK's former _row_hash, now kept in
+// python/tests/_chain_oracle.py, byte-for-byte:
 // SHA-256 of the canonical JSON of the row dict with the "hash" field excluded.
 //
 // The canonical form matches Python's
@@ -326,7 +327,7 @@ func rowHashForm1With(row Row, canon func(any) []byte) string {
 
 // detailCommitment is the salted commitment to detail (spec §1.4):
 // sha256(salt || canonical_json(detail)). Must match
-// python/fasten/chain.py::detail_commitment byte for byte.
+// python/tests/_chain_oracle.py::detail_commitment byte for byte.
 //
 // The salt is what makes the commitment hiding. An unsalted digest of a
 // low-entropy value is a dictionary attack away from the original, so
