@@ -16,7 +16,7 @@ use crate::{
 use super::{
     at_seq_sql, chain_row, chain_tips_sql, check_originated, column_seq, non_empty, purge_cutoff, purge_sql,
     sealed_at, sealed_columns, seq_taken, stored_seq, tip_sql, Outcome, RedactGate, RedactionCandidates, Store,
-    missing_required, select_list, CHAIN_COLUMNS,
+    missing_required, select_list, CHAIN_COLUMNS, SELECT_COLUMNS,
 };
 
 // The live connection and its prepared INSERT. When the connection is lost,
@@ -330,10 +330,9 @@ impl PostgresStore {
         let insert_sql = build_insert_sql(table);
         let inner = Inner::connect(dsn, &insert_sql, true)?;
         let mut client = inner.client;
-        let types = column_types(&mut client, bare, schema)?;
-        if types.is_empty() {
-            // information_schema leaves out a table this role may not read:
-            // let Postgres say whether it is missing or not granted.
+        let info = column_info(&mut client, bare, schema)?;
+        if info.iter().all(|(_, _, readable)| !readable) {
+            // Missing, or not granted at all: let Postgres say which.
             let why = match client.batch_execute(&format!("SELECT 1 FROM {table} LIMIT 0")) {
                 Err(e) if e.code() == Some(&pg::error::SqlState::UNDEFINED_TABLE) => "does not exist".to_owned(),
                 Err(e) => format!("cannot be read: {}", e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_owned())),
@@ -341,6 +340,20 @@ impl PostgresStore {
             };
             return Err(Error::Store(format!("table {table} {why}")));
         }
+        // An audit column the role cannot read would be read as missing: a
+        // sealed table would verify with nothing sealed.
+        let unreadable: Vec<&str> = info
+            .iter()
+            .filter(|(n, _, readable)| !readable && SELECT_COLUMNS.split(',').any(|c| c == n))
+            .map(|(n, _, _)| n.as_str())
+            .collect();
+        if !unreadable.is_empty() {
+            return Err(Error::Store(format!(
+                "this role cannot read column {} of {table}; grant SELECT on the whole table",
+                unreadable.join(", ")
+            )));
+        }
+        let types: Vec<(String, String)> = info.into_iter().map(|(n, t, _)| (n, t)).collect();
         let addable: Vec<_> = ROW_COLUMNS.into_iter().chain(CHAIN_COLUMNS).collect();
         let missing = missing_required(&addable, |c| types.iter().any(|(n, _)| n == c));
         if !missing.is_empty() {
@@ -531,19 +544,8 @@ impl PostgresStore {
     }
 
     fn redact_gate(&self, client: &mut pg::Client) -> Result<RedactGate, Error> {
-        // Unquoted identifiers fold to lower case.
         let (schema, bare) = split_table(&self.table);
-        let bare = bare.to_lowercase();
-        let schema = schema.map(str::to_lowercase);
-        let cols: Vec<String> = client
-            .query(
-                "SELECT column_name::text FROM information_schema.columns \
-                 WHERE table_schema = COALESCE($1, current_schema()) AND table_name = $2",
-                &[&schema, &bare],
-            )?
-            .iter()
-            .map(|r| r.get(0))
-            .collect();
+        let cols: Vec<String> = column_types(client, bare, schema)?.into_iter().map(|(n, _)| n).collect();
         Ok(RedactGate::from_columns(&cols))
     }
 }
@@ -1030,20 +1032,42 @@ fn migrate(
     Ok(())
 }
 
-/// Each column of the table and its type, as `information_schema` names it;
-/// none when the table does not exist.
+/// Each column of the table, its type as `information_schema` names it (a
+/// domain as its base type), and whether this role may read it; none when
+/// the table does not exist.
+///
+/// The table is found as an unqualified name is, along the `search_path`,
+/// and its columns are read from `pg_attribute`, which lists every column
+/// whatever the grants: `information_schema.columns` leaves out a column the
+/// role cannot read, so a table read through such a role would look as if
+/// it had no hash columns and verify with nothing sealed.
+fn column_info(
+    client: &mut impl pg::GenericClient,
+    bare: &str,
+    schema: Option<&str>,
+) -> Result<Vec<(String, String, bool)>, Error> {
+    // Unquoted identifiers fold to lower case.
+    let rows = client.query(
+        "SELECT a.attname::text, \
+                format_type(CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE a.atttypid END, NULL)::text, \
+                has_column_privilege(c.oid, a.attnum, 'SELECT') \
+         FROM (SELECT to_regclass(CASE WHEN $1::text IS NULL THEN quote_ident($2) \
+                                  ELSE quote_ident($1) || '.' || quote_ident($2) END) AS oid) c \
+         JOIN pg_attribute a ON a.attrelid = c.oid \
+         JOIN pg_type t ON t.oid = a.atttypid \
+         WHERE a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum",
+        &[&schema.map(str::to_lowercase), &bare.to_lowercase()],
+    )?;
+    Ok(rows.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect())
+}
+
+/// [`column_info`] without the privileges.
 fn column_types(
     client: &mut impl pg::GenericClient,
     bare: &str,
     schema: Option<&str>,
 ) -> Result<Vec<(String, String)>, Error> {
-    // Unquoted identifiers fold to lower case.
-    let rows = client.query(
-        "SELECT column_name::text, data_type::text FROM information_schema.columns \
-         WHERE table_schema = COALESCE($1, current_schema()) AND table_name = $2",
-        &[&schema.map(str::to_lowercase), &bare.to_lowercase()],
-    )?;
-    Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
+    Ok(column_info(client, bare, schema)?.into_iter().map(|(n, t, _)| (n, t)).collect())
 }
 
 /// `to_char` pattern for the canonical timestamp (spec 4.3).
@@ -1085,15 +1109,8 @@ fn schema_missing(
         .iter()
         .map(|r| r.get(0))
         .collect();
-    let have: Vec<String> = client
-        .query(
-            "SELECT column_name::text FROM information_schema.columns \
-             WHERE table_schema = COALESCE($1, current_schema()) AND table_name = $2",
-            &[&schema, &bare],
-        )?
-        .iter()
-        .map(|r| r.get(0))
-        .collect();
+    let have: Vec<String> =
+        column_types(client, &bare, schema.as_deref())?.into_iter().map(|(n, _)| n).collect();
     let has = |n: String| names.contains(&n);
     Ok(Missing {
         indexes: !["req", "code", "ts", "svc"].iter().all(|s| has(format!("idx_{bare}_{s}"))),
