@@ -6,68 +6,6 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ## [Unreleased]
 
-### Added: `fasten verify`, a command that checks an audit table's chain
-
-- Python CLI: `fasten verify --dsn <dsn>` reads an audit table read-only and
-  verifies each node's chain, printing rows, sealed rows and the first break
-  per node, never a bare "ok". It exits `0` when every node is clean with
-  sealed rows, `1` on a break, and `2` when the table, or a node in it,
-  could not be verified (an unreachable store, a missing table, no rows, a
-  node with rows but none sealed, a node with unsealed rows the chain does
-  not cover, a chain that does not start at genesis without `--purged-at`
-  or, with `--checkpoints`, a node no checkpoint covers). The report gives
-  each node's first seq, and escapes control characters in stored names.
-- `--checkpoints FILE` also catches a cut-off tail or a chain re-sealed
-  from scratch. `--purged-at TIME` accepts a chain that starts after
-  genesis and leaves out a checkpoint taken before the latest purge only
-  when its seq is below the node's first row, so it cannot hide a cut-off
-  tail; the one right below that row must still be what the row links to.
-  A node whose rows were all purged is listed as purged, and one whose
-  chain restarted after the purge is unverified if an older checkpoint
-  does not match. `--node` checks one node and `--json` prints the report as
-  JSON. It works on tables any SDK wrote, needs only read access, and
-  contacts nothing but the database. For PostgreSQL, the password goes in
-  the DSN: the connection is made by fasten-core, not libpq.
-
-### Added: sealing and verifying the chain over the fasten-core C ABI
-
-- fasten-core: `fasten_chain_seal` seals a row and `fasten_chain_verify`
-  verifies rows and checkpoints, returning `sealed_rows` with the verdict so
-  a chain with nothing sealed is not read as verified. The header lists the
-  older encodings verify accepts.
-- fasten-core: the store's sealed-row methods are exported:
-  `fasten_store_insert_sealed`, `fasten_store_insert_replicated`,
-  `fasten_store_ingest_replicated`, `fasten_store_chain_rows`,
-  `fasten_store_chain_tips` and `fasten_store_list_unshipped_sealed`.
-- Rows cross these functions as JSON with every `detail` number token kept
-  as hashed, so `75.0` stays `75.0` and long integers keep every digit.
-- fasten-core: `fasten_store_ingest_replicated` reports a row it cannot read
-  (a field of the wrong type, say) as a break at that row's seq, storing the
-  rows below it, as Python's ingest does. A row whose `monotonic_seq` cannot
-  be read still refuses the batch.
-- fasten-core: a store that refuses a row itself, for example a different
-  row under a stored id, returns the new `FASTEN_ERR_ROW_REJECTED` (11)
-  instead of `FASTEN_ERR_BACKEND`, and so does a callback store when the
-  callback returns `FASTEN_INSERT_REJECTED`. A caller can stop retrying it.
-  Some permanent failures still return `FASTEN_ERR_BACKEND`; the header
-  lists them.
-- fasten-core: sealing a row that carries its own `detail_salt` requires 64
-  lowercase hex digits (32 bytes, as every SDK draws them). Any other salt
-  is refused rather than kept. An empty `prev_hash` is refused too: a row
-  read back with one links to "genesis", so it could never verify.
-- fasten-core: `fasten_store_insert_returning` inserts a row and returns
-  it as stored, with the seq and hash the store gave it; for an id already
-  stored it returns that stored row, its detail null once redacted. A
-  different row already stored under the id is an error instead of being
-  ignored. `fasten_store_insert` is unchanged.
-- fasten-core, Rust and JS: ingesting a replicated batch treats a row it
-  cannot read as a break at that row's seq and stores the rows before it,
-  instead of refusing the whole batch. That covers a field of the wrong
-  type (a numeric `actor`, say), a `pii_in_detail` other than a boolean, 0
-  or 1, and a `timestamp` or `shipped_at` that is not RFC 3339. A row whose
-  `monotonic_seq` cannot be read as an unsigned integer still refuses the
-  batch.
-
 ### Fixed: Go opens audit tables another SDK created
 
 - Go: opening an audit table the Python SDK created no longer fails on a
@@ -142,6 +80,68 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - Swift: `Fasten.mintID()` returns a 12-character hex request id, the same
   form the other SDKs mint. It returned an `evt-` row id before, so code
   that stored or matched that form needs updating.
+
+### Added: `fasten verify`, a command that checks an audit table's chain
+
+- Python CLI: `fasten verify --dsn <dsn>` reads an audit table read-only and
+  verifies each node's chain, printing rows, sealed rows and the first break
+  per node, never a bare "ok". It exits `0` when every node is clean with
+  sealed rows, `1` on a break, and `2` when the table, or a node in it,
+  could not be verified (an unreachable store, a missing table, no rows, a
+  node with rows but none sealed, a node with unsealed rows the chain does
+  not cover, a chain that does not start at genesis without `--purged-at`
+  or, with `--checkpoints`, a node no checkpoint covers). The report gives
+  each node's first seq, and escapes control characters in stored names.
+- `--checkpoints FILE` also catches a cut-off tail or a chain re-sealed
+  from scratch. `--purged-at TIME` accepts a chain that starts after
+  genesis and leaves out a checkpoint taken before the latest purge only
+  when its seq is below the node's first row, so it cannot hide a cut-off
+  tail; the one right below that row must still be what the row links to.
+  A node whose rows were all purged is listed as purged, and one whose
+  chain restarted after the purge is unverified if an older checkpoint
+  does not match. `--node` checks one node and `--json` prints the report as
+  JSON. It works on tables any SDK wrote, needs only read access, and
+  contacts nothing but the database. For PostgreSQL, the password goes in
+  the DSN: the connection is made by fasten-core, not libpq.
+
+### Added: sealing and verifying the chain over the fasten-core C ABI
+
+- fasten-core: `fasten_chain_seal` seals a row and `fasten_chain_verify`
+  verifies rows and checkpoints, returning `sealed_rows` with the verdict so
+  a chain with nothing sealed is not read as verified. The header lists the
+  older encodings verify accepts.
+- fasten-core: the store's sealed-row methods are exported:
+  `fasten_store_insert_sealed`, `fasten_store_insert_replicated`,
+  `fasten_store_ingest_replicated`, `fasten_store_chain_rows`,
+  `fasten_store_chain_tips` and `fasten_store_list_unshipped_sealed`.
+- Rows cross these functions as JSON with every `detail` number token kept
+  as hashed, so `75.0` stays `75.0` and long integers keep every digit.
+- fasten-core: `fasten_store_ingest_replicated` reports a row it cannot read
+  (a field of the wrong type, say) as a break at that row's seq, storing the
+  rows below it, as Python's ingest does. A row whose `monotonic_seq` cannot
+  be read still refuses the batch.
+- fasten-core: a store that refuses a row itself, for example a different
+  row under a stored id, returns the new `FASTEN_ERR_ROW_REJECTED` (11)
+  instead of `FASTEN_ERR_BACKEND`, and so does a callback store when the
+  callback returns `FASTEN_INSERT_REJECTED`. A caller can stop retrying it.
+  Some permanent failures still return `FASTEN_ERR_BACKEND`; the header
+  lists them.
+- fasten-core: sealing a row that carries its own `detail_salt` requires 64
+  lowercase hex digits (32 bytes, as every SDK draws them). Any other salt
+  is refused rather than kept. An empty `prev_hash` is refused too: a row
+  read back with one links to "genesis", so it could never verify.
+- fasten-core: `fasten_store_insert_returning` inserts a row and returns
+  it as stored, with the seq and hash the store gave it; for an id already
+  stored it returns that stored row, its detail null once redacted. A
+  different row already stored under the id is an error instead of being
+  ignored. `fasten_store_insert` is unchanged.
+- fasten-core, Rust and JS: ingesting a replicated batch treats a row it
+  cannot read as a break at that row's seq and stores the rows before it,
+  instead of refusing the whole batch. That covers a field of the wrong
+  type (a numeric `actor`, say), a `pii_in_detail` other than a boolean, 0
+  or 1, and a `timestamp` or `shipped_at` that is not RFC 3339. A row whose
+  `monotonic_seq` cannot be read as an unsigned integer still refuses the
+  batch.
 
 ### Changed: Python seals and verifies the chain in fasten-core
 
