@@ -20,6 +20,12 @@ from ..store.stream import StreamStore
 
 _warned_stdout = False
 
+# The fields a sys or api line keeps beside the truncation marker when the
+# whole row is over the size cap; text is cut to _ENVELOPE_TEXT_MAX characters.
+_SYS_ENVELOPE = ("timestamp", "level", "event", "service_id", "node_id", "request_id", "logger")
+_API_ENVELOPE = ("timestamp", "method", "path", "status", "duration_ms", "request_id")
+_ENVELOPE_TEXT_MAX = 256
+
 
 def _write_stdout(line: str) -> None:
     """Write one line to stdout. A failed write (a closed pipe, or no stdout
@@ -93,11 +99,29 @@ class StdoutTransport:
             store.note_write_failure()
             sys.stderr.write(f"fasten: {stream} persist failed: {type(exc).__name__}\n")
 
-    def _redact(self, row: dict[str, Any]) -> dict[str, Any]:
+    def _redact(self, row: dict[str, Any], envelope: tuple[str, ...]) -> dict[str, Any]:
         """Redacted copy of a sys or api row. Audit rows are redacted in
-        Engine.emit()."""
+        Engine.emit().
+
+        The whole row is redacted, since a secret can be in the event. A row
+        over the size cap becomes the truncation marker; its ``envelope``
+        fields are then put back beside the marker, each redacted on its
+        own and long text shortened, so the line still says when, where and
+        what, as the JS SDK does."""
         redacted: dict[str, Any] = self._redactor._redact_for_log(row)
-        return redacted
+        if not (isinstance(redacted, dict) and redacted.get("_truncated") is True):
+            return redacted
+        head: dict[str, Any] = {}
+        for key in envelope:
+            if key not in row:
+                continue
+            value = self._redactor._redact_for_log({key: row[key]})
+            if isinstance(value, dict) and value.get("_truncated") is not True and key in value:
+                v = value[key]
+                head[key] = v[:_ENVELOPE_TEXT_MAX] if isinstance(v, str) else v
+            elif key == "event":
+                head[key] = "<truncated>"
+        return {**head, **redacted}
 
     def _stream_store(self, stream: str) -> StreamStore | None:
         if stream == "api":
@@ -129,7 +153,7 @@ class StdoutTransport:
     def write_syslog(self, row: dict[str, Any]) -> None:
         """Redact, buffer, store if configured, and write to stdout."""
         self._stamp_request_id(row)
-        row = self._redact(row)
+        row = self._redact(row, _SYS_ENVELOPE)
         self._syslog.push(row)
         self._persist(self._syslog_store, row, "syslog")
         _write_stdout(json.dumps({"shape": "sys", **row}, default=str))
@@ -137,7 +161,7 @@ class StdoutTransport:
     def push_syslog(self, row: dict[str, Any]) -> None:
         """Like write_syslog() but without the stdout line."""
         self._stamp_request_id(row)
-        row = self._redact(row)
+        row = self._redact(row, _SYS_ENVELOPE)
         self._syslog.push(row)
         self._persist(self._syslog_store, row, "syslog")
 
@@ -156,7 +180,7 @@ class StdoutTransport:
         instead.
         """
         self._stamp_request_id(row)
-        row = self._redact(row)
+        row = self._redact(row, _SYS_ENVELOPE)
         self._syslog.push(row)
         sys.stderr.write(json.dumps({"shape": "sys", **row}, default=str) + "\n")
         sys.stderr.flush()
@@ -209,7 +233,7 @@ class StdoutTransport:
     def write_api(self, row: dict[str, Any]) -> None:
         """Redact, buffer, store if configured, and write to stdout."""
         self._stamp_request_id(row)
-        row = self._redact(row)
+        row = self._redact(row, _API_ENVELOPE)
         self._api.push(row)
         self._persist(self._api_store, row, "api")
         _write_stdout(json.dumps({"shape": "api", **row}, default=str))
@@ -217,7 +241,7 @@ class StdoutTransport:
     def push_api(self, row: dict[str, Any]) -> None:
         """Like write_api() but without the stdout line."""
         self._stamp_request_id(row)
-        row = self._redact(row)
+        row = self._redact(row, _API_ENVELOPE)
         self._api.push(row)
         self._persist(self._api_store, row, "api")
 

@@ -6,6 +6,14 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed: Python log lines over the size cap keep their envelope
+
+- Python: a sys or api line whose fields are over the 64 KiB cap
+  (`FASTEN_MAX_DETAIL_BYTES`) keeps its `timestamp`, `level`, `event`,
+  `request_id` and `service_id` (for api lines `method`, `path` and
+  `status`) beside the truncation marker, instead of going out with only
+  `shape`. The event is still redacted, and cut to 256 characters.
+
 ### Added: an option to redact card numbers sent as numbers
 
 - With the option on, a detail value that is a number with no fractional

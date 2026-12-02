@@ -77,6 +77,58 @@ def test_emit_survives_deep_nesting_and_stores_marker():
     assert row.detail.get("_redact_failed") is True
 
 
+def test_an_oversize_sys_line_keeps_its_envelope(capsys):
+    """Over the cap the fields become the marker, but the line still says
+    when, where and what."""
+    import json
+
+    fasten.init(service_id="svc", node_id="n")
+    capsys.readouterr()
+    with fasten.with_request_id("req-big"):
+        fasten.log.warn("big.payload", blob="x" * 100_000)
+    line = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert line["_truncated"] is True and "blob" not in line
+    assert (line["shape"], line["level"], line["event"]) == ("sys", "warning", "big.payload")
+    assert (line["request_id"], line["service_id"]) == ("req-big", "svc")
+    assert line["timestamp"]
+
+
+def test_an_oversize_event_is_not_printed(capsys):
+    import json
+
+    fasten.init(service_id="svc", node_id="n")
+    capsys.readouterr()
+    fasten.log.info("e" * 100_000)
+    line = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert (line["_truncated"], line["event"], line["level"]) == (True, "<truncated>", "info")
+
+
+def test_a_secret_in_the_event_of_an_oversize_line_is_still_redacted(capsys):
+    import json
+
+    fasten.init(service_id="svc", node_id="n")
+    capsys.readouterr()
+    jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJlc2lnbmF0dXJl"
+    fasten.log.info(f"login token {jwt}", blob="x" * 100_000)
+    out = capsys.readouterr().out
+    assert jwt not in out
+    assert json.loads(out.splitlines()[-1])["_truncated"] is True
+
+
+def test_an_oversize_api_row_keeps_its_envelope(capsys):
+    import json
+
+    fasten.init(service_id="svc", node_id="n")
+    capsys.readouterr()
+    fasten.transport().write_api({"method": "GET", "path": "/x", "status": 200,
+                                  "duration_ms": 3, "request_id": "r-1",
+                                  "timestamp": "2026-01-01T00:00:00.000000Z",
+                                  "extra": "y" * 100_000})
+    line = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert line["_truncated"] is True and "extra" not in line
+    assert (line["shape"], line["method"], line["path"], line["status"]) == ("api", "GET", "/x", 200)
+
+
 # 3) q= max_length on reader endpoints
 
 def _client_search_enabled():
