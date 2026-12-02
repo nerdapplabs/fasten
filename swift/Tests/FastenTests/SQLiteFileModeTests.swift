@@ -4,7 +4,7 @@ import XCTest
 @testable import Fasten
 
 /// Under the usual 022 umask SQLite alone would create these files 0644.
-final class SQLiteFileModeTests: XCTestCase {
+final class SQLiteFileModeTests: FastenTestCase {
     private var dir: URL!
 
     override func setUpWithError() throws {
