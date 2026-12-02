@@ -61,13 +61,21 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   registered code. Before, the call succeeded and a later reload dropped
   the code it added.
 
-### Fixed: Python log lines over the size cap keep their envelope
+### Fixed: log lines over the size cap keep their envelope (Python, Go, JS)
 
-- Python: a sys or api line whose fields are over the 64 KiB cap
-  (`FASTEN_MAX_DETAIL_BYTES`) keeps its `timestamp`, `level`, `event`,
-  `request_id` and `service_id` (for api lines `method`, `path` and
-  `status`) beside the truncation marker, instead of going out with only
-  `shape`. The event is still redacted, and cut to 256 characters.
+- A sys or api line whose fields are over the 64 KiB cap
+  (`FASTEN_MAX_DETAIL_BYTES`) keeps its envelope beside the truncation
+  marker, in the line, the ring and the store, instead of the marker alone:
+  `timestamp`, `level`, `event`, `service_id`, `node_id`, `request_id` and
+  `logger` on sys lines, and `timestamp`, `method`, `path`, `status`,
+  `duration_ms` and `request_id` on api lines. Each is still redacted. A
+  text value is cut to 256 characters, a value that is not text, a number,
+  a boolean or null is left out, and an event over the cap on its own
+  becomes `"<truncated>"`.
+- Python: lines from the `logging` bridge keep their envelope and their
+  `request_id` too. Go: its own sys lines and the rows pushed with
+  `PushSyslog` and `PushAPI`. JS: the rows pushed with `pushSyslog`,
+  `writeApi` and `pushApi`, as its sys lines already did.
 
 ### Fixed: Swift ids and stdout lines match the other SDKs
 

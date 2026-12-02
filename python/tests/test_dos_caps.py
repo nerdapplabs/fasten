@@ -181,3 +181,42 @@ def test_sys_q_at_limit_accepted():
     r = c.get(f"/api/v1/logs/sys?q={q}&since=2020-01-01T00:00:00Z")
     # 200 with no matches. The cap includes 1024.
     assert r.status_code == 200
+
+
+def test_an_oversize_line_from_the_logging_bridge_keeps_its_envelope():
+    """The stdlib handler redacts the row itself: it keeps the envelope, and
+    the request id it read, rather than the marker alone and an orphan id."""
+    import logging
+
+    from fasten.shim.stdlib import LoggingHandler
+
+    fasten.init(service_id="svc", node_id="n")
+    log = logging.getLogger("app.big")
+    log.propagate = False
+    handler = LoggingHandler()
+    log.addHandler(handler)
+    try:
+        with fasten.with_request_id("req-real"):
+            log.warning("big.line", extra={"blob": "x" * 100_000})
+    finally:
+        log.removeHandler(handler)
+    row = fasten.transport().query_syslog()[-1]
+    assert row["_truncated"] is True and "blob" not in row
+    assert (row["event"], row["level"], row["logger"], row["request_id"]) == (
+        "big.line", "warning", "app.big", "req-real")
+    assert row["timestamp"]
+
+
+def test_only_scalar_envelope_values_are_put_back(capsys):
+    """A list or dict in an envelope field would carry the line past the cap
+    again, or not fit its column: it is left out."""
+    import json
+
+    fasten.init(service_id="svc", node_id="n")
+    capsys.readouterr()
+    fasten.log.warn("e", service_id=["s" * 60_000], node_id={"k": "v"}, blob="x" * 100_000)
+    out = capsys.readouterr().out.splitlines()[-1]
+    line = json.loads(out)
+    assert line["_truncated"] is True
+    assert "service_id" not in line and "node_id" not in line
+    assert len(out) < 2_000

@@ -960,7 +960,7 @@ func (e *Engine) LogSys(ctx context.Context, level, event string, kv []any) {
 	// "auth_failed", "password", pw)) never hit stdout, the ring, or the
 	// persistent store. PushSyslog would redact anyway; scrub the local
 	// copy up front so the stdout NDJSON also sees the redacted form.
-	row = SyslogRow(e.redactDetail(row))
+	row = SyslogRow(redactKeepingEnvelope(e.redactDetail, row, sysEnvelope))
 	if x := e.xport.Load(); x != nil {
 		x.PushSyslog(row)
 	}
@@ -1176,7 +1176,7 @@ func (e *Engine) sysLogTo(out sysOut, level, event string, fields map[string]any
 	// cites the column). Redact the local copy before both the transport
 	// push AND the direct stderr write — PushSyslog would redact its
 	// own copy, but the stderr line uses this local `row`.
-	row = SyslogRow(e.redactDetail(row))
+	row = SyslogRow(redactKeepingEnvelope(e.redactDetail, row, sysEnvelope))
 	if out.xport != nil {
 		out.xport.PushSyslog(row)
 	}

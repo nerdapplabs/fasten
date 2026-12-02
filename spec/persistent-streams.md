@@ -65,6 +65,27 @@ timestamp object) are converted to their string form on write and MUST be
 decoded as that string. SDKs MUST NOT assume the stored row has the same types
 as the emitted object, only that the JSON projections are equal.
 
+### §1.3 Oversize rows keep their envelope
+
+A sys or api row is redacted whole, since a secret can be in the event.
+When its JSON is over the size cap (`FASTEN_MAX_DETAIL_BYTES`, 64 KiB by
+default), redaction replaces it with the truncation marker
+(`_truncated`, `_truncated_bytes`, `_max_detail_bytes`, `_summary`). Every
+SDK MUST then put the row's envelope back beside the marker, so the line,
+the ring row and the stored row still say when, where and what:
+
+- sys rows: `timestamp`, `level`, `event`, `service_id`, `node_id`,
+  `request_id`, `logger`;
+- api rows: `timestamp`, `method`, `path`, `status`, `duration_ms`,
+  `request_id`.
+
+Each field the row has is redacted on its own. A text value is cut to 256
+characters; a number, boolean or null is kept as it is; any other value
+(an array or object) is left out, since it could carry the row past the
+cap again or not fit its column. An `event` that is over the cap on its own,
+or is not a scalar, becomes `"<truncated>"`. The marker's fields win over an
+envelope field of the same name.
+
 ---
 
 ## §2 Table schema
