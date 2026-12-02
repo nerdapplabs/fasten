@@ -6,6 +6,22 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ## [Unreleased]
 
+### Added: `fasten verify`, a command that checks an audit table's chain
+
+- Python CLI: `fasten verify --dsn <dsn>` reads an audit table read-only and
+  verifies each node's chain, printing rows, sealed rows and the first break
+  per node, never a bare "ok". It exits `0` when every node is clean with
+  sealed rows, `1` on a break, and `2` when the table, or a node in it,
+  could not be verified (an unreachable store, a missing table, no rows, a
+  node with rows but none sealed, a node with unsealed rows the chain does
+  not cover or, with `--checkpoints`, a node no checkpoint covers).
+- `--checkpoints FILE` also catches a cut-off tail or a chain re-sealed
+  from scratch, `--purged-at TIME` leaves out checkpoints taken before the
+  latest purge, `--node` checks one node and `--json` prints the report as
+  JSON. It works on tables any SDK wrote, needs only read access, and
+  contacts nothing but the database. For PostgreSQL, the password goes in
+  the DSN: the connection is made by fasten-core, not libpq.
+
 ### Added: sealing and verifying the chain over the fasten-core C ABI
 
 - fasten-core: `fasten_chain_seal` seals a row and `fasten_chain_verify`

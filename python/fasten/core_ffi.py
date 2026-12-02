@@ -147,6 +147,14 @@ def _configure(lib: ctypes.CDLL) -> None:
     lib.fasten_chain_verify.argtypes = [
         c_char_p, c_char_p, c_int, ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p)]
 
+    lib.fasten_store_open_readonly.restype  = vp
+    lib.fasten_store_open_readonly.argtypes = [
+        c_char_p, c_char_p, c_char_p, ctypes.POINTER(c_char_p)]
+
+    lib.fasten_store_chain_rows.restype  = c_int
+    lib.fasten_store_chain_rows.argtypes = [
+        vp, c_char_p, ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p)]
+
 
 _lib: Optional[ctypes.CDLL] = None
 
@@ -374,3 +382,28 @@ def chain_verify(rows_json: str, checkpoints_json: Optional[str], partial: bool)
     lib = get_lib()
     cps = checkpoints_json.encode() if checkpoints_json is not None else None
     return _call_out_str(lib.fasten_chain_verify, rows_json.encode(), cps, int(partial))
+
+
+def store_open_readonly(backend: str, connstr: str, table: str) -> ctypes.c_void_p:
+    """A read-only handle on an existing audit table; close it with
+    store_close. Raises RuntimeError when it cannot be opened."""
+    lib = get_lib()
+    err = ctypes.c_char_p(None)
+    ptr = lib.fasten_store_open_readonly(
+        backend.encode(), connstr.encode(), table.encode(), ctypes.byref(err))
+    if not ptr:
+        msg = (err.value.decode("utf-8", errors="replace") if err.value
+               else "could not open the store")
+        if err.value:
+            lib.fasten_store_free_str(err)
+        raise RuntimeError(msg)
+    return ctypes.c_void_p(ptr)
+
+
+def store_chain_rows(handle: ctypes.c_void_p, filter_json: Optional[str]) -> str:
+    """The rows matching ``filter_json`` (None for all), each with its detail
+    as the stored text that was hashed, ordered by node and seq, as a JSON
+    array."""
+    lib = get_lib()
+    f = filter_json.encode() if filter_json is not None else None
+    return _call_out_str(lib.fasten_store_chain_rows, handle, f)

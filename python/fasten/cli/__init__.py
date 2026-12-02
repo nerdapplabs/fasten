@@ -3,6 +3,7 @@
   fasten dump            print the codes in --catalog files as id,domain,severity
   fasten tail            poll /logs/* from a service with the reader mounted
   fasten doctor          check config, stores and correlation
+  fasten verify          check an audit table's hash chain, read-only
   fasten tui             multi-pane live view (needs fasten-sdk[tui])
   fasten codes typegen   write type stubs for a yaml catalog
 """
@@ -24,6 +25,22 @@ def main(argv: list[str] | None = None) -> int:
 
     p_doctor = sub.add_parser("doctor", help="verify init config + store + correlation wiring")
     p_doctor.add_argument("--json", action="store_true", help="emit results as JSON")
+
+    p_verify = sub.add_parser(
+        "verify",
+        help="check an audit table's hash chain per node, read-only, contacting only "
+             "the database; exit 0 clean, 1 break, 2 could not verify",
+    )
+    p_verify.add_argument("--dsn", default=None,
+                          help="the audit DSN, as FASTEN_AUDIT_DSN (default: that variable)")
+    p_verify.add_argument("--node", default=None, help="verify only this source_node_id")
+    p_verify.add_argument("--checkpoints", default=None, metavar="FILE",
+                          help="checkpoints file published earlier; detects a cut-off "
+                               "tail or a re-sealed chain")
+    p_verify.add_argument("--purged-at", default=None, metavar="TIME",
+                          help="when the latest retention purge finished (RFC 3339); "
+                               "only checkpoints taken since then are used")
+    p_verify.add_argument("--json", action="store_true", help="emit the report as JSON")
 
     p_tail = sub.add_parser("tail", help="stream /logs/* from a fasten-mounted service")
     p_tail.add_argument("--url", default="http://localhost:9000/api/v1/logs")
@@ -89,6 +106,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "doctor":
         from ._doctor import run as doctor_run
         return doctor_run(as_json=args.json)
+    if args.cmd == "verify":
+        from ._verify import main as verify_main
+        return verify_main(args.dsn, args.node, args.checkpoints, args.json,
+                           purged_at=args.purged_at)
     if args.cmd == "tail":
         from ._tail import run as tail_run
         return tail_run(
