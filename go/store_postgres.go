@@ -210,20 +210,56 @@ CREATE INDEX IF NOT EXISTS idx_%s_unshipped ON %s(shipped_at) WHERE shipped_at I
 // store do. It is not unique: such a table may already repeat a seq on a node
 // (Python's unchained rows all sit at seq 0), so it is never upgraded.
 // Indexes are matched on their columns, so a name Postgres shortened to 63
-// bytes still counts; a partial or invalid index does not.
+// bytes still counts; a partial, invalid or non-btree index, or one with
+// monotonic_seq only as an INCLUDE column, does not, since the per-node
+// MAX(monotonic_seq) lookup cannot use it. The name is fitted to 63 bytes,
+// so a long table name cannot shorten it onto another index's name, and the
+// check runs again after the CREATE: an index already holding the name is
+// an error rather than a silent miss.
 func (s *PostgresStore) nodeSeqIndex() error {
-	var has bool
-	if err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM pg_index i
-		WHERE i.indrelid = to_regclass($1) AND i.indpred IS NULL AND i.indisvalid
-		  AND i.indkey[0] = (SELECT attnum FROM pg_attribute WHERE attrelid = i.indrelid AND attname = 'source_node_id')
-		  AND i.indkey[1] = (SELECT attnum FROM pg_attribute WHERE attrelid = i.indrelid AND attname = 'monotonic_seq'))`,
-		s.table).Scan(&has); err != nil || has {
+	if has, err := s.hasNodeSeqIndex(); err != nil || has {
 		return err
 	}
-	_, err := s.db.Exec(fmt.Sprintf(
-		`CREATE INDEX IF NOT EXISTS idx_%s_node_seq ON %s(source_node_id, monotonic_seq)`,
-		s.bare, s.table))
-	return err
+	name := indexName(s.bare, "node_seq")
+	if _, err := s.db.Exec(fmt.Sprintf(
+		`CREATE INDEX IF NOT EXISTS %s ON %s(source_node_id, monotonic_seq)`, name, s.table)); err != nil {
+		return err
+	}
+	if has, err := s.hasNodeSeqIndex(); err != nil || has {
+		return err
+	}
+	return fmt.Errorf("fasten: %s has no usable (source_node_id, monotonic_seq) index, and an index "+
+		"named %s that is not one already exists; drop or rename it", s.table, name)
+}
+
+func (s *PostgresStore) hasNodeSeqIndex() (bool, error) {
+	var has bool
+	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM pg_index i
+		JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_am am ON am.oid = c.relam
+		WHERE i.indrelid = to_regclass($1) AND i.indpred IS NULL AND i.indisvalid
+		  AND am.amname = 'btree' AND i.indnkeyatts >= 2
+		  AND i.indkey[0] = (SELECT attnum FROM pg_attribute WHERE attrelid = i.indrelid AND attname = 'source_node_id')
+		  AND i.indkey[1] = (SELECT attnum FROM pg_attribute WHERE attrelid = i.indrelid AND attname = 'monotonic_seq'))`,
+		s.table).Scan(&has)
+	return has, err
+}
+
+// indexName is idx_<bare>_<suffix>, fitted to Postgres's 63-byte limit with
+// a hash of the table name, as the Rust store names its indexes, so two
+// long names cannot shorten to the same identifier.
+func indexName(bare, suffix string) string {
+	const maxLen = 63
+	name := "idx_" + bare + "_" + suffix
+	if len(name) <= maxLen {
+		return name
+	}
+	// FNV-1a over the folded name: unquoted Foo and foo are one table.
+	h := uint32(0x811c9dc5)
+	for _, b := range []byte(strings.ToLower(bare)) {
+		h = (h ^ uint32(b)) * 0x01000193
+	}
+	keep := maxLen - len("idx___") - 8 - len(suffix)
+	return fmt.Sprintf("idx_%s_%08x_%s", bare[:keep], h, suffix)
 }
 
 // textTimestampColumn reports whether a timestamp column of type dtype holds

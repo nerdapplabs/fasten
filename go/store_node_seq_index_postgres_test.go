@@ -255,3 +255,70 @@ func TestPostgresStoreAReversedIndexIsNotANodeSeqIndex(t *testing.T) {
 	}
 	onlyPlain(t, pgNodeSeqIndexes(t, db, table), "idx_"+table+"_node_seq")
 }
+
+func TestPostgresStoreLongPythonTableGetsANodeSeqIndex(t *testing.T) {
+	// With a bare name of 58 bytes or more, idx_<t>_node_seq and idx_<t>_req
+	// shorten to the same 63 bytes, so IF NOT EXISTS would add nothing.
+	db := pgDB(t)
+	table := uniqueTable("pg_nodeseq_long_python_name_to_collide_x")
+	if len(table) < 58 {
+		t.Fatalf("table name %q is too short to collide", table)
+	}
+	t.Cleanup(func() { dropTable(t, db, table) })
+	pythonTable(t, db, table, table, "BIGINT", false)
+	if _, err := db.Exec(fmt.Sprintf("CREATE INDEX idx_%s_req ON %s(request_id)", table, table)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewPostgresStore(db, table); err != nil {
+		t.Fatalf("NewPostgresStore: %v", err)
+	}
+	got := pgNodeSeqIndexes(t, db, table)
+	if len(got) != 1 || !hasKey(got, indexName(table, "node_seq")) || len(indexName(table, "node_seq")) > 63 {
+		t.Fatalf("node-seq indexes = %v, want %s", got, indexName(table, "node_seq"))
+	}
+}
+
+func TestPostgresStoreBrinOrIncludeIsNotANodeSeqIndex(t *testing.T) {
+	for _, tc := range []struct{ name, index string }{
+		{"brin", "USING brin (source_node_id, monotonic_seq)"},
+		{"include", "(source_node_id) INCLUDE (monotonic_seq)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := pgDB(t)
+			table := uniqueTable("pg_nodeseq_" + tc.name)
+			t.Cleanup(func() { dropTable(t, db, table) })
+			pythonTable(t, db, table, table, "BIGINT", false)
+			if _, err := db.Exec(fmt.Sprintf("CREATE INDEX other_%s ON %s %s", table, table, tc.index)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := NewPostgresStore(db, table); err != nil {
+				t.Fatalf("NewPostgresStore: %v", err)
+			}
+			got := pgNodeSeqIndexes(t, db, table)
+			if len(got) != 2 || !hasKey(got, "other_"+table) || !hasKey(got, "idx_"+table+"_node_seq") {
+				t.Fatalf("node-seq indexes = %v, want other_%s and a btree idx_%s_node_seq", got, table, table)
+			}
+		})
+	}
+}
+
+func TestPostgresStoreAnIndexHoldingTheNameIsAnError(t *testing.T) {
+	db := pgDB(t)
+	table := uniqueTable("pg_nodeseq_squat")
+	t.Cleanup(func() { dropTable(t, db, table) })
+	pythonTable(t, db, table, table, "BIGINT", false)
+	if _, err := db.Exec(fmt.Sprintf(
+		"CREATE INDEX idx_%s_node_seq ON %s(source_node_id, monotonic_seq) WHERE monotonic_seq > 0",
+		table, table)); err != nil {
+		t.Fatal(err)
+	}
+	_, err := NewPostgresStore(db, table)
+	if err == nil || !strings.Contains(err.Error(), "drop or rename it") {
+		t.Fatalf("NewPostgresStore = %v, want an error naming the index", err)
+	}
+}
+
+func hasKey(m map[string]bool, k string) bool {
+	_, ok := m[k]
+	return ok
+}

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -240,4 +241,31 @@ func TestSQLiteStoreAReversedIndexIsNotANodeSeqIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 	onlyPlain(t, sqliteNodeSeqIndexes(t, db, "audit_rev"), "idx_audit_rev_node_seq")
+}
+
+func TestSQLiteStoreAnIndexHoldingTheNameIsAnError(t *testing.T) {
+	db := openMemSQLite(t)
+	pythonTable(t, db, "audit_squat", "audit_squat", "INTEGER", false)
+	if _, err := db.Exec("CREATE INDEX idx_audit_squat_node_seq ON audit_squat(source_node_id, monotonic_seq) " +
+		"WHERE monotonic_seq > 0"); err != nil {
+		t.Fatal(err)
+	}
+	_, err := NewSQLiteStore(db, "audit_squat")
+	if err == nil || !strings.Contains(err.Error(), "drop or rename it") {
+		t.Fatalf("NewSQLiteStore = %v, want an error naming the index", err)
+	}
+}
+
+func TestIndexNameFitsPostgresLimit(t *testing.T) {
+	if got := indexName("audit", "node_seq"); got != "idx_audit_node_seq" {
+		t.Fatalf("short name = %q", got)
+	}
+	long := strings.Repeat("a", 70)
+	got := indexName(long, "node_seq")
+	if len(got) != 63 || !strings.HasSuffix(got, "_node_seq") || got == indexName(strings.Repeat("a", 69)+"b", "node_seq") {
+		t.Fatalf("long name = %q (%d bytes)", got, len(got))
+	}
+	if indexName(strings.ToUpper(long), "node_seq")[63-17:] != got[63-17:] {
+		t.Fatal("unquoted names that fold to one table must hash alike")
+	}
 }
