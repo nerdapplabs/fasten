@@ -621,6 +621,43 @@ pub(crate) const SELECT_COLUMNS: &str = "id,wire_version,origin_id,monotonic_seq
      request_id,detail,pii_in_detail,shipped_at,\
      prev_hash,hash,canonical_form_id,detail_salt,detail_commitment";
 
+/// The columns of [`SELECT_COLUMNS`] that `has` lacks and that cannot be
+/// read as a default: a table without them is not an audit table.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn missing_required(addable: &[(&str, &str)], has: impl Fn(&str) -> bool) -> Vec<&'static str> {
+    SELECT_COLUMNS
+        .split(',')
+        .filter(|col| !addable.iter().any(|(name, _)| name == col) && !has(col))
+        .collect()
+}
+
+/// [`SELECT_COLUMNS`] for a table as it is. A column in `addable` (the
+/// columns `migrate` would add, with their DDL) that the table lacks is read
+/// as its default, so a store that may not alter the table can still read
+/// it; `read_as` gives an expression for a column read some other way, such
+/// as a timestamp held in another type.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn select_list(
+    addable: &[(&str, &str)],
+    has: impl Fn(&str) -> bool,
+    read_as: impl Fn(&str) -> Option<String>,
+) -> String {
+    SELECT_COLUMNS
+        .split(',')
+        .map(|col| {
+            if let Some((_, ddl)) = addable.iter().find(|(name, _)| *name == col) {
+                if !has(col) {
+                    let ty = ddl.split_whitespace().next().unwrap_or("TEXT");
+                    let default = ddl.split(" DEFAULT ").nth(1).unwrap_or("NULL");
+                    return format!("CAST({default} AS {ty}) AS {col}");
+                }
+            }
+            read_as(col).unwrap_or_else(|| col.to_string())
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// The age purge (spec §2.3). Per node it deletes only the rows below the
 /// lowest seq it keeps, a row at or after the cutoff or, with
 /// `respect_unshipped`, an unshipped row, so what is left is a seq suffix.
