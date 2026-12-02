@@ -184,6 +184,23 @@ impl Json {
         Ok(value)
     }
 
+    /// Parse a JSON array of values, such as a batch of rows, as [`Json::parse`]
+    /// does, with each item nested no deeper than it may be on its own: a row
+    /// that seals on its own then verifies in a batch.
+    pub fn parse_list(text: &str) -> Result<Vec<Json>, ChainError> {
+        let mut p = Parser { src: text, pos: 0 };
+        p.skip_ws();
+        if p.peek() != Some(b'[') {
+            return Err(p.err("expected a JSON array"));
+        }
+        let items = p.items(0)?;
+        p.skip_ws();
+        if p.pos != text.len() {
+            return Err(p.err("trailing characters"));
+        }
+        Ok(items)
+    }
+
     /// The value for `key` when this is an object that has it.
     pub fn get(&self, key: &str) -> Option<&Json> {
         match self {
@@ -311,21 +328,26 @@ impl Parser<'_> {
     }
 
     fn array(&mut self, depth: usize) -> Result<Json, ChainError> {
+        self.items(depth + 1).map(Json::Array)
+    }
+
+    // The items of the array at `pos`, each parsed at `depth`.
+    fn items(&mut self, depth: usize) -> Result<Vec<Json>, ChainError> {
         self.pos += 1;
         let mut items = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.pos += 1;
-            return Ok(Json::Array(items));
+            return Ok(items);
         }
         loop {
-            items.push(self.value(depth + 1)?);
+            items.push(self.value(depth)?);
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
                 Some(b']') => {
                     self.pos += 1;
-                    return Ok(Json::Array(items));
+                    return Ok(items);
                 }
                 _ => return Err(self.err("expected ',' or ']'")),
             }
@@ -790,6 +812,56 @@ impl ChainRow {
         Ok(out)
     }
 
+    /// The row as a wire-format JSON object, which [`ChainRow::from_json`]
+    /// reads back to the same row, but for the defaults it fills in (an
+    /// empty `prev_hash` reads as "genesis", an empty `wire_version` as
+    /// "1"). `detail` keeps its number tokens; a missing salt or commitment
+    /// is left out.
+    pub fn to_value(&self) -> Json {
+        let text = |s: &str| Json::String(s.into());
+        let opt = |s: &Option<String>| s.as_deref().map_or(Json::Null, text);
+        let mut m: BTreeMap<JsonString, Json> = [
+            ("wire_version", text(&self.wire_version)),
+            ("id", text(&self.id)),
+            ("origin_id", text(&self.origin_id)),
+            ("monotonic_seq", Json::Number(self.monotonic_seq.to_string())),
+            ("timestamp", text(&self.timestamp)),
+            ("code", text(&self.code)),
+            ("action", text(&self.action)),
+            ("severity", text(&self.severity)),
+            ("service_id", text(&self.service_id)),
+            ("source_node_id", text(&self.source_node_id)),
+            ("tenant_id", opt(&self.tenant_id)),
+            ("actor", text(&self.actor)),
+            ("actor_kind", text(&self.actor_kind)),
+            ("target", text(&self.target)),
+            ("category", text(&self.category)),
+            ("domain", text(&self.domain)),
+            ("method", text(&self.method)),
+            ("request_id", text(&self.request_id)),
+            ("detail", self.detail.clone()),
+            ("shipped_at", opt(&self.shipped_at)),
+            ("canonical_form_id", text(&self.canonical_form_id)),
+            ("prev_hash", text(&self.prev_hash)),
+            ("hash", text(&self.hash)),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.into(), v))
+        .collect();
+        if let Some(salt) = &self.detail_salt {
+            m.insert("detail_salt".into(), text(salt));
+        }
+        if let Some(commitment) = &self.detail_commitment {
+            m.insert("detail_commitment".into(), text(commitment));
+        }
+        Json::Object(m)
+    }
+
+    /// [`ChainRow::to_value`] as one line of JSON text.
+    pub fn to_json(&self) -> String {
+        self.to_value().to_string()
+    }
+
     /// Copy the chain fields of this row onto `row`. An empty salt or
     /// commitment is copied as `None`.
     pub fn stamp(&self, row: &mut Row) {
@@ -995,11 +1067,27 @@ fn new_detail_salt() -> Result<String, ChainError> {
 /// Overwrites `canonical_form_id` (the current form), `prev_hash`,
 /// `detail_commitment` and `hash`. A non-empty `detail_salt` is kept, so a
 /// row can be sealed again to the same hash; otherwise a new one is drawn.
+/// A kept salt must be 64 lowercase hex digits: the 32 random bytes of
+/// spec 1.4, written as every SDK draws them. A shorter one would let the
+/// commitment be searched for the detail it hides; only the length and
+/// form are checked, not that the bytes are random.
 /// `monotonic_seq` is hashed as the row carries it: set it before sealing,
 /// to one more than the highest seq on the node.
+///
+/// `prev_hash` is the previous row's hash, or [`GENESIS`] for a node's
+/// first row. An empty one is refused: a row is read back with an empty
+/// `prev_hash` as "genesis", so a row sealed over "" could never verify.
 pub fn seal(prev_hash: &str, row: &ChainRow) -> Result<ChainRow, ChainError> {
+    if prev_hash.is_empty() {
+        return Err(ChainError::Field("prev_hash", "empty; a node's first row links to \"genesis\""));
+    }
     let salt = match row.detail_salt.as_deref() {
-        Some(salt) if !salt.is_empty() => salt.to_string(),
+        Some(salt) if !salt.is_empty() => {
+            if !crate::checkpoint::is_sha256_hex(salt) {
+                return Err(ChainError::Field("detail_salt", "not 64 lowercase hex digits"));
+            }
+            salt.to_string()
+        }
         _ => new_detail_salt()?,
     };
     let mut sealed = row.clone();

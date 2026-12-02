@@ -780,6 +780,17 @@ export function toChainRow(input) {
 	};
 }
 
+/**
+ * `monotonic_seq` as an unsigned safe integer, read as fasten-core reads
+ * it: a JSON token of digits only (so not `3.0`), a bigint or a number.
+ * Throws ChainError otherwise.
+ * @param {unknown} x
+ * @returns {number}
+ */
+export function readSeq(x) {
+	return _seq(x);
+}
+
 function _seq(x) {
 	if (x === undefined)
 		throw new ChainError('row field "monotonic_seq": missing');

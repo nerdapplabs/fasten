@@ -108,6 +108,47 @@ FastenStore* fasten_store_open(
 );
 
 /**
+ * Open an existing audit table read-only, as a verifier or an auditor with
+ * read-only credentials needs.
+ *
+ * The database is not modified: no schema, table, column or index is
+ * created or altered, and every write through the handle fails. A missing
+ * file or table is an error, not an empty table, and so is a table that
+ * lacks the audit columns, such as a mistyped name that matches another
+ * table. The table's columns are read at open: open again after a writer
+ * adds some.
+ *
+ * SQLite: opened with SQLite's usual locking, so a read waits out a
+ * writer's commit. A hot journal left by a crashed rollback-journal writer
+ * cannot be rolled back read-only: the open fails until a read-write open
+ * recovers it. On a WAL database SQLite may create the -wal and -shm files
+ * that takes; where it cannot, the open fails. For read-only media or a
+ * snapshot no writer will touch, pass "file:<path>?immutable=1", which
+ * reads without locks. Never use it on a database a writer may open,
+ * through any mount: the handle would keep returning old pages.
+ * PostgreSQL: the session is set to default_transaction_read_only, and the
+ * store refuses writes itself as well, since a transaction-mode pooler may
+ * not keep a session setting. The table is found along the search_path. A
+ * table this role may not read fails with PostgreSQL's own permission
+ * error. A table with an audit column the role may not read is refused,
+ * since that column would otherwise read as missing.
+ *
+ * A table another SDK created reads as it is: a column a current store
+ * would add (wire_version, pii_in_detail, the chain columns) is read as its
+ * default, and a TIMESTAMPTZ timestamp or shipped_at, as in the Go SDK's
+ * own PostgreSQL tables, is read in the canonical form
+ * YYYY-MM-DDTHH:MM:SS.ffffffZ, the form Go hashed.
+ *
+ * Arguments, ownership and result as for fasten_store_open().
+ */
+FastenStore* fasten_store_open_readonly(
+    const char* backend,
+    const char* connstr,
+    const char* table,
+    char**      out_err
+);
+
+/**
  * Close the store and release all associated resources.
  *
  * Stops any drainer, refuses new calls on the handle, and waits for calls
@@ -125,10 +166,10 @@ void fasten_store_close(FastenStore* store);
  * A row whose `id` already exists is ignored, so inserts are idempotent:
  * nothing is written and FASTEN_OK is returned, whatever the new row holds.
  * A repeated id with monotonic_seq 0 keeps the first row's seq and chain
- * fields. The caller gets only a status, never the row as stored, so it
- * cannot see the seq or hash the store gave a row; read them back with the
- * query functions. A row with monotonic_seq 0 must have origin_id equal to
- * id; any other is refused.
+ * fields. The caller gets only a status; fasten_store_insert_returning()
+ * returns the row as stored, with the seq and hash the store gave it. A row
+ * with monotonic_seq 0 must have origin_id equal to id; any other is
+ * FASTEN_ERR_ROW_REJECTED.
  *
  * monotonic_seq 0 means "allocate": the store assigns the next seq for the
  * row's source_node_id and seals the row into the node's hash chain, inside
@@ -158,6 +199,30 @@ void fasten_store_close(FastenStore* store);
 FastenErrorCode fasten_store_insert(
     FastenStore* store,
     const char*  row_json,
+    char**       out_err
+);
+
+/**
+ * fasten_store_insert(), returning the row as stored: the seq and chain
+ * fields the store gave it. For an id already stored it is that stored row,
+ * its detail null once redacted, so the row returned verifies as the
+ * stored one does. A redacted row has no detail to compare, so it matches
+ * a retry with any detail. A different event already stored under the id, or for
+ * a row with its own seq a stored row at another seq or with another hash,
+ * is FASTEN_ERR_ROW_REJECTED rather than ignored. A callback store cannot
+ * return rows: it fails with FASTEN_ERR_BACKEND and the row is not passed
+ * to the callback.
+ *
+ * @param out_row_json  Non-NULL. On success, set to the row as a
+ *                      heap-allocated JSON object; free with
+ *                      fasten_store_free_str().
+ *
+ * Other parameters and the return value are as fasten_store_insert().
+ */
+FastenErrorCode fasten_store_insert_returning(
+    FastenStore* store,
+    const char*  row_json,
+    char**       out_row_json,
     char**       out_err
 );
 
@@ -348,6 +413,218 @@ FastenErrorCode fasten_store_redact_rows(
     FastenStore* store,
     const char*  ids_json,
     char**       out_ids_json,
+    char**       out_err
+);
+
+/* Chain (spec/chain-replication.md) */
+
+/*
+ * Rows in and out of these functions are wire-format JSON objects, read and
+ * written so that each `detail` number token and string is kept exactly as
+ * it was hashed: `75.0` stays `75.0`, an integer past 64 bits keeps every
+ * digit, and an escaped unpaired surrogate stays escaped. Output rows have
+ * keys sorted, no whitespace and non-ASCII escaped; a missing detail_salt or
+ * detail_commitment is left out. Fields the chain does not hash, such as
+ * pii_in_detail, are ignored on input except where a function says so.
+ *
+ * Every output pointer below must be non-NULL (FASTEN_ERR_NULL_ARG
+ * otherwise), and is set only on FASTEN_OK. A row or batch that is not the
+ * JSON a function takes is FASTEN_ERR_BAD_JSON. A row a store refuses, such
+ * as an unsealed row or a timestamp that is not RFC 3339, is
+ * FASTEN_ERR_ROW_REJECTED: sending it again cannot succeed. See that code
+ * for the permanent failures that still return FASTEN_ERR_BACKEND.
+ *
+ * Encodings fasten_chain_verify accepts
+ * -------------------------------------
+ * A row verifies when its hash matches any of the following. Sealing only
+ * ever produces the first, canonical form "2".
+ *
+ *  - Its canonical_form_id: "2" hashes detail_commitment in place of detail
+ *    and the timestamp in the canonical wire form (UTC, six fractional
+ *    digits, "Z"); "1" (or none) hashes detail with the timestamp in
+ *    `+00:00` isoformat. Any other form is a break.
+ *  - Form "1" over the canonical "Z" timestamp, as Python first sealed it.
+ *  - Any of the above hashed over the stored shipped_at instead of null,
+ *    for rows sealed with shipped_at already set.
+ *  - Each of the above in Go's older canonical JSON, with number tokens as
+ *    stored rather than as CPython renders them; and, for a row holding DEL
+ *    (0x7f), each of those with DEL written raw rather than escaped.
+ *
+ * The detail commitment of a form "2" row with detail present is checked
+ * under the same JSON encodings (CPython or stored numbers, DEL escaped or
+ * raw); a missing salt is a break.
+ *
+ * Not accepted: rows an earlier Swift release sealed, form "1" with a hash
+ * over a subset of the fields. They report "hash mismatch". The current
+ * Swift SDK does not seal.
+ */
+
+/**
+ * Seal one row after prev_hash.
+ *
+ * Sets canonical_form_id to "2", prev_hash, detail_commitment and hash, and
+ * keeps a non-empty detail_salt so a row seals again to the same hash;
+ * without one a new salt is drawn. A kept salt must be 64 lowercase hex
+ * digits: the 32 random bytes of spec §1.4, written as every SDK draws
+ * them. Any other is FASTEN_ERR_BAD_JSON. monotonic_seq is hashed as the row carries it: set
+ * it first, to one more than the node's highest seq.
+ *
+ * @param prev_hash     Hash of the node's last sealed row, or "genesis".
+ *                      Empty is FASTEN_ERR_BAD_JSON: a row read back
+ *                      with an empty prev_hash links to "genesis".
+ * @param row_json      The row to seal.
+ * @param out_row_json  On success: the sealed row. Free with
+ *                      fasten_store_free_str().
+ * @param out_err       Set on error; may be NULL.
+ *
+ * @return  FASTEN_OK on success; FASTEN_ERR_BACKEND when no salt could be
+ *          drawn.
+ */
+FastenErrorCode fasten_chain_seal(
+    const char* prev_hash,
+    const char* row_json,
+    char**      out_row_json,
+    char**      out_err
+);
+
+/**
+ * Verify rows as one chain per source_node_id, and against checkpoints.
+ *
+ * A break is reported in the result, not as an error. The result is a JSON
+ * object: {"ok", "total_rows", "sealed_rows", "first_break_at",
+ * "first_break_node", "reason"}. "ok" is also true when nothing was sealed,
+ * so read it with "sealed_rows": ok with sealed_rows 0 means nothing was
+ * checked. "first_break_at" is the lowest seq of any break, null when ok.
+ *
+ * @param rows_json         JSON array of rows, in any order.
+ * @param checkpoints_json  JSON array of checkpoint objects,
+ *                          {"source_node_id", "monotonic_seq", "hash",
+ *                          "anchored_at"}, or NULL for none.
+ * @param partial           Non-zero when the rows are a page, one node or a
+ *                          sample: a checkpoint outside them is skipped.
+ *                          Zero takes the rows as the whole chain, so a
+ *                          cut-off tail is a break.
+ * @param out_result_json   On success: the result. Free with
+ *                          fasten_store_free_str().
+ * @param out_err           Set on error; may be NULL.
+ */
+FastenErrorCode fasten_chain_verify(
+    const char* rows_json,
+    const char* checkpoints_json,
+    int         partial,
+    char**      out_result_json,
+    char**      out_err
+);
+
+/**
+ * Store a row sealed elsewhere exactly as it was sealed.
+ *
+ * The row must have a hash and a non-zero monotonic_seq. Its hash is not
+ * checked here: verify the batch first, or use
+ * fasten_store_ingest_replicated(). A row whose id is stored with the same
+ * hash is a no-op, even if its unhashed fields differ; another hash under a
+ * stored id is FASTEN_ERR_ROW_REJECTED. A (source_node_id, monotonic_seq)
+ * clash is FASTEN_ERR_BACKEND, but for a sealed row it does not clear on
+ * retry.
+ *
+ * @param pii_in_detail  The row's flag, which the hash does not cover; a
+ *                       pii_in_detail key in row_json is ignored.
+ */
+FastenErrorCode fasten_store_insert_sealed(
+    FastenStore* store,
+    const char*  row_json,
+    int          pii_in_detail,
+    char**       out_err
+);
+
+/**
+ * fasten_store_insert_sealed() for a row shipped from another node, with
+ * its flag in the row: pii_in_detail true, false, 1 or 0; missing is false.
+ */
+FastenErrorCode fasten_store_insert_replicated(
+    FastenStore* store,
+    const char*  row_json,
+    char**       out_err
+);
+
+/**
+ * Verify a batch of rows sealed on other nodes and store its verified prefix
+ * in one transaction (spec §4).
+ *
+ * A break is reported in the result, not as an error. The result is a JSON
+ * object: {"inserted", "rejected_from_seq", "reason"}; the last two are null
+ * when the whole batch was stored. A row that cannot be read (a field of the
+ * wrong type, say) is a break at its seq, like a row that does not verify;
+ * one whose monotonic_seq cannot be read refuses the batch. An error
+ * normally means nothing was stored, but one after a lost connection can
+ * leave the batch stored; sending it again is safe.
+ *
+ * @param rows_json        JSON array of rows, each with its pii_in_detail.
+ * @param local_node_id    This node's source_node_id, whose rows a batch
+ *                         may not carry; NULL to skip that check.
+ * @param out_result_json  On success: the result. Free with
+ *                         fasten_store_free_str().
+ */
+FastenErrorCode fasten_store_ingest_replicated(
+    FastenStore* store,
+    const char*  rows_json,
+    const char*  local_node_id,
+    char**       out_result_json,
+    char**       out_err
+);
+
+/**
+ * Rows matching a filter as they were hashed, for fasten_chain_verify(),
+ * ordered by source_node_id, then monotonic_seq.
+ *
+ * Every matching row is read into memory at once and inserts wait
+ * meanwhile; page with the filter's limit and offset, and verify a page with
+ * partial set.
+ *
+ * @param filter_json    As for fasten_store_query(); NULL for all rows.
+ * @param out_rows_json  On success: a JSON array of rows. Free with
+ *                       fasten_store_free_str().
+ */
+FastenErrorCode fasten_store_chain_rows(
+    FastenStore* store,
+    const char*  filter_json,
+    char**       out_rows_json,
+    char**       out_err
+);
+
+/**
+ * Each node's sealed row with the highest monotonic_seq, ordered by node
+ * id: what a checkpoint records. A node with no sealed row is left out.
+ *
+ * @param out_tips_json  On success: a JSON array of
+ *                       {"source_node_id", "monotonic_seq", "hash"}. Free
+ *                       with fasten_store_free_str().
+ */
+FastenErrorCode fasten_store_chain_tips(
+    FastenStore* store,
+    char**       out_tips_json,
+    char**       out_err
+);
+
+/**
+ * Unshipped rows exactly as they were sealed, for shipping to another node
+ * (spec §5), ordered by monotonic_seq, each with its pii_in_detail.
+ *
+ * @param limit           Maximum rows; 0 for all.
+ * @param service_id      With source_node_id: only the rows that identity
+ *                        originated (origin_id == id), so rows it ingested
+ *                        are not shipped again. Both NULL or empty for
+ *                        every unshipped row; one without the other is
+ *                        FASTEN_ERR_NULL_ARG.
+ * @param out_rows_json   On success: a JSON array of rows. Free with
+ *                        fasten_store_free_str().
+ */
+FastenErrorCode fasten_store_list_unshipped_sealed(
+    FastenStore* store,
+    uint32_t     limit,
+    const char*  service_id,
+    const char*  source_node_id,
+    char**       out_rows_json,
     char**       out_err
 );
 
@@ -781,6 +1058,19 @@ void fasten_drainer_close(FastenStore* store);
 #define FASTEN_ERR_DOMAIN_MISMATCH 8  /**< Meta.domain disagrees with domain arg.   */
 #define FASTEN_ERR_DUPLICATE_CODE  9  /**< Code already registered.                 */
 #define FASTEN_ERR_DRAINER_STOPPED 10 /**< Drainer stopping; row was not queued.    */
+#define FASTEN_ERR_ROW_REJECTED    11 /**< Store refused the row; do not retry it.  */
+
+/*
+ * FASTEN_ERR_ROW_REJECTED is returned only when the row can never be
+ * stored: a different row under its id, an unsealed row where a sealed one
+ * is required, a seq out of range, a timestamp that is not RFC 3339, an
+ * origin_id that is not the id, or a callback store's
+ * FASTEN_INSERT_REJECTED. Do not retry it.
+ * FASTEN_ERR_BACKEND is not always worth retrying: a (source_node_id,
+ * monotonic_seq) clash on a row with its own seq, and a constraint or data
+ * error from the database, are permanent too but return it; out_err says
+ * which.
+ */
 
 #ifdef __cplusplus
 }

@@ -19,7 +19,7 @@
 package fastenstore
 
 /*
-#cgo CFLAGS:  -I${SRCDIR}/../../../include
+#cgo CFLAGS:  -I${SRCDIR}/../../include
 #cgo LDFLAGS: -lfasten_core
 
 #include "fasten_core.h"

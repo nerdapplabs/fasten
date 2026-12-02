@@ -137,6 +137,22 @@ def _configure(lib: ctypes.CDLL) -> None:
     lib.fasten_store_close.restype  = None
     lib.fasten_store_close.argtypes = [vp]
 
+    lib.fasten_chain_seal.restype  = c_int
+    lib.fasten_chain_seal.argtypes = [
+        c_char_p, c_char_p, ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p)]
+
+    lib.fasten_chain_verify.restype  = c_int
+    lib.fasten_chain_verify.argtypes = [
+        c_char_p, c_char_p, c_int, ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p)]
+
+    lib.fasten_store_open_readonly.restype  = vp
+    lib.fasten_store_open_readonly.argtypes = [
+        c_char_p, c_char_p, c_char_p, ctypes.POINTER(c_char_p)]
+
+    lib.fasten_store_chain_rows.restype  = c_int
+    lib.fasten_store_chain_rows.argtypes = [
+        vp, c_char_p, ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p)]
+
 
 _lib: Optional[ctypes.CDLL] = None
 
@@ -202,6 +218,7 @@ ERR_ID_MISMATCH     = 7
 ERR_DOMAIN_MISMATCH = 8
 ERR_DUPLICATE_CODE  = 9
 ERR_DRAINER_STOPPED = 10
+ERR_ROW_REJECTED    = 11
 ERR_UNKNOWN         = 99
 # Raised by fasten_register_codes; they map to AuditCatalogError.
 _CATALOG_CODES = frozenset({
@@ -214,10 +231,12 @@ _CATALOG_CODES = frozenset({
 
 
 def _rc_to_error(rc: int, msg: str) -> Exception:
+    """The exception for a nonzero return code, with the code as ``rc`` so a
+    caller can tell the causes apart."""
     from .codes import AuditCatalogError
-    if rc in _CATALOG_CODES:
-        return AuditCatalogError(msg)
-    return RuntimeError(msg)
+    err: Exception = AuditCatalogError(msg) if rc in _CATALOG_CODES else RuntimeError(msg)
+    err.rc = rc  # type: ignore[attr-defined]
+    return err
 
 
 def redact_json(in_json: str) -> str:
@@ -366,3 +385,41 @@ def drainer_close(handle: ctypes.c_void_p) -> None:
 
 def store_close(handle: ctypes.c_void_p) -> None:
     get_lib().fasten_store_close(handle)
+
+
+def chain_seal(prev_hash: str, row_json: str) -> str:
+    """The row in ``row_json`` sealed after ``prev_hash``, as JSON."""
+    lib = get_lib()
+    return _call_out_str(lib.fasten_chain_seal, prev_hash.encode(), row_json.encode())
+
+
+def chain_verify(rows_json: str, checkpoints_json: Optional[str], partial: bool) -> str:
+    """The verify result for a JSON array of rows, as a JSON object."""
+    lib = get_lib()
+    cps = checkpoints_json.encode() if checkpoints_json is not None else None
+    return _call_out_str(lib.fasten_chain_verify, rows_json.encode(), cps, int(partial))
+
+
+def store_open_readonly(backend: str, connstr: str, table: str) -> ctypes.c_void_p:
+    """A read-only handle on an existing audit table; close it with
+    store_close. Raises RuntimeError when it cannot be opened."""
+    lib = get_lib()
+    err = ctypes.c_char_p(None)
+    ptr = lib.fasten_store_open_readonly(
+        backend.encode(), connstr.encode(), table.encode(), ctypes.byref(err))
+    if not ptr:
+        msg = (err.value.decode("utf-8", errors="replace") if err.value
+               else "could not open the store")
+        if err.value:
+            lib.fasten_store_free_str(err)
+        raise RuntimeError(msg)
+    return ctypes.c_void_p(ptr)
+
+
+def store_chain_rows(handle: ctypes.c_void_p, filter_json: Optional[str]) -> str:
+    """The rows matching ``filter_json`` (None for all), each with its detail
+    as the stored text that was hashed, ordered by node and seq, as a JSON
+    array."""
+    lib = get_lib()
+    f = filter_json.encode() if filter_json is not None else None
+    return _call_out_str(lib.fasten_store_chain_rows, handle, f)

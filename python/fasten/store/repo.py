@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Callable, Protocol, runtime_checkable
 
 from ..attrs import AuditRow
-from ..chain import verify_chain
+from ..chain import ChainInputError, ChainVerifyResult, verify_chain
 
 
 @dataclasses.dataclass
@@ -168,11 +168,15 @@ def verified_prefix(
     are left out, and identical copies of a row on a node (a re-delivery,
     spec §4) appear once.
 
+    A row core cannot read at all (a field of the wrong type, a negative seq)
+    is a break at its seq like any other, so one bad row from a peer does not
+    raise and keep the batch from ever being stored.
+
     No I/O — callers insert the prefix and report ``first_break_at`` as
     ``rejected_from_seq`` so the sender resyncs from the break.
     """
     sorted_rows = sorted(rows, key=lambda r: r.monotonic_seq)
-    result = verify_chain(sorted_rows)
+    result = _verify_readable(sorted_rows)
     break_at = result.first_break_at
     if not result.ok:
         # verify_chain always sets first_break_at when ok is False; the `is not
@@ -185,6 +189,26 @@ def verified_prefix(
             seen.add((r.id, r.source_node_id, r.hash))
             prefix.append(r)
     return prefix, break_at, result.reason or ""
+
+
+def _verify_readable(rows: list[AuditRow]) -> ChainVerifyResult:
+    """verify_chain over rows sorted by seq, with the first row core cannot
+    read reported as the break unless the rows below it break first."""
+    try:
+        return verify_chain(rows)
+    except ChainInputError as e:
+        refused = e
+    for i, row in enumerate(rows):
+        try:
+            verify_chain([row])
+        except ChainInputError as e:
+            below = _verify_readable(rows[:i])
+            if not below.ok:
+                return below
+            return ChainVerifyResult(
+                ok=False, total_rows=len(rows), first_break_at=row.monotonic_seq,
+                reason=f"row {row.id}: {e}", first_break_node=row.source_node_id)
+    raise refused  # no single row is to blame
 
 
 def skipped_unsealed(

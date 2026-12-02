@@ -8,9 +8,11 @@ from datetime import datetime, timezone
 import pytest
 
 from fasten.attrs import AuditRow
-from fasten.chain import _row_hash, seal, verify_chain
+from fasten.chain import seal, verify_chain
 from fasten.replication import ingest
 from fasten.store.sqlite import SQLiteStore
+
+from ._chain_oracle import _row_hash
 
 
 def _row(seq: int, *, target: str = "u/1", rid: str | None = None,
@@ -190,6 +192,7 @@ def _store(backend):
     import uuid
 
     import psycopg
+
     from fasten.store.postgres import PostgresStore
     table = f"ingest_{uuid.uuid4().hex[:8]}"
     try:
@@ -258,6 +261,7 @@ def test_a_skipped_insert_is_not_reported_as_stored_sqlite(monkeypatch):
                     reason="FASTEN_TEST_POSTGRES_DSN not set")
 def test_a_row_stored_meanwhile_is_checked_again_postgres(monkeypatch):
     import uuid
+
     from fasten.store.postgres import PostgresStore
     table = f"ingest_{uuid.uuid4().hex[:8]}"
     store = PostgresStore.from_dsn(f"{os.environ['FASTEN_TEST_POSTGRES_DSN']}?table={table}")
@@ -279,6 +283,7 @@ def test_a_row_stored_meanwhile_is_checked_again_postgres(monkeypatch):
                     reason="FASTEN_TEST_POSTGRES_DSN not set")
 def test_repeated_and_unsealed_rows_postgres():
     import uuid
+
     from fasten.store.postgres import PostgresStore
     table = f"ingest_{uuid.uuid4().hex[:8]}"
     store = PostgresStore.from_dsn(f"{os.environ['FASTEN_TEST_POSTGRES_DSN']}?table={table}")
@@ -298,6 +303,7 @@ def test_repeated_and_unsealed_rows_postgres():
 @pytest.mark.parametrize("form_id", [None, ""])
 def test_a_form_1_row_without_a_form_id_is_stored_as_form_1_postgres(form_id):
     import uuid
+
     from fasten.store.postgres import PostgresStore
     table = f"ingest_{uuid.uuid4().hex[:8]}"
     store = PostgresStore.from_dsn(f"{os.environ['FASTEN_TEST_POSTGRES_DSN']}?table={table}")

@@ -712,6 +712,7 @@ def router(
         chain_block: dict[str, Any] = {
             "verified": None,
             "breaks": None,
+            "sealed_rows": None,
             "last_verified_at": None,
             # #5: true when the store cannot chain (no §2.1 allocation), so
             # rows are written unsealed. verify_chain SKIPS hashless rows, so
@@ -732,13 +733,19 @@ def router(
                     recent.reverse()  # verify_chain requires oldest-first traversal
                 if recent:
                     result = verify_chain(recent)
+                    # A sample with no sealed row checked nothing.
+                    sealed = result.sealed_rows
                     chain_block = {
                         # An unchained store can never be "verified".
-                        "verified": (False if chain_unavailable else result.ok),
-                        "breaks": None if chain_unavailable else (0 if result.ok else 1),
+                        "verified": (False if chain_unavailable
+                                     else result.ok if sealed else None),
+                        "breaks": (None if chain_unavailable or not sealed
+                                   else 0 if result.ok else 1),
+                        "sealed_rows": sealed,
                         "first_break_at": result.first_break_at,
-                        "reason": result.reason,
-                        "last_verified_at": canonical_now(),
+                        "reason": result.reason if sealed else "no sealed rows in sample",
+                        "last_verified_at": canonical_now() if sealed else None,
+                        "chain_unavailable": chain_unavailable,
                     }
                     # The sample is this node's chain, which can hold other
                     # tenants' rows. A scoped caller gets the verdict but not
@@ -755,9 +762,11 @@ def router(
                 chain_block = {
                     "verified": None,
                     "breaks": None,
+                    "sealed_rows": None,
                     "error": type(e).__name__,
                     "reason": _check_failed("chain", e),
                     "last_verified_at": None,
+                    "chain_unavailable": chain_unavailable,
                 }
 
         return {
