@@ -42,7 +42,23 @@ final class StdoutTransport: @unchecked Sendable {
         // A caller's request_id field wins, as in the other SDKs.
         obj.merge(fields) { _, new in new }
 
+        // The whole line, as the other SDKs do: a secret can be in the event.
         var out = redact(obj)
+        if out["_truncated"] as? Bool == true {
+            // Keep the line's envelope beside the marker, as JS does. The event
+            // is redacted on its own, then shortened.
+            var head: [String: Any] = [:]
+            for key in ["timestamp", "level", "event", "service_id", "node_id", "request_id"] {
+                if let v = obj[key] { head[key] = v }
+            }
+            var h = redact(head)
+            if h["_truncated"] as? Bool == true {
+                h = ["level": level, "event": "<truncated>"]
+            } else if let e = h["event"] as? String {
+                h["event"] = String(e.prefix(256))
+            }
+            out = h.merging(out) { _, marker in marker }
+        }
         // shape names the stream, so a caller field cannot replace it (as in Go).
         out["shape"] = "sys"
         // JSONSerialization raises, rather than throws, on a value that is not

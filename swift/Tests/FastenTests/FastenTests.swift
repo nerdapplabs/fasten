@@ -390,6 +390,34 @@ final class ContextTests: XCTestCase {
         XCTAssertEqual(sys["shape"] as? String, "sys")
     }
 
+    func testAnOversizeLogLineKeepsItsEnvelope() throws {
+        // Over the 64 KiB cap the fields become the truncation marker, but the
+        // line keeps its timestamp, level, event and request_id.
+        let (engine, rows) = capturingEngine()
+        let scope = RequestScope(id: "req-big")
+        engine.log(level: "warn", event: "big.payload",
+                   fields: ["blob": String(repeating: "x", count: 70 * 1024)])
+        engine.log(level: "warn", event: String(repeating: "e", count: 70 * 1024), fields: [:])
+        scope.end()
+
+        // configure() logs its own lines first; take the two truncated ones.
+        let lines = try rows().filter { $0["_truncated"] as? Bool == true }
+        XCTAssertEqual(lines.count, 2)
+        XCTAssertEqual(lines.map { $0["shape"] as? String }, ["sys", "sys"])
+        let big = lines[0]
+        XCTAssertEqual(big["_truncated"] as? Bool, true)
+        XCTAssertNil(big["blob"])
+        XCTAssertEqual(big["event"] as? String, "big.payload")
+        XCTAssertEqual(big["level"] as? String, "warn")
+        XCTAssertEqual(big["request_id"] as? String, "req-big")
+        XCTAssertNotNil(big["timestamp"] as? String)
+        XCTAssertEqual(big["service_id"] as? String, "svc")
+        // An event over the cap on its own is not printed.
+        XCTAssertEqual(lines[1]["event"] as? String, "<truncated>")
+        XCTAssertEqual(lines[1]["level"] as? String, "warn")
+        XCTAssertEqual(lines[1]["_truncated"] as? Bool, true)
+    }
+
     func testRequestScopeSetsCurrent() {
         XCTAssertNil(Fasten.currentRequestID)
         let scope = RequestScope(id: "req-xyz")
