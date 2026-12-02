@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -349,5 +350,33 @@ func TestPostgresStoreTableAnOlderGoConverted(t *testing.T) {
 	}
 	if got := pgColumnType(t, db, table, "timestamp"); got != "timestamp with time zone" {
 		t.Fatalf("timestamp is %q after reopen", got)
+	}
+}
+
+// A year past 9999 has no canonical text form: stored, it would stop every
+// read that reaches it. The insert is refused and the table still reads.
+func TestPostgresStoreRefusesATextTimestampPastYear9999(t *testing.T) {
+	db := pgDB(t)
+	table := uniqueTable("pg_textts_year")
+	t.Cleanup(func() { dropTable(t, db, table) })
+	pythonTable(t, db, table, table, "BIGINT", true)
+	store, err := NewPostgresStore(db, table)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for _, ts := range []time.Time{
+		time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC),
+		time.Date(0, 6, 1, 0, 0, 0, 0, time.UTC),
+	} {
+		row := nodeSeqRow("evt-c0000000000000000001")
+		row.Timestamp = ts
+		_, err := store.AllocateAndInsertOriginated(ctx, row)
+		if !errors.Is(err, errTimestampOutOfRange) || !rejectsRow(err) {
+			t.Fatalf("insert at %v = %v, want a refused errTimestampOutOfRange", ts, err)
+		}
+	}
+	if _, err := store.Query(ctx, Filter{}); err != nil {
+		t.Fatalf("the table no longer reads: %v", err)
 	}
 }

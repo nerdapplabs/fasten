@@ -241,9 +241,16 @@ func (s *SQLiteStore) insertRowExec(ctx context.Context, exec execContext, row R
 	if err != nil {
 		detail = []byte("{}")
 	}
+	ts, err := textTS(row.Timestamp)
+	if err != nil {
+		return 0, err
+	}
 	var shippedAt *string
 	if row.ShippedAt != nil {
-		v := canonicalTS(*row.ShippedAt)
+		v, err := textTS(*row.ShippedAt)
+		if err != nil {
+			return 0, err
+		}
 		shippedAt = &v
 	}
 	piiFlag := 0
@@ -261,7 +268,7 @@ func (s *SQLiteStore) insertRowExec(ctx context.Context, exec execContext, row R
 	res, err := exec.ExecContext(ctx,
 		fmt.Sprintf(`INSERT OR IGNORE INTO %s (%s) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, s.table, auditCols),
 		row.ID, row.OriginID, row.MonotonicSeq,
-		canonicalTS(row.Timestamp),
+		ts,
 		string(row.Code), row.Action, string(row.Severity),
 		row.ServiceID, row.SourceNodeID, row.TenantID,
 		row.Actor, row.ActorKind,

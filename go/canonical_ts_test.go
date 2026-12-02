@@ -1,6 +1,8 @@
 package fasten
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
 )
@@ -114,5 +116,43 @@ func TestParseCanonicalTS_RejectsAnythingElse(t *testing.T) {
 		if _, err := parseCanonicalTS(s); err == nil {
 			t.Errorf("parseCanonicalTS(%q) accepted; must reject non-canonical", s)
 		}
+	}
+}
+
+func TestTextTSRefusesYearsWithoutACanonicalForm(t *testing.T) {
+	for _, tc := range []struct {
+		at time.Time
+		ok bool
+	}{
+		{time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC), true},
+		{time.Date(9999, 12, 31, 23, 59, 59, 999999000, time.UTC), true},
+		{time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC), false},
+		{time.Date(0, 12, 31, 0, 0, 0, 0, time.UTC), false},
+	} {
+		got, err := textTS(tc.at)
+		if tc.ok {
+			if err != nil {
+				t.Fatalf("textTS(%v) = %v", tc.at, err)
+			}
+			if _, err := parseCanonicalTS(got); err != nil {
+				t.Fatalf("%q does not parse back: %v", got, err)
+			}
+		} else if !errors.Is(err, errTimestampOutOfRange) {
+			t.Fatalf("textTS(%v) = %q, %v; want errTimestampOutOfRange", tc.at, got, err)
+		}
+	}
+}
+
+func TestSQLiteStoreRefusesATimestampPastYear9999(t *testing.T) {
+	db := openMemSQLite(t)
+	store, err := NewSQLiteStore(db, "audit_year")
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := nodeSeqRow("evt-d0000000000000000001")
+	row.Timestamp = time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)
+	_, err = store.AllocateAndInsertOriginated(context.Background(), row)
+	if !errors.Is(err, errTimestampOutOfRange) || !rejectsRow(err) {
+		t.Fatalf("insert = %v, want a refused errTimestampOutOfRange", err)
 	}
 }

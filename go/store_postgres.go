@@ -299,8 +299,19 @@ func (s *PostgresStore) insertRowExec(ctx context.Context, exec execContext, row
 	if err != nil {
 		detail = []byte("{}")
 	}
+	// A text column holds the canonical form, which has no year past 9999.
+	if s.tsText {
+		if _, err := textTS(row.Timestamp); err != nil {
+			return 0, err
+		}
+	}
 	var shippedAt any
 	if row.ShippedAt != nil {
+		if s.shippedText {
+			if _, err := textTS(*row.ShippedAt); err != nil {
+				return 0, err
+			}
+		}
 		shippedAt = timeArg(*row.ShippedAt, s.shippedText)
 	}
 	piiFlag := 0
