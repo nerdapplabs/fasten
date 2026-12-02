@@ -13,9 +13,9 @@ import dataclasses
 from datetime import datetime, timezone
 
 from fasten import AuditRow, Engine, verify_chain
-from fasten.engine import _row_hash
 from fasten.store.sqlite import SQLiteStore
 
+from ._chain_oracle import _row_hash
 
 # Identity of "this" engine (the hub / aggregator).
 HUB_SVC = "hub-svc"

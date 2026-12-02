@@ -170,7 +170,7 @@ def test_sealed_rows_read_back_and_verify(go_table):
 
 def test_row_go_wrote_reads_back(go_table):
     store, insert_as_go = go_table
-    row = seal("", dataclasses.replace(_row(), monotonic_seq=1))
+    row = seal("genesis", dataclasses.replace(_row(), monotonic_seq=1))
     insert_as_go(row)
     [got] = store.query(request_id=row.request_id)
     assert (got.id, got.monotonic_seq, got.timestamp) == (row.id, 1, row.timestamp)

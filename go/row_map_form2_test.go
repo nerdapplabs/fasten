@@ -116,7 +116,7 @@ func delRow() Row {
 }
 
 // Python's json.dumps(ensure_ascii=True) writes DEL (0x7f) as \u007f. The
-// hashes below come from python/fasten/chain.py for this row.
+// hashes below come from python/tests/_chain_oracle.py for this row.
 func TestCanonicalJSON_EscapesDELLikePython(t *testing.T) {
 	row := delRow()
 	if got := string(canonicalJSON(map[string]any{"s": "\x7f"})); got != `{"s":"\u007f"}` {
