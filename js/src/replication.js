@@ -19,22 +19,70 @@ import {
  */
 
 /**
- * The batch as chain rows. Throws ChainError naming the index of a row it
- * cannot read, a timestamp that is not RFC 3339 included, as the Python
- * and Go SDKs refuse such a row before ingest.
+ * The batch as chain rows, and its first unreadable row (spec §4). A row it
+ * cannot read, a timestamp that is not RFC 3339 included, is a break at its
+ * monotonic_seq, as in fasten-core: the rows below that seq are kept and
+ * the rest left out, and `unreadable` is that seq and the reason. A row
+ * whose seq cannot be read throws ChainError naming its index, since there
+ * is no seq to resync from.
  * @param {Iterable<unknown>} rows
- * @returns {ChainRow[]}
+ * @returns {{ rows: ChainRow[], unreadable: { seq: number, reason: string } | null }}
  */
 export function readBatch(rows) {
-	return [...rows].map((r, i) => {
+	/** @type {ChainRow[]} */
+	const read = [];
+	/** @type {{ seq: number, reason: string } | null} */
+	let unreadable = null;
+	[...rows].forEach((r, i) => {
 		try {
 			const row = toChainRow(/** @type {any} */ (r));
 			checkTimestamps(row);
-			return row;
+			read.push(row);
 		} catch (err) {
-			throw new ChainError(`rows[${i}]: ${err.message}`);
+			const raw = rawFields(r);
+			const seq = raw?.monotonic_seq;
+			if (!Number.isSafeInteger(seq) || seq < 0) {
+				throw new ChainError(`rows[${i}]: ${err.message}`);
+			}
+			if (unreadable === null || seq < unreadable.seq) {
+				const id = typeof raw.id === "string" ? raw.id : "?";
+				unreadable = { seq, reason: `row ${id}: ${err.message}` };
+			}
 		}
 	});
+	const cut = unreadable?.seq;
+	return {
+		rows: cut === undefined ? read : read.filter((r) => r.monotonic_seq < cut),
+		unreadable,
+	};
+}
+
+// The object a batch entry holds, a JSON string parsed, or null.
+function rawFields(r) {
+	if (typeof r === "string") {
+		try {
+			r = JSON.parse(r);
+		} catch {
+			return null;
+		}
+	}
+	return r !== null && typeof r === "object" ? /** @type {any} */ (r) : null;
+}
+
+/**
+ * The ingest result with the batch's unreadable row, if any, as its break
+ * when nothing broke before it, as fasten-core reports it.
+ * @param {IngestResult} result
+ * @param {{ seq: number, reason: string } | null} unreadable
+ * @returns {IngestResult}
+ */
+export function cutAtUnreadable(result, unreadable) {
+	if (unreadable === null || result.rejectedFromSeq !== null) return result;
+	return {
+		inserted: result.inserted,
+		rejectedFromSeq: unreadable.seq,
+		reason: unreadable.reason,
+	};
 }
 
 /**

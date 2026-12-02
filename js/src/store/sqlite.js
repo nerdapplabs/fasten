@@ -33,6 +33,7 @@ import {
 import {
 	conflictSync,
 	cutAtConflict,
+	cutAtUnreadable,
 	ingestWithoutLocalNode,
 	readBatch,
 	skippedUnsealed,
@@ -477,12 +478,13 @@ export class SqliteStore {
 	 * @returns {Promise<{ inserted: number, rejectedFromSeq: number | null, reason: string | null }>}
 	 */
 	async ingestReplicated(rows, { localNodeId } = {}) {
-		const batch = readBatch(rows);
-		return ingestWithoutLocalNode(
+		const { rows: batch, unreadable } = readBatch(rows);
+		const result = await ingestWithoutLocalNode(
 			async (rs) => this._ingest(rs),
 			batch,
 			localNodeId,
 		);
+		return cutAtUnreadable(result, unreadable);
 	}
 
 	_ingest(batch) {
