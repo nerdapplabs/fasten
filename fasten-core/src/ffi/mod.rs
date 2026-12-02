@@ -12,6 +12,7 @@
 
 mod util;
 pub(crate) mod catalog;
+pub(crate) mod chain;
 pub(crate) mod drainer;
 pub(crate) mod redact;
 
@@ -188,6 +189,43 @@ pub unsafe extern "C" fn fasten_store_open(
     }
 }
 
+/// Open an existing audit table read-only: nothing is created or altered,
+/// and every write is refused. A missing table is an error. Arguments and
+/// result as for `fasten_store_open`.
+#[no_mangle]
+pub unsafe extern "C" fn fasten_store_open_readonly(
+    backend: *const c_char,
+    connstr: *const c_char,
+    table: *const c_char,
+    out_err: *mut *mut c_char,
+) -> *mut FastenStoreHandle {
+    let result = guarded(|| {
+        let backend = read_req(backend)?;
+        let connstr = read_req(connstr)?;
+        let table = read_req(table)?;
+
+        let store: Arc<dyn Store> = match backend {
+            #[cfg(feature = "sqlite")]
+            "sqlite" => Arc::new(crate::store::sqlite::SqliteStore::open_readonly(connstr, table)?),
+
+            #[cfg(feature = "postgres")]
+            "postgres" => Arc::new(crate::store::postgres::PostgresStore::connect_readonly(connstr, table)?),
+
+            other => return Err(Error::UnknownBackend(other.to_owned())),
+        };
+
+        Ok(Box::into_raw(Box::new(FastenStoreHandle::new(store))))
+    });
+
+    match result {
+        Ok(ptr) => ptr,
+        Err((_code, msg)) => {
+            set_error(out_err, &msg);
+            std::ptr::null_mut()
+        }
+    }
+}
+
 /// Insert a JSON-encoded audit row.
 ///
 /// `monotonic_seq` 0 means the store allocates the next seq for the node and
@@ -213,6 +251,42 @@ pub unsafe extern "C" fn fasten_store_insert(
         Ok(())
     });
     result_to_rc(r, out_err)
+}
+
+/// [`fasten_store_insert`], returning the row as stored
+/// (`Store::insert_stored`): the seq and chain fields the store gave it, or
+/// for an id already stored, that stored row. A different row already
+/// stored under the id is an error rather than ignored. A new symbol, so a
+/// host built against the three-argument insert keeps working.
+///
+/// `out_row_json`:  must be non-NULL; set on success to a heap-allocated
+///                  JSON object, freed with `fasten_store_free_str`.
+#[no_mangle]
+pub unsafe extern "C" fn fasten_store_insert_returning(
+    handle: *mut FastenStoreHandle,
+    row_json: *const c_char,
+    out_row_json: *mut *mut c_char,
+    out_err: *mut *mut c_char,
+) -> FastenErrorCode {
+    let r = guarded(|| {
+        let h = enter(handle)?;
+        if out_row_json.is_null() {
+            return Err(Error::NullArg);
+        }
+        let json_str = read_req(row_json)?;
+        let row: Row = serde_json::from_str(json_str)?;
+        Ok(serde_json::to_string(&h.store.insert_stored(&row)?)?)
+    });
+    match r {
+        Ok(json) => {
+            set_error(out_row_json, &json);
+            FastenErrorCode::Ok
+        }
+        Err((code, msg)) => {
+            set_error(out_err, &msg);
+            code
+        }
+    }
 }
 
 /// Verify the backend is reachable (lightweight `SELECT 1`).

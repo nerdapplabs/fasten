@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from . import replication
 from .attrs import Anchor, AuditRow
-from .chain import ChainVerifyResult, seal, verify_chain
+from .chain import ChainInputError, ChainVerifyResult, seal, verify_chain
 from .codes import AuditCatalogError, Domain, Meta, RetentionClass, Severity, register, registry
 from .context import (
     current_request_id,
@@ -70,6 +70,7 @@ __all__ = [
     # config dataclass
     "FastenConfig",
     # hash chain verification
+    "ChainInputError",
     "ChainVerifyResult",
     "verify_chain",
     "seal",

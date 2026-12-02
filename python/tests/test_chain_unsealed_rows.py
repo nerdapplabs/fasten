@@ -140,3 +140,12 @@ def test_a_capture_with_both_stdout_lines_checks_the_sealed_rows():
     result = verify_chain(phase1 + tail_edited)
     assert not result.ok and result.first_break_at == 3
 
+
+
+def test_first_sealed_row_after_an_unsealed_one_must_link_to_genesis():
+    # A deleted sealed prefix replaced by one unsealed row must not pass.
+    head = _unsealed(_row(1), prev_hash="")
+    bad = _chain([2], prev="deadbeef" * 8)
+    r = verify_chain([head] + bad)
+    assert (r.ok, r.first_break_at) == (False, 2)
+    assert r.reason == f"row {bad[0].id}: first sealed row does not link to genesis"

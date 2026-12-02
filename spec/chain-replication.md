@@ -342,6 +342,23 @@ deployment SHOULD accept a node's rows only from that node.
   row, in the batch and in the store, is not inserted (§5) and is not a break.
   If the store holds a sealed row for its node at a lower seq, it is a break at
   that row, with the reason `verify_chain` gives (§2).
+- **Unreadable rows.** A row ingest cannot read is a break at its
+  `monotonic_seq`, as a row that does not verify: the rows below that seq
+  are ingested, and `rejected_from_seq` is that seq unless an earlier break
+  comes first. A row is unreadable when:
+  - it is not a JSON object;
+  - a text field (`id`, `wire_version`, `origin_id`, `timestamp`, `code`,
+    `action`, `severity`, `service_id`, `source_node_id`, `tenant_id`,
+    `actor`, `actor_kind`, `target`, `category`, `domain`, `method`,
+    `request_id`, `shipped_at`, `canonical_form_id`, `prev_hash`, `hash`,
+    `detail_salt`, `detail_commitment`) is present, not null, and not a
+    string, or holds an unpaired surrogate;
+  - `pii_in_detail` is present and not null, `true`, `false`, `0` or `1`;
+  - `timestamp`, or a non-null `shipped_at`, is not an RFC 3339 timestamp.
+
+  A row whose `monotonic_seq` is missing, or not a JSON number of digits
+  only (so not `3.0` or `-1`), refuses the whole batch, since there is no
+  seq to resync from.
 - **`IngestResult`** reports:
   - `inserted`: rows passed to the idempotent insert,
   - `rejected_from_seq`: the `monotonic_seq` of the first broken row, or null
@@ -614,6 +631,18 @@ Rows deleted from the start of a chain show only when a checkpoint given
 to the verify falls among them. Deleting rows below every given checkpoint
 looks the same as a purge, so the checkpoints since the latest purge cover
 only what was written after it.
+
+A verifier that takes the purge time from the operator it audits (such as
+`fasten verify --purged-at`) MUST NOT filter by time alone, since a time
+after a cut-off tail's checkpoint would hide the cut. A checkpoint taken
+before the purge is left out only when its seq is below the node's lowest
+sealed row; one at that row's seq minus 1 MUST equal the row's
+`prev_hash`. A purge that empties a node lets its seqs start again at 1:
+when the node's chain starts at genesis with a row written after the
+purge, an older checkpoint at or above that row cannot be told from a
+re-seal, so a mismatch leaves the node unverified rather than broken. A
+node whose rows and checkpoints all predate the purge is reported as
+purged, not left out.
 
 A checkpoint covers a node's rows up to its seq. Rows written after a
 node's newest checkpoint are not covered until the next checkpoint is

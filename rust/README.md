@@ -69,6 +69,24 @@ fn main() -> Result<(), fasten::Error> {
 }
 ```
 
+To send the lines somewhere else, such as a file or a log shipper, set
+`Config::output` to a function that takes each line: one JSON object,
+without a newline. It runs on the thread that wrote the row and must be safe
+to call from several. If it panics, only that line is lost and the row is
+still stored, though the panic hook still prints and a build with `panic =
+"abort"` aborts. SDK self-reports stay on stderr. Keep it fast: a slow one
+holds up the background writer, and once the queue is full, every emit.
+Don't emit audit
+rows from it: a sealed line is written on the background writer, and once
+the queue is full an emit there waits for that same writer.
+
+```rust
+let cfg = fasten::Config {
+    output: Some(std::sync::Arc::new(|line: &str| shipper.send(line))),
+    ..Default::default()
+};
+```
+
 ## Worked example: tiny_http service
 
 A minimal HTTP service with `X-Request-ID` propagation and one audit row per

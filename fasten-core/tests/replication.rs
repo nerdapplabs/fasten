@@ -144,11 +144,12 @@ fn check_conflicts(store: &dyn Store) {
     let r = store.ingest_replicated(&chain("node-2", &[1, 2], "l"), Some("node-2")).unwrap();
     assert_eq!(got(&r), (0, Some(1)));
     assert_eq!(r.reason.as_deref(), Some("row l-1: source_node_id 'node-2' is this node"));
-    // A timestamp the other stores cannot read refuses the batch.
+    // A timestamp the other stores cannot read is a break at its seq.
     let mut bad = wire(1, "t-1", "node-3");
     bad.timestamp = "0000-01-01T00:00:00Z".into();
-    let err = store.ingest_replicated(&[ReplicatedRow::from(seal("genesis", &bad).unwrap())], None).unwrap_err();
-    assert!(matches!(err, Error::RowRejected(_)), "{err:?}");
+    let r = store.ingest_replicated(&[ReplicatedRow::from(seal("genesis", &bad).unwrap())], None).unwrap();
+    assert_eq!(got(&r), (0, Some(1)));
+    assert_eq!(r.reason.as_deref(), Some("row t-1: timestamp is not an RFC 3339 timestamp"));
     // An insert error part-way stores nothing.
     let mut batch = chain("node-4", &[1, 2], "p");
     batch.push(ReplicatedRow::from(seal("genesis", &wire(1 << 63, "huge", "node-5")).unwrap()));

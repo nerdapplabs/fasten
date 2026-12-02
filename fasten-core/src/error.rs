@@ -108,7 +108,9 @@ pub enum Error {
     InvalidTimestamp(String),
 
     /// Another row already holds this `(source_node_id, monotonic_seq)`.
-    /// Retrying cannot help, so the drainer dead-letters the row at once.
+    /// For a row with its own seq retrying cannot help, so the drainer
+    /// dead-letters it at once; for an allocated row (seq 0) it is a race
+    /// with another writer, and a retry takes the next seq.
     #[error("seq clash: {0}")]
     SeqClash(String),
 
@@ -128,6 +130,20 @@ pub enum Error {
     /// was stored. The drainer retries the row.
     #[error("seal: {0}")]
     Seal(String),
+
+    /// A row, checkpoint or batch argument is not the JSON the call takes.
+    /// Read with the chain's own parser, so number tokens stay exact.
+    #[error("row JSON: {0}")]
+    BadRow(String),
+}
+
+impl From<crate::chain::ChainError> for Error {
+    fn from(e: crate::chain::ChainError) -> Self {
+        match e {
+            crate::chain::ChainError::Random(m) => Error::Seal(m),
+            other => Error::BadRow(other.to_string()),
+        }
+    }
 }
 
 /// A replicated batch with a row the stores cannot hold is refused whole.
@@ -159,6 +175,7 @@ pub enum FastenErrorCode {
     ErrDomainMismatch = 8, // Meta.domain disagrees with register(domain, ...)
     ErrDuplicateCode  = 9, // duplicate code already registered
     ErrDrainerStopped = 10, // drainer is stopping; the row was not queued
+    ErrRowRejected  = 11,  // the store refused the row itself; retrying cannot help
     ErrUnknown      = 99,  // internal panic or unexpected error
 }
 
@@ -177,6 +194,8 @@ impl From<&Error> for FastenErrorCode {
             Error::DuplicateCode(_)    => FastenErrorCode::ErrDuplicateCode,
             Error::DrainerNotInstalled => FastenErrorCode::ErrNullArg,
             Error::DrainerStopped      => FastenErrorCode::ErrDrainerStopped,
+            // A negative rc is the host saying the row itself was refused.
+            Error::CallbackFailed(rc) if *rc < 0 => FastenErrorCode::ErrRowRejected,
             Error::CallbackFailed(_)   => FastenErrorCode::ErrBackend,
             Error::TlsUnavailable(_)   => FastenErrorCode::ErrBackend,
             Error::TlsConnector(_)     => FastenErrorCode::ErrBackend,
@@ -187,12 +206,44 @@ impl From<&Error> for FastenErrorCode {
             // The patterns arrive as a JSON argument and fail its validation.
             Error::InvalidPattern(..)  => FastenErrorCode::ErrBadJson,
             Error::Store(_)            => FastenErrorCode::ErrBackend,
-            Error::RowRejected(_)      => FastenErrorCode::ErrBackend,
+            Error::RowRejected(_)      => FastenErrorCode::ErrRowRejected,
             Error::Seal(_)             => FastenErrorCode::ErrBackend,
+            Error::BadRow(_)           => FastenErrorCode::ErrBadJson,
             #[cfg(feature = "sqlite")]
             Error::Sqlite(_)           => FastenErrorCode::ErrBackend,
             #[cfg(feature = "postgres")]
             Error::Postgres(_)         => FastenErrorCode::ErrBackend,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chain::ChainError;
+
+    /// A salt that cannot be drawn is the library's failure, not the
+    /// caller's input; anything else the chain parser refuses is.
+    #[test]
+    fn chain_errors_map_to_their_codes() {
+        let code = |e: ChainError| FastenErrorCode::from(&Error::from(e));
+        assert_eq!(code(ChainError::Random("no entropy".into())), FastenErrorCode::ErrBackend);
+        assert_eq!(code(ChainError::Field("row", "not an object")), FastenErrorCode::ErrBadJson);
+        assert_eq!(code(ChainError::Json { at: 0, what: "x" }), FastenErrorCode::ErrBadJson);
+    }
+
+    /// A caller can tell a row that will never be stored from a failure
+    /// worth retrying. A seq clash stays a backend error: the code cannot
+    /// tell an allocated row's race, which a retry wins, from a clash at a
+    /// row's own seq, which it never does.
+    #[test]
+    fn a_refused_row_has_its_own_code() {
+        let code = |e: Error| FastenErrorCode::from(&e);
+        assert_eq!(code(Error::RowRejected("r".into())), FastenErrorCode::ErrRowRejected);
+        assert_eq!(FastenErrorCode::ErrRowRejected as i32, 11);
+        assert_eq!(code(Error::CallbackFailed(-1)), FastenErrorCode::ErrRowRejected);
+        assert_eq!(code(Error::CallbackFailed(-7)), FastenErrorCode::ErrRowRejected);
+        assert_eq!(code(Error::CallbackFailed(1)), FastenErrorCode::ErrBackend);
+        assert_eq!(code(Error::SeqClash("s".into())), FastenErrorCode::ErrBackend);
     }
 }

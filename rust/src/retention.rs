@@ -133,8 +133,8 @@ fn redact_expired_until(
         let row = EmitBuilder::new(AUDIT_ROW_REDACTED, c.id.clone())
             .detail(detail)
             .build_row(cfg)?;
-        EmitBuilder::write_audit_stdout(&row);
-        crate::engine::store_row(&**store, &row)?;
+        EmitBuilder::write_audit_stdout(&row, cfg.output.as_ref());
+        crate::engine::store_row(&**store, &row, cfg.output.as_ref())?;
         redacted.extend(store.redact_rows(std::slice::from_ref(&c.id))?);
     }
     Ok(redacted)

@@ -1,0 +1,139 @@
+"""init(output=...): each NDJSON line goes to the function instead of stdout.
+Audit rows and sys and api lines written through fasten arrive as one JSON
+object per call, without a newline; SDK self-reports stay on stderr."""
+from __future__ import annotations
+
+import json
+import logging
+import threading
+
+import pytest
+
+import fasten
+
+
+def _init(mem_store, output, strategy="raise"):
+    fasten.init(service_id="svc", node_id="n", audit_store=mem_store,
+                audit_store_failure_strategy=strategy, output=output)
+
+
+def _parsed(lines: list[str]) -> list[dict]:
+    assert all(not line.endswith("\n") for line in lines)
+    return [json.loads(line) for line in lines]
+
+
+def test_audit_and_sys_lines_go_to_the_output(mem_store, capsys):
+    lines: list[str] = []
+    _init(mem_store, lines.append)
+    row = fasten.emit(code="USER_CREATED", target="u-1")
+    fasten.log.info("worker.tick", n=1)
+
+    objs = _parsed(lines)
+    assert [o["shape"] for o in objs] == ["audit", "audit", "sys"]
+    assert [o["id"] for o in objs[:2]] == [row.id, row.id]
+    assert [bool(o["hash"]) for o in objs[:2]] == [False, True]  # then sealed
+    assert objs[2]["event"] == "worker.tick"
+    assert capsys.readouterr().out == ""
+
+
+def test_the_drainer_thread_writes_the_sealed_line_to_the_output(mem_store, capsys):
+    lines: list[str] = []
+    _init(mem_store, lines.append, strategy="queue")
+    row = fasten.emit(code="USER_CREATED", target="u-1")
+    assert fasten.flush(5.0)
+
+    audit = [o for o in _parsed(lines) if o["shape"] == "audit"]
+    assert [(o["id"], bool(o["hash"])) for o in audit] == [(row.id, False), (row.id, True)]
+    assert capsys.readouterr().out == ""
+
+
+def test_api_lines_go_to_the_output(mem_store):
+    lines: list[str] = []
+    _init(mem_store, lines.append)
+    fasten.transport().write_api({"method": "GET", "path": "/x", "status": 200})
+    assert [o["shape"] for o in _parsed(lines)] == ["api"]
+
+
+def test_without_output_lines_go_to_stdout(mem_store, capsys):
+    _init(mem_store, None)
+    fasten.emit(code="USER_CREATED", target="u-1")
+    out = capsys.readouterr().out
+    assert out.endswith("\n") and json.loads(out.splitlines()[0])["shape"] == "audit"
+
+
+def test_init_again_without_output_goes_back_to_stdout(mem_store, capsys):
+    lines: list[str] = []
+    _init(mem_store, lines.append)
+    fasten.log.info("first")
+    seen = len(lines)
+    _init(mem_store, None)
+    fasten.log.info("second")
+    assert len(lines) == seen
+    events = [json.loads(line).get("event") for line in capsys.readouterr().out.splitlines()]
+    assert "second" in events
+
+
+def test_an_output_that_raises_costs_only_the_line(mem_store, capsys, caplog):
+    def broken(_line: str) -> None:
+        raise OSError("sink is down")
+
+    _init(mem_store, broken)
+    with caplog.at_level(logging.ERROR, logger="fasten"):
+        row = fasten.emit(code="USER_CREATED", target="u-1")
+        fasten.log.info("a")
+        fasten.log.info("b")
+    assert mem_store.query(request_id=row.request_id)
+    assert any(f"stdout line failed for {row.id}" in r.getMessage() for r in caplog.records)
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.count("fasten: output write failed (OSError)") == 1
+
+
+def test_self_reports_do_not_reach_the_output(capsys):
+    class Unsealing:
+        def __init__(self) -> None:
+            self.rows: list = []
+
+        def insert(self, row) -> None:
+            self.rows.append(row)
+
+        def ping(self) -> None:
+            pass
+
+    lines: list[str] = []
+    store = Unsealing()
+    fasten.init(service_id="svc", node_id="n", audit_store=store,
+                audit_store_failure_strategy="raise", output=lines.append)
+    fasten.emit(code="USER_CREATED", target="u-1")
+    assert store.rows
+    assert "audit_chain_unavailable" in capsys.readouterr().err
+    assert not any("audit_chain_unavailable" in line for line in lines)
+
+
+def test_threads_emitting_at_once_each_get_their_lines(mem_store):
+    lines: list[str] = []
+    lock = threading.Lock()
+
+    def sink(line: str) -> None:
+        with lock:
+            lines.append(line)
+
+    _init(mem_store, sink)
+    n_threads, per_thread = 8, 25
+
+    def work() -> None:
+        for _ in range(per_thread):
+            fasten.emit(code="USER_CREATED", target="u")
+
+    threads = [threading.Thread(target=work) for _ in range(n_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    audit = [o for o in _parsed(lines) if o["shape"] == "audit"]
+    assert len(audit) == 2 * n_threads * per_thread
+
+
+def test_output_must_be_callable(mem_store):
+    with pytest.raises(TypeError, match="output must be a function"):
+        _init(mem_store, "stdout")

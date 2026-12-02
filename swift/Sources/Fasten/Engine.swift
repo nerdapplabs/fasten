@@ -31,7 +31,8 @@ final class Engine: @unchecked Sendable {
         redactReplacement: String = "***",
         redactNumbers: Bool = false,
         strategy: FailureStrategy = .queue,
-        queueCapacity: Int = 500
+        queueCapacity: Int = 500,
+        output: (@Sendable (String) -> Void)? = nil
     ) {
         // Spec §10: build the new drainer and swap it in under the lock, so
         // no emit sees the slot empty, then flush and stop the old one.
@@ -64,6 +65,10 @@ final class Engine: @unchecked Sendable {
             if let old { retiring.append(old) }
             return (old, old?.unstoredTotal ?? 0)
         }
+        // After the swap: setting it waits for a line being written to
+        // stdout, which holds the transport lock and may be waiting for the
+        // swap.
+        transport.setOutput(output)
         log(level: "error", event: "audit_chain_unavailable", fields: [
             "store":  store.map { "\(type(of: $0))" } ?? "none",
             "reason": "the Swift SDK does not seal rows (spec 2.1); rows are written unsealed",
@@ -298,6 +303,7 @@ final class Engine: @unchecked Sendable {
             store = nil; strategy = .queue
             redactor = Redactor()
         }
+        transport.setOutput(nil)
     }
 }
 

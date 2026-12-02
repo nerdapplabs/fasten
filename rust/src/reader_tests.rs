@@ -263,7 +263,7 @@ fn exact_numbers_and_text_come_back() {
         row.origin_id = "evt-exact".into();
         row.monotonic_seq += 1;
         row.detail = crate::Json::parse(r#"{"big": 123456789012345678901234567890, "f": 75.0, "s": "é"}"#).unwrap();
-        row.detail_salt = Some("aa".repeat(16));
+        row.detail_salt = Some("aa".repeat(32));
         row.detail_commitment = Some(fasten_core::chain::detail_commitment(row.detail_salt.as_deref().unwrap(), &row.detail));
         let prev = row.hash.clone();
         row.prev_hash = prev.clone();

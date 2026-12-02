@@ -1174,6 +1174,9 @@ struct Globals {
     std::string       boot_request_id;
     std::atomic<bool> boot_over{false};
 
+    // Config::output, guarded by cfg_mu. Empty writes to stdout.
+    std::function<void(const std::string&)> output;
+
     std::function<void(const Row&)> audit_sink;
     std::mutex                      sink_mu;
     // emit() calls running a copy of audit_sink, and their end. Guarded by
@@ -1209,6 +1212,11 @@ struct Globals {
         return redact_cfg;
     }
 
+    std::function<void(const std::string&)> output_fn() const {
+        std::lock_guard<std::mutex> lk(cfg_mu);
+        return output;
+    }
+
     // Reset runtime state between tests: stops the drainer and clears config,
     // seq, the audit sink and the log rings. The code registry is kept.
     void reset_for_tests() {
@@ -1228,6 +1236,7 @@ struct Globals {
             failure_strategy = "queue";
             redact_cfg = RedactConfig{};
             boot_request_id.clear();
+            output = nullptr;
         }
         { std::lock_guard<std::mutex> lk(sink_mu); audit_sink = nullptr; }
         syslog_ring.clear();
@@ -1297,6 +1306,25 @@ inline void write_sys_line(std::ostream& out,
                            const std::string& level,
                            const std::string& event,
                            const KeyValues& fields);
+
+// Hand one NDJSON line (no newline) to Config::output, or write it to
+// stdout. A throwing output costs only the line, and stderr says so once
+// per process: the row is still stored.
+inline void write_stdout_line_(const std::string& line) {
+    const auto output = globals().output_fn();
+    if (!output) {
+        std::cout << line << "\n" << std::flush;
+        return;
+    }
+    try {
+        output(line);
+    } catch (...) {
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true)) {
+            std::cerr << "fasten: output write failed; rows are still stored" << std::endl;
+        }
+    }
+}
 
 inline void log_redact_failed_(int32_t rc) {
     // The core's error codes; the message is not logged, it may quote input.
@@ -1609,6 +1637,13 @@ struct Config {
     int                      queue_retry_max_ms     = 60000;
     bool                     disable_queue_jitter   = false; // false = jitter ON
     std::size_t              queue_drain_max_attempts = 50;  // then dead-letter
+
+    // Receives each NDJSON line instead of stdout: audit rows and the sys
+    // lines written through fasten::log, one JSON object per call without a
+    // newline. It runs on the thread that wrote the row, so it must be safe
+    // to call from several at once. A throw costs only that line. SDK
+    // self-reports still go to stderr. Empty writes to stdout.
+    std::function<void(const std::string&)> output;
 };
 
 inline void install_drainer_(const Config& cfg);
@@ -1669,6 +1704,7 @@ inline void init(Config cfg = {}) {
         g.redact_cfg       = std::move(redact_cfg);
         g.failure_strategy = std::move(strategy);
         g.boot_request_id  = std::move(boot_id);
+        g.output           = cfg.output;
     }
     g.boot_over = false;
     install_drainer_(cfg);
@@ -1739,7 +1775,12 @@ inline void write_sys_fields_(std::ostream& out,
     ring_row["timestamp"]  = ts;
     if (!tenant.empty()) ring_row["tenant_id"] = tenant;
     push_sys_row(std::move(ring_row));
-    out << js << std::flush;
+    if (&out == &std::cout) {
+        js.pop_back();  // the newline
+        write_stdout_line_(js);
+    } else {
+        out << js << std::flush;
+    }
 }
 
 template <typename KeyValues>
@@ -2049,9 +2090,9 @@ inline Row make_row_(const std::string& code, const EmitOpts& o) {
         row.detail = detail_::redact(o.fields, code);
     }
 
-    // NDJSON audit line on stdout: the row's JSON with "shape" first.
-    std::cout << "{\"shape\":\"audit\"," << row.to_json().substr(1) << "\n"
-              << std::flush;
+    // NDJSON audit line on stdout, or Config::output: the row's JSON with
+    // "shape" first.
+    write_stdout_line_("{\"shape\":\"audit\"," + row.to_json().substr(1));
     return row;
 }
 

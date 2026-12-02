@@ -158,10 +158,14 @@ fn core_to_sdk_row(r: &fasten_core::Row) -> crate::Row {
 /// stored. When the store sealed it, the sealed row is written to stdout,
 /// after the unsealed line `submit` wrote (spec §8). A failed write of that
 /// line is reported, not returned: the row is stored.
-pub(crate) fn store_row(store: &dyn AuditStore, row: &crate::Row) -> Result<crate::Row, Error> {
+pub(crate) fn store_row(
+    store: &dyn AuditStore,
+    row: &crate::Row,
+    output: Option<&crate::Output>,
+) -> Result<crate::Row, Error> {
     let stored = store.allocate_and_insert_originated(row)?;
     if !stored.hash.is_empty() {
-        crate::EmitBuilder::write_audit_stdout(&stored);
+        crate::EmitBuilder::write_audit_stdout(&stored, output);
     } else if row.monotonic_seq == 0 && store.seals() && !UNSEALED_REPORTED.swap(true, Ordering::Relaxed) {
         // The store says it seals but gave back an unsealed row. Said once
         // per process, with the first such row.
@@ -178,14 +182,14 @@ static UNSEALED_REPORTED: AtomicBool = AtomicBool::new(false);
 
 // Lets the fasten-core drainer write through an SDK `AuditStore`.
 
-struct SdkStoreAdapter(Arc<dyn AuditStore>);
+struct SdkStoreAdapter(Arc<dyn AuditStore>, Option<crate::Output>);
 
 impl fasten_core::store::Store for SdkStoreAdapter {
     fn insert(&self, row: &fasten_core::Row) -> Result<(), fasten_core::Error> {
         let sdk_row = core_to_sdk_row(row);
         // Type only: a store error message can quote row values. The
         // drainer retries the row, unless the store rejected it.
-        store_row(&*self.0, &sdk_row).map(|_| ()).map_err(|e| {
+        store_row(&*self.0, &sdk_row, self.1.as_ref()).map(|_| ()).map_err(|e| {
             let kind = crate::retention::error_type(&e).into();
             match e {
                 crate::Error::AuditStoreRejected(_) => fasten_core::Error::RowRejected(kind),
@@ -262,7 +266,7 @@ fn fasten_env() -> Vec<(String, String)> {
 /// The store adapter the drainer writes through, for tests.
 #[cfg(test)]
 pub(crate) fn adapter_for_tests(store: Arc<dyn AuditStore>) -> impl fasten_core::store::Store {
-    SdkStoreAdapter(store)
+    SdkStoreAdapter(store, None)
 }
 
 pub struct Engine {
@@ -458,7 +462,7 @@ impl Engine {
 
         if strategy == "queue" {
             if let Some(s) = store {
-                self.install_drainer(s, DrainerConfig {
+                self.install_drainer(s, cfg_stored.output.clone(), DrainerConfig {
                     capacity, retry_initial, retry_max, retry_jitter, max_attempts,
                 });
             } else {
@@ -544,8 +548,13 @@ impl Engine {
         self.drainer.lock_or_recover().clone()
     }
 
-    pub(crate) fn install_drainer(&self, store: Arc<dyn AuditStore>, cfg: DrainerConfig) {
-        let new = Drainer::new(Box::new(SdkStoreAdapter(store)), cfg);
+    pub(crate) fn install_drainer(
+        &self,
+        store: Arc<dyn AuditStore>,
+        output: Option<crate::Output>,
+        cfg: DrainerConfig,
+    ) {
+        let new = Drainer::new(Box::new(SdkStoreAdapter(store, output)), cfg);
         let old = { let mut slot = self.drainer.lock_or_recover(); slot.replace(new) };
         if let Some(old) = old {
             let unstored_before = old.unstored_total();
@@ -720,8 +729,7 @@ impl Engine {
         let line = serde_json::Value::Object(line);
         #[cfg(test)]
         API_STDOUT.lock_or_recover().push(line.clone());
-        use std::io::Write as _;
-        let _ = writeln!(std::io::stdout().lock(), "{line}");
+        write_log_line(cfg.as_ref().and_then(|c| c.output.as_ref()), &line.to_string());
     }
 
     /// Write an SDK sys event to stderr, and to the sys stream.
@@ -749,7 +757,8 @@ impl Engine {
     /// Store a row the drainer refused and return it as stored. A failure
     /// is reported, not returned, and gives the row back as it was.
     pub(crate) fn store_inline(&self, store: &dyn AuditStore, row: crate::Row) -> crate::Row {
-        match store_row(store, &row) {
+        let output = self.config.lock_or_recover().as_ref().and_then(|c| c.output.clone());
+        match store_row(store, &row, output.as_ref()) {
             // Follows the drainer's audit_drain_abandoned.
             Ok(stored) => {
                 self.sys_event("info", "audit_drain_stored_inline", serde_json::json!({
@@ -830,7 +839,7 @@ fn write_sys(
         }
     }
     if stdout {
-        println!("{payload}");
+        write_log_line(cfg.and_then(|c| c.output.as_ref()), &payload.to_string());
     } else {
         // Not eprintln: a closed stderr must not panic the caller, which may
         // be reporting a row it has already stored.
@@ -866,6 +875,39 @@ static STDOUT_CLOSED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 pub(crate) fn close_stdout_for(service_id: &str) {
     STDOUT_CLOSED.lock_or_recover().push(service_id.to_string());
 }
+
+/// Hand one NDJSON line to `output`, or write it to stdout. A panicking
+/// output is an error for that line, as a failed stdout write is.
+pub(crate) fn write_line(output: Option<&crate::Output>, line: &str) -> std::io::Result<()> {
+    match output {
+        Some(f) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(line)))
+            .map_err(|_| std::io::Error::other("output panicked")),
+        None => {
+            #[cfg(test)]
+            REAL_STDOUT.lock_or_recover().push(line.to_string());
+            use std::io::Write as _;
+            writeln!(std::io::stdout().lock(), "{line}")
+        }
+    }
+}
+
+/// A sys or api line: a failed write is said once per process on stderr.
+/// Audit lines report each failure as `audit_stdout_failed` instead.
+fn write_log_line(output: Option<&crate::Output>, line: &str) {
+    if let Err(e) = write_line(output, line) {
+        if !LOG_LINE_FAILED.swap(true, Ordering::Relaxed) {
+            use std::io::Write as _;
+            let to = if output.is_some() { "output" } else { "stdout" };
+            let _ = writeln!(std::io::stderr().lock(), "fasten: {to} write failed ({e}); rows are still stored");
+        }
+    }
+}
+
+pub(crate) static LOG_LINE_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Lines that went to the real stdout, not to an output.
+#[cfg(test)]
+pub(crate) static REAL_STDOUT: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 #[cfg(test)]
 pub(crate) fn stdout_closed_for(service_id: &str) -> bool {
@@ -915,7 +957,7 @@ mod tests {
         let cfg = Config { service_id: "s".into(), node_id: "n".into(), ..Default::default() };
         let row = crate::EmitBuilder::new("ADAPTER_EVENT", "t").build_row(&cfg).unwrap();
         let row = sdk_row_to_core(&row);
-        let err = SdkStoreAdapter(Arc::new(FailStore)).insert(&row).unwrap_err();
+        let err = SdkStoreAdapter(Arc::new(FailStore), None).insert(&row).unwrap_err();
         assert!(matches!(&err, fasten_core::Error::Store(t) if t == "AuditStoreInsert"), "{err:?}");
     }
 }
@@ -942,9 +984,9 @@ mod adapter_tests {
     #[test]
     fn rejected_reaches_the_drainer_as_row_rejected() {
         let row = fasten_core::Row::default();
-        let err = SdkStoreAdapter(Arc::new(Refusing(true))).insert(&row).unwrap_err();
+        let err = SdkStoreAdapter(Arc::new(Refusing(true)), None).insert(&row).unwrap_err();
         assert!(matches!(err, fasten_core::Error::RowRejected(ref t) if t == "AuditStoreRejected"), "{err:?}");
-        let err = SdkStoreAdapter(Arc::new(Refusing(false))).insert(&row).unwrap_err();
+        let err = SdkStoreAdapter(Arc::new(Refusing(false)), None).insert(&row).unwrap_err();
         assert!(matches!(err, fasten_core::Error::Store(ref t) if t == "AuditStoreInsert"), "{err:?}");
     }
 
@@ -958,7 +1000,7 @@ mod adapter_tests {
                 Err(crate::Error::Seal("random source unavailable".into()))
             }
         }
-        let err = SdkStoreAdapter(Arc::new(Unsealable)).insert(&fasten_core::Row::default()).unwrap_err();
+        let err = SdkStoreAdapter(Arc::new(Unsealable), None).insert(&fasten_core::Row::default()).unwrap_err();
         assert!(matches!(err, fasten_core::Error::Store(ref t) if t == "Seal"), "{err:?}");
     }
 }

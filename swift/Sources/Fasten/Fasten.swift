@@ -76,6 +76,13 @@ public enum Fasten {
     ///   - redactNumbers: Check numbers with no fractional part (integers and
     ///                whole-number floats) against the card rule; a match
     ///                becomes "***CC***". Off by default.
+    ///   - output:    Receives each NDJSON line instead of stdout, one JSON
+    ///                object per call without a newline: every line the SDK
+    ///                would print, its own events included. It runs on the
+    ///                thread that wrote the row. Don't emit audit rows
+    ///                from it: a sealed line is written on the background
+    ///                writer, and once the queue is full an emit there
+    ///                waits for that same writer. `nil` writes to stdout.
     public static func configure(
         serviceID: String,
         nodeID: String,
@@ -85,13 +92,14 @@ public enum Fasten {
         queueCapacity: Int = 500,
         extraRedactKeys: [String] = Fasten.envRedactKeys(),
         redactReplacement: String = Fasten.envRedactReplacement(),
-        redactNumbers: Bool = Fasten.envRedactNumbers()
+        redactNumbers: Bool = Fasten.envRedactNumbers(),
+        output: (@Sendable (String) -> Void)? = nil
     ) throws {
         _defaultEngine.configure(
             serviceID: serviceID, nodeID: nodeID, tenantID: tenantID,
             store: store, extraRedactKeys: extraRedactKeys,
             redactReplacement: redactReplacement, redactNumbers: redactNumbers,
-            strategy: strategy, queueCapacity: queueCapacity
+            strategy: strategy, queueCapacity: queueCapacity, output: output
         )
     }
 

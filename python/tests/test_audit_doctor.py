@@ -57,6 +57,7 @@ def test_doctor_verifies_chain_oldest_first_clean_chain():
     chain = resp.json()["chain"]
     assert chain["verified"] is True
     assert chain["breaks"] == 0
+    assert chain["sealed_rows"] == 3
 
 
 def test_doctor_pinpoints_tampered_row_at_correct_seq():
@@ -110,6 +111,23 @@ def test_doctor_reports_breaks_null_when_no_rows_to_verify():
     chain = resp.json()["chain"]
     assert chain["verified"] is None
     assert chain["breaks"] is None
+
+
+def test_doctor_reports_null_when_no_sampled_row_is_sealed():
+    """verify_chain is ok over rows with no hash, having checked nothing.
+    That must not read as verified on a store that can chain."""
+    from fasten.chain import ChainVerifyResult
+    _init()
+    _emit_n(2)
+    unchecked = ChainVerifyResult(ok=True, total_rows=2, first_break_at=None,
+                                  reason=None, sealed_rows=0)
+    with patch("fasten.engine.verify_chain", return_value=unchecked):
+        chain = _client().get("/api/v1/logs/audit/doctor").json()["chain"]
+    assert chain["chain_unavailable"] is False
+    assert chain["verified"] is None
+    assert chain["breaks"] is None
+    assert chain["sealed_rows"] == 0
+    assert chain["reason"] == "no sealed rows in sample"
 
 
 # ── clock step back ────────────────────────────────────────────────────────

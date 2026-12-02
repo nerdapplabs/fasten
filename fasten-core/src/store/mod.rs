@@ -242,6 +242,18 @@ pub trait Store: Send + Sync {
     /// [`Store::insert_sealed`].
     fn insert(&self, row: &Row) -> Result<(), Error>;
 
+    /// Insert `row` as [`Store::insert`] does and return it as stored: with
+    /// the seq and chain fields the store gave it. A row with a seq of its
+    /// own is returned as given.
+    ///
+    /// When a row with this id is already stored, nothing is written. If
+    /// the stored row is the same event (and, for a row with its own seq,
+    /// at that seq with that hash), `row` comes back with the stored seq
+    /// and chain fields; otherwise the error is `RowRejected`.
+    fn insert_stored(&self, _row: &Row) -> Result<Row, Error> {
+        Err(Error::Unsupported("insert_stored"))
+    }
+
     /// Persist a sealed row from elsewhere exactly as it was sealed: every
     /// field as given, and `detail` as the text of `row.detail`
     /// ([`crate::chain::Json`]'s `Display`), so each number token and string
@@ -461,10 +473,11 @@ pub(crate) enum Outcome {
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 impl Outcome {
-    /// `row` as the store holds it. For a row already stored that is `row`
-    /// with the stored seq and chain fields, once the stored row is checked
-    /// to be the same event, at the same seq and hash when `row` has its
-    /// own; a different row under that id is `RowRejected`.
+    /// `row` as the store holds it. For a row already stored that is the
+    /// stored row, once it is checked to be the same event, at the same seq
+    /// and hash when `row` has its own; a different row under that id is
+    /// `RowRejected`. Its detail is the stored one, null once redacted, so
+    /// the row returned is the row stored and verifies as it does.
     pub(crate) fn stored(self, row: &Row) -> Result<Row, Error> {
         let (held, detail) = match self {
             Outcome::Inserted(stored) => return Ok(stored),
@@ -477,15 +490,7 @@ impl Outcome {
         if !same {
             return Err(differs(&row.id));
         }
-        Ok(Row {
-            monotonic_seq: held.monotonic_seq,
-            prev_hash: held.prev_hash,
-            hash: held.hash,
-            canonical_form_id: held.canonical_form_id,
-            detail_salt: held.detail_salt,
-            detail_commitment: held.detail_commitment,
-            ..row.clone()
-        })
+        Ok(held)
     }
 
     /// The result of `insert_sealed` for `row`: a row already stored must
@@ -608,6 +613,43 @@ pub(crate) const SELECT_COLUMNS: &str = "id,wire_version,origin_id,monotonic_seq
      actor,actor_kind,target,category,domain,method,\
      request_id,detail,pii_in_detail,shipped_at,\
      prev_hash,hash,canonical_form_id,detail_salt,detail_commitment";
+
+/// The columns of [`SELECT_COLUMNS`] that `has` lacks and that cannot be
+/// read as a default: a table without them is not an audit table.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn missing_required(addable: &[(&str, &str)], has: impl Fn(&str) -> bool) -> Vec<&'static str> {
+    SELECT_COLUMNS
+        .split(',')
+        .filter(|col| !addable.iter().any(|(name, _)| name == col) && !has(col))
+        .collect()
+}
+
+/// [`SELECT_COLUMNS`] for a table as it is. A column in `addable` (the
+/// columns `migrate` would add, with their DDL) that the table lacks is read
+/// as its default, so a store that may not alter the table can still read
+/// it; `read_as` gives an expression for a column read some other way, such
+/// as a timestamp held in another type.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn select_list(
+    addable: &[(&str, &str)],
+    has: impl Fn(&str) -> bool,
+    read_as: impl Fn(&str) -> Option<String>,
+) -> String {
+    SELECT_COLUMNS
+        .split(',')
+        .map(|col| {
+            if let Some((_, ddl)) = addable.iter().find(|(name, _)| *name == col) {
+                if !has(col) {
+                    let ty = ddl.split_whitespace().next().unwrap_or("TEXT");
+                    let default = ddl.split(" DEFAULT ").nth(1).unwrap_or("NULL");
+                    return format!("CAST({default} AS {ty}) AS {col}");
+                }
+            }
+            read_as(col).unwrap_or_else(|| col.to_string())
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
 
 /// The age purge (spec §2.3). Per node it deletes only the rows below the
 /// lowest seq it keeps, a row at or after the cutoff or, with
