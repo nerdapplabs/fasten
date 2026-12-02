@@ -137,7 +137,8 @@ class ErrorCodes(unittest.TestCase):
                   codegen._C_LOOSE, codegen._c_name, complete),
             "js": ("copy", path, "const ERR = {", "};", (codegen._JS_KEY,), None,
                    codegen._js_name, complete),
-            "cpp": ("copy", path, None, None, (codegen._CPP_KERR,), codegen._CPP_LOOSE,
+            "cpp": ("copy", path, None, None, (codegen._CPP_KERR, codegen._CPP_KERR_BRACE),
+                    codegen._CPP_LOOSE,
                     codegen._cpp_name, complete),
         }[kind]
         with mock.patch.object(codegen, "ERROR_CODE_COPIES", [entry]), \
@@ -226,6 +227,27 @@ class ErrorCodes(unittest.TestCase):
             with self.subTest(text=text), self.assertRaisesRegex(ValueError, "can't read"):
                 self.read(text, tokens=tokens, loose=loose)
 
+    def test_a_value_that_is_not_one_number_fails(self) -> None:
+        c = ((codegen._C_ENUM, codegen._C_DEFINE), codegen._C_LOOSE)
+        cpp = ((codegen._CPP_KERR, codegen._CPP_KERR_BRACE), codegen._CPP_LOOSE)
+        for text, (tokens, loose) in (
+                ("    FASTEN_ERR_BAD_BACKEND = 5 + 1,\n", c),
+                ("    FASTEN_OK = 0x42,\n", c),
+                ("#define FASTEN_ERR_BAD_JSON 3+1\n", c),
+                ("#define FASTEN_ERR_BAD_JSON 0x3\n", c),
+                ("static constexpr int32_t kErrBadJson = 3 + 1;\n", cpp),
+                ("static constexpr int32_t kErrBadJson{3 + 1};\n", cpp)):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "can't read"):
+                self.read(text, tokens=tokens, loose=loose)
+
+    def test_cpp_brace_init_is_read_and_a_comparison_is_not_a_definition(self) -> None:
+        got = self.read("static constexpr int32_t kErrBadJson{3};\n"
+                        "    if (kErrUnknown == rc) return;\n",
+                        tokens=(codegen._CPP_KERR, codegen._CPP_KERR_BRACE),
+                        loose=codegen._CPP_LOOSE, to_c=codegen._cpp_name)
+        self.assertEqual(got, {"FASTEN_ERR_BAD_JSON": 3})
+        self.assertEqual(self.check("static constexpr int32_t kErrBadJson{4};\n", kind="cpp"), 1)
+
     def test_a_name_defined_twice_fails(self) -> None:
         with self.assertRaisesRegex(ValueError, "more than once"):
             self.read("#define FASTEN_ERR_DUPLICATE_CODE 8\n    FASTEN_ERR_DUPLICATE_CODE = 9,\n")
@@ -276,6 +298,36 @@ class RepoErrorCodes(unittest.TestCase):
             py.write_text(src + "\nERR_DRAINER_STOPPED = 11\n")
             with mock.patch.object(codegen, "ROOT", root):
                 self.assertEqual(codegen.python_hand_copies(), ["ERR_DRAINER_STOPPED = 11"])
+
+    def _hand_copies(self, extra: str) -> list[str]:
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            py = root / "python" / "fasten" / "core_ffi.py"
+            py.parent.mkdir(parents=True)
+            src = (codegen.ROOT / "python" / "fasten" / "core_ffi.py").read_text()
+            py.write_text(src + extra)
+            with mock.patch.object(codegen, "ROOT", root):
+                return codegen.python_hand_copies()
+
+    def test_every_kind_of_binding_outside_the_block_is_found(self) -> None:
+        for line in ("ERR_BAD_JSON: int = 88", "_CATALOG_CODES |= {3}",
+                     "ERR_BAD_JSON, other = 88, 1", "from os import sep as ERR_BAD_JSON",
+                     "if (ERR_BAD_JSON := 88): pass"):
+            with self.subTest(line=line):
+                self.assertEqual(self._hand_copies(f"\n{line}\n"), [line])
+
+    def test_reading_a_constant_outside_the_block_is_not_a_copy(self) -> None:
+        self.assertEqual(self._hand_copies("\nx = ERR_BAD_JSON\nprint(_CATALOG_CODES)\n"), [])
+
+    def test_a_core_ffi_that_does_not_parse_fails_the_check(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            py = root / "python" / "fasten" / "core_ffi.py"
+            py.parent.mkdir(parents=True)
+            py.write_text("def broken(:\n")
+            with mock.patch.object(codegen, "ROOT", root), \
+                    mock.patch.object(codegen, "ERROR_CODE_COPIES", []):
+                self.assertEqual(codegen.check_error_codes(), 1)
 
 
 if __name__ == "__main__":

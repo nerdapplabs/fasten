@@ -28,6 +28,7 @@ exits 1 when one differs, since it can't change them.
 from __future__ import annotations
 
 import argparse
+import ast
 import difflib
 import json
 import pathlib
@@ -609,14 +610,19 @@ def check_pattern_lists(spec: dict) -> int:
 # file), the line that closes it, the regex for one code, how to turn its name
 # into the C name, and whether every code must be there (the C header) or
 # only the ones the copy names.
-_C_ENUM   = re.compile(r"^\s*(FASTEN_(?:OK|ERR_\w+))\s*=\s*(\d+)")
-_C_DEFINE = re.compile(r"^\s*#define\s+(FASTEN_ERR_\w+)\s+(\d+)\b")
+# Anchored at the end, so "= 5 + 1" or "= 0x42" is not read as its leading
+# digits: such a line falls to the loose pattern and fails as unreadable.
+_C_ENUM   = re.compile(r"^\s*(FASTEN_(?:OK|ERR_\w+))\s*=\s*(\d+)\s*,?\s*$")
+_C_DEFINE = re.compile(r"^\s*#define\s+(FASTEN_ERR_\w+)\s+(\d+)\s*$")
 _JS_KEY   = re.compile(r"^\s*([A-Z_]+):\s*(\d+),")
-_CPP_KERR = re.compile(r"^\s*(?:static\s+)?constexpr\s+int32_t\s+kErr(\w+)\s*=\s*(\d+);")
+_CPP_KERR = re.compile(r"^\s*(?:static\s+)?constexpr\s+int32_t\s+kErr(\w+)\s*=\s*(\d+)\s*;\s*$")
+_CPP_KERR_BRACE = re.compile(
+    r"^\s*(?:static\s+)?constexpr\s+int32_t\s+kErr(\w+)\s*\{\s*(\d+)\s*\}\s*;\s*$")
 # Anything that looks like a definition of a code. A line these match and the
 # strict patterns above don't is an error, not something to skip.
 _C_LOOSE   = re.compile(r"^\s*(?:#define\s+)?FASTEN_(?:OK|ERR_\w+)\b\s*(?:=|\S)")
-_CPP_LOOSE = re.compile(r"\bkErr\w+\s*=")
+# "=" or "{" after the name defines it; "==" compares it.
+_CPP_LOOSE = re.compile(r"\bkErr\w+\s*(?:=(?!=)|\{)")
 
 
 def _c_name(n: str) -> str:
@@ -644,7 +650,8 @@ ERROR_CODE_COPIES = [
      _js_name, False),
     ("js index", ROOT / "js" / "src" / "index.js",
      "export const CATALOG_ERR = Object.freeze({", "});", (_JS_KEY,), None, _js_name, False),
-    ("cpp", ROOT / "cpp" / "include" / "fasten.hpp", None, None, (_CPP_KERR,), _CPP_LOOSE,
+    ("cpp", ROOT / "cpp" / "include" / "fasten.hpp", None, None, (_CPP_KERR, _CPP_KERR_BRACE),
+     _CPP_LOOSE,
      _cpp_name, False),
 ]
 
@@ -682,15 +689,41 @@ def read_error_copy(path: pathlib.Path, opens: str | None, closes: str | None,
     return found
 
 
+_PY_ERROR_NAME = re.compile(r"^(?:OK|ERR_[A-Z_]+|_CATALOG_CODES)$")
+
+
 def python_hand_copies() -> list[str]:
-    """Error constants assigned in core_ffi.py outside the generated block,
-    which would replace the generated values."""
+    """Lines in core_ffi.py outside the generated block that bind an error
+    constant, which would replace the generated value: any assignment
+    (plain, annotated, augmented or :=) or import of the name. Raises
+    SyntaxError when the file does not parse."""
     path = ROOT / "python" / "fasten" / "core_ffi.py"
     text = path.read_text()
     b_start, _ = _find_marker(text, MARK_B)
-    _, e_end = _find_marker(text, MARK_E)
-    outside = text[:b_start] + text[e_end:] if b_start >= 0 and e_end >= 0 else text
-    return re.findall(r"(?m)^((?:OK|ERR_[A-Z_]+|_CATALOG_CODES)\s*=.*)$", outside)
+    e_start, _ = _find_marker(text, MARK_E)
+    if b_start >= 0 and e_start >= 0:
+        # Line numbers of the two marker lines, as ast counts them.
+        first, last = text.count("\n", 0, b_start) + 1, text.count("\n", 0, e_start) + 1
+    else:
+        first, last = 0, -1
+    lines = text.splitlines()
+    found: list[str] = []
+    for node in ast.walk(ast.parse(text, str(path))):
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
+            targets = [node.target]
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            names = [a.asname or a.name.split(".")[0] for a in node.names]
+            if any(_PY_ERROR_NAME.match(n) for n in names) and not first <= node.lineno <= last:
+                found.append(lines[node.lineno - 1].strip())
+            continue
+        else:
+            continue
+        bound = [n.id for t in targets for n in ast.walk(t) if isinstance(n, ast.Name)]
+        if any(_PY_ERROR_NAME.match(n) for n in bound) and not first <= node.lineno <= last:
+            found.append(lines[node.lineno - 1].strip())
+    return list(dict.fromkeys(found))
 
 
 def check_error_codes() -> int:
@@ -702,7 +735,12 @@ def check_error_codes() -> int:
         print(f"  ✗ error codes ({ERROR_RS.relative_to(ROOT)}): {exc}")
         return 1
     drift = 0
-    for line in python_hand_copies():
+    try:
+        hand = python_hand_copies()
+    except SyntaxError as exc:
+        print(f"  ✗ python error codes: core_ffi.py does not parse: {exc}")
+        hand, drift = [], 1
+    for line in hand:
         print(f"  ✗ python error codes: {line!r} is assigned outside the generated block")
         drift += 1
     for name, path, opens, closes, tokens, loose, to_c, complete in ERROR_CODE_COPIES:
