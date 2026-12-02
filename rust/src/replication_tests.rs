@@ -444,34 +444,34 @@ fn an_insert_error_part_way_stores_nothing() {
 }
 
 // The Python and Go stores cannot read a row whose timestamp does not
-// canonicalise, so the whole batch is refused and nothing is stored.
+// canonicalise, so it is a break at its seq (spec §4): the rows below it
+// are stored, and the reason does not repeat the value.
 #[test]
-fn a_timestamp_the_other_stores_cannot_read_refuses_the_batch() {
+fn a_timestamp_the_other_stores_cannot_read_is_a_break_at_its_seq() {
     for bad in ["0000-06-15T10:30:01Z", "2026-06-15T10:30:01+24:00", "9999-12-31T23:59:59-00:01", "June"] {
         for s in subjects() {
             let mut batch = chain(&[1, 2]);
             let mut r = row(3, "evt-3", "node-1", "u/1");
             r.timestamp = bad.to_string();
             batch.push(ReplicatedRow::from(seal(&batch[1].row.hash, &r)));
-            let err = s.store.ingest_replicated(&batch, None).unwrap_err();
-            assert!(matches!(&err, crate::Error::AuditStoreRejected(m) if m.contains("rows[2]")), "{err:?}");
-            assert!(!err.to_string().contains(bad), "{err}");
-            assert!(s.stored().is_empty(), "{}", s.name);
+            let res = s.store.ingest_replicated(&batch, None).unwrap();
+            assert_eq!((res.inserted, res.rejected_from_seq), (2, Some(3)), "{}", s.name);
+            assert_eq!(res.reason.as_deref(), Some("row evt-3: timestamp is not an RFC 3339 timestamp"));
+            assert_eq!(s.stored().len(), 2, "{}", s.name);
         }
     }
 }
 
 // shipped_at is not hashed, but the other stores read it back too.
 #[test]
-fn a_shipped_at_the_other_stores_cannot_read_refuses_the_batch() {
+fn a_shipped_at_the_other_stores_cannot_read_is_a_break_at_its_seq() {
     for s in subjects() {
         let mut batch = chain(&[1, 2]);
         batch[1].row.shipped_at = Some("0000-06-15T10:30:01Z".into());
-        let err = s.store.ingest_replicated(&batch, None).unwrap_err();
-        let text = err.to_string();
-        assert!(matches!(err, crate::Error::AuditStoreRejected(_)), "{}: {text}", s.name);
-        assert!(text.contains("rows[1]") && text.contains("shipped_at"), "{text}");
-        assert!(s.stored().is_empty(), "{}", s.name);
+        let res = s.store.ingest_replicated(&batch, None).unwrap();
+        assert_eq!((res.inserted, res.rejected_from_seq), (1, Some(2)), "{}", s.name);
+        assert!(res.reason.as_deref().is_some_and(|r| r.ends_with("shipped_at is not an RFC 3339 timestamp")));
+        assert_eq!(s.stored().len(), 1, "{}", s.name);
     }
 }
 

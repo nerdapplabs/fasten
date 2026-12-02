@@ -114,8 +114,9 @@ impl IngestResult {
     }
 }
 
-/// A row of the batch whose timestamp the stores cannot hold. The whole
-/// batch is refused and nothing is stored.
+/// A row of the batch whose timestamp the stores cannot hold. [`ingest`] no
+/// longer returns it: such a row is a break at its seq (spec §4). Kept so
+/// code that converts it still builds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct BatchError {
@@ -350,13 +351,11 @@ pub const STORED_MEANWHILE: &str = "ingest_replicated: rows kept being stored by
 /// result. `attempt` runs again, at most three times in all, while it
 /// returns `Ok(None)`; then `exhausted()` is the error.
 ///
-/// Every row's `timestamp` and `shipped_at` must be one
-/// [`canonical_timestamp`] accepts, or the batch is refused with a
-/// [`BatchError`] and nothing is stored.
-///
-/// With `local_node_id`, a row from that node is a break: the rows below
-/// the lowest-seq one are ingested, and that row is reported unless an
-/// earlier break is found. A node's own rows come from its emit path, never
+/// A row whose `timestamp` or `shipped_at` [`canonical_timestamp`] does not
+/// accept is unreadable (spec §4): a break at its seq, as a row that does
+/// not verify. So, with `local_node_id`, is a row from that node. The rows
+/// below the lowest such seq are ingested, and that row is reported unless
+/// an earlier break is found. A node's own rows come from its emit path, never
 /// from replication. An empty or absent `local_node_id` skips the check.
 ///
 /// For the stores of this crate and the SDK; not a stable API.
@@ -367,22 +366,28 @@ pub fn ingest<E: From<BatchError>>(
     mut attempt: impl FnMut(&Verified) -> Result<Option<IngestResult>, E>,
     exhausted: impl FnOnce() -> E,
 ) -> Result<IngestResult, E> {
-    for (index, r) in rows.iter().enumerate() {
-        let bad = |field| BatchError { index, id: r.row.id.clone(), field };
-        if canonical_timestamp(&r.row.timestamp).is_none() {
-            return Err(bad("timestamp").into());
-        }
-        if r.row.shipped_at.as_deref().is_some_and(|s| canonical_timestamp(s).is_none()) {
-            return Err(bad("shipped_at").into());
+    let local = local_node_id.filter(|n| !n.is_empty());
+    // The lowest-seq row that is a break before verifying: one whose
+    // timestamps no store can hold, or one from this node.
+    let mut first_cut: Option<(u64, String)> = None;
+    for r in rows {
+        let why = if canonical_timestamp(&r.row.timestamp).is_none() {
+            Some(format!("row {}: timestamp is not an RFC 3339 timestamp", r.row.id))
+        } else if r.row.shipped_at.as_deref().is_some_and(|s| canonical_timestamp(s).is_none()) {
+            Some(format!("row {}: shipped_at is not an RFC 3339 timestamp", r.row.id))
+        } else if local.is_some_and(|n| r.row.source_node_id == n) {
+            Some(format!("row {}: source_node_id '{}' is this node", r.row.id, local.unwrap_or_default()))
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            if first_cut.as_ref().is_none_or(|(at, _)| r.row.monotonic_seq < *at) {
+                first_cut = Some((r.row.monotonic_seq, why));
+            }
         }
     }
-    let local = local_node_id.filter(|n| !n.is_empty());
-    let first_local = rows
-        .iter()
-        .filter(|r| local.is_some_and(|n| r.row.source_node_id == n))
-        .min_by_key(|r| r.row.monotonic_seq);
-    let kept: Vec<ReplicatedRow> = match first_local {
-        Some(first) => rows.iter().filter(|r| r.row.monotonic_seq < first.row.monotonic_seq).cloned().collect(),
+    let kept: Vec<ReplicatedRow> = match &first_cut {
+        Some((at, _)) => rows.iter().filter(|r| r.row.monotonic_seq < *at).cloned().collect(),
         None => rows.to_vec(),
     };
     let v = verify_batch(&kept);
@@ -400,12 +405,8 @@ pub fn ingest<E: From<BatchError>>(
     let Some(result) = result else {
         return Err(exhausted());
     };
-    match (first_local, result.rejected_from_seq) {
-        (Some(first), None) => Ok(IngestResult::cut(
-            result.inserted,
-            first.row.monotonic_seq,
-            format!("row {}: source_node_id '{}' is this node", first.row.id, local.unwrap_or_default()),
-        )),
+    match (first_cut, result.rejected_from_seq) {
+        (Some((at, why)), None) => Ok(IngestResult::cut(result.inserted, at, why)),
         _ => Ok(result),
     }
 }

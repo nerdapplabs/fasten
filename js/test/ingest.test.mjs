@@ -309,6 +309,28 @@ for (const [name, make] of BACKENDS) {
             assert.match(res2.reason, /hash mismatch/);
         });
 
+        test('unreadable rows follow the spec list, whatever form the batch takes', async () => {
+            const rows = chain([1, 2, 3]);
+            // A pii_in_detail that is not a boolean, 0 or 1 is unreadable.
+            const s = await fresh();
+            const res = await s.ingestReplicated([rows[0], rows[1], { ...rows[2], pii_in_detail: 'yes' }]);
+            assert.equal(res.rejectedFromSeq, 3);
+            assert.match(res.reason, /pii_in_detail/);
+            // Rows from the chain's own parser cut at a numeric actor, as text does.
+            const t = await fresh();
+            const text = [rows[0], rows[1], { ...rows[2], actor: 7 }].map((r) => JSON.stringify(r));
+            const parsed = text.map((x) => parseJson(x));
+            const viaParsed = await t.ingestReplicated(parsed);
+            assert.equal(viaParsed.rejectedFromSeq, 3);
+            const u = await fresh();
+            assert.equal((await u.ingestReplicated(text)).rejectedFromSeq, 3);
+            // A seq written 3.0 is not an unsigned integer: the batch is refused.
+            const v = await fresh();
+            const badSeq = JSON.stringify({ ...rows[2], actor: 7 }).replace('"monotonic_seq":3', '"monotonic_seq":3.0');
+            await assert.rejects(v.ingestReplicated([JSON.stringify(rows[0]), badSeq]), ChainError);
+            assert.deepEqual(await stored(v), []);
+        });
+
         test('a timestamp that is not RFC 3339 is refused by insert, insertSealed and ingest', async () => {
             const s = await fresh();
             // Row 1 sealed once, so each pass re-delivers the same row.

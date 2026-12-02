@@ -523,11 +523,14 @@ fn rows_replicate(src: &Handle, dst: &Handle) {
     assert_eq!(no_out.unwrap_err().0, FastenErrorCode::ErrNullArg);
     assert!(stored().is_empty());
 
-    // A timestamp the stores cannot hold refuses the whole batch.
+    // A timestamp the stores cannot hold is a break at its seq (spec §4):
+    // the rows below it are stored.
     let mut undated = mine.clone();
     undated[1] = undated[1].replace("2026-01-01T00:00:02.000000Z", "yesterday");
-    assert_eq!(ingest(&undated, None).unwrap_err().0, FastenErrorCode::ErrRowRejected);
-    assert!(stored().is_empty());
+    let cut = ingest(&undated, None).unwrap();
+    assert_eq!((cut["inserted"].clone(), cut["rejected_from_seq"].clone()), (json!(1), json!(2)), "{cut}");
+    assert!(cut["reason"].as_str().unwrap().ends_with(": timestamp is not an RFC 3339 timestamp"), "{cut}");
+    assert_eq!(stored().len(), 1);
 
     // This node's own rows never arrive by replication.
     let refused = ingest(&mine, Some("c")).unwrap();
@@ -674,6 +677,7 @@ mod postgres {
         let (a, b, c) = (t.name("ffi_chain_a"), t.name("ffi_chain_b"), t.name("ffi_chain_c"));
         let h = open("postgres", &dsn, &a);
         insert_returns_the_stored_row(&h);
+        insert_returning_gives_a_redacted_row_as_stored(&h);
         sealed_rows_round_trip(&h);
         store_calls_refuse_bad_arguments(&h);
         rows_replicate(&open("postgres", &dsn, &b), &open("postgres", &dsn, &c));

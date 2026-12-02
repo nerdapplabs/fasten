@@ -9,6 +9,9 @@ import {
 	ChainError,
 	checkTimestamps,
 	compareCodePoints,
+	JsonNumber,
+	parseJson,
+	readSeq,
 	toChainRow,
 	verifyChain,
 } from "./chain.js";
@@ -34,14 +37,17 @@ export function readBatch(rows) {
 	/** @type {{ seq: number, reason: string } | null} */
 	let unreadable = null;
 	[...rows].forEach((r, i) => {
+		const raw = rawFields(r);
 		try {
-			const row = toChainRow(/** @type {any} */ (r));
+			const row = toChainRow(/** @type {any} */ (raw ?? r));
 			checkTimestamps(row);
+			readPii(raw?.pii_in_detail);
 			read.push(row);
 		} catch (err) {
-			const raw = rawFields(r);
-			const seq = raw?.monotonic_seq;
-			if (!Number.isSafeInteger(seq) || seq < 0) {
+			let seq;
+			try {
+				seq = readSeq(raw?.monotonic_seq);
+			} catch {
 				throw new ChainError(`rows[${i}]: ${err.message}`);
 			}
 			if (unreadable === null || seq < unreadable.seq) {
@@ -57,16 +63,32 @@ export function readBatch(rows) {
 	};
 }
 
-// The object a batch entry holds, a JSON string parsed, or null.
+// The object a batch entry holds, a JSON string parsed with the chain's
+// own parser (so number tokens are kept), or null.
 function rawFields(r) {
 	if (typeof r === "string") {
 		try {
-			r = JSON.parse(r);
+			r = parseJson(r);
 		} catch {
 			return null;
 		}
 	}
 	return r !== null && typeof r === "object" ? /** @type {any} */ (r) : null;
+}
+
+// pii_in_detail as fasten-core's ingest reads it: absent, null, a boolean,
+// or 0 or 1. Anything else makes the row unreadable.
+function readPii(x) {
+	if (x === undefined || x === null || typeof x === "boolean") return;
+	const token =
+		x instanceof JsonNumber
+			? x.token
+			: typeof x === "number" || typeof x === "bigint"
+				? String(x)
+				: null;
+	if (token !== "0" && token !== "1") {
+		throw new ChainError('row field "pii_in_detail": not a boolean');
+	}
 }
 
 /**

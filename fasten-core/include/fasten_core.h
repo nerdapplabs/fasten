@@ -165,7 +165,8 @@ FastenErrorCode fasten_store_insert(
  * fasten_store_insert(), returning the row as stored: the seq and chain
  * fields the store gave it. For an id already stored it is that stored row,
  * its detail null once redacted, so the row returned verifies as the
- * stored one does. A different event already stored under the id, or for
+ * stored one does. A redacted row has no detail to compare, so it matches
+ * a retry with any detail. A different event already stored under the id, or for
  * a row with its own seq a stored row at another seq or with another hash,
  * is FASTEN_ERR_ROW_REJECTED rather than ignored. A callback store cannot
  * return rows: it fails with FASTEN_ERR_BACKEND and the row is not passed

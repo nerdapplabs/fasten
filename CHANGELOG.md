@@ -37,10 +37,13 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   stored it returns that stored row, its detail null once redacted. A
   different row already stored under the id is an error instead of being
   ignored. `fasten_store_insert` is unchanged.
-- JS: `ingestReplicated` reports a row it cannot read, such as one with a
-  numeric `actor`, as a break at that row's seq and stores the rows before
-  it, as fasten-core does, instead of refusing the whole batch. A row whose
-  `monotonic_seq` cannot be read still refuses the batch.
+- fasten-core, Rust and JS: ingesting a replicated batch treats a row it
+  cannot read as a break at that row's seq and stores the rows before it,
+  instead of refusing the whole batch. That covers a field of the wrong
+  type (a numeric `actor`, say), a `pii_in_detail` other than a boolean, 0
+  or 1, and a `timestamp` or `shipped_at` that is not RFC 3339. A row whose
+  `monotonic_seq` cannot be read as an unsigned integer still refuses the
+  batch.
 
 ### Fixed: Swift ids and stdout lines match the other SDKs
 
