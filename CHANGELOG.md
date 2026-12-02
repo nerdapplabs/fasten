@@ -6,6 +6,26 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ## [Unreleased]
 
+### Added: `fasten verify`, a command that checks an audit table's chain
+
+- Python CLI: `fasten verify --dsn <dsn>` reads an audit table read-only and
+  verifies each node's chain, printing rows, sealed rows and the first break
+  per node, never a bare "ok". It exits `0` when every node is clean with
+  sealed rows, `1` on a break, and `2` when the table, or a node in it,
+  could not be verified (an unreachable store, a missing table, no rows, a
+  node with rows but none sealed, a node with unsealed rows the chain does
+  not cover, a chain that does not start at genesis without `--purged-at`
+  or, with `--checkpoints`, a node no checkpoint covers). The report gives
+  each node's first seq, and escapes control characters in stored names.
+- `--checkpoints FILE` also catches a cut-off tail or a chain re-sealed
+  from scratch. `--purged-at TIME` accepts a chain that starts after
+  genesis and leaves out a checkpoint taken before the latest purge only
+  when its seq is below the node's first row, so it cannot hide a cut-off
+  tail. `--node` checks one node and `--json` prints the report as
+  JSON. It works on tables any SDK wrote, needs only read access, and
+  contacts nothing but the database. For PostgreSQL, the password goes in
+  the DSN: the connection is made by fasten-core, not libpq.
+
 ### Added: sealing and verifying the chain over the fasten-core C ABI
 
 - fasten-core: `fasten_chain_seal` seals a row and `fasten_chain_verify`
@@ -59,6 +79,22 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   when no row in the sample is sealed, as JS does, instead of `true` over rows
   nothing checked. The chain block has `sealed_rows`, the number checked,
   and keeps `chain_unavailable` once the check has run.
+
+### Added: opening an audit table read-only in fasten-core
+
+- fasten-core: `fasten_store_open_readonly` opens an existing table without
+  creating or altering anything, and every write through it fails, so a
+  verifier or an auditor can run with read-only credentials. A missing file
+  or table is an error rather than a new empty table, and so is a table
+  without the audit columns or, on PostgreSQL, one the role may not read.
+- fasten-core: opened read-only, a table another SDK created reads as it
+  is: a column fasten-core would add, such as `wire_version` and
+  `pii_in_detail` on a Python table, reads as its default.
+- fasten-core: a TIMESTAMPTZ `timestamp` or `shipped_at`, as in the Go
+  SDK's PostgreSQL tables, reads in the canonical form Go hashed. On such a
+  table `since`/`until` filters, the purge cutoff and the redaction cutoff
+  compare it as a UTC time, whatever the session's time zone. Writing rows
+  to such a table is still not supported.
 
 ### Added: an option to redact card numbers sent as numbers
 
