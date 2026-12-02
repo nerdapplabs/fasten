@@ -8,7 +8,7 @@ import CSQLite3
 
 // MARK: - Codes + Registry
 
-final class CodesTests: XCTestCase {
+final class CodesTests: FastenTestCase {
     override func setUp() { Fasten._resetForTests() }
 
     func testRegisterAndEmitKnownCode() throws {
@@ -39,7 +39,7 @@ final class CodesTests: XCTestCase {
 
 // MARK: - Redactor
 
-final class RedactorTests: XCTestCase {
+final class RedactorTests: FastenTestCase {
 
     func testApiKeyRedacted() {
         let r = Redactor()
@@ -146,7 +146,7 @@ final class RedactorTests: XCTestCase {
 
 // MARK: - SQLite store
 
-final class SQLiteStoreTests: XCTestCase {
+final class SQLiteStoreTests: FastenTestCase {
     override func setUp() { Fasten._resetForTests() }
 
     func testOpenMemoryAndPing() throws {
@@ -298,7 +298,7 @@ final class SQLiteStoreTests: XCTestCase {
 
 // MARK: - Context propagation
 
-final class ContextTests: XCTestCase {
+final class ContextTests: FastenTestCase {
     override func setUp() { Fasten._resetForTests() }
 
     func testMintIDFormat() {
@@ -401,7 +401,7 @@ private let userCreated: [Code: Meta] = [
                          action: "create", description: "Test", emitter: "test"),
 ]
 
-final class ChainTests: XCTestCase {
+final class ChainTests: FastenTestCase {
     override func setUp() { Fasten._resetForTests() }
 
     func testEmitHandsTheStoreAnUnsealedRowWithSeqZero() throws {
@@ -527,7 +527,7 @@ final class ChainTests: XCTestCase {
 
 // MARK: - PII redaction (spec 7)
 
-final class RedactionTests: XCTestCase {
+final class RedactionTests: FastenTestCase {
     override func setUp() { Fasten._resetForTests() }
 
     private let day: TimeInterval = 86_400
@@ -799,7 +799,7 @@ final class RedactionTests: XCTestCase {
 
 // MARK: - Queue drainer
 
-final class QueueTests: XCTestCase {
+final class QueueTests: FastenTestCase {
     override func setUp() { Fasten._resetForTests() }
 
     func testQueueModeFlushesRows() throws {
@@ -820,7 +820,7 @@ final class QueueTests: XCTestCase {
 
 // MARK: - Log
 
-final class LogTests: XCTestCase {
+final class LogTests: FastenTestCase {
     override func setUp() { Fasten._resetForTests() }
 
     private func captureStdout(_ body: () -> Void) -> String {
