@@ -184,3 +184,59 @@ def test_ingest_reports_an_unreadable_row_as_a_break_and_keeps_the_prefix():
     # A break below the unreadable row is reported instead.
     rows[0] = dataclasses.replace(rows[0], actor="m")
     assert SQLiteStore(":memory:").ingest_replicated(rows).rejected_from_seq == 1
+
+
+def test_verify_matches_one_core_call_over_every_node():
+    """verify_chain checks one node at a time; the result is the one core
+    gives for all the rows at once."""
+    import random
+
+    rng = random.Random(7)
+    rows = []
+    for node in ("c", "a", "b"):
+        chain_ = _chain(range(1, 8), node=node)
+        rows += chain_
+    rows[3] = dataclasses.replace(rows[3], actor="m")      # c breaks at 4
+    rows[10] = dataclasses.replace(rows[10], target="x")   # a breaks at 4
+    rows += [rows[16], dataclasses.replace(rows[5], hash="")]  # copies
+    cps = [Checkpoint("b", 7, rows[20].hash, "2026-06-16T00:00:00.000000Z"),
+           Checkpoint("gone", 2, "a" * 64, "2026-06-16T00:00:00.000000Z")]
+    rng.shuffle(rows)
+    for partial in (False, True):
+        for given in (None, cps):
+            got = verify_chain(rows, given, partial=partial)
+            want = json.loads(core_ffi.chain_verify(
+                json.dumps([r.to_dict() for r in rows], default=str),
+                json.dumps([c.to_dict() for c in given]) if given else None, partial))
+            assert (got.ok, got.total_rows, got.sealed_rows, got.first_break_at,
+                    got.first_break_node, got.reason) == (
+                want["ok"], want["total_rows"], want["sealed_rows"], want["first_break_at"],
+                want["first_break_node"], want["reason"]), (partial, given)
+
+
+def test_a_break_at_the_same_seq_on_two_nodes_names_the_first_node():
+    a, b = _chain([1, 2, 3], node="a"), _chain([1, 2, 3], node="b")
+    a[1] = dataclasses.replace(a[1], actor="m")
+    b[1] = dataclasses.replace(b[1], actor="m")
+    r = verify_chain(b + a)
+    assert (r.first_break_at, r.first_break_node) == (2, "a")
+
+
+@pytest.mark.parametrize("strategy", ["raise", "queue"])
+@pytest.mark.parametrize(("field", "value"), [
+    ("target", 12345), ("actor", 7), ("actor_kind", None), ("method", 3),
+])
+def test_emit_refuses_a_non_string_field_before_writing(strategy, field, value, capsys):
+    import fasten
+    from fasten.store.sqlite import SQLiteStore
+
+    store = SQLiteStore(":memory:")
+    fasten.init(service_id="svc", node_id="n", audit_store=store,
+                audit_store_failure_strategy=strategy)
+    capsys.readouterr()
+    kwargs = {"target": "u-1", field: value}
+    with pytest.raises(TypeError, match=f"emit: {field} must be a str"):
+        fasten.emit(code="USER_CREATED", **kwargs)
+    assert fasten.flush(5.0)
+    assert store.query() == []
+    assert capsys.readouterr().out == ""

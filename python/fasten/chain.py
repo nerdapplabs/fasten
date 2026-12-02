@@ -121,11 +121,32 @@ def verify_chain(
     the chain; one at or above it is a break. A row or checkpoint core cannot
     read, such as a negative seq, raises ChainInputError.
     """
-    rows_text = json.dumps([r.to_dict() for r in rows], default=str)
-    cps_text = json.dumps([cp.to_dict() for cp in checkpoints]) if checkpoints else None
-    r = json.loads(_call(core_ffi.chain_verify, "cannot verify", rows_text, cps_text, partial))
+    # One node at a time, each row rendered as it is reached, so memory holds
+    # one node's text rather than the whole list as dicts and JSON. Chains are
+    # per node, so this is the same verify; the first break is the lowest seq,
+    # the earliest node name on a tie, as core picks it across nodes.
+    by_node: dict[str, list[AuditRow]] = {}
+    for row in rows:
+        by_node.setdefault(row.source_node_id, []).append(row)
+    cps_by_node: dict[str, list[Checkpoint]] = {}
+    for cp in checkpoints or ():
+        cps_by_node.setdefault(cp.source_node_id, []).append(cp)
+    ok, total, sealed = True, 0, 0
+    first: Optional[tuple[int, Optional[str], Optional[str]]] = None
+    for name in sorted(by_node.keys() | cps_by_node.keys(), key=str):
+        rows_text = "[" + ",".join(json.dumps(r.to_dict(), default=str)
+                                   for r in by_node.get(name, ())) + "]"
+        cps = cps_by_node.get(name)
+        cps_text = json.dumps([cp.to_dict() for cp in cps]) if cps else None
+        r = json.loads(_call(core_ffi.chain_verify, "cannot verify", rows_text, cps_text, partial))
+        ok = ok and r["ok"]
+        total += r["total_rows"]
+        sealed += r["sealed_rows"]
+        at = r["first_break_at"]
+        if at is not None and (first is None or at < first[0]):
+            first = (at, r["first_break_node"], r["reason"])
     return ChainVerifyResult(
-        ok=r["ok"], total_rows=r["total_rows"], first_break_at=r["first_break_at"],
-        reason=r["reason"], sealed_rows=r["sealed_rows"],
-        first_break_node=r["first_break_node"],
+        ok=ok, total_rows=total, first_break_at=first[0] if first else None,
+        reason=first[2] if first else None, sealed_rows=sealed,
+        first_break_node=first[1] if first else None,
     )

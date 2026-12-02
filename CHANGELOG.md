@@ -72,13 +72,25 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   for a row fasten-core cannot take as it is: a field of the wrong type, a
   negative `monotonic_seq`, a `detail_salt` that is not 64 lowercase hex
   digits, an empty `prev_hash` (seal only), or `detail` nested past the
-  limit. `emit` in queue mode drops such a row at once instead of retrying
-  it, and `ingest_replicated` reports it as a break at its seq, storing the
-  rows before it.
+  limit. `ingest_replicated` reports such a row as a break at its seq,
+  storing the rows before it, and the queue mode drainer drops it at once
+  instead of retrying it.
+- Python: `emit` raises `TypeError` when `target`, `actor`, `actor_kind` or
+  `method` is not a string, as JS does for `target`, in every mode and
+  before anything is written. Before, such a row was stored and then read
+  back as a hash mismatch.
 - Python: `/audit/doctor` reports `chain.verified` and `breaks` as `null`
   when no row in the sample is sealed, as JS does, instead of `true` over rows
   nothing checked. The chain block has `sealed_rows`, the number checked,
   and keeps `chain_unavailable` once the check has run.
+- Python: `verify_chain` checks one node at a time, so it holds one node's
+  rows as JSON rather than the whole list.
+
+### Removed: `fasten.chain.detail_commitment`
+
+- Python: `fasten.chain.detail_commitment` is gone. fasten-core computes the
+  detail commitment when it seals a row; read it from the sealed row's
+  `detail_commitment`.
 
 ### Added: opening an audit table read-only in fasten-core
 

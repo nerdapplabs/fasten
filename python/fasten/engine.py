@@ -732,7 +732,9 @@ class Engine:
         ``_durable=True`` stores the row synchronously and raises if that
         fails, even in queue mode.
 
-        Raises RuntimeError before init() and ValueError for an unknown code.
+        Raises RuntimeError before init(), ValueError for an unknown code and
+        TypeError when ``target``, ``actor``, ``actor_kind`` or ``method`` is
+        not a string.
         """
         if not self._service_id:
             raise RuntimeError("fasten.init() must be called before emit()")
@@ -740,6 +742,12 @@ class Engine:
         meta = meta_of(code)
         if meta is None:
             raise ValueError(f"unknown audit code: {code!r}")
+        # Here, not in the drainer: core cannot seal a non-string field, and
+        # in queue mode the row would be dropped after emit returned.
+        for name, value in (("target", target), ("actor", actor), ("actor_kind", actor_kind),
+                            ("method", "sdk" if method is None else method)):
+            if not isinstance(value, str):
+                raise TypeError(f"emit: {name} must be a str, got {type(value).__name__}")
 
         request_id = current_request_id() or mint_id()
         detail = detail or {}
