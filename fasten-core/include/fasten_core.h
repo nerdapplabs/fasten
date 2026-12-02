@@ -122,10 +122,10 @@ FastenStore* fasten_store_open(
  * writer's commit. A hot journal left by a crashed rollback-journal writer
  * cannot be rolled back read-only: the open fails until a read-write open
  * recovers it. On a WAL database SQLite may create the -wal and -shm files
- * that takes. Where it cannot because the filesystem is mounted read-only,
- * a WAL database with no -wal or -journal file beside it is opened
- * immutable instead; anywhere else SQLite's error is returned, since a
- * writer could open the database during an immutable read.
+ * that takes; where it cannot, the open fails. For read-only media or a
+ * snapshot no writer will touch, pass "file:<path>?immutable=1", which
+ * reads without locks. Never use it on a database a writer may open,
+ * through any mount: the handle would keep returning old pages.
  * PostgreSQL: the session is set to default_transaction_read_only, and the
  * store refuses writes itself as well, since a transaction-mode pooler may
  * not keep a session setting. The table is found along the search_path. A

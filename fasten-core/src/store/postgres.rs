@@ -1032,8 +1032,9 @@ fn migrate(
     Ok(())
 }
 
-/// Each column of the table, its type as `information_schema` names it, and
-/// whether this role may read it; none when the table does not exist.
+/// Each column of the table, its type as `information_schema` names it (a
+/// domain as its base type), and whether this role may read it; none when
+/// the table does not exist.
 ///
 /// The table is found as an unqualified name is, along the `search_path`,
 /// and its columns are read from `pg_attribute`, which lists every column
@@ -1047,11 +1048,13 @@ fn column_info(
 ) -> Result<Vec<(String, String, bool)>, Error> {
     // Unquoted identifiers fold to lower case.
     let rows = client.query(
-        "SELECT a.attname::text, format_type(a.atttypid, NULL)::text, \
+        "SELECT a.attname::text, \
+                format_type(CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE a.atttypid END, NULL)::text, \
                 has_column_privilege(c.oid, a.attnum, 'SELECT') \
          FROM (SELECT to_regclass(CASE WHEN $1::text IS NULL THEN quote_ident($2) \
                                   ELSE quote_ident($1) || '.' || quote_ident($2) END) AS oid) c \
          JOIN pg_attribute a ON a.attrelid = c.oid \
+         JOIN pg_type t ON t.oid = a.atttypid \
          WHERE a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum",
         &[&schema.map(str::to_lowercase), &bare.to_lowercase()],
     )?;

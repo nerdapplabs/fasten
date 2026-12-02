@@ -210,6 +210,23 @@ fn sqlite_closed_wal_database_reads_without_changing_it() {
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }
 
+/// For read-only media or a snapshot, `file:<path>?immutable=1` is the
+/// opt-in to read without locks; it is never chosen automatically.
+#[test]
+fn sqlite_immutable_uri_is_an_explicit_opt_in() {
+    let dir = TempDir::new("immutable");
+    let path = dir.file("audit.db");
+    let writer = SqliteStore::open(&path, "audit_log", true).unwrap();
+    writer.insert(&a_row("w-1")).unwrap();
+    drop(writer);
+    let before = std::fs::read(&path).unwrap();
+    let reader = SqliteStore::open_readonly(&format!("file:{path}?immutable=1"), "audit_log").unwrap();
+    assert_eq!(reader.count(&Filter::default()).unwrap(), 1);
+    drop(reader);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(!std::path::Path::new(&format!("{path}-wal")).exists());
+}
+
 /// A writer in rollback-journal mode leaves no -wal file. The reader still
 /// takes SQLite's locks, so it sees each commit the writer makes.
 #[test]
@@ -567,6 +584,25 @@ mod postgres {
         let path = with_param(&dsn, &format!("options=-c%20search_path%3D{first}%2C{schema}"));
         let opened = PostgresStore::connect_readonly(&path, "audit_log").map(|s| s.chain_rows(&Filter::default()));
         let _ = admin.batch_execute(&format!("DROP SCHEMA {first}"));
+        let read = opened.unwrap().unwrap();
+        assert_eq!(read.len(), rows.len());
+        assert!(verify_chain(&read).ok);
+    }
+
+    /// A timestamp column declared as a domain over TIMESTAMPTZ reads as its
+    /// base type, as information_schema reported it.
+    #[test]
+    fn postgres_timestamp_declared_as_a_domain_reads() {
+        let Some(dsn) = dsn() else { return };
+        let t = Table::new(&dsn, "ro_domain");
+        let domain = format!("{}_ts", t.name);
+        let mut admin = connect_client(&dsn).unwrap();
+        admin.batch_execute(&format!("CREATE DOMAIN {domain} AS TIMESTAMPTZ")).unwrap();
+        let rows = chain("dm");
+        create_and_fill(&t, GO_EXTRA, &domain, &rows);
+        let opened = PostgresStore::connect_readonly(&dsn, &t.name).map(|s| s.chain_rows(&Filter::default()));
+        drop(t);
+        let _ = admin.batch_execute(&format!("DROP DOMAIN IF EXISTS {domain}"));
         let read = opened.unwrap().unwrap();
         assert_eq!(read.len(), rows.len());
         assert!(verify_chain(&read).ok);

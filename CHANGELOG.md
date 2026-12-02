@@ -72,9 +72,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   including one with an audit column the role may not read. On PostgreSQL
   the table is found along the `search_path`.
 - fasten-core: on SQLite, a database a crashed writer left with a hot
-  journal is an error until a read-write open recovers it. A WAL database
-  is read without locks only on a filesystem mounted read-only, where no
-  writer can open it.
+  journal is an error until a read-write open recovers it. For read-only
+  media or a snapshot no writer will touch, open
+  `file:<path>?immutable=1`, which reads without locks; never on a
+  database a writer may open.
 - fasten-core: opened read-only, a table another SDK created reads as it
   is: a column fasten-core would add, such as `wire_version` and
   `pii_in_detail` on a Python table, reads as its default.
