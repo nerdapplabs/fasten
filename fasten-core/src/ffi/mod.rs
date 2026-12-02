@@ -189,6 +189,43 @@ pub unsafe extern "C" fn fasten_store_open(
     }
 }
 
+/// Open an existing audit table read-only: nothing is created or altered,
+/// and every write is refused. A missing table is an error. Arguments and
+/// result as for `fasten_store_open`.
+#[no_mangle]
+pub unsafe extern "C" fn fasten_store_open_readonly(
+    backend: *const c_char,
+    connstr: *const c_char,
+    table: *const c_char,
+    out_err: *mut *mut c_char,
+) -> *mut FastenStoreHandle {
+    let result = guarded(|| {
+        let backend = read_req(backend)?;
+        let connstr = read_req(connstr)?;
+        let table = read_req(table)?;
+
+        let store: Arc<dyn Store> = match backend {
+            #[cfg(feature = "sqlite")]
+            "sqlite" => Arc::new(crate::store::sqlite::SqliteStore::open_readonly(connstr, table)?),
+
+            #[cfg(feature = "postgres")]
+            "postgres" => Arc::new(crate::store::postgres::PostgresStore::connect_readonly(connstr, table)?),
+
+            other => return Err(Error::UnknownBackend(other.to_owned())),
+        };
+
+        Ok(Box::into_raw(Box::new(FastenStoreHandle::new(store))))
+    });
+
+    match result {
+        Ok(ptr) => ptr,
+        Err((_code, msg)) => {
+            set_error(out_err, &msg);
+            std::ptr::null_mut()
+        }
+    }
+}
+
 /// Insert a JSON-encoded audit row.
 ///
 /// `monotonic_seq` 0 means the store allocates the next seq for the node and

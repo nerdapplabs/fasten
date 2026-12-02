@@ -99,6 +99,7 @@ Console scripts installed by `pip install`:
 |-------------|------------------------------------|-----------------------------------------------|
 | CLI         | `fasten dump --catalog codes.yaml` | Print a catalog's codes (CI consistency gate) |
 | CLI         | `fasten doctor`                    | Verify init config + correlation wiring       |
+| CLI         | `fasten verify --dsn <dsn>`        | Check an audit table's hash chain, read-only  |
 | CLI         | `fasten tail --stream sys`         | Stream rows from a mounted reader             |
 | TUI         | `fasten-tui --request-id <id>`     | Live multi-pane audit + sys + API feed (Rich) |
 
@@ -177,16 +178,90 @@ retired, `fasten.flush()` and `fasten.close()` wait for its rows too.
 
 `verify_chain` checks the hash chain over a set of rows and reports the
 first break: an edited, inserted, deleted or reordered row
-([spec §3](https://github.com/nerdapplabs/fasten/blob/main/spec/chain-replication.md#3-verification)). Chains sealed by
-the Python and Go SDKs verify in either.
+([spec §3](https://github.com/nerdapplabs/fasten/blob/main/spec/chain-replication.md#3-verification)). Sealing and
+verification run in libfasten_core, so a chain verifies the same in every
+SDK. `ok` is also true when no row was sealed, so read it with
+`sealed_rows`.
 
 ```python
 from fasten import verify_chain
 
 result = verify_chain(store.query(limit=10_000))
 if not result.ok:
-    print(result.first_break_at, result.reason)
+    print(result.first_break_node, result.first_break_at, result.reason)
+elif result.sealed_rows == 0:
+    print("nothing sealed, nothing checked")
 ```
+
+### Verify a table from the command line
+
+`fasten verify` checks a whole audit table, one chain per node, and is meant
+to be run by someone other than the service's operator, such as an auditor.
+It needs the `fasten-sdk` package (which bundles libfasten_core), the table's
+DSN and read access to it. It never writes to the table and connects to
+nothing but the database: no other host, no service of ours.
+
+1. Install: `pip install fasten-sdk`.
+2. Run it against the table, with a DSN in a form `FASTEN_AUDIT_DSN` takes:
+
+   ```bash
+   fasten verify --dsn "sqlite:///./audit.db"
+   fasten verify --dsn "postgresql://auditor:PASSWORD@db.example/audit?sslmode=verify-full&table=audit_log"
+   ```
+
+   Read-only credentials are enough. A missing file or table, or a table
+   that is not an audit table, is reported rather than created.
+
+   libfasten_core makes the PostgreSQL connection, not libpq. Put the
+   password in the DSN, URL-encoded: `~/.pgpass` and the `PG*` environment
+   variables are not read, and libpq-only parameters such as `sslrootcert`
+   or `service` are refused. `sslmode=require` checks the server
+   certificate against the system's trusted roots, which libpq's
+   `require` does not.
+3. Read the report. Each node gets its rows, how many are sealed, and its
+   first break with the reason:
+
+   ```text
+   table audit_log (sqlite)
+   NODE    ROWS  SEALED  FIRST BREAK  REASON
+   node-1  1200  1200    -
+   node-2  310   310     188          row evt-...: hash mismatch
+   result: break on 1 of 2 nodes
+   ```
+
+4. Check the exit code: `0` every node clean with sealed rows, `1` a break
+   found, `2` the table, or a node in it, could not be verified: no DSN, an
+   unreachable store, a missing table, no rows, a node with rows but none
+   sealed, a node with unsealed rows below its first sealed one (the chain
+   does not cover them), a node whose chain does not start at genesis
+   unless `--purged-at` is given, or, with `--checkpoints`, a node no
+   checkpoint covers. An empty option value, such as `--checkpoints ""` from an unset
+   variable, is an error too. An unexpected error, even one writing the
+   report, is `2` as well, never `1`.
+
+Verified on its own, a chain shows edited, inserted, deleted and reordered
+rows. Rows deleted from the start of a chain show only as a chain that does
+not start at genesis: the report gives each node's first seq, and without
+`--purged-at` such a node is unverified. To also show a cut-off tail or a chain re-sealed from scratch, pass
+the checkpoints published earlier somewhere the operator cannot rewrite
+(next section) with `--checkpoints FILE`. Each node is then checked
+against its own checkpoints, and the report counts them. A file with no
+checkpoints is an error, not a pass.
+
+With retention, add `--purged-at TIME` (RFC 3339 with an offset or `Z`),
+when the latest purge finished. A chain may then start after genesis, and a
+checkpoint is left out only when it was taken before that time and its seq
+is below the node's first remaining row, since a purge removes only the
+oldest rows. A checkpoint among the rows still there is always checked, so
+`--purged-at` cannot hide a cut-off tail; but it is the operator's claim,
+and with it rows deleted from the start of a chain look like a purge.
+`--node NAME`
+checks one node, and `--json` prints the report as one JSON object for an
+evidence pack.
+
+The whole table is read into memory; use `--node` for one node of a large
+table. A SQLite database in WAL mode may get the `-wal` and `-shm` files
+SQLite needs to read it; the database itself is not changed.
 
 ## Chain checkpoints
 
