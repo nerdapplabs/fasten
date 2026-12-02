@@ -61,7 +61,7 @@ const StringPtr = ref.refType('string');
 
 const lib = ffi.Library(findLib(), {
   fasten_store_open:     [VoidPtr,   ['string', 'string', 'string', StringPtr]],
-  fasten_store_insert:   ['int',     [VoidPtr,  'string', StringPtr, StringPtr]],
+  fasten_store_insert:   ['int',     [VoidPtr,  'string', StringPtr]],
   fasten_store_ping:     ['int',     [VoidPtr,  StringPtr]],
   fasten_store_close:    ['void',    [VoidPtr]],
   fasten_store_free_str: ['void',    ['pointer']],
@@ -106,7 +106,7 @@ export class FastenStore {
   insert(row) {
     const json    = typeof row === 'string' ? row : JSON.stringify(row);
     const outErr  = ref.alloc(StringPtr, ref.NULL);
-    const rc      = lib.fasten_store_insert(this._handle, json, null, outErr);
+    const rc      = lib.fasten_store_insert(this._handle, json, outErr);
     if (rc !== 0) throw new FastenStoreError(takeError(outErr));
   }
 

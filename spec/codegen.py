@@ -10,6 +10,11 @@ Usage:
 
 Covers the Python, Go, JS, Rust, C++ and Java SDKs.
 
+Python's C ABI error codes are generated from FastenErrorCode in
+fasten-core/src/error.rs, which is their source. --check compares the copies
+written by hand (the C header, and the codes the JS, C++ and Swift binding
+copies name) with that enum.
+
 The output matches what the formatters leave (gofmt for Go, Biome for JS), so
 a formatted file passes --check.
 
@@ -23,6 +28,7 @@ exits 1 when one differs, since it can't change them.
 from __future__ import annotations
 
 import argparse
+import ast
 import difflib
 import json
 import pathlib
@@ -32,6 +38,7 @@ from typing import Callable
 
 ROOT   = pathlib.Path(__file__).parent.parent
 SCHEMA = ROOT / "spec" / "row-schema.json"
+ERROR_RS = ROOT / "fasten-core" / "src" / "error.rs"
 
 MARK_B = "── FASTEN GENERATED"
 MARK_E = "── END FASTEN GENERATED"
@@ -305,17 +312,75 @@ def gen_cpp(spec: dict) -> str:
     return "\n".join(L)
 
 
+# ── C ABI error codes ─────────────────────────────────────────────────────
+# FastenErrorCode in fasten-core/src/error.rs is the source. Each variant is
+# named here as a registry error (raised from fasten_register_codes) or not,
+# so a new variant fails --check until someone says which it is, rather than
+# reaching Python as a bare RuntimeError.
+CATALOG_ERRORS = ("ErrInvalidKey", "ErrIdMismatch", "ErrDomainMismatch", "ErrDuplicateCode")
+OTHER_ERRORS = ("Ok", "ErrBackend", "ErrBadTable", "ErrBadJson", "ErrNullArg",
+                "ErrBadBackend", "ErrDrainerStopped", "ErrRowRejected", "ErrUnknown")
+
+
+def snake_upper(name: str) -> str:
+    """ErrInvalidKey -> ERR_INVALID_KEY."""
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", name).upper()
+
+
+def read_error_codes() -> dict[str, int]:
+    """FastenErrorCode's variants and values, in source order."""
+    lines = without_comments(ERROR_RS.read_text().splitlines())
+    starts = [i for i, line in enumerate(lines) if line.strip() == "pub enum FastenErrorCode {"]
+    if len(starts) != 1:
+        raise ValueError(f"expected one FastenErrorCode enum in {ERROR_RS.name}, found {len(starts)}")
+    codes: dict[str, int] = {}
+    for line in lines[starts[0] + 1:]:
+        text = line.strip()
+        if text == "}":
+            break
+        m = re.fullmatch(r"(\w+)\s*=\s*(\d+),?", text)
+        if m:
+            codes[m.group(1)] = int(m.group(2))
+        elif text:
+            raise ValueError(f"unexpected line in FastenErrorCode: {text!r}")
+    else:
+        raise ValueError("no closing } for FastenErrorCode")
+    unclassified = set(codes) - set(CATALOG_ERRORS) - set(OTHER_ERRORS)
+    gone = (set(CATALOG_ERRORS) | set(OTHER_ERRORS)) - set(codes)
+    if unclassified or gone:
+        raise ValueError(
+            f"FastenErrorCode changed: add {sorted(unclassified)} to CATALOG_ERRORS or "
+            f"OTHER_ERRORS in spec/codegen.py, and drop {sorted(gone)}")
+    return codes
+
+
+def gen_python_errors(spec: dict) -> str:
+    codes = read_error_codes()
+    pad = max(len(snake_upper(n)) for n in codes)
+    L = ["# FastenErrorCode in fasten-core/src/error.rs."]
+    for name, value in codes.items():
+        L.append(f"{snake_upper(name).ljust(pad)} = {value}")
+    L.append("# Raised by fasten_register_codes; they map to AuditCatalogError.")
+    L.append("_CATALOG_CODES = frozenset({")
+    for name in CATALOG_ERRORS:
+        L.append(f"    {snake_upper(name)},")
+    L.append("})")
+    return "\n".join(L)
+
+
 class Adapter:
     def __init__(self, lang: str, path: pathlib.Path,
-                 comment: str, generator: Callable[[dict], str]) -> None:
+                 comment: str, generator: Callable[[dict], str],
+                 source: str = "spec/row-schema.json") -> None:
         self.lang      = lang
         self.path      = path
         self.comment   = comment
         self.generator = generator
+        self.source    = source
 
     def marker_begin(self) -> str:
         return (f"{self.comment} ── FASTEN GENERATED"
-                f" ─ source: spec/row-schema.json"
+                f" ─ source: {self.source}"
                 f" ─ run: python spec/codegen.py ──")
 
     def marker_end(self) -> str:
@@ -335,6 +400,8 @@ ADAPTERS = [
             "//", gen_cpp),
     Adapter("java",   ROOT / "java" / "src" / "main" / "java" / "sh" / "fasten" / "Fasten.java",
             "//", gen_java),
+    Adapter("python errors", ROOT / "python" / "fasten" / "core_ffi.py",
+            "#", gen_python_errors, source="fasten-core/src/error.rs"),
 ]
 
 
@@ -538,6 +605,164 @@ def check_pattern_lists(spec: dict) -> int:
     return drift
 
 
+# Hand-written copies of the error codes, checked against FastenErrorCode.
+# Each entry: name, file, the line that opens the block (None for the whole
+# file), the line that closes it, the regex for one code, how to turn its name
+# into the C name, and whether every code must be there (the C header) or
+# only the ones the copy names.
+# Anchored at the end, so "= 5 + 1" or "= 0x42" is not read as its leading
+# digits: such a line falls to the loose pattern and fails as unreadable.
+_C_ENUM   = re.compile(r"^\s*(FASTEN_(?:OK|ERR_\w+))\s*=\s*(\d+)\s*,?\s*$")
+_C_DEFINE = re.compile(r"^\s*#define\s+(FASTEN_ERR_\w+)\s+(\d+)\s*$")
+_JS_KEY   = re.compile(r"^\s*([A-Z_]+):\s*(\d+),")
+_CPP_KERR = re.compile(r"^\s*(?:static\s+)?constexpr\s+int32_t\s+kErr(\w+)\s*=\s*(\d+)\s*;\s*$")
+_CPP_KERR_BRACE = re.compile(
+    r"^\s*(?:static\s+)?constexpr\s+int32_t\s+kErr(\w+)\s*\{\s*(\d+)\s*\}\s*;\s*$")
+# Anything that looks like a definition of a code. A line these match and the
+# strict patterns above don't is an error, not something to skip.
+_C_LOOSE   = re.compile(r"^\s*(?:#define\s+)?FASTEN_(?:OK|ERR_\w+)\b\s*(?:=|\S)")
+# "=" or "{" after the name defines it; "==" compares it.
+_CPP_LOOSE = re.compile(r"\bkErr\w+\s*(?:=(?!=)|\{)")
+
+
+def _c_name(n: str) -> str:
+    return n
+
+
+def _js_name(n: str) -> str:
+    return "FASTEN_ERR_" + n
+
+
+def _cpp_name(n: str) -> str:
+    return "FASTEN_ERR_" + snake_upper(n)
+
+
+_HEADER = ROOT / "fasten-core" / "include" / "fasten_core.h"
+_SWIFT_BINDING_H = (ROOT / "fasten-core" / "bindings" / "swift" / "Sources" /
+                    "CFastenStoreCore" / "fasten_store_core.h")
+# The loose pattern for a whole-file copy; in a delimited block every
+# non-blank line must be an entry.
+ERROR_CODE_COPIES = [
+    ("C header", _HEADER, None, None, (_C_ENUM, _C_DEFINE), _C_LOOSE, _c_name, True),
+    ("Swift binding header", _SWIFT_BINDING_H, None, None, (_C_ENUM, _C_DEFINE), _C_LOOSE,
+     _c_name, False),
+    ("js core", ROOT / "js" / "src" / "core.js", "const ERR = {", "};", (_JS_KEY,), None,
+     _js_name, False),
+    ("js index", ROOT / "js" / "src" / "index.js",
+     "export const CATALOG_ERR = Object.freeze({", "});", (_JS_KEY,), None, _js_name, False),
+    ("cpp", ROOT / "cpp" / "include" / "fasten.hpp", None, None, (_CPP_KERR, _CPP_KERR_BRACE),
+     _CPP_LOOSE,
+     _cpp_name, False),
+]
+
+
+def read_error_copy(path: pathlib.Path, opens: str | None, closes: str | None,
+                    tokens: tuple[re.Pattern[str], ...], loose: re.Pattern[str] | None,
+                    to_c: Callable[[str], str]) -> dict[str, int]:
+    """The codes a copy defines, comments removed. A line that looks like a
+    definition but can't be read, or a name defined twice, is an error: a
+    copy must not pass because part of it was skipped."""
+    lines = without_comments(path.read_text().splitlines())
+    if opens is not None:
+        starts = [i for i, line in enumerate(lines) if line.strip() == opens]
+        if len(starts) != 1:
+            raise ValueError(f"expected one line {opens!r}, found {len(starts)}")
+        body: list[str] = []
+        for line in lines[starts[0] + 1:]:
+            if line.strip() == closes:
+                break
+            body.append(line)
+        else:
+            raise ValueError(f"no closing {closes!r} after {opens!r}")
+        lines = body
+    found: dict[str, int] = {}
+    for line in lines:
+        match = next((m for m in (t.search(line) for t in tokens) if m), None)
+        if match is None:
+            if (loose is None and line.strip()) or (loose is not None and loose.search(line)):
+                raise ValueError(f"can't read {line.strip()!r}")
+            continue
+        name = to_c(match.group(1))
+        if name in found:
+            raise ValueError(f"{name} is defined more than once")
+        found[name] = int(match.group(2))
+    return found
+
+
+_PY_ERROR_NAME = re.compile(r"^(?:OK|ERR_[A-Z_]+|_CATALOG_CODES)$")
+
+
+def python_hand_copies() -> list[str]:
+    """Lines in core_ffi.py outside the generated block that bind an error
+    constant, which would replace the generated value: any assignment
+    (plain, annotated, augmented or :=) or import of the name. Raises
+    SyntaxError when the file does not parse."""
+    path = ROOT / "python" / "fasten" / "core_ffi.py"
+    text = path.read_text()
+    b_start, _ = _find_marker(text, MARK_B)
+    e_start, _ = _find_marker(text, MARK_E)
+    if b_start >= 0 and e_start >= 0:
+        # Line numbers of the two marker lines, as ast counts them.
+        first, last = text.count("\n", 0, b_start) + 1, text.count("\n", 0, e_start) + 1
+    else:
+        first, last = 0, -1
+    lines = text.splitlines()
+    found: list[str] = []
+    for node in ast.walk(ast.parse(text, str(path))):
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
+            targets = [node.target]
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            names = [a.asname or a.name.split(".")[0] for a in node.names]
+            if any(_PY_ERROR_NAME.match(n) for n in names) and not first <= node.lineno <= last:
+                found.append(lines[node.lineno - 1].strip())
+            continue
+        else:
+            continue
+        bound = [n.id for t in targets for n in ast.walk(t) if isinstance(n, ast.Name)]
+        if any(_PY_ERROR_NAME.match(n) for n in bound) and not first <= node.lineno <= last:
+            found.append(lines[node.lineno - 1].strip())
+    return list(dict.fromkeys(found))
+
+
+def check_error_codes() -> int:
+    """Compare the hand-written error code copies with FastenErrorCode.
+    Returns how many differ or can't be read."""
+    try:
+        want = {"FASTEN_" + snake_upper(n): v for n, v in read_error_codes().items()}
+    except (OSError, ValueError) as exc:
+        print(f"  ✗ error codes ({ERROR_RS.relative_to(ROOT)}): {exc}")
+        return 1
+    drift = 0
+    try:
+        hand = python_hand_copies()
+    except SyntaxError as exc:
+        print(f"  ✗ python error codes: core_ffi.py does not parse: {exc}")
+        hand, drift = [], 1
+    for line in hand:
+        print(f"  ✗ python error codes: {line!r} is assigned outside the generated block")
+        drift += 1
+    for name, path, opens, closes, tokens, loose, to_c, complete in ERROR_CODE_COPIES:
+        rel = path.relative_to(ROOT)
+        try:
+            got = read_error_copy(path, opens, closes, tokens, loose, to_c)
+        except (OSError, ValueError) as exc:
+            print(f"  ✗ {name} error codes ({rel}): {exc}")
+            drift += 1
+            continue
+        wrong = {k: v for k, v in got.items() if want.get(k) != v}
+        missing = sorted(set(want) - set(got)) if complete else []
+        if not got or wrong or missing:
+            print(f"  ✗ {name} error codes ({rel}) differ from FastenErrorCode; edit them by hand:"
+                  f" wrong {wrong or 'none'}, missing {missing or 'none'}"
+                  + ("" if got else ", none found"))
+            drift += 1
+        else:
+            print(f"  ✓ {name} error codes")
+    return drift
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -559,10 +784,15 @@ def main() -> None:
             drift += 1
 
     lists = check_pattern_lists(spec)
+    codes = check_error_codes()
 
     print()
     if lists:
         print(f"{lists} hand-written key list(s) differ from the spec; edit them by hand.")
+    if codes:
+        print(f"{codes} hand-written error code copy(ies) differ from FastenErrorCode; "
+              "edit them by hand.")
+    if lists or codes:
         sys.exit(1)
     if drift == 0:
         print("All adapters up to date.")

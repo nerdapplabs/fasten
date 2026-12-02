@@ -31,6 +31,7 @@ import {
 import {
 	conflictAsync,
 	cutAtConflict,
+	cutAtUnreadable,
 	ingestWithoutLocalNode,
 	readBatch,
 	StoredMeanwhile,
@@ -537,8 +538,13 @@ export class PostgresStore {
 	 * @returns {Promise<{ inserted: number, rejectedFromSeq: number | null, reason: string | null }>}
 	 */
 	async ingestReplicated(rows, { localNodeId } = {}) {
-		const batch = readBatch(rows);
-		return ingestWithoutLocalNode((rs) => this._ingest(rs), batch, localNodeId);
+		const { rows: batch, unreadable } = readBatch(rows);
+		const result = await ingestWithoutLocalNode(
+			(rs) => this._ingest(rs),
+			batch,
+			localNodeId,
+		);
+		return cutAtUnreadable(result, unreadable);
 	}
 
 	async _ingest(batch) {

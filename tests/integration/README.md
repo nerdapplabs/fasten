@@ -14,15 +14,16 @@ wire contract against the canonical
 | Node.js  | `node:24-alpine`     | audit, sys           | [`node/`](node/)     |
 | Rust     | `rust:1.90-slim-bookworm` | audit, sys      | [`rust/`](rust/)     |
 | C++14    | `gcc:13-bookworm`    | audit, sys           | [`cpp/`](cpp/)       |
+| Swift    | `swift:5.10.1`       | audit, sys           | [`swift/`](swift/)   |
 | Java     | _coming soon_        | none                 | _placeholder SDK; emit() throws today._ |
 
 The **api stream** is tested only in the Python smoke, through a direct
-`write_api()` call (no HTTP server needed). Go, Node, Rust and C++ api
+`write_api()` call (no HTTP server needed). Go, Node, Rust, C++ and Swift api
 coverage will follow once their HTTP shims are stable.
 
 ## What each smoke does
 
-Core scenario (all five languages):
+Core scenario (all six languages):
 
 ```
 1. Register one code: USER_CREATED (domain=user, severity=info, action=create)
@@ -51,7 +52,7 @@ The Python smoke also covers:
 Requires Docker. From this directory:
 
 ```bash
-make test                  # build + run + verify all five
+make test                  # build + run + verify all six
 make test-python           # one language only
 make build                 # build images, no run
 make clean                 # remove all images

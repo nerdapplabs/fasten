@@ -29,7 +29,9 @@ extern "C" {
     fn fasten_store_from_callback(f: Option<InsertFn>, ud: *mut c_void, out_err: *mut *mut c_char) -> *mut FastenStore;
     fn fasten_store_close(store: *mut FastenStore);
     fn fasten_store_free_str(s: *mut c_char);
-    fn fasten_store_insert(store: *mut FastenStore, row_json: *const c_char, out_row_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_store_insert(store: *mut FastenStore, row_json: *const c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_store_insert_returning(store: *mut FastenStore, row_json: *const c_char, out_row_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_store_redact_rows(store: *mut FastenStore, ids_json: *const c_char, out_ids_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_chain_seal(prev_hash: *const c_char, row_json: *const c_char, out_row_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_chain_verify(rows_json: *const c_char, checkpoints_json: *const c_char, partial: c_int, out_result_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_store_insert_sealed(store: *mut FastenStore, row_json: *const c_char, pii_in_detail: c_int, out_err: *mut *mut c_char) -> FastenErrorCode;
@@ -356,7 +358,7 @@ fn open(backend: &str, connstr: &str, table: &str) -> Handle {
 }
 
 fn insert(h: &Handle, row: &str) -> Out {
-    call(|o, e| unsafe { fasten_store_insert(h.0, cs(row).as_ptr(), o, e) })
+    call(|o, e| unsafe { fasten_store_insert_returning(h.0, cs(row).as_ptr(), o, e) })
 }
 
 fn chain_rows(h: &Handle) -> Vec<String> {
@@ -395,7 +397,7 @@ fn insert_returns_the_stored_row(h: &Handle) {
     // and ignored without it.
     let (rc, msg) = insert(h, &wire(0, "a-1", "a", r#"{"k":99}"#)).unwrap_err();
     assert_eq!(rc, FastenErrorCode::ErrRowRejected, "{msg}");
-    let ignored = status(|e| unsafe { fasten_store_insert(h.0, cs(&wire(0, "a-1", "a", r#"{"k":99}"#)).as_ptr(), null_mut(), e) });
+    let ignored = status(|e| unsafe { fasten_store_insert(h.0, cs(&wire(0, "a-1", "a", r#"{"k":99}"#)).as_ptr(), e) });
     assert_eq!(ignored, Ok(String::new()));
 
     // The returned rows are the sealed rows: they verify, and match the store.
@@ -422,8 +424,23 @@ fn insert_returns_the_stored_row(h: &Handle) {
     // output pointer.
     let foreign = wire(0, "a-9", "a", "{}").replace(r#""origin_id":"a-9""#, r#""origin_id":"elsewhere""#);
     assert_eq!(insert(h, &foreign).unwrap_err().0, FastenErrorCode::ErrRowRejected);
-    let without = status(|e| unsafe { fasten_store_insert(h.0, cs(&foreign).as_ptr(), null_mut(), e) });
+    let without = status(|e| unsafe { fasten_store_insert(h.0, cs(&foreign).as_ptr(), e) });
     assert_eq!(without.unwrap_err().0, FastenErrorCode::ErrRowRejected);
+}
+
+/// A row redacted after it was stored comes back from a retry as stored:
+/// detail null and no salt, so it still verifies.
+fn insert_returning_gives_a_redacted_row_as_stored(h: &Handle) {
+    let first = parse(&insert(h, &wire(0, "r-1", "r", r#"{"k":1}"#)).unwrap());
+    call(|o, e| unsafe { fasten_store_redact_rows(h.0, cs(r#"["r-1"]"#).as_ptr(), o, e) }).unwrap();
+    let again = parse(&insert(h, &wire(0, "r-1", "r", r#"{"k":1}"#)).unwrap());
+    assert_eq!(again["detail"], json!(null), "{again}");
+    assert_eq!(again["hash"], first["hash"]);
+    let v = verify(&format!("[{again}]"), None, false);
+    assert_eq!((v["ok"].clone(), v["sealed_rows"].clone()), (json!(true), json!(1)), "{v}");
+    // The out pointer is required.
+    let rc = unsafe { fasten_store_insert_returning(h.0, cs(&wire(0, "r-2", "r", "{}")).as_ptr(), null_mut(), null_mut()) };
+    assert_eq!(rc, FastenErrorCode::ErrNullArg);
 }
 
 /// A row sealed over the ABI goes in with `insert_sealed` and comes back
@@ -571,6 +588,7 @@ fn unshipped_half(h: &Handle) -> Out {
 fn sqlite_store_chain_calls() {
     let h = open("sqlite", ":memory:", "audit_log");
     insert_returns_the_stored_row(&h);
+    insert_returning_gives_a_redacted_row_as_stored(&h);
     sealed_rows_round_trip(&h);
     store_calls_refuse_bad_arguments(&h);
     rows_replicate(&open("sqlite", ":memory:", "audit_log"), &open("sqlite", ":memory:", "audit_log"));
@@ -616,7 +634,7 @@ fn callback_store_cannot_return_rows() {
     let h = Handle(unsafe { fasten_store_from_callback(Some(ok), null_mut(), null_mut()) });
     let row = wire(0, "e1", "n", "{}");
     assert_eq!(insert(&h, &row).unwrap_err(), (FastenErrorCode::ErrBackend, "insert_stored is not supported by this store".into()));
-    assert!(status(|e| unsafe { fasten_store_insert(h.0, cs(&row).as_ptr(), null_mut(), e) }).is_ok());
+    assert!(status(|e| unsafe { fasten_store_insert(h.0, cs(&row).as_ptr(), e) }).is_ok());
     assert_eq!(call(|o, e| unsafe { fasten_store_chain_tips(h.0, o, e) }).unwrap_err().0, FastenErrorCode::ErrBackend);
 }
 
@@ -633,7 +651,7 @@ fn callback_rejection_is_a_refused_row() {
     let row = wire(0, "e1", "n", "{}");
     let insert_with = |f: InsertFn| {
         let h = Handle(unsafe { fasten_store_from_callback(Some(f), null_mut(), null_mut()) });
-        status(|e| unsafe { fasten_store_insert(h.0, cs(&row).as_ptr(), null_mut(), e) }).unwrap_err().0
+        status(|e| unsafe { fasten_store_insert(h.0, cs(&row).as_ptr(), e) }).unwrap_err().0
     };
     assert_eq!(insert_with(refuse), FastenErrorCode::ErrRowRejected);
     assert_eq!(insert_with(fail), FastenErrorCode::ErrBackend);

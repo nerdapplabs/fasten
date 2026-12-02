@@ -1,8 +1,9 @@
 name: Spec codegen
 
 # The generated blocks in the SDKs, the hand-written redaction key lists and
-# fasten-core's replacement token must match spec/row-schema.json
-# (spec/codegen.py --check).
+# fasten-core's replacement token must match spec/row-schema.json, and the C
+# ABI error codes in Python, the C header, JS and C++ must match
+# fasten-core/src/error.rs (spec/codegen.py --check).
 on:
   push:
     branches: [main, dev]
@@ -14,6 +15,10 @@ on:
       - 'js/src/core.js'
       - 'rust/src/lib.rs'
       - 'cpp/include/fasten.hpp'
+      - 'python/fasten/core_ffi.py'
+      - 'fasten-core/src/error.rs'
+      - 'fasten-core/include/fasten_core.h'
+      - 'fasten-core/bindings/swift/Sources/CFastenStoreCore/fasten_store_core.h'
       - 'java/src/main/java/sh/fasten/Fasten.java'
       - 'fasten-core/src/redact.rs'
       - 'swift/Sources/Fasten/Redactor.swift'
@@ -29,6 +34,10 @@ on:
       - 'js/src/core.js'
       - 'rust/src/lib.rs'
       - 'cpp/include/fasten.hpp'
+      - 'python/fasten/core_ffi.py'
+      - 'fasten-core/src/error.rs'
+      - 'fasten-core/include/fasten_core.h'
+      - 'fasten-core/bindings/swift/Sources/CFastenStoreCore/fasten_store_core.h'
       - 'java/src/main/java/sh/fasten/Fasten.java'
       - 'fasten-core/src/redact.rs'
       - 'swift/Sources/Fasten/Redactor.swift'

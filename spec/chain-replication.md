@@ -342,6 +342,12 @@ deployment SHOULD accept a node's rows only from that node.
   row, in the batch and in the store, is not inserted (§5) and is not a break.
   If the store holds a sealed row for its node at a lower seq, it is a break at
   that row, with the reason `verify_chain` gives (§2).
+- **Unreadable rows.** A row ingest cannot read (a field of the wrong type,
+  a timestamp that is not RFC 3339) is a break at its `monotonic_seq`, as a
+  row that does not verify: the rows below that seq are ingested, and
+  `rejected_from_seq` is that seq unless an earlier break comes first. A row
+  whose `monotonic_seq` itself cannot be read refuses the whole batch, since
+  there is no seq to resync from.
 - **`IngestResult`** reports:
   - `inserted`: rows passed to the idempotent insert,
   - `rejected_from_seq`: the `monotonic_seq` of the first broken row, or null

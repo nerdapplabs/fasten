@@ -159,11 +159,12 @@ void fasten_store_close(FastenStore* store);
  * Insert a single audit row.
  *
  * A row whose `id` already exists is ignored, so inserts are idempotent:
- * nothing is written and FASTEN_OK is returned, whatever the new row holds,
- * unless out_row_json is set (see below). A repeated id with monotonic_seq 0 keeps the first row's seq and chain
- * fields. Pass out_row_json to get the row as stored, with the seq and
- * chain fields the store gave it. A row with monotonic_seq 0 must have
- * origin_id equal to id; any other is FASTEN_ERR_ROW_REJECTED.
+ * nothing is written and FASTEN_OK is returned, whatever the new row holds.
+ * A repeated id with monotonic_seq 0 keeps the first row's seq and chain
+ * fields. The caller gets only a status; fasten_store_insert_returning()
+ * returns the row as stored, with the seq and hash the store gave it. A row
+ * with monotonic_seq 0 must have origin_id equal to id; any other is
+ * FASTEN_ERR_ROW_REJECTED.
  *
  * monotonic_seq 0 means "allocate": the store assigns the next seq for the
  * row's source_node_id and seals the row into the node's hash chain, inside
@@ -186,20 +187,33 @@ void fasten_store_close(FastenStore* store);
  *                 chain fields prev_hash, hash, canonical_form_id,
  *                 detail_salt, detail_commitment, stored as given when
  *                 monotonic_seq is non-zero.
- * @param out_row_json  NULL for a status only. Otherwise, on success, set
- *                 to the row as stored, as a heap-allocated JSON object;
- *                 free with fasten_store_free_str(). A row with its own
- *                 seq comes back as given. With it set, a different event
- *                 already stored under the id, or for a row with its own
- *                 seq a stored row at another seq or with another hash, is
- *                 FASTEN_ERR_ROW_REJECTED rather than ignored. A callback store
- *                 cannot return rows: it fails with FASTEN_ERR_BACKEND and
- *                 the row is not passed to the callback.
  * @param out_err  Set on error; may be NULL.
  *
  * @return  FASTEN_OK on success, error code otherwise (out_err set).
  */
 FastenErrorCode fasten_store_insert(
+    FastenStore* store,
+    const char*  row_json,
+    char**       out_err
+);
+
+/**
+ * fasten_store_insert(), returning the row as stored: the seq and chain
+ * fields the store gave it. For an id already stored it is that stored row,
+ * its detail null once redacted, so the row returned verifies as the
+ * stored one does. A different event already stored under the id, or for
+ * a row with its own seq a stored row at another seq or with another hash,
+ * is FASTEN_ERR_ROW_REJECTED rather than ignored. A callback store cannot
+ * return rows: it fails with FASTEN_ERR_BACKEND and the row is not passed
+ * to the callback.
+ *
+ * @param out_row_json  Non-NULL. On success, set to the row as a
+ *                      heap-allocated JSON object; free with
+ *                      fasten_store_free_str().
+ *
+ * Other parameters and the return value are as fasten_store_insert().
+ */
+FastenErrorCode fasten_store_insert_returning(
     FastenStore* store,
     const char*  row_json,
     char**       out_row_json,

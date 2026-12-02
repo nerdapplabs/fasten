@@ -40,8 +40,15 @@ func _currentRequestID() -> String? {
     return Thread.current.threadDictionary["fasten.request_id"] as? String
 }
 
-func _mintID() -> String {
-    "evt-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased()
+private func _randomHex(_ count: Int) -> String {
+    String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(count)).lowercased()
 }
+
+/// A request id: 12 hex characters, as every other SDK mints it.
+func _mintID() -> String { _randomHex(12) }
+
+/// An audit row id: "evt-" plus 20 hex characters, the pattern
+/// spec/row-schema.json pins for id and origin_id.
+func _mintEventID() -> String { "evt-" + _randomHex(20) }
 
 public func mintID() -> String { _mintID() }

@@ -473,10 +473,11 @@ pub(crate) enum Outcome {
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 impl Outcome {
-    /// `row` as the store holds it. For a row already stored that is `row`
-    /// with the stored seq and chain fields, once the stored row is checked
-    /// to be the same event, at the same seq and hash when `row` has its
-    /// own; a different row under that id is `RowRejected`.
+    /// `row` as the store holds it. For a row already stored that is the
+    /// stored row, once it is checked to be the same event, at the same seq
+    /// and hash when `row` has its own; a different row under that id is
+    /// `RowRejected`. Its detail is the stored one, null once redacted, so
+    /// the row returned is the row stored and verifies as it does.
     pub(crate) fn stored(self, row: &Row) -> Result<Row, Error> {
         let (held, detail) = match self {
             Outcome::Inserted(stored) => return Ok(stored),
@@ -489,15 +490,7 @@ impl Outcome {
         if !same {
             return Err(differs(&row.id));
         }
-        Ok(Row {
-            monotonic_seq: held.monotonic_seq,
-            prev_hash: held.prev_hash,
-            hash: held.hash,
-            canonical_form_id: held.canonical_form_id,
-            detail_salt: held.detail_salt,
-            detail_commitment: held.detail_commitment,
-            ..row.clone()
-        })
+        Ok(held)
     }
 
     /// The result of `insert_sealed` for `row`: a row already stored must
