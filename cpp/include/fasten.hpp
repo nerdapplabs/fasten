@@ -211,6 +211,12 @@ struct InitError : std::runtime_error {
         : std::runtime_error("fasten: " + msg) {}
 };
 
+// FastenErrorCode values from fasten-core/src/error.rs that this header
+// tests; spec/codegen.py checks them against that enum.
+static constexpr int32_t kErrBadJson = 3;
+static constexpr int32_t kErrNullArg = 4;
+static constexpr int32_t kErrUnknown = 99;
+
 namespace detail_ {
 
 inline std::string env_or(const char* key, const char* fallback = "") {
@@ -1322,8 +1328,8 @@ inline void write_stdout_line_(const std::string& line) {
 
 inline void log_redact_failed_(int32_t rc) {
     // The core's error codes; the message is not logged, it may quote input.
-    const std::string error_type = rc == 3 ? "bad_json"
-                                 : rc == 4 ? "invalid_input"
+    const std::string error_type = rc == kErrBadJson ? "bad_json"
+                                 : rc == kErrNullArg ? "invalid_input"
                                  : "error_" + std::to_string(rc);
     write_sys_line(std::cerr, "error", "redact_failed",
         std::vector<std::pair<std::string, std::string>>{{"error_type", error_type}});
@@ -1384,7 +1390,7 @@ inline int32_t core_redact_json_(const std::string& in_json, const RedactConfig&
                                 &out_json, &out_err);
     }
     if (out_err) { fasten_store_free_str(out_err); }
-    if (rc == 0 && !out_json) rc = 99;
+    if (rc == 0 && !out_json) rc = kErrUnknown;
     if (rc != 0) {
         if (out_json) fasten_store_free_str(out_json);
         return rc;
