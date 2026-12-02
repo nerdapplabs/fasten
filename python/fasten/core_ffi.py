@@ -52,8 +52,6 @@ def _find_lib() -> str:
 
 # Declared here so _configure() can reference it at library-load time.
 InsertCallbackFn = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_char_p, ctypes.c_void_p)
-# fasten_drainer_enqueue: the drainer is stopping; the row was not queued.
-ERR_DRAINER_STOPPED = 10
 # Insert callback result: the store rejected the row; dead-letter it, no retry.
 INSERT_REJECTED = -1
 
@@ -157,7 +155,6 @@ def get_lib() -> ctypes.CDLL:
     return _lib
 
 
-_FASTEN_OK = 0
 
 
 def _call_out_str(fn: Any, *args: Any) -> str:
@@ -167,7 +164,7 @@ def _call_out_str(fn: Any, *args: Any) -> str:
     out  = ctypes.c_char_p(None)
     err  = ctypes.c_char_p(None)
     rc   = fn(*args, ctypes.byref(out), ctypes.byref(err))
-    if rc != _FASTEN_OK:
+    if rc != OK:
         msg = (err.value.decode("utf-8", errors="replace") if err.value
                else f"fasten error code {rc}")
         if err.value:
@@ -184,7 +181,7 @@ def _call_no_out(fn: Any, *args: Any) -> None:
     lib = get_lib()
     err = ctypes.c_char_p(None)
     rc  = fn(*args, ctypes.byref(err))
-    if rc != _FASTEN_OK:
+    if rc != OK:
         msg = (err.value.decode("utf-8", errors="replace") if err.value
                else f"fasten error code {rc}")
         if err.value:
@@ -192,8 +189,28 @@ def _call_no_out(fn: Any, *args: Any) -> None:
         raise _rc_to_error(rc, msg)
 
 
-# Catalog error codes from FastenErrorCode in fasten-core/src/error.rs.
-_CATALOG_CODES = {6, 7, 8, 9}
+# ── FASTEN GENERATED ─ source: fasten-core/src/error.rs ─ run: python spec/codegen.py ──
+# FastenErrorCode in fasten-core/src/error.rs.
+OK                  = 0
+ERR_BACKEND         = 1
+ERR_BAD_TABLE       = 2
+ERR_BAD_JSON        = 3
+ERR_NULL_ARG        = 4
+ERR_BAD_BACKEND     = 5
+ERR_INVALID_KEY     = 6
+ERR_ID_MISMATCH     = 7
+ERR_DOMAIN_MISMATCH = 8
+ERR_DUPLICATE_CODE  = 9
+ERR_DRAINER_STOPPED = 10
+ERR_UNKNOWN         = 99
+# Raised by fasten_register_codes; they map to AuditCatalogError.
+_CATALOG_CODES = frozenset({
+    ERR_INVALID_KEY,
+    ERR_ID_MISMATCH,
+    ERR_DOMAIN_MISMATCH,
+    ERR_DUPLICATE_CODE,
+})
+# ── END FASTEN GENERATED ──────────────────────────────────────────────────
 
 
 def _rc_to_error(rc: int, msg: str) -> Exception:
