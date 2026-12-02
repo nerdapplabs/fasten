@@ -12,7 +12,13 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   unique index when the table holds more than one row without a chain
   position. Go's unique constraint on `(source_node_id, monotonic_seq)` is
   now part of a table it creates, and an existing table's indexes are left
-  as they are. A table with no index on those columns gets a plain one.
+  as they are. A table with no usable index on those columns (none, or only
+  a partial, BRIN or INCLUDE one) gets a plain btree index, named to fit
+  PostgreSQL's 63-byte limit; if an unrelated index already holds that
+  name, opening the table fails and says so.
+- Go: PostgreSQL tables with an upper-case name, in a named schema, or in
+  the first schema of a non-default `search_path` now open. Before, the
+  first open failed with "column already exists".
 
 ### Added: an option to redact card numbers sent as numbers
 

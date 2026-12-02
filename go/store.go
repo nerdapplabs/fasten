@@ -198,18 +198,31 @@ CREATE INDEX IF NOT EXISTS idx_%s_unshipped ON %s(shipped_at) WHERE shipped_at I
 // (Python's unchained rows all sit at seq 0), so it is never upgraded. A
 // partial index does not count.
 func (s *SQLiteStore) nodeSeqIndex() error {
+	if has, err := s.hasNodeSeqIndex(); err != nil || has {
+		return err
+	}
+	name := "idx_" + s.table + "_node_seq"
+	if _, err := s.db.Exec(fmt.Sprintf(
+		"CREATE INDEX IF NOT EXISTS %s ON %s(source_node_id, monotonic_seq)", name, s.table)); err != nil {
+		return err
+	}
+	// IF NOT EXISTS goes by name: an index already holding it is an error,
+	// not a silent miss.
+	if has, err := s.hasNodeSeqIndex(); err != nil || has {
+		return err
+	}
+	return fmt.Errorf("fasten: %s has no usable (source_node_id, monotonic_seq) index, and an index "+
+		"named %s that is not one already exists; drop or rename it", s.table, name)
+}
+
+func (s *SQLiteStore) hasNodeSeqIndex() (bool, error) {
 	var has bool
-	if err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM pragma_index_list(?, 'main') l
+	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM pragma_index_list(?, 'main') l
 		WHERE l.partial = 0
 		  AND (SELECT name FROM pragma_index_info(l.name, 'main') WHERE seqno = 0) = 'source_node_id'
 		  AND (SELECT name FROM pragma_index_info(l.name, 'main') WHERE seqno = 1) = 'monotonic_seq')`,
-		s.table).Scan(&has); err != nil || has {
-		return err
-	}
-	_, err := s.db.Exec(fmt.Sprintf(
-		"CREATE INDEX IF NOT EXISTS idx_%s_node_seq ON %s(source_node_id, monotonic_seq)",
-		s.table, s.table))
-	return err
+		s.table).Scan(&has)
+	return has, err
 }
 
 // existingColumns returns the table's column names.
