@@ -119,14 +119,19 @@ FastenStore* fasten_store_open(
  * adds some.
  *
  * SQLite: opened with SQLite's usual locking, so a read waits out a
- * writer's commit and a crashed writer's journal is rolled back first. On a
- * WAL database SQLite may create the -wal and -shm files that takes. Where
- * it cannot, on read-only media, a WAL database no writer has open (no -wal
- * or -journal file beside it) is opened immutable instead.
+ * writer's commit. A hot journal left by a crashed rollback-journal writer
+ * cannot be rolled back read-only: the open fails until a read-write open
+ * recovers it. On a WAL database SQLite may create the -wal and -shm files
+ * that takes. Where it cannot because the filesystem is mounted read-only,
+ * a WAL database with no -wal or -journal file beside it is opened
+ * immutable instead; anywhere else SQLite's error is returned, since a
+ * writer could open the database during an immutable read.
  * PostgreSQL: the session is set to default_transaction_read_only, and the
  * store refuses writes itself as well, since a transaction-mode pooler may
- * not keep a session setting. A table this role may not read fails with
- * PostgreSQL's own permission error.
+ * not keep a session setting. The table is found along the search_path. A
+ * table this role may not read fails with PostgreSQL's own permission
+ * error. A table with an audit column the role may not read is refused,
+ * since that column would otherwise read as missing.
  *
  * A table another SDK created reads as it is: a column a current store
  * would add (wire_version, pii_in_detail, the chain columns) is read as its

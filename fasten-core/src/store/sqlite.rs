@@ -63,6 +63,34 @@ fn quiet_wal_database(path: &str) -> bool {
     wal && absent("-wal") && absent("-journal")
 }
 
+/// Whether `path` is on a filesystem mounted read-only, where no writer can
+/// open the database either. Only there is an immutable read safe: anywhere
+/// else a service may open the database a moment later, and an immutable
+/// handle would keep returning old rows, then fail once the writer
+/// checkpoints.
+#[cfg(unix)]
+fn on_read_only_mount(path: &str) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = std::ffi::CString::new(std::path::Path::new(path).as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: statvfs fills `st` and reads only the NUL-terminated path.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    let ok = unsafe { libc::statvfs(c_path.as_ptr(), std::ptr::addr_of_mut!(st)) } == 0;
+    #[allow(clippy::unnecessary_cast)]
+    let read_only = (st.f_flag as u64) & (libc::ST_RDONLY as u64) != 0;
+    ok && read_only
+}
+
+#[cfg(not(unix))]
+fn on_read_only_mount(_path: &str) -> bool {
+    false
+}
+
+/// `SQLite`'s error when a crashed rollback-journal writer left a hot journal
+/// that a read-only connection cannot roll back.
+const SQLITE_READONLY_ROLLBACK: std::os::raw::c_int = 776;
+
 /// `file:` URI opening the plain path `path` read-only and immutable, or
 /// `None` for a URI or `:memory:`, which are opened as given.
 fn immutable_uri(path: &str) -> Option<String> {
@@ -208,10 +236,13 @@ impl SqliteStore {
     /// a writer adds some.
     ///
     /// It opens with `SQLite`'s usual locking, so it waits out a writer's
-    /// commit and rolls back a crashed writer's journal before it reads. On a
-    /// WAL database `SQLite` may create the `-wal` and `-shm` files that takes.
-    /// Where it cannot, on read-only media, a WAL database that no writer has
-    /// open (no `-wal` or `-journal` file) is opened immutable instead.
+    /// commit. A hot journal left by a crashed rollback-journal writer cannot
+    /// be rolled back read-only: that is an error until a read-write open
+    /// recovers it. On a WAL database `SQLite` may create the `-wal` and `-shm`
+    /// files that takes. Where it cannot because the filesystem is mounted
+    /// read-only, a WAL database with no `-wal` or `-journal` file is opened
+    /// immutable instead; anywhere else `SQLite`'s error is returned, since a
+    /// writer could open the database after an immutable read began.
     pub fn open_readonly(path: &str, table: &str) -> Result<Self, Error> {
         validate_table_name(table)?;
         if immutable_uri(path).is_some() && !std::path::Path::new(path).exists() {
@@ -225,9 +256,15 @@ impl SqliteStore {
             Ok((conn, have))
         };
         let (conn, have) = match open(path) {
-            Err(e) if cannot_create_sidecars(&e) && quiet_wal_database(path) => {
+            Err(e) if cannot_create_sidecars(&e) && quiet_wal_database(path) && on_read_only_mount(path) => {
                 let uri = immutable_uri(path).ok_or(e)?;
                 open(&uri)?
+            }
+            Err(Error::Sqlite(rusqlite::Error::SqliteFailure(f, _))) if f.extended_code == SQLITE_READONLY_ROLLBACK => {
+                return Err(Error::Store(format!(
+                    "{path}: a crashed writer left a hot journal that a read-only open cannot roll back; \
+                     open the database read-write once to recover it"
+                )));
             }
             other => other?,
         };
@@ -1072,6 +1109,22 @@ fn row_from_sqlite(r: &rusqlite::Row) -> rusqlite::Result<Row> {
 
 #[cfg(test)]
 mod tests {
+    /// A temporary directory is writable; a directory named by
+    /// FASTEN_TEST_RO_DIR (a read-only mount, set where the run provides
+    /// one) is not, and a closed WAL database there reads immutable.
+    #[cfg(unix)]
+    #[test]
+    fn immutable_reads_only_on_a_read_only_mount() {
+        assert!(!on_read_only_mount(&std::env::temp_dir().to_string_lossy()));
+        let Ok(dir) = std::env::var("FASTEN_TEST_RO_DIR") else { return };
+        assert!(on_read_only_mount(&dir), "{dir} is not mounted read-only");
+        let db = format!("{dir}/audit.db");
+        if std::path::Path::new(&db).exists() {
+            let store = SqliteStore::open_readonly(&db, "audit_log").unwrap();
+            assert!(store.count(&Filter::default()).is_ok());
+        }
+    }
+
     use super::*;
     use crate::row::Row;
 

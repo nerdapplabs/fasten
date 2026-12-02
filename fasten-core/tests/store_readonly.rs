@@ -225,6 +225,43 @@ fn sqlite_reads_alongside_a_rollback_journal_writer() {
     assert!(verify_chain(&reader.chain_rows(&Filter::default()).unwrap()).ok);
 }
 
+/// A crashed rollback-journal writer leaves a hot journal, which a read-only
+/// open cannot roll back: it says so, and leaves the journal for a
+/// read-write open to recover.
+#[test]
+fn sqlite_hot_journal_is_an_error_and_left_in_place() {
+    let dir = TempDir::new("hot");
+    let live = dir.file("live.db");
+    let writer = SqliteStore::open(&live, "audit_log", false).unwrap();
+    writer.insert(&a_row("w-1")).unwrap();
+    drop(writer);
+    let conn = rusqlite::Connection::open(&live).unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode=DELETE; CREATE TABLE filler (b BLOB);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
+         INSERT INTO filler SELECT randomblob(500) FROM n;
+         PRAGMA cache_size=2; BEGIN IMMEDIATE; DELETE FROM audit_log;
+         UPDATE filler SET b = randomblob(500);",
+    )
+    .unwrap();
+    // With the cache this small, the writer has synced its journal and begun
+    // writing the database: a copy now is what a crash leaves.
+    let crashed = dir.file("crashed.db");
+    std::fs::copy(&live, &crashed).unwrap();
+    std::fs::copy(format!("{live}-journal"), format!("{crashed}-journal")).unwrap();
+    conn.execute_batch("ROLLBACK").unwrap();
+    let journal = std::fs::read(format!("{crashed}-journal")).unwrap();
+    assert!(journal.len() > 8 && journal[..8] != [0; 8], "the journal is not hot");
+
+    let err = SqliteStore::open_readonly(&crashed, "audit_log").map(|_| ()).unwrap_err().to_string();
+    assert!(err.contains("hot journal") && err.contains("read-write"), "{err}");
+    assert_eq!(std::fs::read(format!("{crashed}-journal")).unwrap(), journal);
+    // A read-write open recovers it, and the row the transaction deleted is back.
+    drop(SqliteStore::open(&crashed, "audit_log", false).unwrap());
+    let reader = SqliteStore::open_readonly(&crashed, "audit_log").unwrap();
+    assert_eq!(reader.count(&Filter::default()).unwrap(), 1);
+}
+
 /// A table without the audit columns, such as a mistyped name that matches
 /// another table, is refused rather than read as an empty chain.
 #[test]
@@ -482,6 +519,57 @@ mod postgres {
         let err = PostgresStore::connect_readonly(&as_role, &t.name).map(|_| ()).unwrap_err().to_string();
         let _ = admin.batch_execute(&format!("DROP ROLE {role}"));
         assert!(err.contains("permission denied"), "{err}");
+    }
+
+    /// A role that may read the base columns but not the chain columns would
+    /// read a sealed table as unsealed and verify it with nothing checked:
+    /// the open is refused instead.
+    #[test]
+    fn postgres_a_chain_column_the_role_may_not_read_is_refused() {
+        let Some(dsn) = dsn() else { return };
+        let t = Table::new(&dsn, "ro_cols");
+        create_and_fill(&t, GO_EXTRA, "TEXT", &chain("cg"));
+        let role = format!("{}_role", t.name);
+        let mut admin = connect_client(&dsn).unwrap();
+        let cols: Vec<String> = admin
+            .query(
+                "SELECT attname::text FROM pg_attribute WHERE attrelid = to_regclass($1) \
+                 AND attnum > 0 AND NOT attisdropped AND attname NOT IN ('hash', 'prev_hash')",
+                &[&t.name],
+            )
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        admin.batch_execute(&format!("CREATE ROLE {role} LOGIN PASSWORD 'pw'")).unwrap();
+        admin.batch_execute(&format!("GRANT SELECT ({}) ON {} TO {role}", cols.join(", "), t.name)).unwrap();
+        let (scheme, rest) = dsn.split_once("://").unwrap();
+        let host = rest.split_once('@').unwrap().1;
+        let as_role = format!("{scheme}://{role}:pw@{host}");
+        let err = PostgresStore::connect_readonly(&as_role, &t.name).map(|_| ()).unwrap_err().to_string();
+        let _ = admin.batch_execute(&format!("REVOKE ALL ON {} FROM {role}; DROP ROLE {role}", t.name));
+        assert!(err.contains("cannot read column") && err.contains("hash"), "{err}");
+    }
+
+    /// An unqualified name is found along the search_path, as in a query.
+    #[test]
+    fn postgres_table_later_on_the_search_path_is_found() {
+        let Some(dsn) = dsn() else { return };
+        let t = Table::in_schema(&dsn, "ro_path");
+        let rows = chain("sp");
+        create_and_fill(&t, "", "TEXT", &rows);
+        let schema = t.name.split_once('.').unwrap().0;
+        // current_schema() is the first schema on the path that exists, here
+        // one without the table.
+        let first = format!("{schema}_first");
+        let mut admin = connect_client(&dsn).unwrap();
+        admin.batch_execute(&format!("CREATE SCHEMA {first}")).unwrap();
+        let path = with_param(&dsn, &format!("options=-c%20search_path%3D{first}%2C{schema}"));
+        let opened = PostgresStore::connect_readonly(&path, "audit_log").map(|s| s.chain_rows(&Filter::default()));
+        let _ = admin.batch_execute(&format!("DROP SCHEMA {first}"));
+        let read = opened.unwrap().unwrap();
+        assert_eq!(read.len(), rows.len());
+        assert!(verify_chain(&read).ok);
     }
 
     /// A schema-qualified name in another case finds the table.
