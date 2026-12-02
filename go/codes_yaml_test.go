@@ -258,3 +258,49 @@ func TestLoadRacingReloadNeitherDeadlocksNorDropsCodes(t *testing.T) {
 		}
 	}
 }
+
+// A yaml code is not in fasten-core, so core would accept a Register of it;
+// Register refuses it instead, as Load refuses a registered code, and the
+// yaml code stays.
+func TestRegisterRefusesACodeLoadedFromYAML(t *testing.T) {
+	resetYAMLState(t)
+	if err := Load(writeYAML(t, fleetYAML)); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	err := Register("fleet", map[Code]Meta{
+		"FLEET_DEPLOY_FAILED":   {Domain: "fleet", Category: "c", Action: "a", Severity: SevInfo},
+		"FLEET_NODE_REGISTERED": {Domain: "fleet", Category: "c", Action: "a", Severity: SevInfo},
+	})
+	if err == nil || !strings.Contains(err.Error(),
+		"duplicate code FLEET_DEPLOY_FAILED, FLEET_NODE_REGISTERED (already loaded from a catalog file)") {
+		t.Fatalf("Register of yaml codes = %v, want a duplicate-code error naming both", err)
+	}
+	if m, _ := metaOf("FLEET_DEPLOY_FAILED"); m.Severity != SevError || m.Action != "failed" {
+		t.Fatalf("the yaml code was replaced: %+v", m)
+	}
+	if err := Reload(); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	if _, ok := metaOf("FLEET_DEPLOY_FAILED"); !ok {
+		t.Fatal("FLEET_DEPLOY_FAILED gone after Reload")
+	}
+}
+
+// Register and Load of one code racing: exactly one of them wins, never both.
+func TestRegisterAndLoadOfOneCodeRacing(t *testing.T) {
+	for range 20 {
+		resetYAMLState(t)
+		path := writeYAML(t, fleetYAML)
+		errs := make(chan error, 2)
+		go func() { errs <- Load(path) }()
+		go func() {
+			errs <- Register("fleet", map[Code]Meta{
+				"FLEET_DEPLOY_FAILED": {Domain: "fleet", Category: "c", Action: "a", Severity: SevInfo},
+			})
+		}()
+		a, b := <-errs, <-errs
+		if (a == nil) == (b == nil) {
+			t.Fatalf("Load and Register of one code: %v, %v; want exactly one error", a, b)
+		}
+	}
+}
