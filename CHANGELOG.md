@@ -6,6 +6,21 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed: Python catalog reads during a reload
+
+- Python: an `emit` that runs while `fasten.codes.reload()` swaps the yaml
+  catalog no longer sees a registered code as unknown, and a code passed to
+  `register()` during a reload is no longer dropped, and `dump()` no longer
+  fails with "dictionary changed size during iteration". A process forked
+  while another thread was reading or changing the catalog no longer hangs
+  on its first `emit`.
+- Python: `load()` and `reload()` take turns. A `reload()` from a signal
+  handler that lands during one runs once it finishes, rather than hanging.
+- Python and Go: `register()` and `Register` refuse a code already loaded
+  from a catalog file, as JS and Rust do, and as `load()` refuses a
+  registered code. Before, the call succeeded and a later reload dropped
+  the code it added.
+
 ### Fixed: Swift ids and stdout lines match the other SDKs
 
 - Swift: audit row ids are `evt-` plus 20 hex characters, as the row schema
