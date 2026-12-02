@@ -104,6 +104,48 @@ describe('output', () => {
             'failed sys lines are said once');
     });
 
+    test('an output whose promise rejects costs only the line, not the process', async () => {
+        const store = new SealingStore();
+        const unhandled = [];
+        const onUnhandled = (reason) => unhandled.push(reason);
+        process.on('unhandledRejection', onUnhandled);
+        let row;
+        const errs = [];
+        const realErr = process.stderr.write;
+        process.stderr.write = (chunk, ...rest) => {
+            errs.push(String(chunk));
+            const cb = rest.find((a) => typeof a === 'function');
+            if (cb) cb();
+            return true;
+        };
+        try {
+            init({ serviceId: 'svc', nodeId: 'n', auditStore: store, auditStoreFailureStrategy: 'raise',
+                output: async () => { throw new Error('shipper down'); } });
+            row = emit({ code: 'USER_CREATED', target: 'u-1' });
+            log.info('a');
+            defaultEngine.writeApi({ method: 'GET', path: '/x', status: 200 });
+            await new Promise((r) => setImmediate(r));
+            await new Promise((r) => setImmediate(r));
+        } finally {
+            process.stderr.write = realErr;
+            process.off('unhandledRejection', onUnhandled);
+        }
+        assert.deepEqual(unhandled, [], 'no unhandled rejection');
+        assert.deepEqual(store.rows.map((r) => r.id), [row.id], 'the row is stored');
+        const failed = errs.filter((e) => e.includes('"audit_stdout_failed"')).map((e) => JSON.parse(e));
+        assert.deepEqual(failed.map((f) => f.sealed ?? false), [false, true], 'each audit line reported');
+    });
+
+    test('failed api lines are said once, not one audit_stdout_failed each', () => {
+        const errs = capture(process.stderr, () => {
+            init({ serviceId: 'svc', nodeId: 'n', output: () => { throw new Error('down'); } });
+            defaultEngine.writeApi({ method: 'GET', path: '/a', status: 200 });
+            defaultEngine.writeApi({ method: 'GET', path: '/b', status: 200 });
+        });
+        assert.equal(errs.filter((e) => e.includes('"audit_stdout_failed"')).length, 0);
+        assert.ok(errs.filter((e) => e.includes('fasten: output write failed')).length <= 1);
+    });
+
     test('self-reports stay on stderr', () => {
         const lines = [];
         const errs = capture(process.stderr, () => {

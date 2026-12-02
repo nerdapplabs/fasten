@@ -285,7 +285,9 @@ Go and C++ say a panicking or throwing function once on stderr, and Python,
 JS and Rust say a failed sys or api line once on stderr. The function runs
 on the thread that wrote the line, which for a sealed line can be the
 drainer thread, so a slow one stalls the drainer as a slow stdout consumer
-would (§4).
+would (§4), and an audit row emitted from it waits, once the queue is full,
+for the drainer that is running it. The function must not emit audit rows.
+In JS a returned promise that rejects is a failed call.
 
 ---
 

@@ -355,8 +355,9 @@ export {
 // such as EPIPE is logged rather than crashing the process.
 const _watched = new WeakSet();
 
-// A sys line the output function could not take is said once per process
-// on stderr; audit and api lines are logged as audit_stdout_failed.
+// A sys or api line the output function could not take is said once per
+// process on stderr, as in Python and Rust; audit lines are logged as
+// audit_stdout_failed.
 let _outputFailed = false;
 function _warnOutputFailed(err) {
 	if (_outputFailed) return;
@@ -364,6 +365,22 @@ function _warnOutputFailed(err) {
 	process.stderr.write(
 		`fasten: output write failed (${err?.name ?? "Error"}); rows are still stored\n`,
 	);
+}
+
+// Call the output function with one line. A throw, or a returned promise
+// that rejects (a shipper that is down), costs only that line and goes to
+// `failed`; it never becomes an unhandled rejection that ends the process.
+function _callOutput(output, line, failed) {
+	let result;
+	try {
+		result = output(line);
+	} catch (err) {
+		failed(err);
+		return;
+	}
+	if (typeof result?.then === "function") {
+		result.then(undefined, failed);
+	}
 }
 
 // Whether `store` seals the rows it stores (spec §2.1). A store opts in
@@ -818,11 +835,15 @@ export class Engine {
 	_writeStdout(line, fields) {
 		const output = this.#config.output;
 		if (output) {
-			try {
-				output(line.endsWith("\n") ? line.slice(0, -1) : line);
-			} catch (err) {
-				this._stdoutFailed(err, fields);
-			}
+			const failed =
+				fields.shape === "api"
+					? (err) => _warnOutputFailed(err)
+					: (err) => this._stdoutFailed(err, fields);
+			_callOutput(
+				output,
+				line.endsWith("\n") ? line.slice(0, -1) : line,
+				failed,
+			);
 			return;
 		}
 		const stream = process.stdout;
@@ -1304,11 +1325,7 @@ export class Engine {
 		const text = `${JSON.stringify(out, bigintReplacer)}\n`;
 		const output = stream === process.stdout ? this.#config.output : null;
 		if (output) {
-			try {
-				output(text.slice(0, -1));
-			} catch (err) {
-				_warnOutputFailed(err);
-			}
+			_callOutput(output, text.slice(0, -1), _warnOutputFailed);
 		} else {
 			stream.write(text);
 		}

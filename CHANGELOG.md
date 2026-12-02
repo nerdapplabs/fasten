@@ -12,7 +12,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   fasten would write to stdout (audit rows and the sys and api lines written
   through fasten), one JSON object per call without a newline. Without it,
   lines go to stdout as before. If the function throws (or panics, in Go
-  and Rust), only that line is lost; the row is still stored.
+  and Rust, or returns a promise that rejects, in JS), only that line is
+  lost; the row is still stored. The function must not emit audit rows: a
+  sealed line is written on the background writer, and once the queue is
+  full an emit there would wait for that same writer.
 - Python `fasten.init(output=...)`, Go `Config.Output`, JS
   `init({ output })`, Rust `Config::output`, C++ `Config::output`, Swift
   `Fasten.configure(output:)`. SDK self-reports stay on stderr, except in

@@ -77,7 +77,9 @@ on the thread that wrote the row, which can be the store's background
 thread, so it must be safe to call from several threads at once. If it
 fails, only that line is lost; the row is still stored. SDK self-reports
 stay on stderr. Keep it fast: a slow one holds up the background writer, and
-once the queue is full, every emit.
+once the queue is full, every emit. Don't emit audit
+rows from it: a sealed line is written on the background writer, and once
+the queue is full an emit there waits for that same writer.
 
 ```python
 fasten.init(service_id="api", node_id="node-1", output=shipper.send)

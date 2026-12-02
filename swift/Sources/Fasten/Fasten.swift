@@ -79,7 +79,10 @@ public enum Fasten {
     ///   - output:    Receives each NDJSON line instead of stdout, one JSON
     ///                object per call without a newline: every line the SDK
     ///                would print, its own events included. It runs on the
-    ///                thread that wrote the row. `nil` writes to stdout.
+    ///                thread that wrote the row. Don't emit audit rows
+    ///                from it: a sealed line is written on the background
+    ///                writer, and once the queue is full an emit there
+    ///                waits for that same writer. `nil` writes to stdout.
     public static func configure(
         serviceID: String,
         nodeID: String,
