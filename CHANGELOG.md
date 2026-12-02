@@ -14,6 +14,12 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   fails with "dictionary changed size during iteration". A process forked
   while another thread was reading or changing the catalog no longer hangs
   on its first `emit`.
+- Python: `load()` and `reload()` take turns. A `reload()` from a signal
+  handler that lands during one runs once it finishes, rather than hanging.
+- Python and Go: `register()` and `Register` refuse a code already loaded
+  from a catalog file, as JS and Rust do, and as `load()` refuses a
+  registered code. Before, the call succeeded and a later reload dropped
+  the code it added.
 
 ### Added: an option to redact card numbers sent as numbers
 

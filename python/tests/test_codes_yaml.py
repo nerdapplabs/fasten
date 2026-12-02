@@ -541,3 +541,81 @@ def test_a_fork_while_the_lock_is_held_leaves_the_child_able_to_read(fasten_yaml
     _, status = os.waitpid(pid, 0)
     holder.join(5)
     assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+
+
+# A signal handler (SIGHUP calling reload()) runs on the thread it interrupts.
+
+_NEWER = textwrap.dedent("""\
+    domain: fleet
+    codes:
+      FLEET_NEWER:
+        category: x
+        action: x
+        severity: info
+        description: written while a reload parsed
+""")
+
+
+def _run_with_handler(fn, fasten_yaml, monkeypatch, handler):
+    """Run fn() in a thread; the first parse it does changes the file, then
+    calls handler() on that same thread, as a signal handler would. Fails
+    rather than hangs if fn() never returns."""
+    import threading
+    import fasten.codes_yaml as cy
+    real = cy._build_registry_from_paths
+    fired = []
+
+    def parse(paths):
+        out = real(paths)
+        if not fired:
+            fired.append(True)
+            fasten_yaml.write_text(_NEWER)
+            handler()
+        return out
+
+    monkeypatch.setattr(cy, "_build_registry_from_paths", parse)
+    errors = []
+
+    def run():
+        try:
+            fn()
+        except BaseException as e:  # noqa: BLE001
+            errors.append(e)
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(5)
+    assert not t.is_alive(), "hung: the handler waited for the lock its own thread holds"
+    return fired, errors
+
+
+def test_a_reload_from_a_handler_during_reload_runs_after_it(fasten_yaml, clean_yaml_paths, monkeypatch):
+    """The outer reload parsed the old file; the deferred one reads the new
+    file after it, so the newest catalog wins."""
+    load(str(fasten_yaml))
+    fired, errors = _run_with_handler(reload, fasten_yaml, monkeypatch, reload)
+    assert fired and not errors
+    reg = registry()
+    assert "FLEET_NEWER" in reg and "FLEET_DEPLOY_FAILED" not in reg
+
+
+def test_a_reload_from_a_handler_during_load_runs_after_it(fasten_yaml, clean_yaml_paths, monkeypatch):
+    fired, errors = _run_with_handler(lambda: load(str(fasten_yaml)), fasten_yaml, monkeypatch, reload)
+    assert fired and not errors
+    reg = registry()
+    assert "FLEET_NEWER" in reg and "FLEET_DEPLOY_FAILED" not in reg
+
+
+def test_a_load_from_a_handler_during_reload_is_refused(fasten_yaml, tmp_path, clean_yaml_paths, monkeypatch):
+    load(str(fasten_yaml))
+    other = tmp_path / "other.codes.yaml"
+    other.write_text(_NEWER.replace("FLEET_NEWER", "EXTRA_OTHER"))
+    seen = []
+
+    def handler():
+        with pytest.raises(RuntimeError, match="during a load"):
+            load(str(other))
+        seen.append(True)
+
+    fired, errors = _run_with_handler(reload, fasten_yaml, monkeypatch, handler)
+    assert fired and seen and not errors

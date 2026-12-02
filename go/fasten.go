@@ -22,6 +22,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -315,6 +317,24 @@ func Register(domain Domain, codes map[Code]Meta) error {
 	codesJSON, err := marshalCodesForRust(string(domain), codes)
 	if err != nil {
 		return fmt.Errorf("fasten.Register: %w", err)
+	}
+	// A yaml code is not in fasten-core, so core would accept it, and Reload
+	// would later drop what Register added. Refuse it, as Load refuses a
+	// registered code, and as the other SDKs refuse any duplicate. yamlMu is
+	// held from the check to the update, so a Load cannot pass in between;
+	// it is taken before regMu, as Load and Reload take them.
+	yamlMu.Lock()
+	defer yamlMu.Unlock()
+	var taken []string
+	for name := range codes {
+		if yamlCodes[name] {
+			taken = append(taken, string(name))
+		}
+	}
+	if len(taken) > 0 {
+		sort.Strings(taken)
+		return fmt.Errorf("fasten.Register: duplicate code %s (already loaded from a catalog file)",
+			strings.Join(taken, ", "))
 	}
 	if err := coreRegisterCodes(string(domain), codesJSON); err != nil {
 		return err // already prefixed with "fasten.Register: "

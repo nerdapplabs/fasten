@@ -29,12 +29,13 @@ become unknown to emit(). Stored rows with that code are still readable.
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator, Optional
 
 from .codes import (
     AuditCatalogError,
@@ -68,6 +69,29 @@ _write_lock = threading.Lock()
 if hasattr(os, "register_at_fork"):
     os.register_at_fork(before=_write_lock.acquire, after_in_parent=_write_lock.release,
                         after_in_child=_write_lock.release)
+# The thread holding _write_lock, and whether a reload() was asked for while
+# it did. A signal handler (a SIGHUP calling reload()) runs on the thread it
+# interrupts: waiting for the lock there would hang, and running inside the
+# outer call would let that call swap in its older parse afterwards. So the
+# reload is left to the outer call, which runs it once its own swap is done.
+_write_owner: Optional[int] = None
+_reload_pending = False
+
+
+@contextlib.contextmanager
+def _writing() -> Iterator[None]:
+    """Hold _write_lock, then run any reload asked for meanwhile."""
+    global _write_owner, _reload_pending
+    with _write_lock:
+        _write_owner = threading.get_ident()
+        try:
+            yield
+            while _reload_pending:
+                _reload_pending = False
+                _reload()
+        finally:
+            _reload_pending = False
+            _write_owner = None
 
 
 def _yaml_loader() -> Any:
@@ -200,9 +224,12 @@ def load(path: str | Path) -> None:
     """Load a catalog yaml file and remember it for reload().
 
     Raises AuditCatalogError if a code is invalid, already loaded from another
-    file, or already added with register().
+    file, or already added with register(), and RuntimeError when called on
+    a thread already inside load() or reload(), as from a signal handler.
     """
-    with _write_lock:
+    if _write_owner == threading.get_ident():
+        raise RuntimeError("fasten.codes.load() called during a load() or reload() on this thread")
+    with _writing():
         _load(Path(path))
 
 
@@ -236,8 +263,15 @@ def reload() -> None:
 
     On any error the old catalog stays and the error is raised. Codes removed
     from the files are dropped; codes added with register() are kept.
+
+    Called on a thread already inside load() or reload(), as from a signal
+    handler, it returns at once and the reload runs when that call is done.
     """
-    with _write_lock:
+    global _reload_pending
+    if _write_owner == threading.get_ident():
+        _reload_pending = True
+        return
+    with _writing():
         _reload()
 
 
