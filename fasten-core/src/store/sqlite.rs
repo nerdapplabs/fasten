@@ -41,45 +41,14 @@ impl std::fmt::Debug for SqliteStore {
     }
 }
 
-/// Whether `e` is `SQLite` failing to create the files a WAL read needs,
-/// as on read-only media.
-fn cannot_create_sidecars(e: &Error) -> bool {
-    matches!(e, Error::Sqlite(rusqlite::Error::SqliteFailure(f, _))
-        if matches!(f.code, rusqlite::ErrorCode::ReadOnly | rusqlite::ErrorCode::CannotOpen))
-}
+/// `SQLite`'s error when a crashed rollback-journal writer left a hot journal
+/// that a read-only connection cannot roll back.
+const SQLITE_READONLY_ROLLBACK: std::os::raw::c_int = 776;
 
-/// Whether `path` is a WAL database that no writer has open: its header says
-/// WAL, and there is no `-wal` file, which a WAL connection keeps while it is
-/// open, and no `-journal` file, which a rollback writer or a crashed one
-/// leaves. Only then may it be read immutable, without locks.
-fn quiet_wal_database(path: &str) -> bool {
-    use std::io::Read;
-    let mut header = [0u8; 20];
-    let wal = std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut header)).is_ok()
-        && header.starts_with(b"SQLite format 3\0")
-        && header[18] == 2
-        && header[19] == 2;
-    let absent = |suffix: &str| !std::path::Path::new(&format!("{path}{suffix}")).exists();
-    wal && absent("-wal") && absent("-journal")
-}
-
-/// `file:` URI opening the plain path `path` read-only and immutable, or
-/// `None` for a URI or `:memory:`, which are opened as given.
-fn immutable_uri(path: &str) -> Option<String> {
-    if path.starts_with("file:") || path == ":memory:" || path.is_empty() {
-        return None;
-    }
-    let mut uri = String::from("file:");
-    for c in path.chars() {
-        match c {
-            '%' => uri.push_str("%25"),
-            '?' => uri.push_str("%3f"),
-            '#' => uri.push_str("%23"),
-            c => uri.push(c),
-        }
-    }
-    uri.push_str("?mode=ro&immutable=1");
-    Some(uri)
+/// Whether `path` is a plain file path rather than a `file:` URI or
+/// `:memory:`, which are opened as given.
+fn is_plain_path(path: &str) -> bool {
+    !(path.starts_with("file:") || path == ":memory:" || path.is_empty())
 }
 
 /// Create a missing database file with mode 0600, so `SQLite` does not create
@@ -208,14 +177,23 @@ impl SqliteStore {
     /// a writer adds some.
     ///
     /// It opens with `SQLite`'s usual locking, so it waits out a writer's
-    /// commit and rolls back a crashed writer's journal before it reads. On a
-    /// WAL database `SQLite` may create the `-wal` and `-shm` files that takes.
-    /// Where it cannot, on read-only media, a WAL database that no writer has
-    /// open (no `-wal` or `-journal` file) is opened immutable instead.
+    /// commit. A hot journal left by a crashed rollback-journal writer cannot
+    /// be rolled back read-only: that is an error until a read-write open
+    /// recovers it. On a WAL database `SQLite` may create the `-wal` and `-shm`
+    /// files that takes; where it cannot, the open fails. For read-only media
+    /// or a snapshot no writer will touch, pass `file:<path>?immutable=1`,
+    /// which reads without locks. Never use it on a database a writer may
+    /// open, through any mount: the handle would keep returning old pages.
     pub fn open_readonly(path: &str, table: &str) -> Result<Self, Error> {
         validate_table_name(table)?;
-        if immutable_uri(path).is_some() && !std::path::Path::new(path).exists() {
-            return Err(Error::Store(format!("{path}: no such database file")));
+        // Only a file that is not there is missing; a directory this user may
+        // not search is SQLite's permission error.
+        if is_plain_path(path) {
+            if let Err(e) = std::fs::metadata(path) {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    return Err(Error::Store(format!("{path}: no such database file")));
+                }
+            }
         }
         let open = |target: &str| -> Result<(Connection, Vec<String>), Error> {
             let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -225,9 +203,11 @@ impl SqliteStore {
             Ok((conn, have))
         };
         let (conn, have) = match open(path) {
-            Err(e) if cannot_create_sidecars(&e) && quiet_wal_database(path) => {
-                let uri = immutable_uri(path).ok_or(e)?;
-                open(&uri)?
+            Err(Error::Sqlite(rusqlite::Error::SqliteFailure(f, _))) if f.extended_code == SQLITE_READONLY_ROLLBACK => {
+                return Err(Error::Store(format!(
+                    "{path}: a crashed writer left a hot journal that a read-only open cannot roll back; \
+                     open the database read-write once to recover it"
+                )));
             }
             other => other?,
         };
@@ -1074,31 +1054,6 @@ fn row_from_sqlite(r: &rusqlite::Row) -> rusqlite::Result<Row> {
 mod tests {
     use super::*;
     use crate::row::Row;
-
-    /// Only a WAL database with no -wal or -journal file beside it may be
-    /// read immutable: a rollback database, a running writer or a crashed
-    /// one's journal all need SQLite's locks.
-    #[test]
-    fn only_a_quiet_wal_database_may_be_read_immutable() {
-        let dir = std::env::temp_dir().join(format!("fasten-quiet-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let wal = dir.join("wal.db").to_str().unwrap().to_owned();
-        let rollback = dir.join("rollback.db").to_str().unwrap().to_owned();
-        drop(SqliteStore::open(&wal, "audit_log", true).unwrap());
-        drop(SqliteStore::open(&rollback, "audit_log", false).unwrap());
-
-        assert!(quiet_wal_database(&wal));
-        assert!(!quiet_wal_database(&rollback));
-        assert!(!quiet_wal_database(dir.join("missing.db").to_str().unwrap()));
-        for suffix in ["-wal", "-journal"] {
-            let side = format!("{wal}{suffix}");
-            std::fs::write(&side, b"").unwrap();
-            assert!(!quiet_wal_database(&wal), "{suffix}");
-            std::fs::remove_file(&side).unwrap();
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
     fn make_row(id: &str, code: &str) -> Row {
         Row {
