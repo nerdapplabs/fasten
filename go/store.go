@@ -127,15 +127,16 @@ CREATE TABLE IF NOT EXISTS %s (
     prev_hash     TEXT NOT NULL DEFAULT '',
     canonical_form_id TEXT NOT NULL DEFAULT '1',
     detail_salt       TEXT NOT NULL DEFAULT '',
-    detail_commitment TEXT NOT NULL DEFAULT ''
+    detail_commitment TEXT NOT NULL DEFAULT '',
+    -- One node, one chain (spec §2). A duplicate seq fails on insert instead
+    -- of showing up later in verify_chain as tampering. Declared with the
+    -- table, as fasten-core does, so only a table this store creates has it.
+    UNIQUE (source_node_id, monotonic_seq)
 );
 CREATE INDEX IF NOT EXISTS idx_%s_req ON %s(request_id);
 CREATE INDEX IF NOT EXISTS idx_%s_code ON %s(code);
 CREATE INDEX IF NOT EXISTS idx_%s_ts ON %s(timestamp);
 CREATE INDEX IF NOT EXISTS idx_%s_seq ON %s(monotonic_seq);
--- One node, one chain (spec §2). A duplicate seq fails on insert instead of
--- showing up later in verify_chain as tampering.
-CREATE UNIQUE INDEX IF NOT EXISTS uq_%s_node_seq ON %s(source_node_id, monotonic_seq);
 CREATE INDEX IF NOT EXISTS idx_%s_unshipped ON %s(shipped_at) WHERE shipped_at IS NULL;
 `, s.table,
 		s.table, s.table,
@@ -143,9 +144,11 @@ CREATE INDEX IF NOT EXISTS idx_%s_unshipped ON %s(shipped_at) WHERE shipped_at I
 		s.table, s.table,
 		s.table, s.table,
 		s.table, s.table,
-		s.table, s.table, // uq_<table>_node_seq
 	)
 	if _, err := s.db.Exec(ddl); err != nil {
+		return err
+	}
+	if err := s.nodeSeqIndex(); err != nil {
 		return err
 	}
 
@@ -188,6 +191,40 @@ CREATE INDEX IF NOT EXISTS idx_%s_unshipped ON %s(shipped_at) WHERE shipped_at I
 	return nil
 }
 
+// nodeSeqIndex gives a table this store did not create (another SDK's, or
+// one from before the unique constraint) a plain index on
+// (source_node_id, monotonic_seq) when it has none, as fasten-core and the JS
+// store do. It is not unique: such a table may already repeat a seq on a node
+// (Python's unchained rows all sit at seq 0), so it is never upgraded. A
+// partial index does not count.
+func (s *SQLiteStore) nodeSeqIndex() error {
+	if has, err := s.hasNodeSeqIndex(); err != nil || has {
+		return err
+	}
+	name := "idx_" + s.table + "_node_seq"
+	if _, err := s.db.Exec(fmt.Sprintf(
+		"CREATE INDEX IF NOT EXISTS %s ON %s(source_node_id, monotonic_seq)", name, s.table)); err != nil {
+		return err
+	}
+	// IF NOT EXISTS goes by name: an index already holding it is an error,
+	// not a silent miss.
+	if has, err := s.hasNodeSeqIndex(); err != nil || has {
+		return err
+	}
+	return fmt.Errorf("fasten: %s has no usable (source_node_id, monotonic_seq) index, and an index "+
+		"named %s that is not one already exists; drop or rename it", s.table, name)
+}
+
+func (s *SQLiteStore) hasNodeSeqIndex() (bool, error) {
+	var has bool
+	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM pragma_index_list(?, 'main') l
+		WHERE l.partial = 0
+		  AND (SELECT name FROM pragma_index_info(l.name, 'main') WHERE seqno = 0) = 'source_node_id'
+		  AND (SELECT name FROM pragma_index_info(l.name, 'main') WHERE seqno = 1) = 'monotonic_seq')`,
+		s.table).Scan(&has)
+	return has, err
+}
+
 // existingColumns returns the table's column names.
 func (s *SQLiteStore) existingColumns() (map[string]bool, error) {
 	rows, err := s.db.Query(fmt.Sprintf("PRAGMA table_info(%s)", s.table))
@@ -217,9 +254,16 @@ func (s *SQLiteStore) insertRowExec(ctx context.Context, exec execContext, row R
 	if err != nil {
 		detail = []byte("{}")
 	}
+	ts, err := textTS(row.Timestamp)
+	if err != nil {
+		return 0, err
+	}
 	var shippedAt *string
 	if row.ShippedAt != nil {
-		v := canonicalTS(*row.ShippedAt)
+		v, err := textTS(*row.ShippedAt)
+		if err != nil {
+			return 0, err
+		}
 		shippedAt = &v
 	}
 	piiFlag := 0
@@ -237,7 +281,7 @@ func (s *SQLiteStore) insertRowExec(ctx context.Context, exec execContext, row R
 	res, err := exec.ExecContext(ctx,
 		fmt.Sprintf(`INSERT OR IGNORE INTO %s (%s) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, s.table, auditCols),
 		row.ID, row.OriginID, row.MonotonicSeq,
-		canonicalTS(row.Timestamp),
+		ts,
 		string(row.Code), row.Action, string(row.Severity),
 		row.ServiceID, row.SourceNodeID, row.TenantID,
 		row.Actor, row.ActorKind,
