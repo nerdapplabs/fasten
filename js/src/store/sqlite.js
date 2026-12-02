@@ -210,7 +210,8 @@ export class SqliteStore {
 				const cols = _COLUMNS.map(([n, d]) => `${n} ${d}`).join(",\n    ");
 				this._db.exec(`CREATE TABLE ${t} (\n    ${cols}\n)`);
 				// One node, one chain (spec §2): a second row at a seq fails on
-				// insert. The same index the Go store creates.
+				// insert. fasten-core and the Go store declare the same
+				// constraint with the table.
 				this._db.exec(
 					`CREATE UNIQUE INDEX IF NOT EXISTS uq_${t}_node_seq ON ${t}(source_node_id, monotonic_seq)`,
 				);

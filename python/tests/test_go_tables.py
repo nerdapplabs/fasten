@@ -50,7 +50,8 @@ _GO_COLUMNS = """
     prev_hash      TEXT NOT NULL DEFAULT '',
     canonical_form_id TEXT NOT NULL DEFAULT '1',
     detail_salt       TEXT NOT NULL DEFAULT '',
-    detail_commitment TEXT NOT NULL DEFAULT ''
+    detail_commitment TEXT NOT NULL DEFAULT '',
+    CONSTRAINT uq_{t}_node_seq UNIQUE (source_node_id, monotonic_seq)
 """
 
 _GO_INDEXES = """
@@ -58,13 +59,13 @@ CREATE INDEX IF NOT EXISTS idx_{t}_req ON {t}(request_id);
 CREATE INDEX IF NOT EXISTS idx_{t}_code ON {t}(code);
 CREATE INDEX IF NOT EXISTS idx_{t}_ts ON {t}(timestamp);
 CREATE INDEX IF NOT EXISTS idx_{t}_seq ON {t}(monotonic_seq);
-CREATE UNIQUE INDEX IF NOT EXISTS uq_{t}_node_seq ON {t}(source_node_id, monotonic_seq);
 CREATE INDEX IF NOT EXISTS idx_{t}_unshipped ON {t}(shipped_at) WHERE shipped_at IS NULL;
 """
 
 
 def _go_ddl(table: str, postgres: bool) -> str:
     cols = _GO_COLUMNS.format(
+        t=table,
         seq="BIGINT" if postgres else "INTEGER",
         ts="TIMESTAMPTZ" if postgres else "TEXT",
         pii="SMALLINT" if postgres else "INTEGER",

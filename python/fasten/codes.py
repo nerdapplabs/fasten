@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import threading
 from dataclasses import dataclass
 from enum import Enum
 from typing import Mapping, Optional
@@ -103,8 +105,20 @@ class AuditCatalogError(Exception):
     """Raised at registration time for duplicate codes or bad metadata."""
 
 
-# Filled from fasten-core after validation.
+# Filled from fasten-core after validation. Every _registry read and write
+# holds _lock, so an emit never sees the catalog part way through a reload,
+# and a register() during a reload is not lost. codes_yaml takes the same
+# lock. Reentrant, so a signal handler that emits while its thread is inside
+# meta_of() does not wait on itself.
 _registry: dict[str, Meta] = {}
+_lock = threading.RLock()
+
+# A fork while another thread held _lock would leave the child a lock no
+# thread there can release, and every emit in it would wait forever: hold it
+# across the fork, as logging does with its own lock.
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(before=_lock.acquire, after_in_parent=_lock.release,
+                        after_in_child=_lock.release)
 
 
 def _meta_to_dict(name: str, meta: Meta) -> dict:
@@ -161,21 +175,34 @@ def register(domain: Domain, codes: Mapping[str, Meta]) -> None:
                 name, meta.retention_class.value.upper(),
             )
     codes_dict = {name: _meta_to_dict(name, meta) for name, meta in codes.items()}
-    core_ffi.register_codes(domain, json.dumps(codes_dict))
-    for name in codes:
-        meta_json = core_ffi.meta_of_json(name)
-        if meta_json and meta_json != "{}":
-            _registry[name] = _dict_to_meta(json.loads(meta_json))
+    from . import codes_yaml
+    # Under the lock from the check to the mirror, so a load() of the same
+    # code cannot pass its own check in between. Yaml codes are not in
+    # fasten-core, so it would accept one; refuse it here, as load() refuses
+    # a registered code.
+    with _lock:
+        taken = sorted(name for name in codes if name in codes_yaml._yaml_codes)
+        if taken:
+            raise AuditCatalogError(
+                f"duplicate code {', '.join(taken)} (already loaded from a catalog file)"
+            )
+        core_ffi.register_codes(domain, json.dumps(codes_dict))
+        for name in codes:
+            meta_json = core_ffi.meta_of_json(name)
+            if meta_json and meta_json != "{}":
+                _registry[name] = _dict_to_meta(json.loads(meta_json))
 
 
 def meta_of(code: str) -> Optional[Meta]:
     """Return the Meta for `code`, or None if not registered."""
-    return _registry.get(code)
+    with _lock:
+        return _registry.get(code)
 
 
 def registry() -> dict[str, Meta]:
     """Return a copy of the current catalog."""
-    return dict(_registry)
+    with _lock:
+        return dict(_registry)
 
 
 def pii_codes() -> list[str]:
@@ -191,7 +218,7 @@ def pii_codes() -> list[str]:
 def dump() -> str:
     """Sorted ``id,domain,severity`` lines, compared across the SDKs."""
     rows = sorted(
-        (m.id, m.domain, str(m.severity)) for m in _registry.values()
+        (m.id, m.domain, str(m.severity)) for m in registry().values()
     )
     return "\n".join(f"{i},{d},{s}" for (i, d, s) in rows)
 

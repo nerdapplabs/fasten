@@ -6,6 +6,61 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed: Go opens audit tables another SDK created
+
+- Go: opening an audit table the Python SDK created no longer fails on a
+  unique index when the table holds more than one row without a chain
+  position. Go's unique constraint on `(source_node_id, monotonic_seq)` is
+  now part of a table it creates, and an existing table's indexes are left
+  as they are. A table with no usable index on those columns (none, or only
+  a partial, BRIN or INCLUDE one) gets a plain btree index, named to fit
+  PostgreSQL's 63-byte limit; if an unrelated index already holds that
+  name, opening the table fails and says so.
+- Go: PostgreSQL tables with an upper-case name, in a named schema, or in
+  the first schema of a non-default `search_path` now open. Before, the
+  first open failed with "column already exists".
+- Go: a Postgres audit table whose `timestamp` and `shipped_at` columns are
+  text, as the Python SDK and fasten-core create them, keeps those columns.
+  Go used to convert them to `TIMESTAMPTZ` when it opened the table, after
+  which fasten-core could no longer read or write it. Go now reads and writes
+  text timestamps in the same form the other SDKs use. Tables Go creates
+  still use `TIMESTAMPTZ`.
+- Go: a timestamp outside the years 1 to 9999 is refused when it would be
+  written as text (SQLite, or a PostgreSQL text column): it has no
+  canonical text form, and once stored, every later read of the table
+  would fail on it. The queue drops such a row at once instead of retrying.
+- Go, upgrading: a Python table written before the canonical timestamp
+  form may hold timestamps such as `2026-08-21T10:00:00.500+00:00`. Go used
+  to convert those columns and could read them; it now reads text
+  timestamps only in the canonical form and fails on such rows. Rewrite
+  them once before upgrading. Chain hashes are unchanged, since the chain
+  hashes the canonical form of the stored time:
+
+  ```sql
+  UPDATE audit_log SET timestamp = to_char(timestamp::timestamptz AT TIME ZONE 'UTC',
+    'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+  WHERE timestamp !~ '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$';
+  UPDATE audit_log SET shipped_at = to_char(shipped_at::timestamptz AT TIME ZONE 'UTC',
+    'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+  WHERE shipped_at IS NOT NULL
+    AND shipped_at !~ '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$';
+  ```
+
+### Fixed: Python catalog reads during a reload
+
+- Python: an `emit` that runs while `fasten.codes.reload()` swaps the yaml
+  catalog no longer sees a registered code as unknown, and a code passed to
+  `register()` during a reload is no longer dropped, and `dump()` no longer
+  fails with "dictionary changed size during iteration". A process forked
+  while another thread was reading or changing the catalog no longer hangs
+  on its first `emit`.
+- Python: `load()` and `reload()` take turns. A `reload()` from a signal
+  handler that lands during one runs once it finishes, rather than hanging.
+- Python and Go: `register()` and `Register` refuse a code already loaded
+  from a catalog file, as JS and Rust do, and as `load()` refuses a
+  registered code. Before, the call succeeded and a later reload dropped
+  the code it added.
+
 ### Fixed: Python log lines over the size cap keep their envelope
 
 - Python: a sys or api line whose fields are over the 64 KiB cap
@@ -13,6 +68,26 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `request_id` and `service_id` (for api lines `method`, `path` and
   `status`) beside the truncation marker, instead of going out with only
   `shape`. The event is still redacted, and cut to 256 characters.
+
+### Fixed: Swift ids and stdout lines match the other SDKs
+
+- Swift: audit row ids are `evt-` plus 20 hex characters, as the row schema
+  requires. They had 16, so Swift rows failed schema validation.
+- Swift: stdout lines carry `shape` (`audit` or `sys`), and log lines always
+  carry `request_id`, null when none is set.
+- Swift: a line that cannot be written to stdout, such as an audit row with
+  a NaN in its detail, is reported on stderr instead of dropped without a
+  word. A log field that is not a JSON value no longer crashes the process
+  on Apple platforms.
+- Swift: a log line whose fields are over the 64 KiB cap keeps its
+  `timestamp`, `level`, `event` and `request_id` beside the truncation
+  marker, instead of going out with only `shape`.
+
+### Changed: Swift `Fasten.mintID()` returns a request id
+
+- Swift: `Fasten.mintID()` returns a 12-character hex request id, the same
+  form the other SDKs mint. It returned an `evt-` row id before, so code
+  that stored or matched that form needs updating.
 
 ### Added: an option to redact card numbers sent as numbers
 

@@ -4,7 +4,7 @@ import XCTest
 // Runs every case in spec/redact-conformance.json. The Rust implementation in
 // fasten-core/src/redact.rs passes them all, so a failure here means the Swift
 // redactor differs from it.
-final class RedactConformanceTests: XCTestCase {
+final class RedactConformanceTests: FastenTestCase {
 
     private struct ConformanceCase: Decodable {
         let name: String
