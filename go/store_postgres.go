@@ -28,6 +28,12 @@ type PostgresStore struct {
 	schema string
 	bare   string
 
+	// tsText and shippedText say timestamp and shipped_at are TEXT, as in a
+	// table the Python SDK or fasten-core created. Such a table is used as
+	// it is: Go writes and compares the canonical text form there and
+	// TIMESTAMPTZ values in its own tables.
+	tsText, shippedText bool
+
 	// writeFailures counts swallowed write errors. Non-zero marks the audit
 	// stream "store-degraded" for the life of the store.
 	writeFailures atomic.Int64
@@ -100,35 +106,43 @@ CREATE TABLE IF NOT EXISTS %s (
     prev_hash      TEXT NOT NULL DEFAULT '',
     canonical_form_id TEXT NOT NULL DEFAULT '1',
     detail_salt       TEXT NOT NULL DEFAULT '',
-    detail_commitment TEXT NOT NULL DEFAULT ''
+    detail_commitment TEXT NOT NULL DEFAULT '',
+    -- One node, one chain (spec §2). A duplicate seq fails on insert instead
+    -- of showing up later in verify_chain as tampering. Declared with the
+    -- table, under fasten-core's name, so only a table this store creates
+    -- has it.
+    CONSTRAINT uq_%s_node_seq UNIQUE (source_node_id, monotonic_seq)
 );
 CREATE INDEX IF NOT EXISTS idx_%s_req ON %s(request_id);
 CREATE INDEX IF NOT EXISTS idx_%s_code ON %s(code);
 CREATE INDEX IF NOT EXISTS idx_%s_ts ON %s(timestamp);
 CREATE INDEX IF NOT EXISTS idx_%s_seq ON %s(monotonic_seq);
--- One node, one chain (spec §2). A duplicate seq fails on insert instead of
--- showing up later in verify_chain as tampering.
-CREATE UNIQUE INDEX IF NOT EXISTS uq_%s_node_seq ON %s(source_node_id, monotonic_seq);
 CREATE INDEX IF NOT EXISTS idx_%s_unshipped ON %s(shipped_at) WHERE shipped_at IS NULL;
 `, s.table,
+		s.bare,          // uq_<t>_node_seq
 		s.bare, s.table, // idx_<t>_req
 		s.bare, s.table, // idx_<t>_code
 		s.bare, s.table, // idx_<t>_ts
 		s.bare, s.table, // idx_<t>_seq
-		s.bare, s.table, // uq_<t>_node_seq
 		s.bare, s.table, // idx_<t>_unshipped
 	)
 	if _, err := s.db.Exec(ddl); err != nil {
 		return err
 	}
+	if err := s.nodeSeqIndex(); err != nil {
+		return err
+	}
 
-	lookupSchema := "public"
+	// An unqualified table is in current_schema(), where CREATE TABLE put it.
+	// Unquoted identifiers fold to lower case.
+	var lookupSchema any
 	if s.schema != "" {
-		lookupSchema = s.schema
+		lookupSchema = strings.ToLower(s.schema)
 	}
 	rows, err := s.db.Query(
-		`SELECT column_name, data_type FROM information_schema.columns WHERE table_name=$1 AND table_schema=$2`,
-		s.bare, lookupSchema,
+		`SELECT column_name, data_type FROM information_schema.columns
+		 WHERE table_name = $1 AND table_schema = COALESCE($2, current_schema())`,
+		strings.ToLower(s.bare), lookupSchema,
 	)
 	if err != nil {
 		return err
@@ -176,29 +190,136 @@ CREATE INDEX IF NOT EXISTS idx_%s_unshipped ON %s(shipped_at) WHERE shipped_at I
 		return err
 	}
 
-	// Migrate legacy TEXT timestamp columns to TIMESTAMPTZ.
-	if dtype, ok := existing["timestamp"]; ok && dtype == "text" {
-		if _, err := s.db.Exec(fmt.Sprintf(
-			`ALTER TABLE %s ALTER COLUMN timestamp TYPE TIMESTAMPTZ USING timestamp::TIMESTAMPTZ`,
-			s.table,
-		)); err != nil {
-			return err
-		}
+	// A TEXT timestamp column stays TEXT. Converting it would change the
+	// table under the store that created it, and fasten-core, which reads
+	// and binds these columns as text, could no longer use it. There is no
+	// converting back.
+	if s.tsText, err = textTimestampColumn(s.table, "timestamp", existing["timestamp"]); err != nil {
+		return err
 	}
-	if dtype, ok := existing["shipped_at"]; ok && dtype == "text" {
-		if _, err := s.db.Exec(fmt.Sprintf(
-			`ALTER TABLE %s ALTER COLUMN shipped_at TYPE TIMESTAMPTZ USING shipped_at::TIMESTAMPTZ`,
-			s.table,
-		)); err != nil {
-			return err
-		}
+	if s.shippedText, err = textTimestampColumn(s.table, "shipped_at", existing["shipped_at"]); err != nil {
+		return err
 	}
 
 	return nil
 }
 
-// pgAuditCols is auditCols (store.go) for Postgres, where timestamp and
-// shipped_at are TIMESTAMPTZ and scan straight into time.Time.
+// nodeSeqIndex gives a table this store did not create (another SDK's, or
+// one from before the unique constraint) a plain index on
+// (source_node_id, monotonic_seq) when it has none, as fasten-core and the JS
+// store do. It is not unique: such a table may already repeat a seq on a node
+// (Python's unchained rows all sit at seq 0), so it is never upgraded.
+// Indexes are matched on their columns, so a name Postgres shortened to 63
+// bytes still counts; a partial, invalid or non-btree index, or one with
+// monotonic_seq only as an INCLUDE column, does not, since the per-node
+// MAX(monotonic_seq) lookup cannot use it. The name is fitted to 63 bytes,
+// so a long table name cannot shorten it onto another index's name, and the
+// check runs again after the CREATE: an index already holding the name is
+// an error rather than a silent miss.
+func (s *PostgresStore) nodeSeqIndex() error {
+	if has, err := s.hasNodeSeqIndex(); err != nil || has {
+		return err
+	}
+	name := indexName(s.bare, "node_seq")
+	if _, err := s.db.Exec(fmt.Sprintf(
+		`CREATE INDEX IF NOT EXISTS %s ON %s(source_node_id, monotonic_seq)`, name, s.table)); err != nil {
+		return err
+	}
+	if has, err := s.hasNodeSeqIndex(); err != nil || has {
+		return err
+	}
+	return fmt.Errorf("fasten: %s has no usable (source_node_id, monotonic_seq) index, and an index "+
+		"named %s that is not one already exists; drop or rename it", s.table, name)
+}
+
+func (s *PostgresStore) hasNodeSeqIndex() (bool, error) {
+	var has bool
+	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM pg_index i
+		JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_am am ON am.oid = c.relam
+		WHERE i.indrelid = to_regclass($1) AND i.indpred IS NULL AND i.indisvalid
+		  AND am.amname = 'btree' AND i.indnkeyatts >= 2
+		  AND i.indkey[0] = (SELECT attnum FROM pg_attribute WHERE attrelid = i.indrelid AND attname = 'source_node_id')
+		  AND i.indkey[1] = (SELECT attnum FROM pg_attribute WHERE attrelid = i.indrelid AND attname = 'monotonic_seq'))`,
+		s.table).Scan(&has)
+	return has, err
+}
+
+// indexName is idx_<bare>_<suffix>, fitted to Postgres's 63-byte limit with
+// a hash of the table name, as the Rust store names its indexes, so two
+// long names cannot shorten to the same identifier.
+func indexName(bare, suffix string) string {
+	const maxLen = 63
+	name := "idx_" + bare + "_" + suffix
+	if len(name) <= maxLen {
+		return name
+	}
+	// FNV-1a over the folded name: unquoted Foo and foo are one table.
+	h := uint32(0x811c9dc5)
+	for _, b := range []byte(strings.ToLower(bare)) {
+		h = (h ^ uint32(b)) * 0x01000193
+	}
+	keep := maxLen - len("idx___") - 8 - len(suffix)
+	return fmt.Sprintf("idx_%s_%08x_%s", bare[:keep], h, suffix)
+}
+
+// textTimestampColumn reports whether a timestamp column of type dtype holds
+// text. A type that is neither text nor a timestamp is refused, since binding
+// the wrong form to it would compare and purge the wrong rows without error.
+func textTimestampColumn(table, column, dtype string) (bool, error) {
+	switch dtype {
+	case "text", "character varying", "character":
+		return true, nil
+	case "timestamp with time zone", "timestamp without time zone":
+		return false, nil
+	}
+	return false, fmt.Errorf("fasten PostgresStore: %s.%s has type %q, want text or a timestamp",
+		table, column, dtype)
+}
+
+// timeArg is t as a query argument for a timestamp column: the canonical
+// text form (spec §4.3) for a TEXT column, which then compares and sorts as
+// text the way the other SDKs write it, and a time for TIMESTAMPTZ.
+func timeArg(t time.Time, text bool) any {
+	if text {
+		return canonicalTS(t)
+	}
+	return t.UTC()
+}
+
+// pgTime scans a timestamp column of either type: a time from TIMESTAMPTZ,
+// or the canonical text form from TEXT.
+type pgTime struct {
+	t     time.Time
+	valid bool
+}
+
+func (p *pgTime) Scan(v any) error {
+	switch x := v.(type) {
+	case nil:
+		*p = pgTime{}
+		return nil
+	case time.Time:
+		*p = pgTime{t: x.UTC(), valid: true}
+		return nil
+	case string:
+		return p.parse(x)
+	case []byte:
+		return p.parse(string(x))
+	}
+	return fmt.Errorf("timestamp column holds %T", v)
+}
+
+func (p *pgTime) parse(s string) error {
+	t, err := parseCanonicalTS(s)
+	if err != nil {
+		return err
+	}
+	*p = pgTime{t: t, valid: true}
+	return nil
+}
+
+// pgAuditCols is auditCols (store.go) for Postgres. timestamp and shipped_at
+// may be TIMESTAMPTZ or TEXT; scanRowsPg reads either.
 const pgAuditCols = `id, origin_id, monotonic_seq, timestamp, code, action, severity,` +
 	` service_id, source_node_id, tenant_id, actor, actor_kind,` +
 	` target, category, domain, method, request_id, detail,` +
@@ -214,10 +335,20 @@ func (s *PostgresStore) insertRowExec(ctx context.Context, exec execContext, row
 	if err != nil {
 		detail = []byte("{}")
 	}
-	var shippedAt *time.Time
+	// A text column holds the canonical form, which has no year past 9999.
+	if s.tsText {
+		if _, err := textTS(row.Timestamp); err != nil {
+			return 0, err
+		}
+	}
+	var shippedAt any
 	if row.ShippedAt != nil {
-		t := row.ShippedAt.UTC()
-		shippedAt = &t
+		if s.shippedText {
+			if _, err := textTS(*row.ShippedAt); err != nil {
+				return 0, err
+			}
+		}
+		shippedAt = timeArg(*row.ShippedAt, s.shippedText)
 	}
 	piiFlag := 0
 	if row.PiiInDetail {
@@ -234,7 +365,7 @@ func (s *PostgresStore) insertRowExec(ctx context.Context, exec execContext, row
 	res, err := exec.ExecContext(ctx,
 		fmt.Sprintf(`INSERT INTO %s (%s) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26) ON CONFLICT (id) DO NOTHING`, s.table, pgAuditCols),
 		row.ID, row.OriginID, row.MonotonicSeq,
-		row.Timestamp.UTC(),
+		timeArg(row.Timestamp, s.tsText),
 		string(row.Code), row.Action, string(row.Severity),
 		row.ServiceID, row.SourceNodeID, row.TenantID,
 		row.Actor, row.ActorKind,
@@ -403,7 +534,7 @@ func (s *PostgresStore) ChainTail(ctx context.Context, sourceNodeID string, limi
 }
 
 func (s *PostgresStore) Query(ctx context.Context, f Filter) ([]Row, error) {
-	where, args := filterToPostgresSQL(f)
+	where, args := filterToPostgresSQL(f, s.tsText)
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 100
@@ -442,7 +573,7 @@ func (s *PostgresStore) Query(ctx context.Context, f Filter) ([]Row, error) {
 // CountFiltered counts rows matching f, ignoring Limit, so a capped read
 // (e.g. /correlate) can report truncation.
 func (s *PostgresStore) CountFiltered(ctx context.Context, f Filter) (int, error) {
-	where, args := filterToPostgresSQL(f)
+	where, args := filterToPostgresSQL(f, s.tsText)
 	var count int
 	err := s.db.QueryRowContext(ctx,
 		fmt.Sprintf(`SELECT COUNT(*) FROM %s %s`, s.table, where), args...,
@@ -519,10 +650,9 @@ func (s *PostgresStore) MarkShipped(ctx context.Context, ids []string) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	now := time.Now().UTC()
 	placeholders := make([]string, len(ids))
 	args := make([]any, 0, len(ids)+1)
-	args = append(args, now)
+	args = append(args, timeArg(time.Now(), s.shippedText))
 	for i, id := range ids {
 		placeholders[i] = fmt.Sprintf("$%d", i+2)
 		args = append(args, id)
@@ -538,7 +668,7 @@ func (s *PostgresStore) MarkShipped(ctx context.Context, ids []string) error {
 // Purge deletes rows older than before, per node only a seq prefix (spec
 // §2.3), so the rows left still verify.
 func (s *PostgresStore) Purge(ctx context.Context, before time.Time, respectUnshipped bool) (int, error) {
-	res, err := s.db.ExecContext(ctx, purgeSQL(s.table, "$1", respectUnshipped, true), before.UTC())
+	res, err := s.db.ExecContext(ctx, purgeSQL(s.table, "$1", respectUnshipped, true), timeArg(before, s.tsText))
 	if err != nil {
 		return 0, err
 	}
@@ -546,8 +676,9 @@ func (s *PostgresStore) Purge(ctx context.Context, before time.Time, respectUnsh
 	return int(n), nil
 }
 
-// filterToPostgresSQL builds a WHERE clause using $N placeholders.
-func filterToPostgresSQL(f Filter) (string, []any) {
+// filterToPostgresSQL builds a WHERE clause using $N placeholders. tsText
+// says the timestamp column is TEXT.
+func filterToPostgresSQL(f Filter, tsText bool) (string, []any) {
 	var conds []string
 	var args []any
 	n := 1
@@ -588,12 +719,12 @@ func filterToPostgresSQL(f Filter) (string, []any) {
 	}
 	if !f.Since.IsZero() {
 		conds = append(conds, fmt.Sprintf("timestamp >= $%d", n))
-		args = append(args, f.Since.UTC())
+		args = append(args, timeArg(f.Since, tsText))
 		n++
 	}
 	if !f.Until.IsZero() {
 		conds = append(conds, fmt.Sprintf("timestamp <= $%d", n))
-		args = append(args, f.Until.UTC())
+		args = append(args, timeArg(f.Until, tsText))
 		n++
 	}
 	// AfterSeq is applied in Query, so CountFiltered counts every match.
@@ -604,8 +735,8 @@ func filterToPostgresSQL(f Filter) (string, []any) {
 	return "WHERE " + strings.Join(conds, " AND "), args
 }
 
-// scanRowsPg scans rows from a Postgres query where timestamp/shipped_at are
-// TIMESTAMPTZ columns (scanned as time.Time, not as strings).
+// scanRowsPg scans rows from a Postgres query. timestamp and shipped_at may be
+// TIMESTAMPTZ or TEXT.
 func scanRowsPg(rows *sql.Rows) ([]Row, error) {
 	var out []Row
 	for rows.Next() {
@@ -613,14 +744,14 @@ func scanRowsPg(rows *sql.Rows) ([]Row, error) {
 		var code, sev, domain string
 		var detail string
 		var piiFlag int
-		var shippedAt *time.Time
+		var ts, shippedAt pgTime
 		var wv, hash, prevHash, formID string
 		// NULL in tables another SDK created with nullable columns: older
 		// Python rows, and rows the Rust SDK redacted.
 		var salt, commitment sql.NullString
 		if err := rows.Scan(
 			&r.ID, &r.OriginID, &r.MonotonicSeq,
-			&r.Timestamp, &code, &r.Action, &sev,
+			&ts, &code, &r.Action, &sev,
 			&r.ServiceID, &r.SourceNodeID, &r.TenantID,
 			&r.Actor, &r.ActorKind,
 			&r.Target, &r.Category, &domain,
@@ -631,7 +762,12 @@ func scanRowsPg(rows *sql.Rows) ([]Row, error) {
 			return nil, err
 		}
 		r.DetailSalt, r.DetailCommitment = salt.String, commitment.String
-		r.Timestamp = r.Timestamp.UTC()
+		// A timestamp that doesn't parse fails the Scan above. A NULL one
+		// would sort to the top of every newest-first query.
+		if !ts.valid {
+			return nil, fmt.Errorf("scanRowsPg: row %q has no timestamp", r.ID)
+		}
+		r.Timestamp = ts.t
 		r.Code = Code(code)
 		r.Severity = Severity(sev)
 		r.Domain = Domain(domain)
@@ -641,8 +777,8 @@ func scanRowsPg(rows *sql.Rows) ([]Row, error) {
 			return nil, fmt.Errorf("scanRowsPg: row %q detail: %w", r.ID, err)
 		}
 		r.PiiInDetail = piiFlag != 0
-		if shippedAt != nil {
-			t := shippedAt.UTC()
+		if shippedAt.valid {
+			t := shippedAt.t
 			r.ShippedAt = &t
 		}
 		if wv != "" {
@@ -674,7 +810,7 @@ func (s *PostgresStore) ListRedactionCandidates(
 	// depend on lib/pq.
 	placeholders := make([]string, len(codes))
 	args := make([]any, 0, len(codes)+1)
-	args = append(args, before.UTC())
+	args = append(args, timeArg(before, s.tsText))
 	for i, c := range codes {
 		placeholders[i] = fmt.Sprintf("$%d", i+2)
 		args = append(args, string(c))
