@@ -137,7 +137,7 @@ final class Engine: @unchecked Sendable {
         actorKind: ActorKind, detail: [String: Any], method: Method,
         severity: Severity?
     ) -> AuditRow {
-        let rowID = _mintID()
+        let rowID = _mintEventID()
         let (serviceID, nodeID, tenantID, redactor) =
             lock.withLock { (self.serviceID, self.nodeID, self.tenantID, self.redactor) }
         // A PII code keeps only its passthrough keys, plus the two markers.
