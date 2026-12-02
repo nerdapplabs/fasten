@@ -118,7 +118,6 @@ void fasten_store_close(FastenStore* store);
  *                 service_id, source_node_id, actor, actor_kind, target,
  *                 category, domain, method, request_id, detail.
  *                 Optional: tenant_id, pii_in_detail, shipped_at.
- * @param out_row_json  NULL for a status only; see fasten_core.h.
  * @param out_err  Set on error; may be NULL.
  *
  * @return  FASTEN_OK on success, error code otherwise (out_err set).
@@ -126,7 +125,6 @@ void fasten_store_close(FastenStore* store);
 FastenErrorCode fasten_store_insert(
     FastenStore* store,
     const char*  row_json,
-    char**       out_row_json,
     char**       out_err
 );
 

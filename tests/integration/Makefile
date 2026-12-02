@@ -9,12 +9,12 @@
 # Targets:
 #   make build            # build all images
 #   make test             # run all smokes (build + run + verify)
-#   make test-<lang>      # one language only (python|go|node|rust|cpp)
+#   make test-<lang>      # one language only (python|go|node|rust|cpp|swift)
 #   make clean            # remove all images
 
 ROOT       := $(realpath ../..)
 VERIFY     := python3 verify.py
-LANGS      := python go node rust cpp
+LANGS      := python go node rust cpp swift
 
 .PHONY: all build test clean $(addprefix test-,$(LANGS)) $(addprefix build-,$(LANGS))
 

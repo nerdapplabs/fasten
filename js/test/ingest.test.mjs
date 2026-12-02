@@ -281,29 +281,53 @@ for (const [name, make] of BACKENDS) {
             assert.equal((await u.ingestReplicated(chain([1]), { localNodeId: '' })).inserted, 1);
         });
 
-        test('a row the batch cannot read throws ChainError naming it', async () => {
+        test('a row whose seq the batch cannot read throws ChainError naming it', async () => {
             const s = await fresh();
             await assert.rejects(s.ingestReplicated([chain([1])[0], { monotonic_seq: 'x' }]),
                 (err) => err instanceof ChainError && /^rows\[1\]: /.test(err.message));
             await assert.rejects(s.ingestReplicated(['not json']), ChainError);
+            assert.deepEqual(await stored(s), []);
+        });
+
+        test('an unreadable row is a break at its seq; the rows below are stored', async () => {
+            // Spec §4, as fasten-core and Python cut the batch.
+            const s = await fresh();
+            const rows = chain([1, 2, 3, 4]);
+            rows[2] = { ...rows[2], actor: 12345 };
+            const res = await s.ingestReplicated([rows[3], rows[2], rows[1], rows[0]]);
+            assert.equal(res.inserted, 2);
+            assert.equal(res.rejectedFromSeq, 3);
+            assert.match(res.reason, /^row evt-3: /);
+            assert.deepEqual(await seqs(s), [1, 2]);
+            // An earlier break wins over a later unreadable row.
+            const t = await fresh();
+            const broken = chain([1, 2, 3]);
+            broken[0] = { ...broken[0], target: 'x' };
+            broken[2] = { ...broken[2], actor: 1 };
+            const res2 = await t.ingestReplicated(broken);
+            assert.equal(res2.rejectedFromSeq, 1);
+            assert.match(res2.reason, /hash mismatch/);
         });
 
         test('a timestamp that is not RFC 3339 is refused by insert, insertSealed and ingest', async () => {
             const s = await fresh();
+            // Row 1 sealed once, so each pass re-delivers the same row.
+            const first = chain([1])[0];
             for (const ts of ['yesterday', '2026-02-30T10:00:00.000000Z', '2026-08-21T10:00:00+24:00', '0001-01-01T00:00:00+01:00', '9999-12-31T23:59:59-01:00']) {
                 await assert.rejects(s.insert({ ...row(0, { id: `evt-own-${ts}` }), timestamp: ts }),
                     (err) => err instanceof AuditRowRejectedError && /timestamp .* is not an RFC 3339 timestamp/.test(err.message), ts);
                 // seal() hashes the text it cannot read as it is, so the row verifies.
-                const bad = chain([1, 2]);
-                bad[1] = seal(bad[0].hash, { ...row(2), timestamp: ts });
+                const bad = [first, seal(first.hash, { ...row(2), timestamp: ts })];
                 assert.ok(verifyChain(bad).ok);
                 await assert.rejects(s.insertSealed(bad[1]), AuditRowRejectedError, ts);
-                await assert.rejects(s.ingestReplicated(bad),
-                    (err) => err instanceof ChainError && /^rows\[1\]: timestamp /.test(err.message), ts);
+                const res = await s.ingestReplicated(bad);
+                assert.equal(res.rejectedFromSeq, 2, ts);
+                assert.match(res.reason, /^row evt-2: timestamp /, ts);
             }
             await assert.rejects(s.insertSealed({ ...chain([1])[0], shipped_at: 'soon' }),
                 (err) => err instanceof AuditRowRejectedError && /shipped_at "soon"/.test(err.message));
-            assert.deepEqual(await stored(s), []);
+            // Only the row below the unreadable one.
+            assert.deepEqual(await seqs(s), [1]);
             // Another offset is put in the wire form.
             await s.insert({ ...row(0, { id: 'evt-offset' }), timestamp: '2026-08-21T12:00:00.5+02:00' });
             assert.equal((await s.query({}))[0].timestamp, '2026-08-21T10:00:00.500000Z');

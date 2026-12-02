@@ -32,11 +32,35 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   lowercase hex digits (32 bytes, as every SDK draws them). Any other salt
   is refused rather than kept. An empty `prev_hash` is refused too: a row
   read back with one links to "genesis", so it could never verify.
-- **Breaking:** `fasten_store_insert` takes an `out_row_json` argument
-  before `out_err`. Pass NULL to keep the old behaviour, or a pointer to get
-  the row as stored, with the seq and hash the store gave it. With a
-  pointer, a different row already stored under that id is an error instead
-  of being ignored.
+- fasten-core: `fasten_store_insert_returning` inserts a row and returns
+  it as stored, with the seq and hash the store gave it; for an id already
+  stored it returns that stored row, its detail null once redacted. A
+  different row already stored under the id is an error instead of being
+  ignored. `fasten_store_insert` is unchanged.
+- JS: `ingestReplicated` reports a row it cannot read, such as one with a
+  numeric `actor`, as a break at that row's seq and stores the rows before
+  it, as fasten-core does, instead of refusing the whole batch. A row whose
+  `monotonic_seq` cannot be read still refuses the batch.
+
+### Fixed: Swift ids and stdout lines match the other SDKs
+
+- Swift: audit row ids are `evt-` plus 20 hex characters, as the row schema
+  requires. They had 16, so Swift rows failed schema validation.
+- Swift: stdout lines carry `shape` (`audit` or `sys`), and log lines always
+  carry `request_id`, null when none is set.
+- Swift: a line that cannot be written to stdout, such as an audit row with
+  a NaN in its detail, is reported on stderr instead of dropped without a
+  word. A log field that is not a JSON value no longer crashes the process
+  on Apple platforms.
+- Swift: a log line whose fields are over the 64 KiB cap keeps its
+  `timestamp`, `level`, `event` and `request_id` beside the truncation
+  marker, instead of going out with only `shape`.
+
+### Changed: Swift `Fasten.mintID()` returns a request id
+
+- Swift: `Fasten.mintID()` returns a 12-character hex request id, the same
+  form the other SDKs mint. It returned an `evt-` row id before, so code
+  that stored or matched that form needs updating.
 
 ### Added: opening an audit table read-only in fasten-core
 
