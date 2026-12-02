@@ -743,11 +743,19 @@ class Engine:
         if meta is None:
             raise ValueError(f"unknown audit code: {code!r}")
         # Here, not in the drainer: core cannot seal a non-string field, and
-        # in queue mode the row would be dropped after emit returned.
-        for name, value in (("target", target), ("actor", actor), ("actor_kind", actor_kind),
-                            ("method", "sdk" if method is None else method)):
+        # in queue mode the row would be dropped after emit returned. A UUID
+        # is taken as its text, as a Postgres text column stored it before.
+        def text(name: str, value: Any) -> str:
+            if isinstance(value, uuid.UUID):
+                return str(value)
             if not isinstance(value, str):
                 raise TypeError(f"emit: {name} must be a str, got {type(value).__name__}")
+            return value
+
+        target = text("target", target)
+        actor = text("actor", actor)
+        actor_kind = text("actor_kind", actor_kind)
+        method = text("method", "sdk" if method is None else method)
 
         request_id = current_request_id() or mint_id()
         detail = detail or {}

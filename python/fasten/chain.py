@@ -123,8 +123,9 @@ def verify_chain(
     """
     # One node at a time, each row rendered as it is reached, so memory holds
     # one node's text rather than the whole list as dicts and JSON. Chains are
-    # per node, so this is the same verify; the first break is the lowest seq,
-    # the earliest node name on a tie, as core picks it across nodes.
+    # per node, so this is the same verify. When several nodes break at the
+    # lowest seq, core is asked again over just those nodes, rows in their
+    # input order, so the node and reason are the ones it ranks first.
     by_node: dict[str, list[AuditRow]] = {}
     for row in rows:
         by_node.setdefault(row.source_node_id, []).append(row)
@@ -133,6 +134,7 @@ def verify_chain(
         cps_by_node.setdefault(cp.source_node_id, []).append(cp)
     ok, total, sealed = True, 0, 0
     first: Optional[tuple[int, Optional[str], Optional[str]]] = None
+    tied: list[str] = []
     for name in sorted(by_node.keys() | cps_by_node.keys(), key=str):
         rows_text = "[" + ",".join(json.dumps(r.to_dict(), default=str)
                                    for r in by_node.get(name, ())) + "]"
@@ -145,6 +147,17 @@ def verify_chain(
         at = r["first_break_at"]
         if at is not None and (first is None or at < first[0]):
             first = (at, r["first_break_node"], r["reason"])
+            tied = [name]
+        elif at is not None and first is not None and at == first[0]:
+            tied.append(name)
+    if len(tied) > 1:
+        names = set(tied)
+        rows_text = "[" + ",".join(json.dumps(r.to_dict(), default=str)
+                                   for r in rows if r.source_node_id in names) + "]"
+        cps = [cp for cp in checkpoints or () if cp.source_node_id in names]
+        cps_text = json.dumps([cp.to_dict() for cp in cps]) if cps else None
+        r = json.loads(_call(core_ffi.chain_verify, "cannot verify", rows_text, cps_text, partial))
+        first = (r["first_break_at"], r["first_break_node"], r["reason"])
     return ChainVerifyResult(
         ok=ok, total_rows=total, first_break_at=first[0] if first else None,
         reason=first[2] if first else None, sealed_rows=sealed,

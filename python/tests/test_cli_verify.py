@@ -106,7 +106,7 @@ def test_json_report_is_stable(sqlite_dsn):
         "nodes": [
             {"node": "node-1", "rows": 2, "sealed": 2, "unsealed": 0, "first_seq": 1,
              "starts_at_genesis": True, "first_break_at": None, "reason": None,
-             "unverified": None},
+             "unverified": None, "purged": False},
         ],
     }
 
@@ -225,7 +225,8 @@ def test_purged_at_drops_checkpoints_taken_before_the_purge(sqlite_dsn, tmp_path
     # Purge the rest; the next row is the node's first sealed row left.
     with sqlite3.connect(tmp_path / "audit.db") as conn:
         conn.execute("DELETE FROM audit_log WHERE monotonic_seq = 3")
-    _fill(store, [seal("genesis", _row(4))])
+    # The next row is written after the purge.
+    _fill(store, [seal("genesis", _row(4, timestamp=datetime.now(timezone.utc) + timedelta(seconds=5)))])
     assert report("--dsn", dsn, "--checkpoints", str(cp_file))[0] == 1
     later = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     publish_checkpoints(store, FileCheckpointSink(str(cp_file)))
@@ -416,7 +417,7 @@ def test_every_option_reaches_verify_through_the_cli(sqlite_dsn, tmp_path, capsy
     assert r["nodes"] == [{"node": "node-1", "rows": 2, "sealed": 2, "unsealed": 0,
                            "first_seq": 1, "starts_at_genesis": True, "checkpoints": 1,
                            "checkpoints_before_purge": 0, "first_break_at": None,
-                           "reason": None, "unverified": None}]
+                           "reason": None, "unverified": None, "purged": False}]
     assert cli_main(args + ["--node", "node-2"]) == 1
     capsys.readouterr()
 
@@ -443,7 +444,7 @@ def test_node_with_checkpoints(sqlite_dsn, tmp_path):
     assert (code, r["nodes"]) == (2, [{"node": "nosuch", "rows": 0, "sealed": 0, "unsealed": 0,
                                        "first_seq": None, "starts_at_genesis": None,
                                        "first_break_at": None, "reason": None,
-                                       "unverified": "nothing sealed"}])
+                                       "unverified": "nothing sealed", "purged": False}])
     assert report("--dsn", dsn, "--node", "")[1]["error"] == "--node is empty"
 
 
@@ -683,7 +684,9 @@ def test_rows_deleted_from_the_start_are_unverified_without_purged_at(sqlite_dsn
     assert code == 0 and out.splitlines()[2].endswith("rows before seq 3 purged")
 
 
-def test_a_node_whose_rows_and_checkpoints_all_predate_the_purge_is_left_out(sqlite_dsn, tmp_path):
+def test_a_node_whose_rows_and_checkpoints_all_predate_the_purge_is_reported_as_purged(sqlite_dsn, tmp_path):
+    """Deleting a whole node looks the same as purging it, so the node stays
+    in the report rather than dropping out."""
     store, dsn = sqlite_dsn
     _fill(store, _chain([1, 2]) + _chain([1], node="old"))
     cp_file = _cp_file(store, tmp_path / "checkpoints.jsonl")
@@ -692,7 +695,62 @@ def test_a_node_whose_rows_and_checkpoints_all_predate_the_purge_is_left_out(sql
     _cp_file(store, cp_file)
     assert report("--dsn", dsn, "--checkpoints", cp_file)[0] == 1
     code, r = report("--dsn", dsn, "--checkpoints", cp_file, "--purged-at", later)
-    assert (code, [n["node"] for n in r["nodes"]]) == (0, ["node-1"])
+    assert code == 0
+    assert [(n["node"], n["purged"], n["checkpoints_before_purge"]) for n in r["nodes"]] == [
+        ("node-1", False, 0), ("old", True, 1)]
+    _, out, _ = run("--dsn", dsn, "--checkpoints", cp_file, "--purged-at", later)
+    assert any(line.startswith("old") and line.endswith("every row purged") for line in out.splitlines())
+
+
+def test_a_node_emptied_by_a_purge_and_restarted_is_unverified_not_broken(sqlite_dsn, tmp_path):
+    """A purge that empties a node lets its seqs start again at 1, so an
+    older checkpoint at seq 3 meets a different row: that looks the same as
+    a re-seal, so the node is unverified, not broken (and not clean)."""
+    store, dsn = sqlite_dsn
+    db = tmp_path / "audit.db"
+    _fill(store, _chain([1, 2, 3]))
+    cp_file = _cp_file(store, tmp_path / "checkpoints.jsonl")
+    _delete(db, "1 = 1")
+    later = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    _fill(store, _chain([1, 2, 3, 4], target="restarted",
+                        timestamp=datetime.now(timezone.utc) + timedelta(seconds=5)))
+    assert report("--dsn", dsn, "--checkpoints", cp_file)[0] == 1
+    code, r = report("--dsn", dsn, "--checkpoints", cp_file, "--purged-at", later)
+    n = r["nodes"][0]
+    assert (code, n["first_break_at"], n["starts_at_genesis"]) == (2, None, True)
+    assert "looks the same as a re-seal" in n["unverified"]
+
+
+def test_a_chain_continued_from_a_forged_row_breaks_at_the_checkpoint_below(sqlite_dsn, tmp_path):
+    """Rows 1-10 deleted with the checkpointed tail, and sealed rows 11-12
+    added that do not link to row 10: the checkpoint at 10 is below the first
+    row, but still pins what row 11 must link to."""
+    store, dsn = sqlite_dsn
+    db = tmp_path / "audit.db"
+    rows = _chain(range(1, 11))
+    _fill(store, rows)
+    cp_file = _cp_file(store, tmp_path / "checkpoints.jsonl")
+    _delete(db, "monotonic_seq <= 10")
+    later = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    forged, prev = [], "f" * 64
+    for seq in (11, 12):
+        row = seal(prev, _row(seq))
+        forged.append(row)
+        prev = row.hash
+    _fill(store, forged)
+    code, r = report("--dsn", dsn, "--checkpoints", cp_file, "--purged-at", later)
+    assert (code, r["nodes"][0]["first_break_at"]) == (1, 11)
+    assert "does not link to the checkpoint at seq 10" in r["nodes"][0]["reason"]
+    # The real continuation of row 10 is clean.
+    _delete(db, "1 = 1")
+    real, prev = [], rows[-1].hash
+    for seq in (11, 12):
+        row = seal(prev, _row(seq))
+        real.append(row)
+        prev = row.hash
+    _fill(store, real)
+    _cp_file(store, cp_file)  # published again after the purge
+    assert report("--dsn", dsn, "--checkpoints", cp_file, "--purged-at", later)[0] == 0
 
 
 def test_every_node_comes_from_one_read(sqlite_dsn, tmp_path, monkeypatch):

@@ -632,6 +632,18 @@ to the verify falls among them. Deleting rows below every given checkpoint
 looks the same as a purge, so the checkpoints since the latest purge cover
 only what was written after it.
 
+A verifier that takes the purge time from the operator it audits (such as
+`fasten verify --purged-at`) MUST NOT filter by time alone, since a time
+after a cut-off tail's checkpoint would hide the cut. A checkpoint taken
+before the purge is left out only when its seq is below the node's lowest
+sealed row; one at that row's seq minus 1 MUST equal the row's
+`prev_hash`. A purge that empties a node lets its seqs start again at 1:
+when the node's chain starts at genesis with a row written after the
+purge, an older checkpoint at or above that row cannot be told from a
+re-seal, so a mismatch leaves the node unverified rather than broken. A
+node whose rows and checkpoints all predate the purge is reported as
+purged, not left out.
+
 A checkpoint covers a node's rows up to its seq. Rows written after a
 node's newest checkpoint are not covered until the next checkpoint is
 published: they can be cut off or rewritten without a break, and a node

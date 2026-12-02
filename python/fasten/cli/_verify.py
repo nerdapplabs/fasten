@@ -62,11 +62,11 @@ def _node_filter(node: str) -> str:
 _WS = re.compile(r"\s*")
 
 
-def _rows_by_node(rows_text: str) -> "Iterator[tuple[str, str, list[tuple[int, str, str]]]]":
+def _rows_by_node(rows_text: str) -> "Iterator[tuple[str, str, list[tuple[int, str, str, str]]]]":
     """Split core's chain rows, ordered by node and seq, into one JSON array
     per node, each row's text kept exactly as core wrote it so every number
     token and string reaches the hash as stored. Yields ``(node, rows,
-    [(seq, hash, prev_hash), ...])``, one node at a time."""
+    [(seq, hash, prev_hash, timestamp), ...])``, one node at a time."""
     decoder = json.JSONDecoder()
     i = _WS.match(rows_text, 0).end()  # type: ignore[union-attr]
     if rows_text[i:i + 1] != "[":
@@ -74,7 +74,7 @@ def _rows_by_node(rows_text: str) -> "Iterator[tuple[str, str, list[tuple[int, s
     i = _WS.match(rows_text, i + 1).end()  # type: ignore[union-attr]
     current: Optional[str] = None
     spans: list[str] = []
-    links: list[tuple[int, str, str]] = []
+    links: list[tuple[int, str, str, str]] = []
     seen: set[str] = set()
     while rows_text[i:i + 1] != "]":
         obj, end = decoder.raw_decode(rows_text, i)
@@ -87,7 +87,8 @@ def _rows_by_node(rows_text: str) -> "Iterator[tuple[str, str, list[tuple[int, s
             seen.add(name)
             current, spans, links = name, [], []
         spans.append(rows_text[i:end])
-        links.append((int(obj["monotonic_seq"]), obj.get("hash") or "", obj.get("prev_hash") or ""))
+        links.append((int(obj["monotonic_seq"]), obj.get("hash") or "", obj.get("prev_hash") or "",
+                      obj.get("timestamp") or ""))
         i = _WS.match(rows_text, end).end()  # type: ignore[union-attr]
         if rows_text[i:i + 1] == ",":
             i = _WS.match(rows_text, i + 1).end()  # type: ignore[union-attr]
@@ -117,9 +118,14 @@ def verify_table(
 
     ``purged_at`` (canonical UTC) is when the latest purge finished. It is
     the audited operator's claim, so it never hides a row that is still
-    there: a checkpoint is left out only when it was taken before
-    ``purged_at`` and its seq is below the node's first sealed row, since a
-    purge removes only a node's oldest rows.
+    there: a checkpoint taken before it is left out only when its seq is
+    below the node's first sealed row, since a purge removes only a node's
+    oldest rows, and one right below that row must still be what the row
+    links to. On a chain that starts at genesis, a purge that emptied the
+    node restarts its seqs, so an older checkpoint at or above the first row
+    that does not match leaves the node unverified rather than broken. A
+    node whose rows and checkpoints all predate the purge is reported as
+    purged.
     """
     if node == "":
         raise ValueError("--node is empty")
@@ -132,21 +138,64 @@ def verify_table(
     if node is not None:
         by_node = {node: by_node.get(node, [])}
 
-    def check(name: str, rows: str, links: "list[tuple[int, str, str]]") -> None:
-        sealed = sorted((seq, prev) for seq, h, prev in links if h)
+    def canonical(ts: str) -> str:
+        """A stored timestamp in canonical UTC, or "" (never after a purge)
+        when it does not parse."""
+        from datetime import datetime
+
+        from ..canonical_ts import canonical_ts
+
+        try:
+            return canonical_ts(datetime.fromisoformat(ts.replace("Z", "+00:00")))
+        except ValueError:
+            return ""
+
+    def check(name: str, rows: str, links: "list[tuple[int, str, str, str]]") -> None:
+        sealed = sorted((seq, prev, ts) for seq, h, prev, ts in links if h)
         first_seq = sealed[0][0] if sealed else None
         genesis = sealed[0][1] in ("", "genesis") if sealed else None
+        # A purge that emptied the node lets its seqs start again at 1: such
+        # a chain starts at genesis with a row written after the purge.
+        restart = bool(genesis and purged_at is not None and canonical(sealed[0][2]) >= purged_at)
         cps = by_node.pop(name, [])
-        kept = [cp for cp in cps
-                if not (purged_at is not None and cp.anchored_at < purged_at
-                        and (first_seq is None or cp.monotonic_seq < first_seq))]
-        if not links and cps and not kept:
-            return  # every row and checkpoint of the node is from before the purge
+        pre = [cp for cp in cps if purged_at is not None and cp.anchored_at < purged_at]
+        post = [cp for cp in cps if cp not in pre]
+        # Below the first row: purged. At or above it: still checked, except
+        # on a restarted chain, where it would meet a newer row at its seq.
+        dropped = [cp for cp in pre if first_seq is None or cp.monotonic_seq < first_seq]
+        above = [cp for cp in pre if cp not in dropped]
+        kept = post + ([] if restart else above)
+        if not links and cps and not post:
+            # Every row purged: reported as such, not left out, since deleting
+            # a whole node looks the same.
+            purged: dict[str, Any] = {
+                "node": name, "rows": 0, "sealed": 0, "unsealed": 0, "first_seq": None,
+                "starts_at_genesis": None, "first_break_at": None, "reason": None,
+                "unverified": None, "purged": True}
+            if anchored:
+                purged["checkpoints"] = 0
+                purged["checkpoints_before_purge"] = len(cps)
+            report["nodes"].append(purged)
+            return
         cps_text = json.dumps([cp.to_dict() for cp in kept]) if kept else None
         r = json.loads(core_ffi.chain_verify(rows, cps_text, False))
+        restarted = False
+        if restart and above:
+            above_text = json.dumps([cp.to_dict() for cp in above])
+            again = json.loads(core_ffi.chain_verify(rows, above_text, False))
+            restarted = again["first_break_at"] is not None and r["first_break_at"] is None
+        # The checkpoint right below the first row still pins its link: a
+        # chain continued from a forged row would not reach it.
+        joint = next((cp for cp in dropped
+                      if first_seq is not None and cp.monotonic_seq == first_seq - 1), None)
+        if (joint is not None and not restart and sealed[0][1] != joint.hash
+                and (r["first_break_at"] is None or r["first_break_at"] > first_seq)):
+            r["first_break_at"] = first_seq
+            r["reason"] = (f"node '{name}': the row at seq {first_seq} does not link to the "
+                           f"checkpoint at seq {joint.monotonic_seq}")
         # Core skips an unsealed row below the chain's start; a sealed copy
         # of the same seq wins over an unsealed one.
-        unsealed = len({seq for seq, h, _ in links if not h} - {seq for seq, _ in sealed})
+        unsealed = len({seq for seq, h, *_ in links if not h} - {seq for seq, *_ in sealed})
         if r["sealed_rows"] == 0:
             why: Optional[str] = "nothing sealed"
         elif unsealed:
@@ -155,6 +204,9 @@ def verify_table(
         elif not genesis and purged_at is None:
             why = (f"chain starts at seq {first_seq}, not at genesis: rows before it are "
                    "missing (pass --purged-at if a purge removed them)")
+        elif restarted:
+            why = ("a checkpoint from before the purge does not match: the chain restarted at "
+                   "genesis after the purge, which looks the same as a re-seal")
         elif anchored and not kept:
             why = "no checkpoint for this node"
         else:
@@ -163,6 +215,7 @@ def verify_table(
             "node": name, "rows": r["total_rows"], "sealed": r["sealed_rows"],
             "unsealed": unsealed, "first_seq": first_seq, "starts_at_genesis": genesis,
             "first_break_at": r["first_break_at"], "reason": r["reason"], "unverified": why,
+            "purged": False,
         }
         if anchored:
             entry["checkpoints"] = len(kept)
@@ -185,7 +238,7 @@ def verify_table(
     nodes = report["nodes"]
     if any(n["first_break_at"] is not None for n in nodes):
         report["result"], report["exit"] = "break", EXIT_BREAK
-    elif not nodes or any(n["unverified"] for n in nodes):
+    elif not any(not n["purged"] for n in nodes) or any(n["unverified"] for n in nodes):
         report["result"], report["exit"] = "unverified", EXIT_UNVERIFIED
     else:
         report["result"], report["exit"] = "clean", EXIT_CLEAN
@@ -214,6 +267,8 @@ def _why(n: dict[str, Any]) -> str:
         return _safe(str(n["reason"]))
     if n["unverified"]:
         return _safe(str(n["unverified"]))
+    if n["purged"]:
+        return "every row purged"
     if n["starts_at_genesis"] is False:
         return f"rows before seq {n['first_seq']} purged"
     return ""
@@ -241,7 +296,7 @@ def _print_table(report: dict[str, Any], out: TextIO) -> None:
         broken = sum(n["first_break_at"] is not None for n in nodes)
         out.write(f"result: break on {broken} of {len(nodes)} nodes\n")
     elif report["result"] == "unverified":
-        if not nodes:
+        if not any(not n["purged"] for n in nodes):
             out.write("result: unverified, no rows to check\n")
         else:
             left = sum(bool(n["unverified"]) for n in nodes)

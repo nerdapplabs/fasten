@@ -240,3 +240,30 @@ def test_emit_refuses_a_non_string_field_before_writing(strategy, field, value, 
     assert fasten.flush(5.0)
     assert store.query() == []
     assert capsys.readouterr().out == ""
+
+
+def test_a_tie_between_kinds_of_break_names_what_core_names():
+    """A checkpoint mismatch on a and a corrupted row on b at the same seq:
+    core ranks the row break first, so b is named, as one core call says."""
+    a, b = _chain([1, 2, 3], node="a"), _chain([1, 2, 3], node="b")
+    b[1] = dataclasses.replace(b[1], actor="m")
+    cp = Checkpoint("a", 2, "f" * 64, "2026-06-16T00:00:00.000000Z")
+    rows = a + b
+    got = verify_chain(rows, [cp])
+    want = json.loads(core_ffi.chain_verify(
+        json.dumps([r.to_dict() for r in rows], default=str), json.dumps([cp.to_dict()]), False))
+    assert (got.first_break_at, got.first_break_node, got.reason) == (
+        want["first_break_at"], want["first_break_node"], want["reason"])
+    assert got.first_break_node == "b"
+
+
+def test_emit_takes_a_uuid_target_or_actor_as_its_text():
+    import fasten
+    from fasten.store.sqlite import SQLiteStore
+
+    store = SQLiteStore(":memory:")
+    fasten.init(service_id="svc", node_id="n", audit_store=store, audit_store_failure_strategy="raise")
+    who, what = uuid.UUID(int=1), uuid.UUID(int=2)
+    row = fasten.emit(code="USER_CREATED", target=what, actor=who)
+    assert (row.target, row.actor) == (str(what), str(who))
+    assert verify_chain(store.query()).ok

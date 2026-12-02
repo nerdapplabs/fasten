@@ -252,12 +252,17 @@ With retention, add `--purged-at TIME` (RFC 3339 with an offset or `Z`),
 when the latest purge finished. A chain may then start after genesis, and a
 checkpoint is left out only when it was taken before that time and its seq
 is below the node's first remaining row, since a purge removes only the
-oldest rows. A checkpoint among the rows still there is always checked, so
-`--purged-at` cannot hide a cut-off tail; but it is the operator's claim,
-and with it rows deleted from the start of a chain look like a purge.
-`--node NAME`
-checks one node, and `--json` prints the report as one JSON object for an
-evidence pack.
+oldest rows, and the checkpoint right below that row must still be what
+the row links to. A checkpoint among the rows still there is always
+checked, so `--purged-at` cannot hide a cut-off tail while a row at or
+below the checkpoint remains. A node whose rows were all purged is listed
+as purged. A purge that emptied a node lets its seqs start again at 1, so
+when its chain restarted at genesis after the purge, an older checkpoint
+at or above its first row that does not match leaves it unverified, since
+that looks the same as a re-seal. `--purged-at` is the operator's claim:
+with it, rows deleted from the start of a chain, or a whole node, look like
+a purge. `--node NAME` checks one node, and `--json` prints the report as
+one JSON object for an evidence pack.
 
 The whole table is read into memory; use `--node` for one node of a large
 table. A SQLite database in WAL mode may get the `-wal` and `-shm` files

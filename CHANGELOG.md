@@ -21,7 +21,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   from scratch. `--purged-at TIME` accepts a chain that starts after
   genesis and leaves out a checkpoint taken before the latest purge only
   when its seq is below the node's first row, so it cannot hide a cut-off
-  tail. `--node` checks one node and `--json` prints the report as
+  tail; the one right below that row must still be what the row links to.
+  A node whose rows were all purged is listed as purged, and one whose
+  chain restarted after the purge is unverified if an older checkpoint
+  does not match. `--node` checks one node and `--json` prints the report as
   JSON. It works on tables any SDK wrote, needs only read access, and
   contacts nothing but the database. For PostgreSQL, the password goes in
   the DSN: the connection is made by fasten-core, not libpq.
@@ -157,10 +160,11 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   limit. `ingest_replicated` reports such a row as a break at its seq,
   storing the rows before it, and the queue mode drainer drops it at once
   instead of retrying it.
-- Python: `emit` raises `TypeError` when `target`, `actor`, `actor_kind` or
-  `method` is not a string, as JS does for `target`, in every mode and
-  before anything is written. Before, such a row was stored and then read
-  back as a hash mismatch.
+- **Breaking:** Python: `emit` raises `TypeError` when `target`, `actor`,
+  `actor_kind` or `method` is not a string or a `uuid.UUID` (taken as its
+  text), as JS does for `target`, in every mode and before anything is
+  written. Before, such a value was stored as given: on SQLite an integer
+  then read back as a hash mismatch.
 - Python: `/audit/doctor` reports `chain.verified` and `breaks` as `null`
   when no row in the sample is sealed, as JS does, instead of `true` over rows
   nothing checked. The chain block has `sealed_rows`, the number checked,
