@@ -71,6 +71,20 @@ Both lines go to stdout as NDJSON with the same `request_id`. The audit row
 is also stored in `./fasten-audit.db`. `FASTEN_AUDIT_DSN` is optional:
 without it (and without `audit_store=`), audit rows go to stdout only.
 
+To send the lines somewhere else, such as a file or a log shipper, pass a
+function that takes each line: one JSON object, without a newline. It runs
+on the thread that wrote the row, which can be the store's background
+thread, so it must be safe to call from several threads at once. If it
+fails, only that line is lost; the row is still stored. SDK self-reports
+stay on stderr. Keep it fast: a slow one holds up the background writer, and
+once the queue is full, every emit. Don't emit audit
+rows from it: a sealed line is written on the background writer, and once
+the queue is full an emit there waits for that same writer.
+
+```python
+fasten.init(service_id="api", node_id="node-1", output=shipper.send)
+```
+
 ## Worked example: FastAPI service
 
 A minimal HTTP service with `X-Request-ID` propagation, one audit row per

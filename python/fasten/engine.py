@@ -86,6 +86,9 @@ class FastenConfig:
     persist_streams: Optional[frozenset[str]]
     # Numbers with no fractional part get the card rule (off by default).
     redact_numbers: bool = False
+    # Receives each NDJSON line instead of stdout: audit rows and the sys and
+    # api lines written through fasten. SDK self-reports stay on stderr.
+    output: Optional[Callable[[str], None]] = None
 
 
 _DSN_SCHEMES = ("sqlite", "postgres", "postgresql", "")
@@ -396,6 +399,7 @@ class Engine:
         retention_pii: Optional[str] = None,
         persist_streams: Optional[list[str] | set[str] | frozenset[str]] = None,
         redact_numbers: Optional[bool] = None,
+        output: Optional[Callable[[str], None]] = None,
     ) -> FastenConfig:
         """Resolve arguments and environment variables into a FastenConfig.
 
@@ -409,6 +413,8 @@ class Engine:
             raise RuntimeError(
                 "fasten.init_config: FASTEN_SERVICE_ID and FASTEN_NODE_ID are required")
 
+        if output is not None and not callable(output):
+            raise TypeError("fasten.init_config: output must be a function taking one line")
         # Checked before a DSN store opens a connection, so a bad pattern
         # does not leave one open when start() refuses it.
         if extra_value_redact_patterns:
@@ -503,6 +509,7 @@ class Engine:
             syslog_store=resolved_syslog_store,
             redact_replacement=replacement,
             redact_numbers=redact_numbers,
+            output=output,
             extra_redact_keys=[k.strip() for k in raw_keys if k.strip()] if raw_keys else None,
             extra_value_redact_patterns=extra_value_redact_patterns,
             audit_store_failure_strategy=strategy,
@@ -593,6 +600,7 @@ class Engine:
             service_id=cfg.service_id,
             boot_request_id=self._boot_request_id,
             redactor=self._redactor,
+            output=cfg.output,
         )
         self._failure_strategy = cfg.audit_store_failure_strategy
         self._search_enabled = cfg.search_enabled
@@ -698,6 +706,7 @@ class Engine:
         retention_pii: str | None = None,
         persist_streams: list[str] | set[str] | frozenset[str] | None = None,
         redact_numbers: bool | None = None,
+        output: Callable[[str], None] | None = None,
     ) -> None:
         """Initialise this Engine. Equivalent to start(init_config(...))."""
         self.start(self.init_config(
@@ -714,6 +723,7 @@ class Engine:
             retention_pii=retention_pii,
             persist_streams=persist_streams,
             redact_numbers=redact_numbers,
+            output=output,
         ))
 
     def emit(
@@ -1112,12 +1122,15 @@ class Engine:
             store.insert(row)
             return row
         sealed = allocate(row)
+        self._write_sealed(sealed, stdout)
+        return sealed
+
+    def _write_sealed(self, sealed: AuditRow, stdout: Any) -> None:
         if stdout is not None and sealed.hash:
             try:
                 stdout.write_audit(sealed.to_dict())
             except Exception as e:  # noqa: BLE001 — the row is stored; don't report it as failed
                 self._note_lost_stdout_line("sealed", sealed.id, e)
-        return sealed
 
     def _note_lost_stdout_line(self, which: str, row_id: str, exc: BaseException) -> None:
         """Log a lost audit stdout line at most once per interval: with stdout
@@ -1229,7 +1242,9 @@ class Engine:
                     return 0
                 entry[1] += 1
                 with d.insert_lock:
-                    self._allocate_and_store(entry[0], store, d.stdout)
+                    sealed = self._allocate_and_store(entry[0], store, None)
+                # After the lock: the output may block, or fork.
+                self._write_sealed(sealed, d.stdout)
                 with d.lock:
                     pending.pop(row_id, None)
                     # close() gave up on this call and reported the row lost.

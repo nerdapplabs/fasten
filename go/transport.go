@@ -6,6 +6,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 )
 
 // RingBuffer is a thread-safe, fixed-capacity circular buffer. The oldest
@@ -84,6 +85,10 @@ type Transport struct {
 	// and api rows before they are stored anywhere. Nil before Init.
 	redact func(map[string]any) map[string]any
 
+	// output receives each NDJSON line instead of stdout (Config.Output).
+	// Nil writes to stdout.
+	output func(line string)
+
 	// pushes counts the pushes running on this transport's stores, so they
 	// are not closed under one. Once the engine replaces the transport,
 	// retired is set and later pushes go to next instead (the ring only
@@ -119,7 +124,27 @@ func (t *Transport) withStores(api, syslog StreamRepository) *Transport {
 		bootRequestID: t.bootRequestID,
 		bootOver:      over,
 		redact:        t.redact,
+		output:        t.output,
 	}
+}
+
+// outputFailed is set once a line could not be written, so stderr says so
+// once per process.
+var outputFailed atomic.Bool
+
+// writeLine hands one NDJSON line to the output, or prints it to stdout. A
+// panicking output costs only the line (spec §4): the row is still stored.
+func (t *Transport) writeLine(line string) {
+	if t == nil || t.output == nil {
+		fmt.Println(line)
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil && outputFailed.CompareAndSwap(false, true) {
+			fmt.Fprintf(os.Stderr, "fasten: output write failed (%T); rows are still stored\n", r)
+		}
+	}()
+	t.output(line)
 }
 
 // stampRequestID guarantees a non-empty request_id on every stream row (the
@@ -232,14 +257,15 @@ func (t *Transport) SyslogDepth() int { return t.Syslog.Len() }
 // APIDepth returns the current number of API-log rows in the ring buffer.
 func (t *Transport) APIDepth() int { return t.API.Len() }
 
-// WriteAudit writes an audit row to stdout as {"shape":"audit",...} JSON.
+// WriteAudit writes an audit row as one {"shape":"audit",...} JSON line, to
+// Config.Output or stdout.
 func (t *Transport) WriteAudit(row map[string]any) {
 	row["shape"] = "audit"
 	b, err := json.Marshal(row)
 	if err != nil {
 		return
 	}
-	fmt.Println(string(b))
+	t.writeLine(string(b))
 }
 
 // StreamQuery holds the optional filters for a sys/api stream read. Empty
