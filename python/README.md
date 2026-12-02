@@ -233,19 +233,29 @@ nothing but the database: no other host, no service of ours.
    found, `2` the table, or a node in it, could not be verified: no DSN, an
    unreachable store, a missing table, no rows, a node with rows but none
    sealed, a node with unsealed rows below its first sealed one (the chain
-   does not cover them), or, with `--checkpoints`, a node no checkpoint
-   covers. An empty option value, such as `--checkpoints ""` from an unset
+   does not cover them), a node whose chain does not start at genesis
+   unless `--purged-at` is given, or, with `--checkpoints`, a node no
+   checkpoint covers. An empty option value, such as `--checkpoints ""` from an unset
    variable, is an error too. An unexpected error, even one writing the
    report, is `2` as well, never `1`.
 
 Verified on its own, a chain shows edited, inserted, deleted and reordered
-rows. To also show a cut-off tail or a chain re-sealed from scratch, pass
+rows. Rows deleted from the start of a chain show only as a chain that does
+not start at genesis: the report gives each node's first seq, and without
+`--purged-at` such a node is unverified. To also show a cut-off tail or a chain re-sealed from scratch, pass
 the checkpoints published earlier somewhere the operator cannot rewrite
 (next section) with `--checkpoints FILE`. Each node is then checked
 against its own checkpoints, and the report counts them. A file with no
-checkpoints is an error, not a pass. With retention, add
-`--purged-at TIME` (RFC 3339 with an offset or `Z`), when the latest purge
-finished, so only checkpoints taken since then are used. `--node NAME`
+checkpoints is an error, not a pass.
+
+With retention, add `--purged-at TIME` (RFC 3339 with an offset or `Z`),
+when the latest purge finished. A chain may then start after genesis, and a
+checkpoint is left out only when it was taken before that time and its seq
+is below the node's first remaining row, since a purge removes only the
+oldest rows. A checkpoint among the rows still there is always checked, so
+`--purged-at` cannot hide a cut-off tail; but it is the operator's claim,
+and with it rows deleted from the start of a chain look like a purge.
+`--node NAME`
 checks one node, and `--json` prints the report as one JSON object for an
 evidence pack.
 

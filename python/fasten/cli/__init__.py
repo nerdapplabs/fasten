@@ -38,8 +38,9 @@ def main(argv: list[str] | None = None) -> int:
                           help="checkpoints file published earlier; detects a cut-off "
                                "tail or a re-sealed chain")
     p_verify.add_argument("--purged-at", default=None, metavar="TIME",
-                          help="when the latest retention purge finished (RFC 3339); "
-                               "only checkpoints taken since then are used")
+                          help="when the latest retention purge finished (RFC 3339): "
+                               "a chain may start after genesis, and older checkpoints "
+                               "below a node's first row are left out")
     p_verify.add_argument("--json", action="store_true", help="emit the report as JSON")
 
     p_tail = sub.add_parser("tail", help="stream /logs/* from a fasten-mounted service")

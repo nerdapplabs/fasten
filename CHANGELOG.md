@@ -14,10 +14,14 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   sealed rows, `1` on a break, and `2` when the table, or a node in it,
   could not be verified (an unreachable store, a missing table, no rows, a
   node with rows but none sealed, a node with unsealed rows the chain does
-  not cover or, with `--checkpoints`, a node no checkpoint covers).
+  not cover, a chain that does not start at genesis without `--purged-at`
+  or, with `--checkpoints`, a node no checkpoint covers). The report gives
+  each node's first seq, and escapes control characters in stored names.
 - `--checkpoints FILE` also catches a cut-off tail or a chain re-sealed
-  from scratch, `--purged-at TIME` leaves out checkpoints taken before the
-  latest purge, `--node` checks one node and `--json` prints the report as
+  from scratch. `--purged-at TIME` accepts a chain that starts after
+  genesis and leaves out a checkpoint taken before the latest purge only
+  when its seq is below the node's first row, so it cannot hide a cut-off
+  tail. `--node` checks one node and `--json` prints the report as
   JSON. It works on tables any SDK wrote, needs only read access, and
   contacts nothing but the database. For PostgreSQL, the password goes in
   the DSN: the connection is made by fasten-core, not libpq.
