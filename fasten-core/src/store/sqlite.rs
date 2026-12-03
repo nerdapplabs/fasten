@@ -437,7 +437,7 @@ impl SqliteStore {
             if let Some(other) = other {
                 return Err(seq_taken(row, &other));
             }
-            insert_row(&tx, &self.insert_sql, row, seq, detail)?;
+            written(insert_row(&tx, &self.insert_sql, row, seq, detail)?, row)?;
             Outcome::Inserted(row.clone())
         } else {
             check_originated(row)?;
@@ -457,7 +457,7 @@ impl SqliteStore {
                 .optional()?;
             let prev_hash = tip.as_deref().unwrap_or(crate::chain::GENESIS);
             let sealed = sealed_at(row, seq, prev_hash)?;
-            insert_row(&tx, &self.insert_sql, &sealed, seq, detail)?;
+            written(insert_row(&tx, &self.insert_sql, &sealed, seq, detail)?, row)?;
             Outcome::Inserted(sealed)
         };
         tx.commit()?;
@@ -939,6 +939,16 @@ impl IngestTx for Ingest<'_> {
 }
 
 /// Insert `row` at `seq`, with `detail` as the text of its detail column.
+/// `put` holds the write lock and found no row with the id, so an insert
+/// that wrote nothing was dropped by the database (a trigger, say), and
+/// returning the row as stored would lose it.
+fn written(n: usize, row: &Row) -> Result<(), Error> {
+    if n == 0 {
+        return Err(Error::Store(format!("row {}: not inserted and not stored", row.id)));
+    }
+    Ok(())
+}
+
 fn insert_row(conn: &Connection, insert_sql: &str, row: &Row, seq: i64, detail: &str) -> Result<usize, Error> {
     let pii: i64 = i64::from(row.pii_in_detail);
     let mut stmt = conn.prepare_cached(insert_sql)?;
@@ -1157,6 +1167,25 @@ mod tests {
         let row = make_row("evt-idem-001", "TEST");
         store.insert(&row).unwrap();
         store.insert(&row).unwrap(); // ON CONFLICT (id) DO NOTHING, no error
+    }
+
+    /// An insert the database drops without an error, here by a trigger,
+    /// writes nothing; returning the row as stored would lose it.
+    #[test]
+    fn an_insert_that_writes_nothing_fails() {
+        let store = SqliteStore::open(":memory:", "audit_log", false).unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("CREATE TRIGGER drop_all BEFORE INSERT ON audit_log BEGIN SELECT RAISE(IGNORE); END")
+            .unwrap();
+        for seq in [0, 7] {
+            let row = Row { monotonic_seq: seq, ..make_row(&format!("evt-dropped-{seq}"), "TEST") };
+            let err = store.insert_stored(&row).unwrap_err().to_string();
+            assert!(err.contains("not inserted and not stored"), "{err}");
+        }
+        assert!(store.chain_rows(&Filter::default()).unwrap().is_empty());
     }
 
     #[test]
