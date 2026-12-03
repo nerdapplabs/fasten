@@ -359,11 +359,33 @@ impl SqliteStore {
             params_owned.iter().map(AsRef::as_ref).collect();
 
         let guard = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut stmt = guard.prepare(&sql)?;
-        let rows = stmt
-            .query_map(params_refs.as_slice(), |r| map(r))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Self::query_on(&guard, &sql, &params_refs, map)
+    }
+
+    fn query_on<T>(
+        conn: &Connection,
+        sql: &str,
+        params: &[&dyn rusqlite::ToSql],
+        map: impl Fn(&rusqlite::Row) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>, Error> {
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map(params, |r| map(r))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// The chain rows matching `filter`, read on `conn`, which the caller holds.
+    fn chain_rows_on(&self, conn: &Connection, filter: &Filter) -> Result<Vec<ChainRow>, Error> {
+        let cols = &self.columns;
+        let (where_clause, params_owned) = build_filter_where(filter);
+        let mut sql = format!("SELECT {cols} FROM {} {} ORDER BY source_node_id, monotonic_seq, id", self.table, where_clause);
+        if filter.limit > 0 {
+            let _ = write!(sql, " LIMIT {}", filter.limit);
+        }
+        let params_refs: Vec<&dyn rusqlite::ToSql> = params_owned.iter().map(AsRef::as_ref).collect();
+        Self::query_on(conn, &sql, &params_refs, |r| Ok((row_from_sqlite(r)?, r.get::<_, String>(18)?)))?
+            .iter()
+            .map(|(row, detail)| chain_row(row, detail))
+            .collect()
     }
 
     /// Rows read as stored, each with the text of its `detail` column, so
@@ -608,6 +630,32 @@ impl Store for SqliteStore {
         .iter()
         .map(|(row, detail)| chain_row(row, detail))
         .collect()
+    }
+
+    /// In WAL mode every page comes from one read transaction, so from one
+    /// snapshot, and writers are not held up. In rollback-journal mode a read
+    /// transaction would block writers for as long as the node takes, so each
+    /// page is read on its own there, as with [`Store::chain_page`].
+    fn chain_pages(
+        &self,
+        node: &str,
+        limit: u32,
+        visit: &mut dyn FnMut(&[ChainRow]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let guard = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let wal = guard
+            .query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+            .is_ok_and(|m| m.eq_ignore_ascii_case("wal"));
+        if !wal {
+            drop(guard);
+            return super::visit_pages(node, limit, |f| self.chain_rows(f), visit);
+        }
+        guard.execute_batch("BEGIN")?;
+        let r = super::visit_pages(node, limit, |f| self.chain_rows_on(&guard, f), visit);
+        let end = guard.execute_batch(if r.is_ok() { "COMMIT" } else { "ROLLBACK" });
+        r?;
+        end?;
+        Ok(())
     }
 
     fn chain_nodes(&self) -> Result<Vec<String>, Error> {

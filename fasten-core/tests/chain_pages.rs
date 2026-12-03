@@ -176,3 +176,67 @@ fn a_store_reads_its_chain_in_pages_that_keep_each_seq_whole() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Insert `n` more sealed rows on node "n" after `last`, from another handle.
+fn append(store: &dyn Store, from: u64, to: u64, prev: &str) {
+    let mut prev = prev.to_string();
+    for seq in from..=to {
+        let r = seal(&prev, &base_row(seq, &format!("late{seq}"))).unwrap();
+        prev = r.hash.clone();
+        store.insert_sealed(&r, false).unwrap();
+    }
+}
+
+/// A row written while a node's pages are read does not show in a later
+/// page: every page comes from one snapshot.
+fn later_writes_are_not_seen(reader: &dyn Store, writer: &dyn Store) {
+    let rows = chain(1, 20);
+    for r in &rows {
+        writer.insert_sealed(r, false).unwrap();
+    }
+    let mut seen = 0;
+    let mut first = true;
+    reader
+        .chain_pages("n", 5, &mut |page| {
+            if first {
+                first = false;
+                append(writer, 21, 30, &rows[19].hash);
+            }
+            seen += page.len();
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(seen, 20, "a row written after the read began was seen");
+    let all = verify_store_node(reader, "n", &[], false, 5).unwrap();
+    assert_eq!(all.total_rows, 30, "the next verify sees the new rows");
+}
+
+#[test]
+fn sqlite_wal_pages_come_from_one_snapshot() {
+    let dir = std::env::temp_dir().join(format!("fasten-snap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("a.db").to_str().unwrap().to_owned();
+    let writer = SqliteStore::open(&path, "audit_log", true).unwrap();
+    let reader = SqliteStore::open_readonly(&path, "audit_log").unwrap();
+    later_writes_are_not_seen(&reader, &writer);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres_pages_come_from_one_snapshot() {
+    use fasten_core::PostgresStore;
+    let Some(dsn) = std::env::var("FASTEN_TEST_POSTGRES_DSN").ok().filter(|d| !d.is_empty()) else {
+        assert!(std::env::var("FASTEN_REQUIRE_POSTGRES").as_deref() != Ok("1"), "FASTEN_TEST_POSTGRES_DSN is not set");
+        return;
+    };
+    let table = format!("pages_snap_{}", std::process::id());
+    let writer = PostgresStore::connect(&dsn, &table).unwrap();
+    let reader = PostgresStore::connect_readonly(&dsn, &table).unwrap();
+    later_writes_are_not_seen(&reader, &writer);
+    drop(reader);
+    if let Ok(mut c) = fasten_core::store::postgres::connect_client(&dsn) {
+        let _ = c.batch_execute(&format!("DROP TABLE IF EXISTS {table}"));
+    }
+}

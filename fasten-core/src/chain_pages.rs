@@ -168,7 +168,8 @@ impl NodeVerifier {
 }
 
 /// Verify `node`'s chain in `store`, reading it `page_rows` rows at a time
-/// (0 for [`DEFAULT_PAGE_ROWS`]) with [`Store::chain_page`].
+/// (0 for [`DEFAULT_PAGE_ROWS`]) with [`Store::chain_pages`], from one
+/// snapshot where the store can give one.
 pub fn verify_store_node(
     store: &dyn Store,
     node: &str,
@@ -178,12 +179,6 @@ pub fn verify_store_node(
 ) -> Result<NodeVerifyResult, Error> {
     let limit = if page_rows == 0 { DEFAULT_PAGE_ROWS } else { page_rows };
     let mut v = NodeVerifier::new(node, checkpoints, partial);
-    let mut after = None;
-    loop {
-        let page = store.chain_page(node, after, limit)?;
-        let Some(last) = page.last() else { break };
-        after = Some(last.monotonic_seq);
-        v.feed(&page)?;
-    }
+    store.chain_pages(node, limit, &mut |page| v.feed(page))?;
     Ok(v.finish())
 }

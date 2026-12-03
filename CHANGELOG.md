@@ -126,7 +126,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - Python: `fasten verify` reads each node's chain from the store a page at
   a time, and `verify_chain` hands each node to fasten-core in pages, so
   memory no longer grows with the chain. Verifying 100k rows on one node
-  peaked at about 1.1 GB and now peaks at about 30 MB.
+  peaked at about 1.1 GB and now peaks at about 30 MB. A node's pages are
+  read from one snapshot (on SQLite, in WAL mode), so a write made while it
+  runs does not show in a later page.
 - fasten-core: `fasten_store_verify_node` verifies one node's chain from a
   store in pages and gives the result one `fasten_chain_verify` call gives
   for all its rows, along with the node's first sealed row and how many

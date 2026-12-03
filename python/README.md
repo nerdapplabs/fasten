@@ -279,8 +279,12 @@ a purge. `--node NAME` checks one node, and `--json` prints the report as
 one JSON object for an evidence pack.
 
 Each node is read from the store a page at a time, so memory stays small
-whatever the table's size; rows written while it runs may be included in
-a node's later pages. A SQLite database in WAL mode may get the `-wal` and
+whatever the table's size. A node's pages all come from one snapshot (a
+read-only transaction on PostgreSQL, a read transaction on a SQLite
+database in WAL mode), so a write made while it runs does not show in a
+later page; nodes are read one after another, so a later node can include
+newer rows. On a SQLite database in rollback-journal mode each page is read
+on its own, since a held read would block the service's writes. A SQLite database in WAL mode may get the `-wal` and
 `-shm` files SQLite needs to read it; the database itself is not changed.
 
 ## Chain checkpoints

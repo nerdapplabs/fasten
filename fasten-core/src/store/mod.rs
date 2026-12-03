@@ -312,24 +312,21 @@ pub trait Store: Send + Sync {
     /// share one (an older table can repeat seq 0), the page takes them all.
     /// Pass the last row's seq as the next `after_seq`.
     fn chain_page(&self, node: &str, after_seq: Option<u64>, limit: u32) -> Result<Vec<ChainRow>, Error> {
-        let mut page = self.chain_rows(&Filter {
-            source_node_id: Some(node.to_string()),
-            after_seq,
-            limit,
-            ..Filter::default()
-        })?;
-        if limit == 0 || page.len() < limit as usize {
-            return Ok(page);
-        }
-        let last = page.last().map_or(0, |r| r.monotonic_seq);
-        page.retain(|r| r.monotonic_seq < last);
-        page.extend(self.chain_rows(&Filter {
-            source_node_id: Some(node.to_string()),
-            after_seq: last.checked_sub(1),
-            through_seq: Some(last),
-            ..Filter::default()
-        })?);
-        Ok(page)
+        read_page(node, after_seq, limit, |f| self.chain_rows(f))
+    }
+
+    /// Every page of `node`'s chain, as [`Store::chain_page`] reads them,
+    /// passed to `visit` in order. A store that can reads them all from one
+    /// snapshot of the table, so a write made meanwhile cannot show in a
+    /// later page: the `SQLite` store does in WAL mode, the Postgres store in
+    /// one read-only repeatable-read transaction.
+    fn chain_pages(
+        &self,
+        node: &str,
+        limit: u32,
+        visit: &mut dyn FnMut(&[ChainRow]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        visit_pages(node, limit, |f| self.chain_rows(f), visit)
     }
 
     /// Every `source_node_id` with a row, in order.
@@ -653,6 +650,45 @@ pub(crate) const SELECT_COLUMNS: &str = "id,wire_version,origin_id,monotonic_seq
 /// The columns of [`SELECT_COLUMNS`] that `has` lacks and that cannot be
 /// read as a default: a table without them is not an audit table.
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
+/// One page of `node`'s chain read through `rows`, as [`Store::chain_page`]
+/// describes: never ending inside a seq.
+pub(crate) fn read_page(
+    node: &str,
+    after_seq: Option<u64>,
+    limit: u32,
+    mut rows: impl FnMut(&Filter) -> Result<Vec<ChainRow>, Error>,
+) -> Result<Vec<ChainRow>, Error> {
+    let mut page = rows(&Filter { source_node_id: Some(node.to_string()), after_seq, limit, ..Filter::default() })?;
+    if limit == 0 || page.len() < limit as usize {
+        return Ok(page);
+    }
+    let last = page.last().map_or(0, |r| r.monotonic_seq);
+    page.retain(|r| r.monotonic_seq < last);
+    page.extend(rows(&Filter {
+        source_node_id: Some(node.to_string()),
+        after_seq: last.checked_sub(1),
+        through_seq: Some(last),
+        ..Filter::default()
+    })?);
+    Ok(page)
+}
+
+/// Every page of `node`'s chain read through `rows`, passed to `visit`.
+pub(crate) fn visit_pages(
+    node: &str,
+    limit: u32,
+    mut rows: impl FnMut(&Filter) -> Result<Vec<ChainRow>, Error>,
+    visit: &mut dyn FnMut(&[ChainRow]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut after = None;
+    loop {
+        let page = read_page(node, after, limit, &mut rows)?;
+        let Some(last) = page.last() else { return Ok(()) };
+        after = Some(last.monotonic_seq);
+        visit(&page)?;
+    }
+}
+
 pub(crate) fn missing_required(addable: &[(&str, &str)], has: impl Fn(&str) -> bool) -> Vec<&'static str> {
     SELECT_COLUMNS
         .split(',')
