@@ -2842,6 +2842,9 @@ mod pg_recovery_tests;
 #[cfg(feature = "store-sqlite")]
 pub use sqlite_store::SqliteStore;
 
+#[cfg(any(feature = "store-sqlite", feature = "store-postgres"))]
+mod core_stream;
+
 #[cfg(feature = "store-sqlite")]
 pub mod stream_sqlite;
 #[cfg(feature = "store-sqlite")]

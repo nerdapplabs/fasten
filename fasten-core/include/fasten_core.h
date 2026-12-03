@@ -1181,7 +1181,7 @@ typedef struct FastenStreamStore FastenStreamStore;
  *                      schema is created if absent.
  * @param options_json  NULL, or a JSON object: {"wal": false} turns off
  *                      SQLite's WAL (on by default; PostgreSQL ignores it).
- *                      Any other key is FASTEN_ERR_BAD_JSON.
+ *                      Any other key fails the open.
  * @param out_err       Set on failure; may be NULL.
  *
  * @return A handle, or NULL on failure. Close it with fasten_stream_close().

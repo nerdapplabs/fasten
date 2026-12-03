@@ -103,7 +103,11 @@ pub unsafe extern "C" fn fasten_stream_open(
                 options.wal.unwrap_or(true),
             )?),
             #[cfg(feature = "postgres")]
-            "postgres" => Box::new(crate::store::stream_postgres::PostgresStreamStore::connect(connstr, table)?),
+            "postgres" => {
+                // WAL is SQLite's alone.
+                let _ = options.wal;
+                Box::new(crate::store::stream_postgres::PostgresStreamStore::connect(connstr, table)?)
+            }
             other => return Err(Error::UnknownBackend(other.to_owned())),
         };
         Ok(Box::into_raw(Box::new(FastenStreamHandle { store, gate: Gate::default() })))

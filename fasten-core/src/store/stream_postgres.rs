@@ -7,8 +7,8 @@ use pg::types::ToSql;
 
 use super::postgres::{connect_client, connection_lost};
 use super::stream::{
-    count_sql, ddl, insert_sql, lifted_status, lifted_text, purge_sql, search_sql, select_sql, StreamFilter,
-    StreamParam, StreamRow, StreamStore,
+    count_sql, ddl, insert_sql, lifted_values, purge_sql, search_sql, select_sql, StreamFilter, StreamParam,
+    StreamRow, StreamStore, INDEXED_FIELDS,
 };
 use crate::error::Error;
 use crate::validate::{split_table, validate_table_name};
@@ -33,14 +33,19 @@ impl std::fmt::Debug for PostgresStreamStore {
     }
 }
 
+fn boxed(v: &StreamParam) -> Box<dyn ToSql + Sync> {
+    match v {
+        StreamParam::Text(s) => Box::new(s.clone()),
+        StreamParam::Int(n) => Box::new(*n),
+    }
+}
+
 fn params(values: &[StreamParam]) -> Vec<Box<dyn ToSql + Sync>> {
-    values
-        .iter()
-        .map(|v| match v {
-            StreamParam::Text(s) => Box::new(s.clone()) as Box<dyn ToSql + Sync>,
-            StreamParam::Int(n) => Box::new(*n),
-        })
-        .collect()
+    values.iter().map(boxed).collect()
+}
+
+fn refs(boxed: &[Box<dyn ToSql + Sync>]) -> Vec<&(dyn ToSql + Sync)> {
+    boxed.iter().map(AsRef::as_ref).collect()
 }
 
 /// A client to replace a lost or closed one. A failed reconnect is reported
@@ -99,7 +104,7 @@ impl PostgresStreamStore {
 
     fn texts(&self, sql: &str, values: &[StreamParam]) -> Result<Vec<String>, Error> {
         let boxed = params(values);
-        let refs: Vec<&(dyn ToSql + Sync)> = boxed.iter().map(AsRef::as_ref).collect();
+        let refs = refs(&boxed);
         self.call(true, |c| c.query(sql, &refs).map(|rows| rows.iter().map(|r| r.get(0)).collect()))
     }
 }
@@ -119,16 +124,19 @@ fn bootstrap(client: &mut pg::Client, table: &str, schema: Option<&str>, ddl: &[
 
 impl StreamStore for PostgresStreamStore {
     fn insert_payload(&self, row: &StreamRow, payload: &str) -> Result<(), Error> {
-        let text: Vec<Option<String>> =
-            ["request_id", "timestamp", "level", "service_id", "event", "method", "path"].iter().map(|f| lifted_text(row, f)).collect();
-        let status = lifted_status(row);
-        self.call(false, |c| {
-            c.execute(
-                self.insert_sql.as_str(),
-                &[&text[0], &text[1], &text[2], &text[3], &text[4], &text[5], &text[6], &status, &payload],
-            )
-        })
-        .map(|_| ())
+        // A NULL is bound with its column's type: INTEGER for status.
+        let mut values: Vec<Box<dyn ToSql + Sync>> = lifted_values(row)
+            .iter()
+            .zip(INDEXED_FIELDS)
+            .map(|(v, field)| match v {
+                Some(v) => boxed(v),
+                None if field == "status" => Box::new(None::<i32>),
+                None => Box::new(None::<String>),
+            })
+            .collect();
+        values.push(Box::new(payload.to_owned()));
+        let refs = refs(&values);
+        self.call(false, |c| c.execute(self.insert_sql.as_str(), &refs)).map(|_| ())
     }
 
     fn payloads(&self, filter: &StreamFilter, limit: u32) -> Result<Vec<String>, Error> {
@@ -139,7 +147,7 @@ impl StreamStore for PostgresStreamStore {
     fn count_matching(&self, filter: &StreamFilter) -> Result<u64, Error> {
         let (clause, values) = filter.where_clause(|n| format!("${n}"));
         let boxed = params(&values);
-        let refs: Vec<&(dyn ToSql + Sync)> = boxed.iter().map(AsRef::as_ref).collect();
+        let refs = refs(&boxed);
         let sql = count_sql(&self.table, &clause);
         let n: i64 = self.call(true, |c| c.query_one(sql.as_str(), &refs).map(|r| r.get(0)))?;
         Ok(n.unsigned_abs())

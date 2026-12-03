@@ -1,12 +1,7 @@
 //! SQLite store for the api or sys stream, on fasten-core's.
 //! Enable with: fasten-sdk = { features = ["store-sqlite"] }
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
-use chrono::{DateTime, Utc};
-use fasten_core::store::stream::StreamStore as _;
-
-use crate::streams::{StreamFilter, StreamRow, StreamStore};
+use crate::core_stream::{core_stream_store, CoreStream, Here};
 use crate::Error;
 
 /// One stream's table in a SQLite file, the same table the Python, Go and
@@ -27,14 +22,14 @@ use crate::Error;
 ///     ..Default::default()
 /// }).expect("init");
 /// ```
-#[derive(Debug)]
 pub struct SqliteStreamStore {
-    inner: fasten_core::store::stream_sqlite::SqliteStreamStore,
-    write_failures: AtomicU64,
+    inner: CoreStream<fasten_core::store::stream_sqlite::SqliteStreamStore, Here>,
 }
 
-fn err(e: fasten_core::Error) -> Error {
-    Error::StreamStore(e.to_string())
+impl std::fmt::Debug for SqliteStreamStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SqliteStreamStore").finish_non_exhaustive()
+    }
 }
 
 impl SqliteStreamStore {
@@ -52,43 +47,10 @@ impl SqliteStreamStore {
             fasten_core::Error::InvalidTableName(t) => Error::InvalidConfig(format!(
                 "fasten SqliteStreamStore: table name {t:?} is not a valid SQL identifier. Use only letters, digits, and underscores."
             )),
-            e => err(e),
+            e => Error::StreamStore(e.to_string()),
         })?;
-        Ok(Self { inner, write_failures: AtomicU64::new(0) })
-    }
-
-    /// Failed writes that were dropped.
-    pub fn write_failures(&self) -> u64 {
-        self.write_failures.load(Ordering::Relaxed)
+        Ok(Self { inner: CoreStream::new(inner) })
     }
 }
 
-impl StreamStore for SqliteStreamStore {
-    fn insert(&self, row: &StreamRow) -> Result<(), Error> {
-        self.inner.insert(row).map_err(err)
-    }
-
-    fn query(&self, filter: &StreamFilter, limit: u32) -> Result<Vec<StreamRow>, Error> {
-        self.inner.query(filter, limit).map_err(err)
-    }
-
-    fn count_matching(&self, filter: &StreamFilter) -> Result<u64, Error> {
-        self.inner.count_matching(filter).map_err(err)
-    }
-
-    fn search(&self, q: &str, since: &str, until: Option<&str>, limit: u32) -> Result<Vec<StreamRow>, Error> {
-        self.inner.search(q, since, until, limit).map_err(err)
-    }
-
-    fn purge(&self, before: DateTime<Utc>) -> Result<u64, Error> {
-        self.inner.purge(&crate::canonical_ts(&before)).map_err(err)
-    }
-
-    fn note_write_failure(&self) {
-        self.write_failures.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn degraded(&self) -> bool {
-        self.write_failures() > 0
-    }
-}
+core_stream_store!(SqliteStreamStore);

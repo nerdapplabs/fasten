@@ -261,8 +261,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   JSON text given and read back unchanged, so a large integer or a float
   written `1.0` comes back as written. `{"wal": false}` turns off SQLite's
   WAL.
-- Rust: `PostgresStreamStore` now runs on fasten-core's store. A failed
-  reconnect reads `cannot connect again (postgres)`.
+- Rust: `PostgresStreamStore` now runs on fasten-core's store, and its
+  errors read as fasten-core's: a database error as
+  `stream store: postgres: db error: ...`, a failed reconnect as
+  `stream store: cannot connect again (postgres)`.
 
 ### Added: an option to redact card numbers sent as numbers
 
