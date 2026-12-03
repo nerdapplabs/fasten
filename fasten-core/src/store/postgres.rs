@@ -579,7 +579,15 @@ impl Store for PostgresStore {
     }
 
     fn chain_rows(&self, filter: &Filter) -> Result<Vec<ChainRow>, Error> {
-        self.select(filter, "source_node_id, monotonic_seq")?.iter().map(chain_row_from_pg).collect()
+        self.select(filter, "source_node_id, monotonic_seq, id")?.iter().map(chain_row_from_pg).collect()
+    }
+
+    fn chain_nodes(&self) -> Result<Vec<String>, Error> {
+        let sql = format!("SELECT DISTINCT source_node_id FROM {} ORDER BY source_node_id", self.table);
+        self.with_reconnect(|inner| inner.client.query(sql.as_str(), &[]).map_err(Error::Postgres))?
+            .iter()
+            .map(|r| column(r, 0, "chain node"))
+            .collect()
     }
 
     fn chain_tips(&self) -> Result<Vec<ChainTip>, Error> {
@@ -1178,6 +1186,16 @@ fn build_filter_where(f: &Filter, ts_tz: bool) -> Result<(String, Vec<Box<dyn To
     if let Some(ref v) = f.until {
         parts.push(format!("timestamp <= ${n}{cast}"));
         params.push(Box::new(bound(v)?));
+        n += 1;
+    }
+    if let Some(v) = f.after_seq {
+        parts.push(format!("monotonic_seq > ${n}"));
+        params.push(Box::new(i64::try_from(v).unwrap_or(i64::MAX)));
+        n += 1;
+    }
+    if let Some(v) = f.through_seq {
+        parts.push(format!("monotonic_seq <= ${n}"));
+        params.push(Box::new(i64::try_from(v).unwrap_or(i64::MAX)));
         n += 1;
     }
     let _ = n;

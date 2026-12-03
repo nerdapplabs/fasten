@@ -31,6 +31,11 @@ pub struct Filter {
     pub limit:          u32,
     /// Skip this many matching rows before returning results.
     pub offset:         u32,
+    /// Only rows with a `monotonic_seq` above this: the cursor of the next
+    /// page of a node's chain.
+    pub after_seq:      Option<u64>,
+    /// Only rows with a `monotonic_seq` at or below this.
+    pub through_seq:    Option<u64>,
 }
 
 /// Filters for the reader's audit reads, which return rows newest first
@@ -301,6 +306,37 @@ pub trait Store: Send + Sync {
     /// Each node's sealed row with the highest `monotonic_seq`, ordered by
     /// node id, for [`crate::checkpoint::checkpoints_of`]. A node with no
     /// sealed row is left out.
+    /// One page of `node`'s chain: rows with a `monotonic_seq` above
+    /// `after_seq` (all when `None`), in seq order, about `limit` of them.
+    /// A page never ends inside a seq: when the limit falls among rows that
+    /// share one (an older table can repeat seq 0), the page takes them all.
+    /// Pass the last row's seq as the next `after_seq`.
+    fn chain_page(&self, node: &str, after_seq: Option<u64>, limit: u32) -> Result<Vec<ChainRow>, Error> {
+        let mut page = self.chain_rows(&Filter {
+            source_node_id: Some(node.to_string()),
+            after_seq,
+            limit,
+            ..Filter::default()
+        })?;
+        if limit == 0 || page.len() < limit as usize {
+            return Ok(page);
+        }
+        let last = page.last().map_or(0, |r| r.monotonic_seq);
+        page.retain(|r| r.monotonic_seq < last);
+        page.extend(self.chain_rows(&Filter {
+            source_node_id: Some(node.to_string()),
+            after_seq: last.checked_sub(1),
+            through_seq: Some(last),
+            ..Filter::default()
+        })?);
+        Ok(page)
+    }
+
+    /// Every `source_node_id` with a row, in order.
+    fn chain_nodes(&self) -> Result<Vec<String>, Error> {
+        Err(Error::Unsupported("chain_nodes"))
+    }
+
     fn chain_tips(&self) -> Result<Vec<ChainTip>, Error> {
         Err(Error::Unsupported("chain_tips"))
     }

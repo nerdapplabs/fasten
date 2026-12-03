@@ -602,12 +602,20 @@ impl Store for SqliteStore {
     }
 
     fn chain_rows(&self, filter: &Filter) -> Result<Vec<ChainRow>, Error> {
-        self.select(filter, "source_node_id, monotonic_seq", |r| {
+        self.select(filter, "source_node_id, monotonic_seq, id", |r| {
             Ok((row_from_sqlite(r)?, r.get::<_, String>(18)?))
         })?
         .iter()
         .map(|(row, detail)| chain_row(row, detail))
         .collect()
+    }
+
+    fn chain_nodes(&self) -> Result<Vec<String>, Error> {
+        let guard = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt =
+            guard.prepare(&format!("SELECT DISTINCT source_node_id FROM {} ORDER BY source_node_id", self.table))?;
+        let nodes = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(nodes)
     }
 
     fn chain_tips(&self) -> Result<Vec<ChainTip>, Error> {
@@ -981,6 +989,14 @@ fn build_filter_where(f: &Filter) -> (String, Vec<Box<dyn rusqlite::ToSql>>) {
     if let Some(ref v) = f.until {
         parts.push("timestamp <= ?");
         params.push(Box::new(v.clone()));
+    }
+    if let Some(v) = f.after_seq {
+        parts.push("monotonic_seq > ?");
+        params.push(Box::new(i64::try_from(v).unwrap_or(i64::MAX)));
+    }
+    if let Some(v) = f.through_seq {
+        parts.push("monotonic_seq <= ?");
+        params.push(Box::new(i64::try_from(v).unwrap_or(i64::MAX)));
     }
 
     let clause = if parts.is_empty() {
