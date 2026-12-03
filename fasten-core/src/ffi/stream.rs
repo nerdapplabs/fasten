@@ -5,7 +5,7 @@ use std::panic;
 
 
 use super::util::{read_opt, read_req, set_error};
-use super::{enter, guarded, open_options, Gate, Gated};
+use super::{enter, guarded, open_into, open_options, Gate, Gated};
 use crate::error::{Error, FastenErrorCode};
 use crate::store::stream::{StreamFilter, StreamPayload, StreamStore};
 
@@ -80,10 +80,7 @@ pub unsafe extern "C" fn fasten_stream_open(
     out_store: *mut *mut FastenStreamHandle,
     out_err: *mut *mut c_char,
 ) -> FastenErrorCode {
-    let r = guarded(|| {
-        if out_store.is_null() {
-            return Err(Error::NullArg);
-        }
+    open_into(out_store, out_err, || {
         let backend = read_req(backend)?;
         let connstr = read_req(connstr)?;
         let table = read_req(table)?;
@@ -107,8 +104,7 @@ pub unsafe extern "C" fn fasten_stream_open(
             other => Err(Error::UnknownBackend(other.to_owned())),
         }?;
         Ok(Box::into_raw(Box::new(FastenStreamHandle { store, gate: Gate::default() })))
-    });
-    finish(r, |p| *out_store = p, out_err)
+    })
 }
 
 /// Close a stream store. New calls are refused from here on; close waits for

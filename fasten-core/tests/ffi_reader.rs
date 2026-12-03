@@ -188,7 +188,8 @@ fn a_callback_store_does_not_read() {
 
 fn open_code(backend: &str, connstr: &str, table: &str, options: Option<&str>) -> Result<Store, (FastenErrorCode, String)> {
     let options = options.map(cs);
-    let (mut p, mut err) = (null_mut(), null_mut());
+    // Not NULL: a failed open must set it to NULL.
+    let (mut p, mut err) = (std::ptr::NonNull::dangling().as_ptr(), null_mut());
     let rc = unsafe {
         fasten_store_open(cs(backend).as_ptr(), cs(connstr).as_ptr(), cs(table).as_ptr(), options.as_ref().map_or(null(), |o| o.as_ptr()), &mut p, &mut err)
     };
@@ -286,6 +287,17 @@ fn refused_rows_on_sqlite() {
     check_dropped("sqlite", &s);
     drop(s);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A pool_size of 0 or above 64 is refused before any connection is made.
+#[cfg(feature = "postgres")]
+#[test]
+fn pool_size_is_capped() {
+    for size in ["0", "65", "4294967295"] {
+        let opts = format!(r#"{{"pool_size": {size}}}"#);
+        let (code, msg) = open_code("postgres", "postgres://nobody@127.0.0.1:1/none", "t", Some(&opts)).err().unwrap();
+        assert_eq!(code, FastenErrorCode::ErrBadJson, "{size}: {msg}");
+    }
 }
 
 #[cfg(feature = "postgres")]

@@ -183,6 +183,9 @@ fn postgres_reads_on_a_go_table() {
     let found = store.search_rows(&AuditSearch { q: "note".into(), since: "2026-01-01".into(), until: Some("2026-01-02".into()), ..Default::default() }).unwrap();
     assert_eq!(ids(&found), ["a2", "a1"]);
     assert_eq!(store.sources(None, Some("2026-01-02")).unwrap()[0].rows, 2);
+    // An empty since is every row, here as on a text column.
+    let all = store.search_rows(&AuditSearch { q: "note".into(), ..Default::default() }).unwrap();
+    assert_eq!(ids(&all), ["a3", "b1", "a2", "a1"]);
     c.batch_execute(&format!("DROP TABLE IF EXISTS {table}")).unwrap();
 }
 

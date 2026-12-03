@@ -53,6 +53,8 @@ postgres-tls  = ["postgres", "dep:native-tls", "dep:postgres-native-tls"]
 all           = ["sqlite", "postgres", "postgres-tls"]
 
 [dev-dependencies]
+# trace: the query-plan tests read the SQL the SQLite store runs.
+rusqlite = { version = "0.31", features = ["bundled", "functions", "trace"] }
 
 [profile.release]
 opt-level = 3

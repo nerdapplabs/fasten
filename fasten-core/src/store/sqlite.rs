@@ -721,11 +721,12 @@ impl Store for SqliteStore {
         let guard = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let map = |r: &rusqlite::Row| Ok((row_from_sqlite(r)?, r.get::<_, String>(18)?));
         let rows = match origin {
-            // Unary + keeps SQLite off the (node, seq) index, which would walk
-            // the node's whole history, as the Python store does.
+            // Unary + keeps SQLite off the (node, seq) and service indexes,
+            // which would walk everything the node or service ever wrote;
+            // the partial unshipped index holds only the rows to ship.
             Some((service_id, node)) => guard
                 .prepare_cached(&format!(
-                    "SELECT {cols} FROM {t} WHERE shipped_at IS NULL AND service_id = ?1 \
+                    "SELECT {cols} FROM {t} WHERE shipped_at IS NULL AND +service_id = ?1 \
                      AND +source_node_id = ?2 AND origin_id = id ORDER BY monotonic_seq ASC LIMIT ?3"
                 ))?
                 .query_map(rusqlite::params![service_id, node, limit], map)?
@@ -1174,6 +1175,43 @@ mod tests {
             assert!(!e.contains("pw@h"), "{e}");
             assert!(e.to_lowercase().contains("unable to open the database file"), "{e}");
         }
+    }
+
+    static TRACED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    fn traced(sql: &str) {
+        TRACED.lock().unwrap().push(sql.to_string());
+    }
+
+    /// Node-filtered reads keep their own indexes: the scoped unshipped list
+    /// walks `unshipped`, a read by node walks `ts` rather than sorting the
+    /// node's whole history off the node/seq index (hence the unary `+`),
+    /// and the chain tail and seq allocation use the node/seq index.
+    #[test]
+    fn node_filtered_reads_keep_their_own_indexes() {
+        let store = SqliteStore::open(":memory:", "audit_log", false).unwrap();
+        store.conn.lock().unwrap().trace(Some(traced));
+        store.list_unshipped_sealed(50, Some(("svc", "node-1"))).unwrap();
+        store.read_rows(&AuditQuery { source_node_id: Some("node-1".into()), ..Default::default() }).unwrap();
+        store.chain_tail("node-1", 50).unwrap();
+        store.insert(&make_row("evt-plan", "TEST")).unwrap();
+        store.conn.lock().unwrap().trace(None);
+        let sql = TRACED.lock().unwrap().clone();
+        let plan = |needle: &str| -> String {
+            let stmt = sql.iter().find(|s| s.contains(needle)).unwrap_or_else(|| panic!("no SQL with {needle}: {sql:?}"));
+            let c = store.conn.lock().unwrap();
+            let mut q = c.prepare(&format!("EXPLAIN QUERY PLAN {stmt}")).unwrap();
+            q.query_map([], |r| r.get::<_, String>(3)).unwrap().map(Result::unwrap).collect::<Vec<_>>().join(" ")
+        };
+        let node_seq = |p: &str| p.contains("sqlite_autoindex_audit_log") || p.contains("node_seq");
+        let unshipped = plan("shipped_at IS NULL");
+        assert!(unshipped.contains("idx_audit_log_unshipped"), "{unshipped}");
+        let read = plan("ORDER BY timestamp DESC");
+        assert!(read.contains("idx_audit_log_ts") && !node_seq(&read), "{read}");
+        let tail = plan("ORDER BY monotonic_seq DESC LIMIT");
+        assert!(node_seq(&tail), "{tail}");
+        let alloc = plan("COALESCE(MAX(monotonic_seq), 0) + 1");
+        assert!(node_seq(&alloc), "{alloc}");
     }
 
     #[test]

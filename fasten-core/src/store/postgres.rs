@@ -138,7 +138,7 @@ fn parse_dsn(dsn: &str) -> Result<pg::Config, Error> {
 /// - `verify-ca` uses TLS and checks the certificate but not the host name;
 /// - `disable` uses plaintext.
 ///
-/// `verify-full` is strict in every SDK; libpq's `require` (Python, C++)
+/// `verify-full` is strict in every SDK; libpq's `require` (and Go's lib/pq)
 /// does not check the certificate.
 ///
 /// Without the feature, connects with `NoTls` and refuses a DSN that asks for
@@ -300,18 +300,29 @@ impl<T> Pool<T> {
         Self { slots, next: std::sync::atomic::AtomicUsize::new(0) }
     }
 
-    /// A free slot, or the next one in turn once it is free.
+    /// A free slot holding a connection; else a free empty one, so a new
+    /// connection is opened only when every connected slot is busy; else the
+    /// next slot in turn, once it is free.
     pub(crate) fn checkout(&self) -> std::sync::MutexGuard<'_, Option<T>> {
-        let n = self.slots.len();
-        let start = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % n;
-        for i in 0..n {
-            match self.slots[(start + i) % n].try_lock() {
-                Ok(slot) => return slot,
-                Err(std::sync::TryLockError::Poisoned(p)) => return p.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => {}
+        let mut empty = None;
+        for s in &self.slots {
+            let slot = match s.try_lock() {
+                Ok(slot) => slot,
+                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => continue,
+            };
+            if slot.is_some() {
+                return slot;
+            }
+            if empty.is_none() {
+                empty = Some(slot);
             }
         }
-        self.slots[start].lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        if let Some(slot) = empty {
+            return slot;
+        }
+        let i = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % self.slots.len();
+        self.slots[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// A slot holding a connection `healthy` accepts: the next free slot's
@@ -350,7 +361,7 @@ impl<T> Pool<T> {
 
 /// How long a call that must run once waits to learn whether an idle
 /// connection still works.
-const VALID_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const VALID_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Which time columns are TIMESTAMPTZ, as in Go's own tables, rather than
 /// the TEXT the other stores declare.
@@ -753,9 +764,13 @@ impl Store for PostgresStore {
         // A TIMESTAMPTZ column is never NULL-coalesced to text.
         let ts = if self.tz.timestamp { "timestamp" } else { "COALESCE(timestamp, '')" };
         // E'\\' is one backslash whatever standard_conforming_strings says.
-        let mut conds = vec![format!("{ts} >= {}", self.ts_param(1)), "detail ILIKE $2 ESCAPE E'\\\\'".to_string()];
-        let mut values: Vec<Box<dyn ToSql + Sync>> =
-            vec![Box::new(self.utc_bound(&s.since)), Box::new(super::stream::like_pattern(&s.q))];
+        let mut conds = vec!["detail ILIKE $1 ESCAPE E'\\\\'".to_string()];
+        let mut values: Vec<Box<dyn ToSql + Sync>> = vec![Box::new(super::stream::like_pattern(&s.q))];
+        // An empty since is no lower bound: cast to TIMESTAMPTZ it is an error.
+        if !s.since.is_empty() {
+            values.push(Box::new(self.utc_bound(&s.since)));
+            conds.push(format!("{ts} >= {}", self.ts_param(values.len())));
+        }
         if let Some(u) = s.until.as_deref().filter(|u| !u.is_empty()) {
             values.push(Box::new(self.utc_bound(u)));
             conds.push(format!("{ts} <= {}", self.ts_param(values.len())));
@@ -1376,6 +1391,12 @@ fn column_types(
 /// `to_char` pattern for the canonical timestamp (spec 4.3).
 const CANONICAL_TS: &str = "YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"";
 
+/// Indexes `migrate` creates whenever it runs but does not run for: a table
+/// an older core, Rust or C++ created lacks only these, and building them
+/// would need a role that may create in the schema, and would hold off every
+/// writer while it ran.
+const OPTIONAL_INDEXES: [&str; 2] = ["unshipped", "pii"];
+
 /// Row columns a table the Python store created lacks. `migrate` adds them
 /// with the chain columns.
 struct Missing {
@@ -1419,7 +1440,10 @@ fn schema_missing(
         matches!(t.as_str(), "smallint" | "integer" | "bigint")
     });
     Ok(Missing {
-        indexes: !audit_indexes(&bare, &bare, pii_index, true).iter().all(|(name, _)| has(name)),
+        indexes: !audit_indexes(&bare, &bare, pii_index, true)
+            .iter()
+            .filter(|(name, _)| !OPTIONAL_INDEXES.iter().any(|s| name.ends_with(&format!("_{s}"))))
+            .all(|(name, _)| has(name)),
         node_seq_index: !has(&object_name("uq", &bare, "node_seq", true)) && !has(&object_name("idx", &bare, "node_seq", true)),
         pii_index,
         columns: added_columns(true).into_iter().filter(|(name, _)| !types.iter().any(|(h, _)| h == name)).collect(),

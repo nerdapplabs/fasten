@@ -3,7 +3,7 @@
 
 use pg::types::ToSql;
 
-use super::postgres::{connect_client, connection_lost, reconnect_failed, Pool, DEFAULT_POOL_SIZE};
+use super::postgres::{connect_client, connection_lost, reconnect_failed, Pool, DEFAULT_POOL_SIZE, VALID_TIMEOUT};
 use super::stream::{
     count_sql, ddl, insert_sql, lifted_values, purge_sql, search_sql, select_sql, StreamFilter, StreamParam,
     StreamPayload, StreamStore, INDEXED_FIELDS,
@@ -73,9 +73,12 @@ impl PostgresStreamStore {
 
     /// Run `f` on the connection, opening one first when there is none or it
     /// has closed. With `retry`, a call that loses its connection runs once
-    /// more on a new one.
+    /// more on a new one. Without it the connection is checked first, so a
+    /// session the server ended while idle is replaced rather than failing a
+    /// call that cannot run again.
     fn call<T>(&self, retry: bool, f: impl Fn(&mut pg::Client) -> Result<T, pg::Error>) -> Result<T, Error> {
-        let mut guard = self.pool.take(|c| !c.is_closed(), || reconnect(&self.dsn))?;
+        let healthy = |c: &mut pg::Client| !c.is_closed() && (retry || c.is_valid(VALID_TIMEOUT).is_ok());
+        let mut guard = self.pool.take(healthy, || reconnect(&self.dsn))?;
         for attempt in 0..2 {
             if guard.as_ref().is_none_or(pg::Client::is_closed) {
                 *guard = None;
@@ -223,26 +226,52 @@ mod tests {
         assert_eq!(s.payloads(&f, 1).unwrap()[0], r#"{"request_id": "r-py", "event": "py_event", "level": "info", "n": 1.0}"#);
     }
 
+    /// A session the server ended while idle (a restart, an idle timeout)
+    /// is replaced before an insert, so the row is stored.
     #[test]
-    fn a_lost_connection_does_not_rerun_an_insert() {
+    fn an_insert_after_the_session_ended_while_idle_is_stored() {
         let Some(dsn) = dsn() else { return };
-        let table = uniq("lost");
+        let table = uniq("idle");
         // One connection, so the next call meets the ended session.
         let s = PostgresStreamStore::connect_pooled(&dsn, &table, 1).unwrap();
         s.insert(&row(json!({ "request_id": "before" }))).unwrap();
-        let mut admin = connect_client(&dsn).unwrap();
-        // End the store's session: its last query named the table.
-        admin
-            .batch_execute(&format!(
-                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND datname = current_database() AND query LIKE '%{table}%'"
-            ))
-            .unwrap();
-        // The INSERT on the dead connection fails and is not run again.
-        assert!(s.insert(&row(json!({ "request_id": "lost" }))).is_err());
-        // A read opens a new connection.
-        assert_eq!(s.count_matching(&StreamFilter::default()).unwrap(), 1);
+        assert_eq!(kill(&dsn, &table), 1);
         s.insert(&row(json!({ "request_id": "after" }))).unwrap();
         assert_eq!(s.count_matching(&StreamFilter::default()).unwrap(), 2, "each row once");
+    }
+
+    /// An insert whose connection ends while it runs fails and is not run
+    /// again: it may have committed.
+    #[test]
+    fn an_insert_that_loses_its_connection_is_not_run_again() {
+        let Some(dsn) = dsn() else { return };
+        let table = uniq("lost");
+        let s = PostgresStreamStore::connect_pooled(&dsn, &table, 1).unwrap();
+        let mut admin = connect_client(&dsn).unwrap();
+        admin
+            .batch_execute(&format!(
+                "CREATE SEQUENCE {table}_calls;
+                 CREATE FUNCTION {table}_kill() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN
+                     IF NEW.request_id = 'kill' THEN
+                         PERFORM nextval('{table}_calls');
+                         PERFORM pg_terminate_backend(pg_backend_pid());
+                     END IF;
+                     RETURN NULL;
+                 END $$;
+                 CREATE CONSTRAINT TRIGGER {table}_kill AFTER INSERT ON {table}
+                     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION {table}_kill();"
+            ))
+            .unwrap();
+        assert!(s.insert(&row(json!({ "request_id": "kill" }))).is_err());
+        let calls: i64 = admin
+            .query_one(&format!("SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM {table}_calls") as &str, &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(calls, 1, "run once");
+        s.insert(&row(json!({ "request_id": "after" }))).unwrap();
+        assert_eq!(s.count_matching(&StreamFilter::default()).unwrap(), 1);
+        admin.batch_execute(&format!("DROP TABLE IF EXISTS {table}; DROP SEQUENCE IF EXISTS {table}_calls; DROP FUNCTION IF EXISTS {table}_kill()")).ok();
     }
 
     /// End the sessions whose last query named `table`; how many.
@@ -273,9 +302,9 @@ mod tests {
         assert_eq!(s.search_payloads("request_id", "", None, 0).unwrap().len(), 2);
         assert_eq!(kill(&dsn, &table), 1);
         assert_eq!(s.count_matching(&StreamFilter::default()).unwrap(), 2);
-        // A purge whose connection is lost fails rather than run again.
+        // A purge checks its connection first, so an ended session is
+        // replaced before it runs.
         assert_eq!(kill(&dsn, &table), 1);
-        assert!(s.purge("2026-01-02").is_err());
         assert_eq!(s.purge("2026-01-02").unwrap(), 1);
         assert_eq!(s.count_matching(&StreamFilter::default()).unwrap(), 1);
     }

@@ -188,8 +188,8 @@ unsafe fn result_to_rc(
 
 /// Options for opening a store, as JSON: `{"wal": false}` turns off
 /// `SQLite`'s WAL, which is on by default; `{"pool_size": n}` lets a Postgres
-/// store hold up to n connections (default 4). Each backend ignores the
-/// other's option; any other key is an error.
+/// store hold up to n connections (default 4, at most [`MAX_POOL_SIZE`]).
+/// Each backend ignores the other's option; any other key is an error.
 #[derive(serde::Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct OpenOptions {
@@ -199,13 +199,21 @@ pub(crate) struct OpenOptions {
     pub(crate) pool_size: Option<u32>,
 }
 
+/// The largest `pool_size`: the pool's slots are allocated at open, and a
+/// typo of a huge number would abort the process on the allocation.
+pub(crate) const MAX_POOL_SIZE: u32 = 64;
+
 impl OpenOptions {
-    /// The pool size: the default when not given, refused when 0.
+    /// The pool size: the default when not given, refused when 0 or above
+    /// [`MAX_POOL_SIZE`].
     #[cfg(feature = "postgres")]
     pub(crate) fn pool_size(&self) -> Result<usize, Error> {
         match self.pool_size {
             None => Ok(crate::store::postgres::DEFAULT_POOL_SIZE),
             Some(0) => Err(Error::BadRow("open options: pool_size must be above 0".into())),
+            Some(n) if n > MAX_POOL_SIZE => {
+                Err(Error::BadRow(format!("open options: pool_size must be at most {MAX_POOL_SIZE}")))
+            }
             Some(n) => Ok(usize::try_from(n).unwrap_or(usize::MAX)),
         }
     }
@@ -252,16 +260,18 @@ unsafe fn open_handle(
     Ok(Box::into_raw(Box::new(FastenStoreHandle::new(store, false))))
 }
 
-/// Set `*out_store` to the handle `open` makes, or `out_err` to its error.
-unsafe fn open_into(
-    out_store: *mut *mut FastenStoreHandle,
+/// Set `*out_store` to the handle `open` makes, or to NULL and `out_err` to
+/// the error, for an audit or a stream store.
+pub(crate) unsafe fn open_into<T>(
+    out_store: *mut *mut T,
     out_err: *mut *mut c_char,
-    open: impl FnOnce() -> Result<*mut FastenStoreHandle, Error>,
+    open: impl FnOnce() -> Result<*mut T, Error>,
 ) -> FastenErrorCode {
     let r = guarded(|| {
         if out_store.is_null() {
             return Err(Error::NullArg);
         }
+        *out_store = std::ptr::null_mut();
         open()
     });
     match r {

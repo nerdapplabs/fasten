@@ -159,6 +159,33 @@ mod postgres {
         c.batch_execute(&format!("DROP TABLE IF EXISTS {table}")).unwrap();
     }
 
+    /// A table an older core, Rust or C++ created has every index but the
+    /// unshipped and pii ones. Those are not reason enough to migrate: a role
+    /// that may read and write the table but not create in its schema opens
+    /// it, and no DDL runs to block writers.
+    #[test]
+    fn a_table_missing_only_the_newer_indexes_opens_without_ddl() {
+        let Some(dsn) = dsn() else { return };
+        let table = format!("schema_old_{}", std::process::id());
+        let role = format!("fasten_dml_{}", std::process::id());
+        let mut c = connect_client(&dsn).unwrap();
+        c.batch_execute(&format!("DROP TABLE IF EXISTS {table}; DROP ROLE IF EXISTS {role}")).unwrap();
+        drop(PostgresStore::connect(&dsn, &table).unwrap());
+        c.batch_execute(&format!(
+            "DROP INDEX idx_{table}_unshipped; DROP INDEX idx_{table}_pii;
+             CREATE ROLE {role} LOGIN PASSWORD 'pw';
+             GRANT SELECT, INSERT, UPDATE, DELETE ON {table} TO {role};"
+        ))
+        .unwrap();
+        let sep = if dsn.contains('?') { '&' } else { '?' };
+        let store = PostgresStore::connect(&format!("{dsn}{sep}user={role}&password=pw"), &table).unwrap();
+        store.insert(&row("e-old")).unwrap();
+        let got = indexes(&mut c, &table);
+        assert!(!got.iter().any(|(n, _)| n.ends_with("_unshipped") || n.ends_with("_pii")), "{got:?}");
+        drop(store);
+        c.batch_execute(&format!("DROP TABLE IF EXISTS {table}; DROP ROLE IF EXISTS {role}")).unwrap();
+    }
+
     /// An older Go table with a boolean pii_in_detail opens, gets every
     /// index but the pii one, and is not migrated again on the next open.
     #[test]

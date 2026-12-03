@@ -126,7 +126,8 @@ def _step(store: Any, step: dict[str, Any], hashes: dict[str, str]) -> None:
     elif op == "redaction_candidates":
         found = store.list_redaction_candidates(before=_ts(step["before"]), codes=step["codes"])
         assert _ids(found) == expect["ids"]
-        assert "skipped" not in expect, "no skipped count to compare"
+        if "skipped" in expect:
+            raise _NoSkippedCount(_NO_SKIPPED)
     elif op == "redact":
         store.redact_rows(ids=step["ids"])
     elif op == "detail":
@@ -142,6 +143,10 @@ def _step(store: Any, step: dict[str, Any], hashes: dict[str, str]) -> None:
         raise AssertionError(f"unknown op {op}")
 
 
+class _NoSkippedCount(AssertionError):
+    """The step's ids matched; only the skipped count is missing to compare."""
+
+
 def _run(backend: str, open_store: Callable[[str], Any]) -> None:
     failures, unexpected_passes = [], []
     for case in SPEC["cases"]:
@@ -152,7 +157,10 @@ def _run(backend: str, open_store: Callable[[str], Any]) -> None:
             try:
                 _step(store, step, hashes)
             except AssertionError as e:
-                if key not in KNOWN_DIFFERENCES:
+                # A missing skipped count is known only after the ids matched.
+                known = key in KNOWN_DIFFERENCES and (
+                    KNOWN_DIFFERENCES[key] != _NO_SKIPPED or isinstance(e, _NoSkippedCount))
+                if not known:
                     failures.append(f"{case['name']}: step {i} ({step['op']}): {e}")
                 continue
             if key in KNOWN_DIFFERENCES:

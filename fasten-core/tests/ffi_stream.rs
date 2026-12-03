@@ -57,7 +57,8 @@ impl Drop for Store {
 
 fn open_code(backend: &str, connstr: &str, table: &str, options: Option<&str>) -> Result<Store, (FastenErrorCode, String)> {
     let options = options.map(cs);
-    let (mut p, mut err) = (null_mut(), null_mut());
+    // Not NULL: a failed open must set it to NULL.
+    let (mut p, mut err) = (std::ptr::NonNull::dangling().as_ptr(), null_mut());
     let rc = unsafe {
         fasten_stream_open(cs(backend).as_ptr(), cs(connstr).as_ptr(), cs(table).as_ptr(), options.as_ref().map_or(null(), |o| o.as_ptr()), &mut p, &mut err)
     };
@@ -195,6 +196,12 @@ fn bad_input_is_refused_with_its_code() {
     let path = path.to_str().unwrap();
     assert_eq!(open_code("sqlite", path, "main.syslog", None).unwrap_err().0, FastenErrorCode::ErrBadTable, "SQLite takes no schema");
     assert_eq!(open_code("sqlite", path, "syslog", Some(r#"{"wall": false}"#)).unwrap_err().0, FastenErrorCode::ErrBadJson);
+    #[cfg(feature = "postgres")]
+    for size in ["0", "65"] {
+        let opts = format!(r#"{{"pool_size": {size}}}"#);
+        let code = open_code("postgres", "postgres://nobody@127.0.0.1:1/none", "syslog", Some(&opts)).err().unwrap().0;
+        assert_eq!(code, FastenErrorCode::ErrBadJson, "{size}");
+    }
     let (code, msg) = open_code("oracle", path, "syslog", None).unwrap_err();
     assert_eq!(code, FastenErrorCode::ErrBadBackend);
     assert!(msg.contains("unknown backend"), "{msg}");
