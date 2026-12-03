@@ -798,6 +798,9 @@ pub mod stream_sqlite;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 
+#[cfg(feature = "postgres")]
+pub mod stream_postgres;
+
 #[cfg(test)]
 mod tests {
     use super::Filter;

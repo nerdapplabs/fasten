@@ -1,0 +1,251 @@
+//! Postgres store for the api or sys stream: the same table as the Python,
+//! Go and JS Postgres stream stores (spec persistent-streams.md §2).
+
+use std::sync::Mutex;
+
+use pg::types::ToSql;
+
+use super::postgres::{connect_client, connection_lost};
+use super::stream::{
+    count_sql, ddl, insert_sql, lifted_status, lifted_text, purge_sql, search_sql, select_sql, StreamFilter,
+    StreamParam, StreamRow, StreamStore,
+};
+use crate::error::Error;
+use crate::validate::{split_table, validate_table_name};
+
+/// One stream's table in Postgres.
+///
+/// The store holds one connection. A connection found closed is opened again
+/// before the next call. A read or purge that loses its connection (a socket
+/// error, a closed client, or SQLSTATE class 08 or 57 other than 57014) runs
+/// once more on a new one. An INSERT is never run again, since it may have
+/// committed: the write fails.
+pub struct PostgresStreamStore {
+    dsn: String,
+    table: String,
+    insert_sql: String,
+    client: Mutex<Option<pg::Client>>,
+}
+
+impl std::fmt::Debug for PostgresStreamStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PostgresStreamStore").field("table", &self.table).finish_non_exhaustive()
+    }
+}
+
+fn params(values: &[StreamParam]) -> Vec<Box<dyn ToSql + Sync>> {
+    values
+        .iter()
+        .map(|v| match v {
+            StreamParam::Text(s) => Box::new(s.clone()) as Box<dyn ToSql + Sync>,
+            StreamParam::Int(n) => Box::new(*n),
+        })
+        .collect()
+}
+
+/// A client to replace a lost or closed one. A failed reconnect is reported
+/// by kind only, since the driver's message can name the user.
+fn reconnect(dsn: &str) -> Result<pg::Client, Error> {
+    connect_client(dsn).map_err(|e| {
+        let kind = match e {
+            Error::Postgres(_) => "postgres",
+            Error::TlsUnavailable(_) | Error::TlsConnector(_) => "tls",
+            _ => "store",
+        };
+        Error::Store(format!("cannot connect again ({kind})"))
+    })
+}
+
+impl PostgresStreamStore {
+    /// Connect to `dsn` and create the schema, table and indexes if absent.
+    /// `table` is a name or `schema.name`. `sslmode` is handled as for the
+    /// audit store.
+    pub fn connect(dsn: &str, table: &str) -> Result<Self, Error> {
+        validate_table_name(table)?;
+        let (schema, bare) = split_table(table);
+        let ddl = ddl(table, bare, true)?;
+        let insert_sql = insert_sql(table, |n| format!("${n}"))?;
+        let mut client = connect_client(dsn)?;
+        bootstrap(&mut client, table, schema, &ddl)?;
+        Ok(Self { dsn: dsn.to_string(), table: table.to_string(), insert_sql, client: Mutex::new(Some(client)) })
+    }
+
+    /// Run `f` on the connection, opening one first when there is none or it
+    /// has closed. With `retry`, a call that loses its connection runs once
+    /// more on a new one.
+    fn call<T>(&self, retry: bool, f: impl Fn(&mut pg::Client) -> Result<T, pg::Error>) -> Result<T, Error> {
+        let mut guard = self.client.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for attempt in 0..2 {
+            if guard.as_ref().is_none_or(pg::Client::is_closed) {
+                *guard = None;
+                *guard = Some(reconnect(&self.dsn)?);
+            }
+            let Some(client) = guard.as_mut() else { break };
+            match f(client) {
+                Ok(v) => return Ok(v),
+                Err(e) => {
+                    let lost = connection_lost(&e) || client.is_closed();
+                    if lost {
+                        *guard = None;
+                    }
+                    if !(lost && retry && attempt == 0) {
+                        return Err(e.into());
+                    }
+                }
+            }
+        }
+        Err(Error::Store("connection lost".into()))
+    }
+
+    fn texts(&self, sql: &str, values: &[StreamParam]) -> Result<Vec<String>, Error> {
+        let boxed = params(values);
+        let refs: Vec<&(dyn ToSql + Sync)> = boxed.iter().map(AsRef::as_ref).collect();
+        self.call(true, |c| c.query(sql, &refs).map(|rows| rows.iter().map(|r| r.get(0)).collect()))
+    }
+}
+
+fn bootstrap(client: &mut pg::Client, table: &str, schema: Option<&str>, ddl: &[String]) -> Result<(), Error> {
+    let mut tx = client.transaction()?;
+    // Stores starting together on a new table race on CREATE TABLE.
+    tx.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", &[&format!("fasten.bootstrap.{table}")])?;
+    if let Some(schema) = schema {
+        tx.batch_execute(&format!("CREATE SCHEMA IF NOT EXISTS {schema}"))?;
+    }
+    for stmt in ddl {
+        tx.batch_execute(stmt)?;
+    }
+    Ok(tx.commit()?)
+}
+
+impl StreamStore for PostgresStreamStore {
+    fn insert_payload(&self, row: &StreamRow, payload: &str) -> Result<(), Error> {
+        let text: Vec<Option<String>> =
+            ["request_id", "timestamp", "level", "service_id", "event", "method", "path"].iter().map(|f| lifted_text(row, f)).collect();
+        let status = lifted_status(row);
+        self.call(false, |c| {
+            c.execute(
+                self.insert_sql.as_str(),
+                &[&text[0], &text[1], &text[2], &text[3], &text[4], &text[5], &text[6], &status, &payload],
+            )
+        })
+        .map(|_| ())
+    }
+
+    fn payloads(&self, filter: &StreamFilter, limit: u32) -> Result<Vec<String>, Error> {
+        let (clause, values) = filter.where_clause(|n| format!("${n}"));
+        self.texts(&select_sql(&self.table, &clause, limit), &values)
+    }
+
+    fn count_matching(&self, filter: &StreamFilter) -> Result<u64, Error> {
+        let (clause, values) = filter.where_clause(|n| format!("${n}"));
+        let boxed = params(&values);
+        let refs: Vec<&(dyn ToSql + Sync)> = boxed.iter().map(AsRef::as_ref).collect();
+        let sql = count_sql(&self.table, &clause);
+        let n: i64 = self.call(true, |c| c.query_one(sql.as_str(), &refs).map(|r| r.get(0)))?;
+        Ok(n.unsigned_abs())
+    }
+
+    fn search_payloads(&self, q: &str, since: &str, until: Option<&str>, limit: u32) -> Result<Vec<String>, Error> {
+        let (sql, values) = search_sql(&self.table, q, since, until, limit, true);
+        self.texts(&sql, &values)
+    }
+
+    fn purge(&self, before: &str) -> Result<u64, Error> {
+        let (sql, cutoff) = purge_sql(&self.table, before, "$1")?;
+        // Run again after a lost connection it deletes what is left of the
+        // same rows; the count is then the second run's.
+        self.call(true, |c| c.execute(sql.as_str(), &[&cutoff]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    // Without FASTEN_TEST_POSTGRES_DSN these tests return early, unless
+    // FASTEN_REQUIRE_POSTGRES=1 says they must run.
+    fn dsn() -> Option<String> {
+        let dsn = std::env::var("FASTEN_TEST_POSTGRES_DSN").ok();
+        assert!(
+            dsn.is_some() || std::env::var("FASTEN_REQUIRE_POSTGRES").as_deref() != Ok("1"),
+            "FASTEN_REQUIRE_POSTGRES=1 but FASTEN_TEST_POSTGRES_DSN is not set"
+        );
+        dsn
+    }
+
+    fn uniq(prefix: &str) -> String {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!("{prefix}_{}_{n}", std::process::id())
+    }
+
+    fn row(v: Value) -> StreamRow {
+        match v {
+            Value::Object(m) => m,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn reads_and_appends_to_tables_python_and_go_created() {
+        let Some(dsn) = dsn() else { return };
+        let mut c = connect_client(&dsn).unwrap();
+        // Python's DDL (stream_postgres.py) and Go's (stream_store_postgres.go).
+        let py = uniq("py_syslog");
+        let go = uniq("go_api");
+        c.batch_execute(&format!(
+            "CREATE TABLE {py} (seq BIGSERIAL PRIMARY KEY, request_id TEXT, timestamp TEXT, level TEXT, service_id TEXT, event TEXT, method TEXT, path TEXT, status INTEGER, payload TEXT NOT NULL);
+             CREATE INDEX idx_{py}_req ON {py}(request_id);
+             INSERT INTO {py} (request_id, timestamp, level, service_id, event, payload) VALUES ('r-py', '2026-01-01T00:00:00.000000Z', 'info', 'pysvc', 'py_event', '{{\"request_id\": \"r-py\", \"event\": \"py_event\", \"level\": \"info\", \"n\": 1.0}}');
+             CREATE TABLE {go} (seq BIGSERIAL PRIMARY KEY, request_id TEXT, timestamp TEXT, level TEXT, service_id TEXT, event TEXT, method TEXT, path TEXT, status INTEGER, payload TEXT NOT NULL);
+             INSERT INTO {go} (request_id, method, path, status, payload) VALUES ('r-go', 'GET', '/go', 200, '{{\"method\":\"GET\",\"path\":\"/go\",\"request_id\":\"r-go\",\"status\":200}}');"
+        ))
+        .unwrap();
+        for (table, filter) in [
+            (&py, StreamFilter { event: Some("py_event".into()), ..Default::default() }),
+            (&go, StreamFilter { status: Some(200), ..Default::default() }),
+        ] {
+            let s = PostgresStreamStore::connect(&dsn, table).unwrap();
+            assert_eq!(s.query(&filter, 10).unwrap().len(), 1, "{table}");
+            s.insert(&row(json!({ "request_id": "r-rust", "event": "py_event", "status": 200 }))).unwrap();
+            assert_eq!(s.count_matching(&filter).unwrap(), 2, "{table}");
+            assert_eq!(s.query(&filter, 10).unwrap()[0]["request_id"], "r-rust");
+        }
+        // The stored payload text reads back as Python wrote it.
+        let s = PostgresStreamStore::connect(&dsn, &py).unwrap();
+        let f = StreamFilter { request_id: Some("r-py".into()), ..Default::default() };
+        assert_eq!(s.payloads(&f, 1).unwrap()[0], r#"{"request_id": "r-py", "event": "py_event", "level": "info", "n": 1.0}"#);
+    }
+
+    #[test]
+    fn a_lost_connection_does_not_rerun_an_insert() {
+        let Some(dsn) = dsn() else { return };
+        let table = uniq("lost");
+        let s = PostgresStreamStore::connect(&dsn, &table).unwrap();
+        s.insert(&row(json!({ "request_id": "before" }))).unwrap();
+        let mut admin = connect_client(&dsn).unwrap();
+        // End the store's session: its last query named the table.
+        admin
+            .batch_execute(&format!(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND datname = current_database() AND query LIKE '%{table}%'"
+            ))
+            .unwrap();
+        // The INSERT on the dead connection fails and is not run again.
+        assert!(s.insert(&row(json!({ "request_id": "lost" }))).is_err());
+        // A read opens a new connection.
+        assert_eq!(s.count_matching(&StreamFilter::default()).unwrap(), 1);
+        s.insert(&row(json!({ "request_id": "after" }))).unwrap();
+        assert_eq!(s.count_matching(&StreamFilter::default()).unwrap(), 2, "each row once");
+    }
+
+    #[test]
+    fn a_schema_qualified_table_is_created() {
+        let Some(dsn) = dsn() else { return };
+        let table = format!("{}.syslog", uniq("logs"));
+        let s = PostgresStreamStore::connect(&dsn, &table).unwrap();
+        s.insert(&row(json!({ "event": "x", "timestamp": "2026-01-01T00:00:00.000000Z" }))).unwrap();
+        assert_eq!(s.purge("2026-01-02").unwrap(), 1);
+        assert!(matches!(PostgresStreamStore::connect(&dsn, "a.b.c"), Err(Error::InvalidTableName(_))));
+    }
+}

@@ -252,6 +252,18 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   compare it as a UTC time, whatever the session's time zone. Writing rows
   to such a table is still not supported.
 
+### Added: api and sys log stores in fasten-core
+
+- fasten-core: `fasten_stream_open`, `_insert`, `_query`, `_count`,
+  `_search`, `_purge` and `_close` store api and sys rows in SQLite or
+  PostgreSQL, in the same table every SDK's log store uses, so a row
+  written through one reads back through any other. A row is stored as the
+  JSON text given and read back unchanged, so a large integer or a float
+  written `1.0` comes back as written. `{"wal": false}` turns off SQLite's
+  WAL.
+- Rust: `PostgresStreamStore` now runs on fasten-core's store. A failed
+  reconnect reads `cannot connect again (postgres)`.
+
 ### Added: an option to redact card numbers sent as numbers
 
 - With the option on, a detail value that is a number with no fractional

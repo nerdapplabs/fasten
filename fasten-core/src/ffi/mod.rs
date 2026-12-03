@@ -15,6 +15,7 @@ pub(crate) mod catalog;
 pub(crate) mod chain;
 pub(crate) mod drainer;
 pub(crate) mod redact;
+pub(crate) mod stream;
 
 use std::ffi::CString;
 use std::os::raw::{c_char, c_int};
@@ -57,7 +58,26 @@ pub struct FastenStoreHandle {
     retiring: Mutex<Vec<Arc<Drainer>>>,
     // Signalled when a drainer leaves `retiring`.
     retired: Condvar,
-    // Calls running on this handle, and whether close has started.
+    gate: Gate,
+}
+
+impl FastenStoreHandle {
+    fn new(store: Arc<dyn Store>) -> Self {
+        Self {
+            store,
+            drainer: Mutex::new(None),
+            retiring: Mutex::new(Vec::new()),
+            retired: Condvar::new(),
+            gate: Gate::default(),
+        }
+    }
+}
+
+/// The calls running on a handle, and whether close has started: close
+/// refuses new calls, then waits for the running ones before it frees the
+/// handle.
+#[derive(Default)]
+pub(crate) struct Gate {
     calls: Mutex<Calls>,
     // Signalled when the last running call returns.
     idle: Condvar,
@@ -69,39 +89,54 @@ struct Calls {
     closing: bool,
 }
 
-impl FastenStoreHandle {
-    fn new(store: Arc<dyn Store>) -> Self {
-        Self {
-            store,
-            drainer: Mutex::new(None),
-            retiring: Mutex::new(Vec::new()),
-            retired: Condvar::new(),
-            calls: Mutex::new(Calls::default()),
-            idle: Condvar::new(),
-        }
-    }
-
+impl Gate {
     fn calls(&self) -> std::sync::MutexGuard<'_, Calls> {
         self.calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Refuse new calls. False when another close already started.
+    pub(crate) fn start_close(&self) -> bool {
+        let mut c = self.calls();
+        !std::mem::replace(&mut c.closing, true)
+    }
+
+    /// Wait until no call is running.
+    pub(crate) fn wait_idle(&self) {
+        let mut c = self.calls();
+        while c.running > 0 {
+            c = self.idle.wait(c).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+/// A handle with a [`Gate`].
+pub(crate) trait Gated {
+    fn gate(&self) -> &Gate;
+}
+
+impl Gated for FastenStoreHandle {
+    fn gate(&self) -> &Gate {
+        &self.gate
     }
 }
 
 /// A call running on a handle. Close waits until every one is dropped.
-pub(crate) struct CallGuard<'a>(&'a FastenStoreHandle);
+pub(crate) struct Entered<'a, H: Gated>(&'a H);
 
-impl std::ops::Deref for CallGuard<'_> {
-    type Target = FastenStoreHandle;
-    fn deref(&self) -> &FastenStoreHandle {
+impl<H: Gated> std::ops::Deref for Entered<'_, H> {
+    type Target = H;
+    fn deref(&self) -> &H {
         self.0
     }
 }
 
-impl Drop for CallGuard<'_> {
+impl<H: Gated> Drop for Entered<'_, H> {
     fn drop(&mut self) {
-        let mut c = self.0.calls();
+        let gate = self.0.gate();
+        let mut c = gate.calls();
         c.running -= 1;
         if c.running == 0 {
-            self.0.idle.notify_all();
+            gate.idle.notify_all();
         }
     }
 }
@@ -109,19 +144,18 @@ impl Drop for CallGuard<'_> {
 /// Start a call on `handle`: an error for NULL, or once close has started.
 ///
 /// # Safety
-/// `handle` must be null or a handle from `fasten_store_open` /
-/// `fasten_store_from_callback` whose close has not returned.
-pub(crate) unsafe fn enter<'a>(handle: *mut FastenStoreHandle) -> Result<CallGuard<'a>, Error> {
+/// `handle` must be null or a live handle whose close has not returned.
+pub(crate) unsafe fn enter<'a, H: Gated>(handle: *mut H) -> Result<Entered<'a, H>, Error> {
     if handle.is_null() {
         return Err(Error::NullArg);
     }
     let h = &*handle;
-    let mut c = h.calls();
+    let mut c = h.gate().calls();
     if c.closing {
         return Err(Error::StoreClosed);
     }
     c.running += 1;
-    Ok(CallGuard(h))
+    Ok(Entered(h))
 }
 
 /// Write the error string and return the error code.
@@ -661,20 +695,12 @@ pub unsafe extern "C" fn fasten_store_close(handle: *mut FastenStoreHandle) {
     }
     let closed = panic::catch_unwind(panic::AssertUnwindSafe(|| {
         let h = &*handle;
-        {
-            let mut c = h.calls();
-            if c.closing {
-                return; // another close owns the handle
-            }
-            c.closing = true;
+        if !h.gate.start_close() {
+            return; // another close owns the handle
         }
         // Stopping the drainer releases an enqueue waiting on a full queue.
         stop_drainers(h);
-        let mut c = h.calls();
-        while c.running > 0 {
-            c = h.idle.wait(c).unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-        drop(c);
+        h.gate.wait_idle();
         // An install that was running may have added a drainer.
         stop_drainers(h);
         drop(Box::from_raw(handle));
@@ -920,7 +946,7 @@ mod tests {
             }
             let close = std::thread::spawn(move || fasten_store_close(addr as *mut FastenStoreHandle));
             // The insert holds the handle open until the gate opens.
-            while !(*h).calls().closing {
+            while !(*h).gate.calls().closing {
                 std::thread::yield_now();
             }
             let mut err: *mut c_char = std::ptr::null_mut();

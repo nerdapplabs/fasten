@@ -3,6 +3,7 @@
 //! pattern. The `SQLite` and Postgres stream stores of every SDK use the same
 //! table, so one SDK can read and append to what another wrote.
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::error::Error;
@@ -18,7 +19,8 @@ pub const INDEXED_FIELDS: [&str; 8] =
 /// Filters for a stream read. Every field is an exact match and an empty
 /// string is no filter; `since` and `until` bound the timestamp text,
 /// inclusive (spec §4).
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct StreamFilter {
     pub level: Option<String>,
     pub request_id: Option<String>,
@@ -135,6 +137,95 @@ pub fn lifted_values(row: &StreamRow) -> Vec<Option<StreamParam>> {
             f => lifted_text(row, f).map(StreamParam::Text),
         })
         .collect()
+}
+
+/// One stream's table. A row is stored with its payload text as the writer
+/// rendered it, so a read returns that text unchanged: an integer past 64
+/// bits or a float written `1.0` reads back as written.
+pub trait StreamStore: Send + Sync {
+    /// Store `row` with `payload` as its payload text. `payload` must be
+    /// `row` as JSON; the lifted columns are taken from `row`.
+    fn insert_payload(&self, row: &StreamRow, payload: &str) -> Result<(), Error>;
+
+    /// The payload texts of up to `limit` rows matching `filter`, newest
+    /// first; 0 means no limit.
+    fn payloads(&self, filter: &StreamFilter, limit: u32) -> Result<Vec<String>, Error>;
+
+    /// How many rows match `filter`, with no limit.
+    fn count_matching(&self, filter: &StreamFilter) -> Result<u64, Error>;
+
+    /// The payload texts of rows within `[since, until]` whose payload holds
+    /// `q`, ignoring case, newest first, at most `limit` (0 for all). `%`,
+    /// `_` and `\` in `q` match literally.
+    fn search_payloads(&self, q: &str, since: &str, until: Option<&str>, limit: u32) -> Result<Vec<String>, Error>;
+
+    /// Delete rows with a timestamp before `before` and return how many.
+    /// `before` is an RFC 3339 timestamp or a date, compared in the
+    /// canonical form. Rows without a timestamp are kept.
+    fn purge(&self, before: &str) -> Result<u64, Error>;
+
+    /// Store `row`, rendered as compact JSON.
+    fn insert(&self, row: &StreamRow) -> Result<(), Error> {
+        self.insert_payload(row, &payload_text(row))
+    }
+
+    /// [`StreamStore::payloads`], decoded.
+    fn query(&self, filter: &StreamFilter, limit: u32) -> Result<Vec<StreamRow>, Error> {
+        decode(&self.payloads(filter, limit)?)
+    }
+
+    /// [`StreamStore::search_payloads`], decoded.
+    fn search(&self, q: &str, since: &str, until: Option<&str>, limit: u32) -> Result<Vec<StreamRow>, Error> {
+        decode(&self.search_payloads(q, since, until, limit)?)
+    }
+}
+
+fn decode(texts: &[String]) -> Result<Vec<StreamRow>, Error> {
+    texts.iter().map(|t| parse_payload(t).map_err(Error::from)).collect()
+}
+
+/// `SELECT payload` for a read: `clause` from [`StreamFilter::where_clause`],
+/// newest first.
+pub(crate) fn select_sql(table: &str, clause: &str, limit: u32) -> String {
+    // LIMIT is an integer, so writing it into the SQL is safe.
+    format!("SELECT payload FROM {table}{clause} ORDER BY seq DESC LIMIT {}", super::sql_limit(limit))
+}
+
+pub(crate) fn count_sql(table: &str, clause: &str) -> String {
+    format!("SELECT COUNT(*) FROM {table}{clause}")
+}
+
+/// The search query and its values. `SQLite` compares lowercased text with
+/// `LIKE`; Postgres uses `ILIKE`, where `E'\\'` is one backslash whatever
+/// `standard_conforming_strings` says.
+pub(crate) fn search_sql(
+    table: &str,
+    q: &str,
+    since: &str,
+    until: Option<&str>,
+    limit: u32,
+    postgres: bool,
+) -> (String, Vec<StreamParam>) {
+    let p = |n: usize| if postgres { format!("${n}") } else { format!("?{n}") };
+    let (matches, pattern) = if postgres {
+        (format!("payload ILIKE {} ESCAPE E'\\\\'", p(2)), like_pattern(q))
+    } else {
+        (format!("lower(payload) LIKE {} ESCAPE '\\'", p(2)), like_pattern(&q.to_lowercase()))
+    };
+    let mut conds = vec![format!("COALESCE(timestamp, '') >= {}", p(1)), matches];
+    let mut values = vec![StreamParam::Text(since.to_string()), StreamParam::Text(pattern)];
+    if let Some(u) = until.filter(|u| !u.is_empty()) {
+        conds.push(format!("COALESCE(timestamp, '') <= {}", p(3)));
+        values.push(StreamParam::Text(u.to_string()));
+    }
+    let clause = format!(" WHERE {}", conds.join(" AND "));
+    (select_sql(table, &clause, limit), values)
+}
+
+/// The purge statement and its cutoff value, from [`StreamStore::purge`]'s
+/// `before`.
+pub(crate) fn purge_sql(table: &str, before: &str, placeholder: &str) -> Result<(String, String), Error> {
+    Ok((format!("DELETE FROM {table} WHERE timestamp < {placeholder}"), super::purge_cutoff(before)?))
 }
 
 /// The row as payload text: compact JSON, non-ASCII left as it is, as the
@@ -283,6 +374,26 @@ mod tests {
         }
         assert!(matches!(ddl("t", "a.b", false), Err(Error::InvalidTableName(_))));
         assert!(matches!(ddl("t", "x y", false), Err(Error::InvalidTableName(_))));
+    }
+
+    #[test]
+    fn search_sql_escapes_per_backend() {
+        let (sql, v) = search_sql("t", "Ab%", "s", Some("u"), 5, true);
+        assert_eq!(
+            sql,
+            "SELECT payload FROM t WHERE COALESCE(timestamp, '') >= $1 AND payload ILIKE $2 ESCAPE E'\\\\' AND COALESCE(timestamp, '') <= $3 ORDER BY seq DESC LIMIT 5"
+        );
+        assert_eq!(v[1], StreamParam::Text(r"%Ab\%%".into()));
+        let (sql, v) = search_sql("t", "Ab", "s", None, 0, false);
+        assert_eq!(sql, "SELECT payload FROM t WHERE COALESCE(timestamp, '') >= ?1 AND lower(payload) LIKE ?2 ESCAPE '\\' ORDER BY seq DESC LIMIT 9223372036854775807");
+        assert_eq!(v[1], StreamParam::Text("%ab%".into()));
+    }
+
+    #[test]
+    fn a_filter_from_json_refuses_unknown_keys() {
+        let f: StreamFilter = serde_json::from_str(r#"{"status": 404, "since": "2026"}"#).unwrap();
+        assert_eq!((f.status, f.since.as_deref()), (Some(404), Some("2026")));
+        assert!(serde_json::from_str::<StreamFilter>(r#"{"lvl": "info"}"#).is_err());
     }
 
     #[test]

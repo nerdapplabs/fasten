@@ -1,0 +1,266 @@
+//! C ABI for the api and sys stream stores.
+
+use std::os::raw::c_char;
+use std::panic;
+
+use serde::Deserialize;
+use serde_json::Value;
+
+use super::util::{read_opt, read_req, set_error};
+use super::{enter, guarded, Gate, Gated};
+use crate::error::{Error, FastenErrorCode};
+use crate::store::stream::{StreamFilter, StreamStore};
+
+/// A stream store behind `FastenStreamStore*`.
+pub struct FastenStreamHandle {
+    store: Box<dyn StreamStore>,
+    gate: Gate,
+}
+
+impl Gated for FastenStreamHandle {
+    fn gate(&self) -> &Gate {
+        &self.gate
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct OpenOptions {
+    /// `SQLite` only: WAL with `synchronous=NORMAL`. On by default.
+    wal: Option<bool>,
+}
+
+unsafe fn finish<T>(r: Result<T, (FastenErrorCode, String)>, out: impl FnOnce(T), out_err: *mut *mut c_char) -> FastenErrorCode {
+    match r {
+        Ok(v) => {
+            out(v);
+            FastenErrorCode::Ok
+        }
+        Err((code, msg)) => {
+            set_error(out_err, &msg);
+            code
+        }
+    }
+}
+
+/// A JSON array of the stored payloads, each as stored. A payload that is
+/// not a JSON object comes back under the key `payload`, as a decoded read
+/// gives it; one that is not JSON at all is an error.
+fn payload_array(texts: &[String]) -> Result<String, Error> {
+    let mut out = String::from("[");
+    for (i, t) in texts.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let t = t.trim();
+        serde_json::from_str::<serde::de::IgnoredAny>(t)?;
+        if t.starts_with('{') {
+            out.push_str(t);
+        } else {
+            out.push_str("{\"payload\":");
+            out.push_str(t);
+            out.push('}');
+        }
+    }
+    out.push(']');
+    Ok(out)
+}
+
+fn read_filter(json: Option<&str>) -> Result<StreamFilter, Error> {
+    Ok(match json {
+        Some(j) => serde_json::from_str(j)?,
+        None => StreamFilter::default(),
+    })
+}
+
+/// Open a stream table, creating it and its indexes if absent.
+///
+/// `backend` is `"sqlite"` or `"postgres"`; `connstr` a file path or DSN;
+/// `table` a name (`SQLite`) or a name or `schema.name` (Postgres).
+/// `options_json` is NULL or an object: `{"wal": false}` turns `SQLite`'s WAL
+/// off. Returns NULL on failure, with `out_err` set.
+#[no_mangle]
+pub unsafe extern "C" fn fasten_stream_open(
+    backend: *const c_char,
+    connstr: *const c_char,
+    table: *const c_char,
+    options_json: *const c_char,
+    out_err: *mut *mut c_char,
+) -> *mut FastenStreamHandle {
+    let r = guarded(|| {
+        let backend = read_req(backend)?;
+        let connstr = read_req(connstr)?;
+        let table = read_req(table)?;
+        let options: OpenOptions = match read_opt(options_json)? {
+            Some(j) => serde_json::from_str(j)?,
+            None => OpenOptions::default(),
+        };
+        let store: Box<dyn StreamStore> = match backend {
+            #[cfg(feature = "sqlite")]
+            "sqlite" => Box::new(crate::store::stream_sqlite::SqliteStreamStore::open(
+                connstr,
+                table,
+                options.wal.unwrap_or(true),
+            )?),
+            #[cfg(feature = "postgres")]
+            "postgres" => Box::new(crate::store::stream_postgres::PostgresStreamStore::connect(connstr, table)?),
+            other => return Err(Error::UnknownBackend(other.to_owned())),
+        };
+        Ok(Box::into_raw(Box::new(FastenStreamHandle { store, gate: Gate::default() })))
+    });
+    match r {
+        Ok(p) => p,
+        Err((_, msg)) => {
+            set_error(out_err, &msg);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Close a stream store. New calls are refused from here on; close waits for
+/// calls already running on other threads, then frees the handle. Safe with
+/// NULL.
+#[no_mangle]
+pub unsafe extern "C" fn fasten_stream_close(handle: *mut FastenStreamHandle) {
+    if handle.is_null() {
+        return;
+    }
+    let closed = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+        let h = &*handle;
+        if !h.gate.start_close() {
+            return;
+        }
+        h.gate.wait_idle();
+        drop(Box::from_raw(handle));
+    }));
+    if closed.is_err() {
+        eprintln!("fasten-core: internal panic in fasten_stream_close; the store was not released");
+    }
+}
+
+/// Store one row. `row_json` must be a JSON object; it is stored as given,
+/// as the row's payload, and its lifted fields fill their columns.
+#[no_mangle]
+pub unsafe extern "C" fn fasten_stream_insert(
+    handle: *mut FastenStreamHandle,
+    row_json: *const c_char,
+    out_err: *mut *mut c_char,
+) -> FastenErrorCode {
+    let r = guarded(|| {
+        let h = enter(handle)?;
+        let text = read_req(row_json)?;
+        let Value::Object(row): Value = serde_json::from_str(text)? else {
+            return Err(Error::BadRow("a stream row must be a JSON object".into()));
+        };
+        h.store.insert_payload(&row, text.trim())
+    });
+    finish(r, |()| {}, out_err)
+}
+
+/// Up to `limit` rows matching `filter_json` (NULL for all), newest first; 0
+/// means no limit. Filter keys: `level`, `request_id`, `service_id`,
+/// `event`, `method`, `path` (exact text), `status` (an integer), `since`
+/// and `until` (timestamp text, inclusive); an empty string is no filter
+/// and any other key is an error. `out_rows_json` is set to a JSON array of
+/// the rows as stored.
+#[no_mangle]
+pub unsafe extern "C" fn fasten_stream_query(
+    handle: *mut FastenStreamHandle,
+    filter_json: *const c_char,
+    limit: u32,
+    out_rows_json: *mut *mut c_char,
+    out_err: *mut *mut c_char,
+) -> FastenErrorCode {
+    let r = guarded(|| {
+        let h = enter(handle)?;
+        if out_rows_json.is_null() {
+            return Err(Error::NullArg);
+        }
+        let filter = read_filter(read_opt(filter_json)?)?;
+        payload_array(&h.store.payloads(&filter, limit)?)
+    });
+    finish(r, |json| set_error(out_rows_json, &json), out_err)
+}
+
+/// How many rows match `filter_json` (as for `fasten_stream_query`).
+#[no_mangle]
+pub unsafe extern "C" fn fasten_stream_count(
+    handle: *mut FastenStreamHandle,
+    filter_json: *const c_char,
+    out_count: *mut u64,
+    out_err: *mut *mut c_char,
+) -> FastenErrorCode {
+    let r = guarded(|| {
+        let h = enter(handle)?;
+        if out_count.is_null() {
+            return Err(Error::NullArg);
+        }
+        let filter = read_filter(read_opt(filter_json)?)?;
+        h.store.count_matching(&filter)
+    });
+    finish(r, |n| *out_count = n, out_err)
+}
+
+/// Rows whose payload holds `q`, ignoring case, with a timestamp at or
+/// after `since` and, unless `until` is NULL or empty, at or before it;
+/// newest first, at most `limit` (0 for all). `%`, `_` and `\` in `q` match
+/// literally.
+#[no_mangle]
+pub unsafe extern "C" fn fasten_stream_search(
+    handle: *mut FastenStreamHandle,
+    q: *const c_char,
+    since: *const c_char,
+    until: *const c_char,
+    limit: u32,
+    out_rows_json: *mut *mut c_char,
+    out_err: *mut *mut c_char,
+) -> FastenErrorCode {
+    let r = guarded(|| {
+        let h = enter(handle)?;
+        if out_rows_json.is_null() {
+            return Err(Error::NullArg);
+        }
+        let (q, since, until) = (read_req(q)?, read_req(since)?, read_opt(until)?);
+        payload_array(&h.store.search_payloads(q, since, until, limit)?)
+    });
+    finish(r, |json| set_error(out_rows_json, &json), out_err)
+}
+
+/// Delete rows with a timestamp before `before` (an RFC 3339 timestamp or a
+/// date) and set `out_deleted` to how many. Rows without a timestamp are
+/// kept.
+#[no_mangle]
+pub unsafe extern "C" fn fasten_stream_purge(
+    handle: *mut FastenStreamHandle,
+    before: *const c_char,
+    out_deleted: *mut u64,
+    out_err: *mut *mut c_char,
+) -> FastenErrorCode {
+    let r = guarded(|| {
+        let h = enter(handle)?;
+        if out_deleted.is_null() {
+            return Err(Error::NullArg);
+        }
+        h.store.purge(read_req(before)?)
+    });
+    finish(r, |n| *out_deleted = n, out_err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::payload_array;
+
+    #[test]
+    fn payloads_pass_through_as_stored() {
+        let texts = vec![
+            r#"{"n": 123456789012345678901234567890, "f": 1.0, "é": "ü"}"#.to_string(),
+            "[1]".to_string(),
+        ];
+        assert_eq!(
+            payload_array(&texts).unwrap(),
+            r#"[{"n": 123456789012345678901234567890, "f": 1.0, "é": "ü"},{"payload":[1]}]"#
+        );
+        assert!(payload_array(&["{not json".to_string()]).is_err());
+        assert_eq!(payload_array(&[]).unwrap(), "[]");
+    }
+}

@@ -399,56 +399,6 @@ fn pg_url(dsn: &str) -> Option<String> {
 
 #[cfg(feature = "store-postgres")]
 #[test]
-fn postgres_stream_tables_python_and_go_created() {
-    let Some(dsn) = crate::test_support::pg_dsn() else { return };
-    let mut c = pg::Client::connect(&dsn, pg::NoTls).unwrap();
-    // Python's DDL (stream_postgres.py) and Go's (stream_store_postgres.go).
-    let py = uniq("py_syslog");
-    let go = uniq("go_api");
-    c.batch_execute(&format!(
-        "CREATE TABLE {py} (seq BIGSERIAL PRIMARY KEY, request_id TEXT, timestamp TEXT, level TEXT, service_id TEXT, event TEXT, method TEXT, path TEXT, status INTEGER, payload TEXT NOT NULL);
-         CREATE INDEX idx_{py}_req ON {py}(request_id);
-         INSERT INTO {py} (request_id, timestamp, level, service_id, event, payload) VALUES ('r-py', '2026-01-01T00:00:00.000000Z', 'info', 'pysvc', 'py_event', '{{\"request_id\": \"r-py\", \"event\": \"py_event\", \"level\": \"info\", \"n\": 1.0}}');
-         CREATE TABLE {go} (seq BIGSERIAL PRIMARY KEY, request_id TEXT, timestamp TEXT, level TEXT, service_id TEXT, event TEXT, method TEXT, path TEXT, status INTEGER, payload TEXT NOT NULL);
-         INSERT INTO {go} (request_id, method, path, status, payload) VALUES ('r-go', 'GET', '/go', 200, '{{\"method\":\"GET\",\"path\":\"/go\",\"request_id\":\"r-go\",\"status\":200}}');"
-    ))
-    .unwrap();
-    for (table, filter) in [
-        (&py, StreamFilter { event: Some("py_event".into()), ..Default::default() }),
-        (&go, StreamFilter { status: Some(200), ..Default::default() }),
-    ] {
-        let s = crate::PostgresStreamStore::new(&dsn, table).unwrap();
-        assert_eq!(s.query(&filter, 10).unwrap().len(), 1, "{table}");
-        s.insert(&row(json!({ "request_id": "r-rust", "event": "py_event", "status": 200 }))).unwrap();
-        assert_eq!(s.count_matching(&filter).unwrap(), 2, "{table}");
-        assert_eq!(s.query(&filter, 10).unwrap()[0]["request_id"], "r-rust");
-    }
-}
-
-#[cfg(feature = "store-postgres")]
-#[test]
-fn a_lost_connection_does_not_rerun_an_insert() {
-    let Some(dsn) = crate::test_support::pg_dsn() else { return };
-    let table = uniq("lost");
-    let s = crate::PostgresStreamStore::new(&dsn, &table).unwrap();
-    s.insert(&row(json!({ "request_id": "before" }))).unwrap();
-    let mut admin = pg::Client::connect(&dsn, pg::NoTls).unwrap();
-    // End the store's session: its last query named the table.
-    admin
-        .batch_execute(&format!(
-            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND datname = current_database() AND query LIKE '%{table}%'"
-        ))
-        .unwrap();
-    // The INSERT on the dead connection fails and is not run again.
-    assert!(s.insert(&row(json!({ "request_id": "lost" }))).is_err());
-    // A read opens a new connection.
-    assert_eq!(s.count().unwrap(), 1);
-    s.insert(&row(json!({ "request_id": "after" }))).unwrap();
-    assert_eq!(s.count().unwrap(), 2, "each row once");
-}
-
-#[cfg(feature = "store-postgres")]
-#[test]
 fn backends_include_postgres_when_required() {
     let labels: Vec<&str> = backends().iter().map(Backend::label).collect();
     if std::env::var("FASTEN_REQUIRE_POSTGRES").as_deref() == Ok("1") {

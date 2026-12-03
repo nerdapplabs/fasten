@@ -1159,6 +1159,127 @@ FastenErrorCode fasten_drainer_stats_json(
  */
 void fasten_drainer_close(FastenStore* store);
 
+/* Stream stores */
+
+/**
+ * Opaque handle: one api or sys stream table (spec persistent-streams.md
+ * §2), the table every SDK's stream store uses. Thread-safe; calls on one
+ * handle run one at a time.
+ *
+ * A row is stored with its JSON text as given, as its payload, and reads
+ * return that text unchanged, so a number reads back as it was written.
+ */
+typedef struct FastenStreamStore FastenStreamStore;
+
+/**
+ * Open a stream table, creating it and its indexes if absent.
+ *
+ * @param backend       "sqlite" or "postgres".
+ * @param connstr       A file path (or ":memory:") for SQLite, a DSN for
+ *                      PostgreSQL; sslmode as for fasten_store_open().
+ * @param table         A name, or for PostgreSQL also "schema.name"; the
+ *                      schema is created if absent.
+ * @param options_json  NULL, or a JSON object: {"wal": false} turns off
+ *                      SQLite's WAL (on by default; PostgreSQL ignores it).
+ *                      Any other key is FASTEN_ERR_BAD_JSON.
+ * @param out_err       Set on failure; may be NULL.
+ *
+ * @return A handle, or NULL on failure. Close it with fasten_stream_close().
+ *
+ * A PostgreSQL store holds one connection, opened again when found closed.
+ * A read, count or purge that loses its connection runs once more on a new
+ * one; an insert is never run again, since it may have committed, so it
+ * fails instead.
+ */
+FastenStreamStore* fasten_stream_open(
+    const char* backend,
+    const char* connstr,
+    const char* table,
+    const char* options_json,
+    char**      out_err
+);
+
+/**
+ * Refuse new calls, wait for calls running on other threads, then free the
+ * handle. Safe to call with NULL. The handle is invalid afterwards.
+ */
+void fasten_stream_close(FastenStreamStore* store);
+
+/**
+ * Store one row. request_id, timestamp, level, service_id, event, method
+ * and path fill their columns when they are strings, status when it is an
+ * integer or a string of digits that fits 32 bits.
+ *
+ * @param row_json  A JSON object; anything else is FASTEN_ERR_BAD_JSON.
+ */
+FastenErrorCode fasten_stream_insert(
+    FastenStreamStore* store,
+    const char*        row_json,
+    char**             out_err
+);
+
+/**
+ * Up to `limit` rows matching a filter, newest first.
+ *
+ * @param filter_json    NULL for every row, or a JSON object with any of
+ *                       "level", "request_id", "service_id", "event",
+ *                       "method", "path" (exact text), "status" (an
+ *                       integer), "since" and "until" (timestamp text,
+ *                       inclusive; a row without a timestamp compares as
+ *                       ""). An empty string is no filter; any other key is
+ *                       FASTEN_ERR_BAD_JSON.
+ * @param limit          0 for no limit.
+ * @param out_rows_json  Non-null; set to a JSON array of the rows as stored.
+ *                       A stored payload that is not a JSON object comes
+ *                       back as {"payload": <it>}.
+ */
+FastenErrorCode fasten_stream_query(
+    FastenStreamStore* store,
+    const char*        filter_json,
+    uint32_t           limit,
+    char**             out_rows_json,
+    char**             out_err
+);
+
+/** How many rows match `filter_json`, as for fasten_stream_query(). */
+FastenErrorCode fasten_stream_count(
+    FastenStreamStore* store,
+    const char*        filter_json,
+    uint64_t*          out_count,
+    char**             out_err
+);
+
+/**
+ * Rows whose stored JSON holds `q`, ignoring case, newest first. "%", "_"
+ * and "\" in `q` match literally. A linear scan.
+ *
+ * @param since  Non-null; rows with a timestamp at or after it ("" for all).
+ * @param until  NULL or "" for no upper bound, else inclusive.
+ * @param limit  0 for no limit.
+ */
+FastenErrorCode fasten_stream_search(
+    FastenStreamStore* store,
+    const char*        q,
+    const char*        since,
+    const char*        until,
+    uint32_t           limit,
+    char**             out_rows_json,
+    char**             out_err
+);
+
+/**
+ * Delete rows with a timestamp before `before`, an RFC 3339 timestamp or a
+ * date (midnight UTC); anything else is FASTEN_ERR_NULL_ARG. Rows without a
+ * timestamp are kept. Sets `out_deleted` to how many were deleted; after a
+ * lost connection the purge runs again and the count is the second run's.
+ */
+FastenErrorCode fasten_stream_purge(
+    FastenStreamStore* store,
+    const char*        before,
+    uint64_t*          out_deleted,
+    char**             out_err
+);
+
 /* Additional error codes (catalog) */
 
 /* These values extend the FastenErrorCode enum defined above. */

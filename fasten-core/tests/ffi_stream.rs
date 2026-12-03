@@ -1,0 +1,242 @@
+//! The api and sys stream stores over the C ABI, on `SQLite` and Postgres.
+//!
+//! The Postgres runs need `FASTEN_TEST_POSTGRES_DSN`; without it they are
+//! skipped, unless `FASTEN_REQUIRE_POSTGRES=1`.
+
+use std::ffi::{CStr, CString};
+use std::os::raw::c_char;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use fasten_core::FastenErrorCode;
+use serde_json::{json, Value};
+
+#[repr(C)]
+struct FastenStreamStore {
+    _private: [u8; 0],
+}
+
+extern "C" {
+    fn fasten_stream_open(backend: *const c_char, connstr: *const c_char, table: *const c_char, options_json: *const c_char, out_err: *mut *mut c_char) -> *mut FastenStreamStore;
+    fn fasten_stream_close(store: *mut FastenStreamStore);
+    fn fasten_stream_insert(store: *mut FastenStreamStore, row_json: *const c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_stream_query(store: *mut FastenStreamStore, filter_json: *const c_char, limit: u32, out_rows_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_stream_count(store: *mut FastenStreamStore, filter_json: *const c_char, out_count: *mut u64, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_stream_search(store: *mut FastenStreamStore, q: *const c_char, since: *const c_char, until: *const c_char, limit: u32, out_rows_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_stream_purge(store: *mut FastenStreamStore, before: *const c_char, out_deleted: *mut u64, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_store_free_str(s: *mut c_char);
+}
+
+fn cs(s: &str) -> CString {
+    CString::new(s).unwrap()
+}
+
+fn take(p: *mut c_char) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    let s = unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
+    unsafe { fasten_store_free_str(p) };
+    s
+}
+
+#[derive(Debug)]
+struct Store(*mut FastenStreamStore);
+
+// The handle is thread-safe (fasten_core.h).
+unsafe impl Send for Store {}
+unsafe impl Sync for Store {}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        unsafe { fasten_stream_close(self.0) };
+    }
+}
+
+fn open(backend: &str, connstr: &str, table: &str, options: Option<&str>) -> Result<Store, String> {
+    let options = options.map(cs);
+    let mut err = null_mut();
+    let p = unsafe {
+        fasten_stream_open(cs(backend).as_ptr(), cs(connstr).as_ptr(), cs(table).as_ptr(), options.as_ref().map_or(null(), |o| o.as_ptr()), &mut err)
+    };
+    if p.is_null() { Err(take(err)) } else { Ok(Store(p)) }
+}
+
+impl Store {
+    fn insert(&self, row: &str) -> Result<(), (FastenErrorCode, String)> {
+        let mut err = null_mut();
+        let rc = unsafe { fasten_stream_insert(self.0, cs(row).as_ptr(), &mut err) };
+        if rc == FastenErrorCode::Ok { Ok(()) } else { Err((rc, take(err))) }
+    }
+
+    fn query_text(&self, filter: Option<&str>, limit: u32) -> Result<String, (FastenErrorCode, String)> {
+        let filter = filter.map(cs);
+        let (mut out, mut err) = (null_mut(), null_mut());
+        let rc = unsafe { fasten_stream_query(self.0, filter.as_ref().map_or(null(), |f| f.as_ptr()), limit, &mut out, &mut err) };
+        if rc == FastenErrorCode::Ok { Ok(take(out)) } else { Err((rc, take(err))) }
+    }
+
+    fn query(&self, filter: Option<&str>, limit: u32) -> Vec<Value> {
+        serde_json::from_str(&self.query_text(filter, limit).unwrap()).unwrap()
+    }
+
+    fn count(&self, filter: Option<&str>) -> Result<u64, (FastenErrorCode, String)> {
+        let filter = filter.map(cs);
+        let (mut n, mut err) = (0u64, null_mut());
+        let rc = unsafe { fasten_stream_count(self.0, filter.as_ref().map_or(null(), |f| f.as_ptr()), &mut n, &mut err) };
+        if rc == FastenErrorCode::Ok { Ok(n) } else { Err((rc, take(err))) }
+    }
+
+    fn search(&self, q: &str, since: &str, until: Option<&str>) -> Vec<Value> {
+        let until = until.map(cs);
+        let (mut out, mut err) = (null_mut(), null_mut());
+        let rc = unsafe {
+            fasten_stream_search(self.0, cs(q).as_ptr(), cs(since).as_ptr(), until.as_ref().map_or(null(), |u| u.as_ptr()), 0, &mut out, &mut err)
+        };
+        assert_eq!(rc, FastenErrorCode::Ok, "{}", take(err));
+        serde_json::from_str(&take(out)).unwrap()
+    }
+
+    fn purge(&self, before: &str) -> Result<u64, (FastenErrorCode, String)> {
+        let (mut n, mut err) = (0u64, null_mut());
+        let rc = unsafe { fasten_stream_purge(self.0, cs(before).as_ptr(), &mut n, &mut err) };
+        if rc == FastenErrorCode::Ok { Ok(n) } else { Err((rc, take(err))) }
+    }
+}
+
+fn uniq(prefix: &str) -> String {
+    static N: AtomicU32 = AtomicU32::new(0);
+    format!("{prefix}_{}_{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed))
+}
+
+/// (backend, connstr) for every backend this run can reach, each with a
+/// fresh place to put tables.
+fn backends() -> Vec<(&'static str, String)> {
+    let dir = std::env::temp_dir().join(uniq("fasten-ffi-stream"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut out = vec![("sqlite", dir.join("streams.db").to_str().unwrap().to_string())];
+    match std::env::var("FASTEN_TEST_POSTGRES_DSN") {
+        Ok(dsn) => out.push(("postgres", dsn)),
+        Err(_) => assert!(
+            std::env::var("FASTEN_REQUIRE_POSTGRES").as_deref() != Ok("1"),
+            "FASTEN_REQUIRE_POSTGRES=1 but FASTEN_TEST_POSTGRES_DSN is not set"
+        ),
+    }
+    out
+}
+
+#[test]
+fn rows_round_trip_on_every_backend() {
+    for (backend, connstr) in backends() {
+        let s = open(backend, &connstr, &uniq("syslog"), None).unwrap();
+        s.insert(r#"{"event": "a", "level": "info", "request_id": "r1", "timestamp": "2026-01-01T00:00:00.000000Z", "note": "100% sure"}"#).unwrap();
+        s.insert(r#"{"event":"b","level":"warn","request_id":"r1","timestamp":"2026-01-02T00:00:00.000000Z","note":"é"}"#).unwrap();
+        s.insert(r#"{"method": "GET", "path": "/x", "status": "404", "note": "no time"}"#).unwrap();
+        let all = s.query(None, 0);
+        assert_eq!(all.len(), 3, "{backend}");
+        assert_eq!(all[0]["path"], "/x", "newest first");
+        assert_eq!(s.query(None, 1).len(), 1);
+        assert_eq!(s.count(Some(r#"{"request_id": "r1"}"#)).unwrap(), 2);
+        assert_eq!(s.count(Some(r#"{"status": 404}"#)).unwrap(), 1);
+        assert_eq!(s.count(Some(r#"{"level": "", "since": "2026-01-02T00:00:00.000000Z"}"#)).unwrap(), 1);
+        assert_eq!(s.query(Some(r#"{"event": "a"}"#), 0)[0]["note"], "100% sure");
+        assert_eq!(s.search("%", "", None).len(), 1, "{backend}: % is literal");
+        assert_eq!(s.search("É", "", None).len(), 1, "{backend}: case is ignored");
+        assert_eq!(s.search("note", "2026-01-02", None).len(), 1);
+        assert_eq!(s.search("note", "", Some("2026-01-01T12:00:00.000000Z")).len(), 2);
+        // Rows without a timestamp are kept.
+        assert_eq!(s.purge("2026-01-02").unwrap(), 1);
+        assert_eq!(s.count(None).unwrap(), 2);
+    }
+}
+
+#[test]
+fn payloads_read_back_as_written() {
+    for (backend, connstr) in backends() {
+        let s = open(backend, &connstr, &uniq("api_log"), None).unwrap();
+        let written = r#"{"request_id": "r", "big": 123456789012345678901234567890, "f": 1.0, "é": "ü"}"#;
+        s.insert(written).unwrap();
+        assert_eq!(s.query_text(None, 0).unwrap(), format!("[{written}]"), "{backend}");
+    }
+}
+
+#[test]
+fn bad_input_is_refused_with_its_code() {
+    for (backend, connstr) in backends() {
+        let s = open(backend, &connstr, &uniq("syslog"), None).unwrap();
+        assert_eq!(s.insert("[1]").unwrap_err().0, FastenErrorCode::ErrBadJson);
+        assert_eq!(s.insert("{not json").unwrap_err().0, FastenErrorCode::ErrBadJson);
+        assert_eq!(s.query_text(Some(r#"{"lvl": "info"}"#), 0).unwrap_err().0, FastenErrorCode::ErrBadJson);
+        assert_eq!(s.count(Some(r#"{"status": "404"}"#)).unwrap_err().0, FastenErrorCode::ErrBadJson);
+        assert_eq!(s.purge("yesterday").unwrap_err().0, FastenErrorCode::ErrNullArg);
+        assert!(open(backend, &connstr, "x; DROP TABLE y", None).unwrap_err().contains("x; DROP TABLE y"));
+    }
+    let dir = std::env::temp_dir().join(uniq("fasten-ffi-stream-bad"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("s.db");
+    let path = path.to_str().unwrap();
+    assert!(open("sqlite", path, "main.syslog", None).is_err(), "SQLite takes no schema");
+    assert!(open("sqlite", path, "syslog", Some(r#"{"wall": false}"#)).is_err());
+    assert!(open("oracle", path, "syslog", None).unwrap_err().contains("unknown backend"));
+}
+
+#[test]
+fn null_arguments_are_refused() {
+    let mut err = null_mut();
+    assert!(unsafe { fasten_stream_open(null(), null(), null(), null(), &mut err) }.is_null());
+    assert!(!take(err).is_empty());
+    let mut err = null_mut();
+    let rc = unsafe { fasten_stream_insert(null_mut(), cs("{}").as_ptr(), &mut err) };
+    assert_eq!(rc, FastenErrorCode::ErrNullArg);
+    drop(take(err));
+    let s = open("sqlite", ":memory:", "syslog", None).unwrap();
+    let mut err = null_mut();
+    let rc = unsafe { fasten_stream_query(s.0, null(), 0, null_mut(), &mut err) };
+    assert_eq!(rc, FastenErrorCode::ErrNullArg);
+    drop(take(err));
+    let mut err = null_mut();
+    let rc = unsafe { fasten_stream_count(s.0, null(), null_mut(), &mut err) };
+    assert_eq!(rc, FastenErrorCode::ErrNullArg);
+    drop(take(err));
+    unsafe { fasten_stream_close(null_mut()) };
+}
+
+#[test]
+fn wal_can_be_turned_off() {
+    let dir = std::env::temp_dir().join(uniq("fasten-ffi-wal"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("s.db");
+    let path = path.to_str().unwrap().to_string();
+    let s = open("sqlite", &path, "syslog", Some(r#"{"wal": false}"#)).unwrap();
+    s.insert(r#"{"event": "x"}"#).unwrap();
+    drop(s);
+    assert!(!dir.join("s.db-wal").exists(), "no WAL file");
+    let c = rusqlite::Connection::open(&path).unwrap();
+    let mode: String = c.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+    assert_eq!(mode, "delete");
+    drop(c);
+    let s = open("sqlite", &path, "syslog", None).unwrap();
+    assert_eq!(s.count(None).unwrap(), 1);
+}
+
+/// One handle shared by writer threads: every row lands once.
+#[test]
+fn one_handle_takes_writes_from_many_threads() {
+    for (backend, connstr) in backends() {
+        let s = std::sync::Arc::new(open(backend, &connstr, &uniq("syslog"), None).unwrap());
+        let workers: Vec<_> = (0..4)
+            .map(|i| {
+                let s = std::sync::Arc::clone(&s);
+                std::thread::spawn(move || {
+                    for n in 0..50 {
+                        s.insert(&json!({ "event": "e", "i": i, "n": n }).to_string()).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().unwrap();
+        }
+        assert_eq!(s.count(Some(r#"{"event": "e"}"#)).unwrap(), 200, "{backend}");
+    }
+}

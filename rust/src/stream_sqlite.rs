@@ -4,6 +4,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, Utc};
+use fasten_core::store::stream::StreamStore as _;
 
 use crate::streams::{StreamFilter, StreamRow, StreamStore};
 use crate::Error;

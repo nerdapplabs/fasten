@@ -429,7 +429,7 @@ fn a_failed_reconnect_is_reported_by_error_type() {
         "audit store purge: cannot connect again (AuditStoreInsert)",
         "audit store: cannot connect again (AuditStoreInsert)",
         "audit store: cannot connect again (AuditStoreInsert)",
-        "stream store: cannot connect again (StreamStore)",
+        "stream store: cannot connect again (postgres)",
     ]);
     assert!(texts.iter().all(|t| !t.contains(&role)), "{texts:?}");
 }
