@@ -20,7 +20,7 @@ static inline FastenStore* fasten_store_from_handle(
 
 static inline FastenErrorCode fasten_drainer_install_with_handle(
     FastenStore* store, const char* config_json, uintptr_t h, char** out_err) {
-    return fasten_drainer_install(store, config_json,
+    return fasten_drainer_start(store, config_json,
         (FastenSysLogFn)goSysLogCallback, (void*)h, NULL, NULL, out_err);
 }
 */
@@ -181,7 +181,7 @@ func newCFastenDrainer(
 	if err != nil {
 		C.fasten_store_close(storePtr)
 		h.Delete()
-		return nil, fmt.Errorf("fasten_drainer_install: %w", err)
+		return nil, fmt.Errorf("fasten_drainer_start: %w", err)
 	}
 	cConfig := C.CString(string(configJSON))
 	defer C.free(unsafe.Pointer(cConfig))
@@ -194,7 +194,7 @@ func newCFastenDrainer(
 		}
 		C.fasten_store_close(storePtr)
 		h.Delete()
-		return nil, fmt.Errorf("fasten_drainer_install: %s", msg)
+		return nil, fmt.Errorf("fasten_drainer_start: %s", msg)
 	}
 
 	d.handle = unsafe.Pointer(storePtr)

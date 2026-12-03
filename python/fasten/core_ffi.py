@@ -109,8 +109,8 @@ def _configure(lib: ctypes.CDLL) -> None:
     lib.fasten_store_from_callback.restype  = vp
     lib.fasten_store_from_callback.argtypes = [InsertCallbackFn, vp, ctypes.POINTER(c_char_p)]
 
-    lib.fasten_drainer_install.restype  = c_int
-    lib.fasten_drainer_install.argtypes = [
+    lib.fasten_drainer_start.restype  = c_int
+    lib.fasten_drainer_start.argtypes = [
         vp, c_char_p, SysLogCallbackFn, vp, StoredRowCallbackFn, vp, ctypes.POINTER(c_char_p),
     ]
 
@@ -145,7 +145,7 @@ def _configure(lib: ctypes.CDLL) -> None:
     u32, u64 = ctypes.c_uint32, ctypes.c_uint64
     out, err = ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p)
     for name, args in (
-        ("fasten_store_open", [c_char_p, c_char_p, c_char_p, c_char_p, ctypes.POINTER(vp), err]),
+        ("fasten_store_connect", [c_char_p, c_char_p, c_char_p, c_char_p, ctypes.POINTER(vp), err]),
         ("fasten_store_insert_returning", [vp, c_char_p, out, err]),
         ("fasten_store_insert_replicated", [vp, c_char_p, err]),
         ("fasten_store_ingest_replicated", [vp, c_char_p, c_char_p, out, err]),
@@ -173,8 +173,8 @@ def _configure(lib: ctypes.CDLL) -> None:
         fn = getattr(lib, name)
         fn.restype, fn.argtypes = c_int, args
 
-    lib.fasten_store_open_readonly.restype  = c_int
-    lib.fasten_store_open_readonly.argtypes = [
+    lib.fasten_store_connect_readonly.restype  = c_int
+    lib.fasten_store_connect_readonly.argtypes = [
         c_char_p, c_char_p, c_char_p, ctypes.POINTER(vp), ctypes.POINTER(c_char_p)]
 
     lib.fasten_store_chain_rows.restype  = c_int
@@ -386,7 +386,7 @@ def drainer_install(
     config = json.dumps({**{k: v for k, v in settings.items() if v},
                          "retry_jitter": bool(retry_jitter)})
     # A function-pointer argument takes a NULL instance of its type, not None.
-    _call_no_out(get_lib().fasten_drainer_install,
+    _call_no_out(get_lib().fasten_drainer_start,
                  handle, config.encode(), sys_log or SysLogCallbackFn(), None,
                  StoredRowCallbackFn(), None)
 
@@ -441,7 +441,7 @@ def store_close(handle: ctypes.c_void_p) -> None:
 
 def open_handle(export: str, backend: str, connstr: str, table: str,
                 options: Optional[dict[str, Any]] = None) -> ctypes.c_void_p:
-    """A handle from ``fasten_store_open`` or ``fasten_stream_open``. The
+    """A handle from ``fasten_store_connect`` or ``fasten_stream_open``. The
     error's ``rc`` tells a refused table name (ERR_BAD_TABLE) from a failed
     open."""
     handle = ctypes.c_void_p(None)
@@ -511,7 +511,7 @@ def store_open_readonly(backend: str, connstr: str, table: str) -> ctypes.c_void
     """A read-only handle on an existing audit table; close it with
     store_close. Raises RuntimeError when it cannot be opened."""
     handle = ctypes.c_void_p(None)
-    _call_no_out(get_lib().fasten_store_open_readonly,
+    _call_no_out(get_lib().fasten_store_connect_readonly,
                  backend.encode(), connstr.encode(), table.encode(), ctypes.byref(handle))
     return handle
 

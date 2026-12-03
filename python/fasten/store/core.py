@@ -85,11 +85,13 @@ def _close_if_owner(export: str, handle: Any, pid: int) -> None:
 
 
 class _CoreHandle:
-    """A fasten-core store handle: ``_prefix`` names its exports
+    """A fasten-core store handle: ``_prefix`` names its exports, and
+    ``_open`` the one that opens it
     (``fasten_store_`` or ``fasten_stream_``). Thread-safe: core serialises
     what must not overlap, and ``close`` waits for calls running here."""
 
     _prefix: str
+    _open: str
 
     def __init__(self, backend: str, connstr: str, table: str,
                  options: Optional[dict[str, Any]] = None) -> None:
@@ -102,7 +104,7 @@ class _CoreHandle:
         self._calls = 0     # calls inside core; close waits for them
         self._idle = threading.Condition()
         try:
-            self._adopt(_ffi.open_handle(f"{self._prefix}open", *self._open_args))
+            self._adopt(_ffi.open_handle(self._open, *self._open_args))
         except RuntimeError as e:
             if getattr(e, "rc", None) == _ffi.ERR_BAD_TABLE:
                 raise ValueError(str(e)) from None
@@ -130,7 +132,7 @@ class _CoreHandle:
                     if self._closed or self._open_args[1] == ":memory:":
                         self._pid = os.getpid()
                     else:
-                        self._adopt(_ffi.open_handle(f"{self._prefix}open", *self._open_args))
+                        self._adopt(_ffi.open_handle(self._open, *self._open_args))
         with self._idle:
             if self._closed:
                 raise RuntimeError("fasten: the store is closed")
@@ -187,6 +189,7 @@ class CoreAuditStore(_CoreHandle):
     """An AuditRepository over a fasten-core audit store."""
 
     _prefix = "fasten_store_"
+    _open = "fasten_store_connect"
 
     # Writes
 
@@ -353,6 +356,7 @@ class CoreStreamStore(_CoreHandle):
     stored with its JSON text as given and read back unchanged."""
 
     _prefix = "fasten_stream_"
+    _open = "fasten_stream_open"
 
     def insert(self, row: dict[str, Any]) -> None:
         """Store one row."""

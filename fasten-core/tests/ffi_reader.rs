@@ -21,7 +21,7 @@ struct FastenStore {
 type InsertFn = unsafe extern "C" fn(*const c_char, *mut std::ffi::c_void) -> i32;
 
 extern "C" {
-    fn fasten_store_open(backend: *const c_char, connstr: *const c_char, table: *const c_char, options_json: *const c_char, out_store: *mut *mut FastenStore, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_store_connect(backend: *const c_char, connstr: *const c_char, table: *const c_char, options_json: *const c_char, out_store: *mut *mut FastenStore, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_store_from_callback(insert: Option<InsertFn>, userdata: *mut std::ffi::c_void, out_err: *mut *mut c_char) -> *mut FastenStore;
     fn fasten_store_close(store: *mut FastenStore);
     fn fasten_store_free_str(s: *mut c_char);
@@ -64,7 +64,7 @@ impl Drop for Store {
 
 fn open(backend: &str, connstr: &str, table: &str) -> Store {
     let (mut p, mut err) = (null_mut(), null_mut());
-    let rc = unsafe { fasten_store_open(cs(backend).as_ptr(), cs(connstr).as_ptr(), cs(table).as_ptr(), null(), &mut p, &mut err) };
+    let rc = unsafe { fasten_store_connect(cs(backend).as_ptr(), cs(connstr).as_ptr(), cs(table).as_ptr(), null(), &mut p, &mut err) };
     assert_eq!(rc, FastenErrorCode::Ok, "{}", take(err));
     Store(p)
 }
@@ -191,7 +191,7 @@ fn open_code(backend: &str, connstr: &str, table: &str, options: Option<&str>) -
     // Not NULL: a failed open must set it to NULL.
     let (mut p, mut err) = (std::ptr::NonNull::dangling().as_ptr(), null_mut());
     let rc = unsafe {
-        fasten_store_open(cs(backend).as_ptr(), cs(connstr).as_ptr(), cs(table).as_ptr(), options.as_ref().map_or(null(), |o| o.as_ptr()), &mut p, &mut err)
+        fasten_store_connect(cs(backend).as_ptr(), cs(connstr).as_ptr(), cs(table).as_ptr(), options.as_ref().map_or(null(), |o| o.as_ptr()), &mut p, &mut err)
     };
     if rc == FastenErrorCode::Ok {
         Ok(Store(p))
@@ -222,7 +222,7 @@ fn open_takes_options_and_reports_codes() {
     assert_eq!(open_code("sqlite", &path, "a;b", None).err().unwrap().0, FastenErrorCode::ErrBadTable);
     assert_eq!(open_code("oracle", &path, "audit_log", None).err().unwrap().0, FastenErrorCode::ErrBadBackend);
     let mut err = null_mut();
-    let rc = unsafe { fasten_store_open(cs("sqlite").as_ptr(), cs(":memory:").as_ptr(), cs("t").as_ptr(), null(), null_mut(), &mut err) };
+    let rc = unsafe { fasten_store_connect(cs("sqlite").as_ptr(), cs(":memory:").as_ptr(), cs("t").as_ptr(), null(), null_mut(), &mut err) };
     assert_eq!(rc, FastenErrorCode::ErrNullArg);
     drop(take(err));
     let _ = std::fs::remove_dir_all(&dir);

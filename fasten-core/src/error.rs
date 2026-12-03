@@ -9,7 +9,7 @@ pub enum Error {
     )]
     InvalidTableName(String),
 
-    /// The `backend` string passed to `fasten_store_open` is not recognised.
+    /// The `backend` string passed to `fasten_store_connect` is not recognised.
     #[error("unknown backend {0:?}: expected \"sqlite\" or \"postgres\"")]
     UnknownBackend(String),
 
@@ -68,7 +68,7 @@ pub enum Error {
     DuplicateCode(String),
 
     /// `fasten_drainer_enqueue` called with no drainer installed.
-    #[error("no drainer installed; call fasten_drainer_install first")]
+    #[error("no drainer installed; call fasten_drainer_start first")]
     DrainerNotInstalled,
 
     /// The drainer is stopping, so the row was not queued.

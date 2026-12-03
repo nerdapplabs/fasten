@@ -14,7 +14,7 @@
  *
  * Ownership rules
  * ---------------
- * 1. A handle fasten_store_open() sets is owned by the caller.
+ * 1. A handle fasten_store_connect() sets is owned by the caller.
  *    Release it with fasten_store_close().
  * 2. Error strings written into *out_err, and JSON output strings written into
  *    *out_rows_json, are heap-allocated by the library.  The caller must free
@@ -54,7 +54,7 @@ extern "C" {
 
 /**
  * Opaque audit-store handle. Do not inspect or allocate directly.
- * Get one from fasten_store_open(); release it with fasten_store_close().
+ * Get one from fasten_store_connect(); release it with fasten_store_close().
  */
 typedef struct FastenStore FastenStore;
 
@@ -119,7 +119,7 @@ typedef enum {
  * not RFC 3339 is FASTEN_ERR_ROW_REJECTED. The column types are read when
  * the store opens.
  */
-FastenErrorCode fasten_store_open(
+FastenErrorCode fasten_store_connect(
     const char*   backend,
     const char*   connstr,
     const char*   table,
@@ -160,11 +160,11 @@ FastenErrorCode fasten_store_open(
  * own PostgreSQL tables, is read in the canonical form
  * YYYY-MM-DDTHH:MM:SS.ffffffZ, the form Go hashed.
  *
- * Arguments, ownership and result as for fasten_store_open(), without
+ * Arguments, ownership and result as for fasten_store_connect(), without
  * options: a missing table, or one the role may not read, is
  * FASTEN_ERR_BACKEND.
  */
-FastenErrorCode fasten_store_open_readonly(
+FastenErrorCode fasten_store_connect_readonly(
     const char*   backend,
     const char*   connstr,
     const char*   table,
@@ -206,7 +206,7 @@ void fasten_store_close(FastenStore* store);
  * (spec §8.2). On a table created by this library a (source_node_id,
  * monotonic_seq) clash is an error.
  *
- * @param store    Non-null handle returned by fasten_store_open().
+ * @param store    Non-null handle returned by fasten_store_connect().
  * @param row_json UTF-8 JSON object matching the fasten wire schema.
  *                 Required fields: id, wire_version, origin_id,
  *                 monotonic_seq, timestamp, code, action, severity,
@@ -1133,7 +1133,7 @@ typedef int32_t (*FastenInsertCallbackFn)(const char* row_json, void* userdata);
  * Create a store handle backed by a C insert callback.
  *
  * Use this to bridge an SDK-owned store into the fasten drainer without
- * migrating the store to fasten_store_open().  Returns NULL, with *out_err
+ * migrating the store to fasten_store_connect().  Returns NULL, with *out_err
  * set, when `fn` is NULL.
  *
  * @param fn       Insert callback; must be non-null.
@@ -1172,7 +1172,7 @@ typedef void (*FastenStoredRowFn)(const char* row_json, void* userdata);
  * and then stopped. Rows it could not write are reported in an
  * `audit_drain_install_incomplete` sys event.
  *
- * @param store        Non-null handle from fasten_store_open() or
+ * @param store        Non-null handle from fasten_store_connect() or
  *                     fasten_store_from_callback().
  * @param config_json  NULL for the defaults, or a JSON object with any of
  *                     "capacity" (max queued + in-flight rows, default
@@ -1207,7 +1207,7 @@ typedef void (*FastenStoredRowFn)(const char* row_json, void* userdata);
  *
  * @return FASTEN_OK on success, error code otherwise.
  */
-FastenErrorCode fasten_drainer_install(
+FastenErrorCode fasten_drainer_start(
     FastenStore*      store,
     const char*       config_json,
     FastenSysLogFn    sys_log,
@@ -1299,10 +1299,10 @@ typedef struct FastenStreamStore FastenStreamStore;
  *
  * @param backend       "sqlite" or "postgres".
  * @param connstr       A file path (or ":memory:") for SQLite, a DSN for
- *                      PostgreSQL; sslmode as for fasten_store_open().
+ *                      PostgreSQL; sslmode as for fasten_store_connect().
  * @param table         A name, or for PostgreSQL also "schema.name"; the
  *                      schema is created if absent.
- * @param options_json  NULL, or a JSON object, as for fasten_store_open():
+ * @param options_json  NULL, or a JSON object, as for fasten_store_connect():
  *                      {"wal": false} for SQLite, {"pool_size": n} for
  *                      PostgreSQL.
  * @param out_store     Non-null; set on success to the handle. Close it

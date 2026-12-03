@@ -231,7 +231,7 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ### Added: opening an audit table read-only in fasten-core
 
-- fasten-core: `fasten_store_open_readonly` opens an existing table without
+- fasten-core: `fasten_store_connect_readonly` opens an existing table without
   creating or altering anything, and every write through it fails, so a
   verifier or an auditor can run with read-only credentials. A missing file
   or table is an error rather than a new empty table, and so is a table
@@ -262,14 +262,15 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ### Changed: opening a fasten-core store and installing its drainer (breaking for C callers)
 
-- fasten-core: `fasten_store_open` takes an options JSON (`{"wal": false}`
-  turns off SQLite's WAL) and, like `fasten_store_open_readonly`, sets the
-  handle through an out pointer and returns an error code:
+- fasten-core: `fasten_store_connect` replaces `fasten_store_open`. It takes
+  an options JSON (`{"wal": false}` turns off SQLite's WAL) and, like
+  `fasten_store_connect_readonly`, sets the handle through an out pointer
+  and returns an error code:
   `FASTEN_ERR_BAD_TABLE`, `FASTEN_ERR_BAD_BACKEND` or `FASTEN_ERR_BACKEND`
   tell a refused table name, an unknown backend and a database that cannot
   be opened apart. The Go, Python, Java, Node and Swift bindings in
   `fasten-core/bindings` follow.
-- fasten-core: one `fasten_drainer_install(store, config_json, sys_log,
+- fasten-core: one `fasten_drainer_start(store, config_json, sys_log,
   sys_log_userdata, on_stored, on_stored_userdata, out_err)` replaces
   `fasten_drainer_install` and `fasten_drainer_install_with_sys_log`. The
   settings are a JSON object (`capacity`, `retry_initial_ms`,

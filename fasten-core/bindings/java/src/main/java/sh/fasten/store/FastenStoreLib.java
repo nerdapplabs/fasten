@@ -26,7 +26,7 @@ interface FastenStoreLib extends Library {
 
     // C ABI
 
-    int fasten_store_open(
+    int fasten_store_connect(
         String backend,
         String connstr,
         String table,

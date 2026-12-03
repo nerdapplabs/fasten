@@ -68,7 +68,7 @@ _ffi = cffi.FFI()
 _ffi.cdef("""
     typedef struct FastenStore FastenStore;
 
-    int fasten_store_open(
+    int fasten_store_connect(
         const char*   backend,
         const char*   connstr,
         const char*   table,
@@ -130,7 +130,7 @@ class FastenStore:
         """
         out_err_p = _ffi.new("char*[1]", [_ffi.NULL])
         handle_p = _ffi.new("FastenStore*[1]", [_ffi.NULL])
-        rc = _lib.fasten_store_open(
+        rc = _lib.fasten_store_connect(
             backend.encode(),
             connstr.encode(),
             table.encode(),

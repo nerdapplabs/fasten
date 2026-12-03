@@ -45,7 +45,7 @@ public final class FastenStore implements AutoCloseable {
     public static FastenStore open(String backend, String connstr, String table) {
         var errRef = new PointerByReference(Pointer.NULL);
         var storeRef = new PointerByReference(Pointer.NULL);
-        if (LIB.fasten_store_open(backend, connstr, table, null, storeRef, errRef) != 0) {
+        if (LIB.fasten_store_connect(backend, connstr, table, null, storeRef, errRef) != 0) {
             throw new FastenStoreException(takeError(errRef));
         }
         return new FastenStore(storeRef.getValue());

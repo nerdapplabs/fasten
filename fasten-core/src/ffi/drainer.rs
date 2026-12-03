@@ -169,7 +169,7 @@ unsafe impl<F> Sync for Host<F> {}
 ///                 no rows to return, so it is refused there.
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn fasten_drainer_install(
+pub unsafe extern "C" fn fasten_drainer_start(
     handle: *mut FastenStoreHandle,
     config_json: *const c_char,
     sys_log: Option<FastenSysLogFn>,
@@ -337,7 +337,7 @@ pub unsafe extern "C" fn fasten_drainer_close(handle: *mut FastenStoreHandle) {
 mod tests {
     use super::*;
 
-    /// `fasten_drainer_install` with these settings, no jitter, and `sys_log`.
+    /// `fasten_drainer_start` with these settings, no jitter, and `sys_log`.
     unsafe fn install(
         h: *mut FastenStoreHandle,
         capacity: u64,
@@ -351,7 +351,7 @@ mod tests {
             "retry_jitter": false, "max_attempts": max_attempts,
         });
         let cfg = CString::new(cfg.to_string()).unwrap();
-        fasten_drainer_install(h, cfg.as_ptr(), sys_log, std::ptr::null_mut(), None, std::ptr::null_mut(), std::ptr::null_mut())
+        fasten_drainer_start(h, cfg.as_ptr(), sys_log, std::ptr::null_mut(), None, std::ptr::null_mut(), std::ptr::null_mut())
     }
     use crate::ffi::{fasten_store_close, fasten_store_from_callback};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -733,14 +733,14 @@ mod tests {
         let cs = |s: &str| CString::new(s).unwrap();
         let mut h: *mut FastenStoreHandle = std::ptr::null_mut();
         let rc = unsafe {
-            super::super::fasten_store_open(
+            super::super::fasten_store_connect(
                 cs("sqlite").as_ptr(), cs(":memory:").as_ptr(), cs("audit_log").as_ptr(), std::ptr::null(), &mut h,
                 std::ptr::null_mut(),
             )
         };
         assert_eq!(rc, FastenErrorCode::Ok);
         let rc = unsafe {
-            fasten_drainer_install(h, std::ptr::null(), None, std::ptr::null_mut(), Some(record_stored), std::ptr::null_mut(), std::ptr::null_mut())
+            fasten_drainer_start(h, std::ptr::null(), None, std::ptr::null_mut(), Some(record_stored), std::ptr::null_mut(), std::ptr::null_mut())
         };
         assert_eq!(rc, FastenErrorCode::Ok);
         for id in ["s-1", "s-2"] {
@@ -778,7 +778,7 @@ mod tests {
             let cfg = cfg.map(|c| CString::new(c).unwrap());
             let mut err: *mut c_char = std::ptr::null_mut();
             let rc = unsafe {
-                fasten_drainer_install(
+                fasten_drainer_start(
                     h, cfg.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()), None, std::ptr::null_mut(), stored,
                     std::ptr::null_mut(), &mut err,
                 )

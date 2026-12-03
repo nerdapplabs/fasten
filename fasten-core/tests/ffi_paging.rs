@@ -26,7 +26,7 @@ struct FastenChainVerifier {
 }
 
 extern "C" {
-    fn fasten_store_open(backend: *const c_char, connstr: *const c_char, table: *const c_char, options_json: *const c_char, out_store: *mut *mut FastenStore, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_store_connect(backend: *const c_char, connstr: *const c_char, table: *const c_char, options_json: *const c_char, out_store: *mut *mut FastenStore, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_store_close(store: *mut FastenStore);
     fn fasten_store_free_str(s: *mut c_char);
     fn fasten_chain_seal(prev_hash: *const c_char, row_json: *const c_char, out_row_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
@@ -118,7 +118,7 @@ impl Drop for Store {
 
 fn open(backend: &str, connstr: &str, table: &str) -> Store {
     let mut h = null_mut();
-    let rc = unsafe { fasten_store_open(cs(backend).as_ptr(), cs(connstr).as_ptr(), cs(table).as_ptr(), null(), &mut h, null_mut()) };
+    let rc = unsafe { fasten_store_connect(cs(backend).as_ptr(), cs(connstr).as_ptr(), cs(table).as_ptr(), null(), &mut h, null_mut()) };
     assert_eq!(rc, FastenErrorCode::Ok, "open {backend}");
     Store(h)
 }
