@@ -346,8 +346,8 @@ pub trait Store: Send + Sync {
 
     /// The reader's read: rows matching `q`, newest first (timestamp, then
     /// `monotonic_seq`), at most `q.limit` (0 for all) after skipping
-    /// `q.offset`, read as stored.
-    fn read_rows(&self, _q: &AuditQuery) -> Result<Vec<ChainRow>, Error> {
+    /// `q.offset`, read as stored, each with its `pii_in_detail`.
+    fn read_rows(&self, _q: &AuditQuery) -> Result<Vec<ReplicatedRow>, Error> {
         Err(Error::Unsupported("read_rows"))
     }
 
@@ -356,8 +356,9 @@ pub trait Store: Send + Sync {
         Err(Error::Unsupported("count_rows"))
     }
 
-    /// A free-text search of `detail` (spec §9), newest first.
-    fn search_rows(&self, _s: &AuditSearch) -> Result<Vec<ChainRow>, Error> {
+    /// A free-text search of `detail` (spec §9), newest first, each row with
+    /// its `pii_in_detail`.
+    fn search_rows(&self, _s: &AuditSearch) -> Result<Vec<ReplicatedRow>, Error> {
         Err(Error::Unsupported("search_rows"))
     }
 
@@ -369,8 +370,9 @@ pub trait Store: Send + Sync {
 
     /// The node's newest `limit` rows by `monotonic_seq`, oldest first, read
     /// as stored: the doctor's chain sample. Ordered by seq, not time, so a
-    /// clock step back does not read as a break.
-    fn chain_tail(&self, _source_node_id: &str, _limit: u32) -> Result<Vec<ChainRow>, Error> {
+    /// clock step back does not read as a break. Each row has its
+    /// `pii_in_detail`.
+    fn chain_tail(&self, _source_node_id: &str, _limit: u32) -> Result<Vec<ReplicatedRow>, Error> {
         Err(Error::Unsupported("chain_tail"))
     }
 

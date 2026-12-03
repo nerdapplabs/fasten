@@ -12,11 +12,13 @@ type Core = fasten_core::store::stream_postgres::PostgresStreamStore;
 /// reads and appends to what another wrote.
 ///
 /// The store holds up to four connections, opened as calls overlap. A
-/// connection found closed is opened again before the next call. A read or purge that loses its connection
-/// (by the rule of [`crate::PostgresStore`]: a socket error, a closed
-/// client, or SQLSTATE class 08 or 57 other than 57014) runs once more on a
-/// new one. An INSERT is never run again, since it may have committed: the
-/// write fails and the stream counts it.
+/// connection found closed is opened again before the next call, and before
+/// an insert or purge one the server ended while idle is too. A read that
+/// loses its connection (by the rule of [`crate::PostgresStore`]: a socket
+/// error, a closed client, or SQLSTATE class 08 or 57 other than 57014) runs
+/// once more on a new one. An insert or purge is never run again, since it
+/// may have committed: the call fails, and the stream counts a failed
+/// write.
 ///
 /// ```no_run
 /// use std::sync::Arc;

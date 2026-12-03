@@ -75,7 +75,7 @@ fn run(label: &str, open: &dyn Fn(&str) -> Box<dyn Store>) {
                 }
                 "query" => {
                     let q: AuditQuery = serde_json::from_value(step["filter"].clone()).unwrap();
-                    assert_eq!(ids(&store.read_rows(&q).unwrap(), |r| &r.id), expect["ids"], "{at}");
+                    assert_eq!(ids(&store.read_rows(&q).unwrap(), |r| &r.row.id), expect["ids"], "{at}");
                 }
                 "count" => {
                     let q: AuditQuery = serde_json::from_value(step["filter"].clone()).unwrap();
@@ -89,7 +89,7 @@ fn run(label: &str, open: &dyn Fn(&str) -> Box<dyn Store>) {
                         limit: step["limit"].as_u64().map_or(0, |l| u32::try_from(l).unwrap()),
                         tenant_id: step["tenant_id"].as_str().map(str::to_string),
                     };
-                    assert_eq!(ids(&store.search_rows(&s).unwrap(), |r| &r.id), expect["ids"], "{at}");
+                    assert_eq!(ids(&store.search_rows(&s).unwrap(), |r| &r.row.id), expect["ids"], "{at}");
                 }
                 "sources" => {
                     let got = serde_json::to_value(store.sources(None, None).unwrap()).unwrap();
@@ -98,7 +98,7 @@ fn run(label: &str, open: &dyn Fn(&str) -> Box<dyn Store>) {
                 "chain_tail" => {
                     let limit = u32::try_from(step["limit"].as_u64().unwrap()).unwrap();
                     let rows = store.chain_tail(step["node"].as_str().unwrap(), limit).unwrap();
-                    assert_eq!(ids(&rows, |r| &r.id), expect["ids"], "{at}");
+                    assert_eq!(ids(&rows, |r| &r.row.id), expect["ids"], "{at}");
                 }
                 "list_unshipped" => {
                     let limit = u32::try_from(step["limit"].as_u64().unwrap()).unwrap();

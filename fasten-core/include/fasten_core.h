@@ -33,8 +33,9 @@
  * same moment can still reach the freed handle, and a second close can
  * return while the first is still waiting. A call that starts later usually
  * gets FASTEN_ERR_NULL_ARG, but that is not guaranteed.
- * Don't call fasten_store_close() or fasten_drainer_close() from an insert
- * or sys_log callback on the same handle: they wait for that callback.
+ * Don't call fasten_store_close() or fasten_drainer_close() from an insert,
+ * sys_log or on_stored callback on the same handle: they wait for that
+ * callback.
  *
  * String arguments must be UTF-8; a string that isn't, including an
  * optional one such as a query filter, returns FASTEN_ERR_NULL_ARG.
@@ -98,8 +99,8 @@ typedef enum {
  * @param options_json  NULL, or a JSON object: {"wal": false} turns off
  *                 SQLite's WAL (on by default); {"pool_size": n} lets a
  *                 PostgreSQL store hold up to n connections (default 4,
- *                 n above 0), opened as calls overlap. Each backend ignores
- *                 the other's option; any other key or a pool_size of 0 is
+ *                 n from 1 to 64), opened as calls overlap. Each backend ignores
+ *                 the other's option; any other key or a pool_size outside that is
  *                 FASTEN_ERR_BAD_JSON.
  * @param out_store  Non-null; set on success to the handle. Close it with
  *                 fasten_store_close().
@@ -729,7 +730,8 @@ void fasten_chain_verifier_free(FastenChainVerifier* verifier);
 /*
  * The audit reads the HTTP readers serve: newest first (timestamp, then
  * monotonic_seq), with the reader's filters. Rows come out as in the Chain
- * functions above, with every detail token as stored. A callback store does
+ * functions above, with every detail token as stored, and each with its
+ * pii_in_detail, which the hash leaves out. A callback store does
  * not read and returns FASTEN_ERR_BACKEND. Every output pointer must be
  * non-NULL.
  *
@@ -1191,7 +1193,10 @@ typedef void (*FastenStoredRowFn)(const char* row_json, void* userdata);
  *                     thread, once per row; NULL for none. When set, rows
  *                     are written as fasten_store_insert_returning() writes
  *                     them. A callback store holds no rows to return, so
- *                     setting it there is FASTEN_ERR_BACKEND.
+ *                     setting it there is FASTEN_ERR_BACKEND. The drain
+ *                     thread waits for it, holding the row's queue slot: it
+ *                     must not call fasten_drainer_enqueue, flush, close or
+ *                     install on the same handle.
  * @param on_stored_userdata  Passed to `on_stored`.
  * @param out_err      Set on error; may be NULL.
  *

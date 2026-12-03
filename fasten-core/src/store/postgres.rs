@@ -138,7 +138,7 @@ fn parse_dsn(dsn: &str) -> Result<pg::Config, Error> {
 /// - `verify-ca` uses TLS and checks the certificate but not the host name;
 /// - `disable` uses plaintext.
 ///
-/// `verify-full` is strict in every SDK; libpq's `require` (Python, C++)
+/// `verify-full` is strict in every SDK; libpq's `require` (and Go's lib/pq)
 /// does not check the certificate.
 ///
 /// Without the feature, connects with `NoTls` and refuses a DSN that asks for
@@ -300,18 +300,29 @@ impl<T> Pool<T> {
         Self { slots, next: std::sync::atomic::AtomicUsize::new(0) }
     }
 
-    /// A free slot, or the next one in turn once it is free.
+    /// A free slot holding a connection; else a free empty one, so a new
+    /// connection is opened only when every connected slot is busy; else the
+    /// next slot in turn, once it is free.
     pub(crate) fn checkout(&self) -> std::sync::MutexGuard<'_, Option<T>> {
-        let n = self.slots.len();
-        let start = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % n;
-        for i in 0..n {
-            match self.slots[(start + i) % n].try_lock() {
-                Ok(slot) => return slot,
-                Err(std::sync::TryLockError::Poisoned(p)) => return p.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => {}
+        let mut empty = None;
+        for s in &self.slots {
+            let slot = match s.try_lock() {
+                Ok(slot) => slot,
+                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => continue,
+            };
+            if slot.is_some() {
+                return slot;
+            }
+            if empty.is_none() {
+                empty = Some(slot);
             }
         }
-        self.slots[start].lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        if let Some(slot) = empty {
+            return slot;
+        }
+        let i = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % self.slots.len();
+        self.slots[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// A slot holding a connection `healthy` accepts: the next free slot's
@@ -350,7 +361,7 @@ impl<T> Pool<T> {
 
 /// How long a call that must run once waits to learn whether an idle
 /// connection still works.
-const VALID_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const VALID_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Which time columns are TIMESTAMPTZ, as in Go's own tables, rather than
 /// the TEXT the other stores declare.
@@ -410,6 +421,7 @@ impl PostgresStore {
 
         let mut client = connect_client(dsn)?;
         migrate(&mut client, table, bare, schema)?;
+        refuse_short_timestamp(&mut client, table, bare, schema)?;
         let types = column_types(&mut client, bare, schema)?;
         let insert_sql = build_insert_sql(table, &types);
         let stmt = client.prepare(&insert_sql)?;
@@ -645,9 +657,11 @@ impl PostgresStore {
             };
             let written = execute_insert(&mut tx, stmt, &stored, column_seq(&stored)?, detail, bare)?;
             if written == 0 {
-                // The id was stored under another node's lock meanwhile.
+                // The id was stored under another node's lock meanwhile; or,
+                // with no row under it, the database dropped the insert (a
+                // trigger, say), and sending it again is dropped too.
                 let held = held_row(&mut tx, &held_sql, &row.id)?
-                    .ok_or_else(|| Error::Store(format!("row {}: not inserted and not stored", row.id)))?;
+                    .ok_or_else(|| Error::RowRejected(format!("row {}: not inserted and not stored", row.id)))?;
                 tx.commit()?;
                 return Ok(held);
             }
@@ -670,10 +684,10 @@ impl PostgresStore {
     }
 
     /// Chain rows from a statement over this table's select list.
-    fn chain_read(&self, sql: &str, values: &[Box<dyn ToSql + Sync>]) -> Result<Vec<ChainRow>, Error> {
+    fn chain_read(&self, sql: &str, values: &[Box<dyn ToSql + Sync>]) -> Result<Vec<ReplicatedRow>, Error> {
         let refs: Vec<&(dyn ToSql + Sync)> = values.iter().map(AsRef::as_ref).collect();
         let rows = self.with_reconnect(|inner| Ok(inner.client.query(sql, &refs)?))?;
-        rows.iter().map(chain_row_from_pg).collect()
+        rows.iter().map(flagged_from_pg).collect()
     }
 
     /// The rows matching `filter`, ordered by `order`.
@@ -717,7 +731,7 @@ impl PostgresStore {
 }
 
 impl Store for PostgresStore {
-    fn read_rows(&self, q: &AuditQuery) -> Result<Vec<ChainRow>, Error> {
+    fn read_rows(&self, q: &AuditQuery) -> Result<Vec<ReplicatedRow>, Error> {
         let q = &self.utc_bounds(q);
         let (mut conds, params) = q.conditions("source_node_id", |n| self.ts_param(n), |n| format!("${n}"));
         let mut values: Vec<Box<dyn ToSql + Sync>> = params.into_iter().map(|p| Box::new(p) as Box<dyn ToSql + Sync>).collect();
@@ -746,13 +760,17 @@ impl Store for PostgresStore {
         Ok(n.unsigned_abs())
     }
 
-    fn search_rows(&self, s: &AuditSearch) -> Result<Vec<ChainRow>, Error> {
+    fn search_rows(&self, s: &AuditSearch) -> Result<Vec<ReplicatedRow>, Error> {
         // A TIMESTAMPTZ column is never NULL-coalesced to text.
         let ts = if self.tz.timestamp { "timestamp" } else { "COALESCE(timestamp, '')" };
         // E'\\' is one backslash whatever standard_conforming_strings says.
-        let mut conds = vec![format!("{ts} >= {}", self.ts_param(1)), "detail ILIKE $2 ESCAPE E'\\\\'".to_string()];
-        let mut values: Vec<Box<dyn ToSql + Sync>> =
-            vec![Box::new(self.utc_bound(&s.since)), Box::new(super::stream::like_pattern(&s.q))];
+        let mut conds = vec!["detail ILIKE $1 ESCAPE E'\\\\'".to_string()];
+        let mut values: Vec<Box<dyn ToSql + Sync>> = vec![Box::new(super::stream::like_pattern(&s.q))];
+        // An empty since is no lower bound: cast to TIMESTAMPTZ it is an error.
+        if !s.since.is_empty() {
+            values.push(Box::new(self.utc_bound(&s.since)));
+            conds.push(format!("{ts} >= {}", self.ts_param(values.len())));
+        }
         if let Some(u) = s.until.as_deref().filter(|u| !u.is_empty()) {
             values.push(Box::new(self.utc_bound(u)));
             conds.push(format!("{ts} <= {}", self.ts_param(values.len())));
@@ -804,7 +822,7 @@ impl Store for PostgresStore {
             .collect()
     }
 
-    fn chain_tail(&self, source_node_id: &str, limit: u32) -> Result<Vec<ChainRow>, Error> {
+    fn chain_tail(&self, source_node_id: &str, limit: u32) -> Result<Vec<ReplicatedRow>, Error> {
         let sql = format!(
             "SELECT {} FROM {} WHERE source_node_id = $1 ORDER BY monotonic_seq DESC LIMIT {limit}",
             self.columns, self.table
@@ -961,13 +979,7 @@ impl Store for PostgresStore {
             );
             self.with_reconnect(|inner| Ok(inner.client.query(sql.as_str(), &[&limit])?))?
         };
-        rows.iter()
-            .map(|r| {
-                let row = row_from_pg(r)?;
-                let detail: String = column(r, 18, &format!("row {}", row.id))?;
-                Ok(ReplicatedRow { row: chain_row(&row, &detail)?, pii_in_detail: row.pii_in_detail })
-            })
-            .collect()
+        rows.iter().map(flagged_from_pg).collect()
     }
 
     fn ingest_replicated(&self, rows: &[ReplicatedRow], local_node_id: Option<&str>) -> Result<IngestResult, Error> {
@@ -1333,6 +1345,40 @@ fn column_info(
     Ok(rows.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect())
 }
 
+/// Refuse a TIMESTAMPTZ `timestamp` that keeps fewer than 6 fractional
+/// digits, directly or through a domain: a sealed time would be stored cut
+/// short, and the row would no longer verify. `format_type` in
+/// [`column_info`] leaves the precision out, so it is read here.
+/// `shipped_at` is not hashed (spec §1.1), so its precision does not matter.
+fn refuse_short_timestamp(
+    client: &mut impl pg::GenericClient,
+    table: &str,
+    bare: &str,
+    schema: Option<&str>,
+) -> Result<(), Error> {
+    let row = client.query_opt(
+        "SELECT CASE WHEN t.typtype = 'd' THEN t.typtypmod ELSE a.atttypmod END, \
+                format_type(CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE a.atttypid END, NULL)::text \
+         FROM (SELECT to_regclass(CASE WHEN $1::text IS NULL THEN quote_ident($2) \
+                                  ELSE quote_ident($1) || '.' || quote_ident($2) END) AS oid) c \
+         JOIN pg_attribute a ON a.attrelid = c.oid \
+         JOIN pg_type t ON t.oid = a.atttypid \
+         WHERE a.attname = 'timestamp' AND NOT a.attisdropped",
+        &[&schema.map(str::to_lowercase), &bare.to_lowercase()],
+    )?;
+    // For TIMESTAMPTZ the typmod is the precision; -1 is the default, 6.
+    if let Some(r) = row {
+        let (typmod, ty): (i32, String) = (r.get(0), r.get(1));
+        if ty == "timestamp with time zone" && (0..6).contains(&typmod) {
+            return Err(Error::Store(format!(
+                "{table}: column timestamp is TIMESTAMPTZ({typmod}), which keeps {typmod} fractional digits; \
+                 a sealed time has 6, so stored rows would not verify"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// [`column_info`] without the privileges.
 fn column_types(
     client: &mut impl pg::GenericClient,
@@ -1344,6 +1390,12 @@ fn column_types(
 
 /// `to_char` pattern for the canonical timestamp (spec 4.3).
 const CANONICAL_TS: &str = "YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"";
+
+/// Indexes `migrate` creates whenever it runs but does not run for: a table
+/// an older core, Rust or C++ created lacks only these, and building them
+/// would need a role that may create in the schema, and would hold off every
+/// writer while it ran.
+const OPTIONAL_INDEXES: [&str; 2] = ["unshipped", "pii"];
 
 /// Row columns a table the Python store created lacks. `migrate` adds them
 /// with the chain columns.
@@ -1388,7 +1440,10 @@ fn schema_missing(
         matches!(t.as_str(), "smallint" | "integer" | "bigint")
     });
     Ok(Missing {
-        indexes: !audit_indexes(&bare, &bare, pii_index, true).iter().all(|(name, _)| has(name)),
+        indexes: !audit_indexes(&bare, &bare, pii_index, true)
+            .iter()
+            .filter(|(name, _)| !OPTIONAL_INDEXES.iter().any(|s| name.ends_with(&format!("_{s}"))))
+            .all(|(name, _)| has(name)),
         node_seq_index: !has(&object_name("uq", &bare, "node_seq", true)) && !has(&object_name("idx", &bare, "node_seq", true)),
         pii_index,
         columns: added_columns(true).into_iter().filter(|(name, _)| !types.iter().any(|(h, _)| h == name)).collect(),
@@ -1567,9 +1622,14 @@ fn row_from_pg(r: &pg::Row) -> Result<Row, Error> {
 
 /// A selected row for verification, its `detail` parsed from the column text.
 fn chain_row_from_pg(r: &pg::Row) -> Result<ChainRow, Error> {
+    Ok(flagged_from_pg(r)?.row)
+}
+
+/// A stored row as hashed, with its `pii_in_detail`, which the hash leaves out.
+fn flagged_from_pg(r: &pg::Row) -> Result<ReplicatedRow, Error> {
     let row = row_from_pg(r)?;
     let detail: String = column(r, 18, &format!("row {}", row.id))?;
-    chain_row(&row, &detail)
+    Ok(ReplicatedRow { row: chain_row(&row, &detail)?, pii_in_detail: row.pii_in_detail })
 }
 
 #[cfg(test)]
@@ -2161,6 +2221,46 @@ CREATE TABLE IF NOT EXISTS {table} (
 );
 CREATE INDEX IF NOT EXISTS idx_{table}_ts ON {table}(timestamp);
 CREATE INDEX IF NOT EXISTS idx_{table}_unshipped ON {table}(shipped_at) WHERE shipped_at IS NULL;";
+
+    /// A TIMESTAMPTZ `timestamp` keeping fewer than 6 fractional digits
+    /// would store a sealed time cut short, and the row would not verify: the
+    /// store refuses the table at open, through a domain too. `shipped_at` is
+    /// not hashed, and TIMESTAMPTZ(6) keeps every digit.
+    #[test]
+    fn a_timestamptz_timestamp_below_microseconds_is_refused_at_open() {
+        let Some(dsn) = dsn() else { return };
+        let mut c = connect_client(&dsn).unwrap();
+        let cases = [
+            ("fasten_sc_pg_tz3", "TIMESTAMPTZ(3)", "TIMESTAMPTZ", Some(3)),
+            ("fasten_sc_pg_tz0", "TIMESTAMPTZ(0)", "TIMESTAMPTZ", Some(0)),
+            ("fasten_sc_pg_tzd", "fasten_sc_ts3", "TIMESTAMPTZ", Some(3)),
+            ("fasten_sc_pg_tz6", "TIMESTAMPTZ(6)", "TIMESTAMPTZ(3)", None),
+        ];
+        c.batch_execute("DROP DOMAIN IF EXISTS fasten_sc_ts3 CASCADE; CREATE DOMAIN fasten_sc_ts3 AS TIMESTAMPTZ(3);").unwrap();
+        for (table, ts, shipped, refused) in cases {
+            c.batch_execute(&format!("DROP TABLE IF EXISTS {table}")).unwrap();
+            let ddl = GO_PG_DDL
+                .replace("{table}", table)
+                .replace("timestamp      TIMESTAMPTZ NOT NULL", &format!("timestamp      {ts} NOT NULL"))
+                .replace("shipped_at     TIMESTAMPTZ,", &format!("shipped_at     {shipped},"));
+            c.batch_execute(&ddl).unwrap();
+            match (PostgresStore::connect(&dsn, table), refused) {
+                (Err(e), Some(p)) => {
+                    let e = e.to_string();
+                    assert!(e.contains("column timestamp") && e.contains(&format!("{p} fractional digits")), "{table}: {e}");
+                }
+                (Ok(store), None) => {
+                    let mut r = make_row("evt-tz6", "TZ6");
+                    r.timestamp = "2026-05-07T00:00:00.123456Z".into();
+                    store.insert(&r).unwrap();
+                    assert!(crate::chain::verify_chain(&store.chain_rows(&Filter::default()).unwrap()).ok, "{table}");
+                }
+                (got, want) => panic!("{table}: got {:?}, want refused {want:?}", got.err()),
+            }
+            c.batch_execute(&format!("DROP TABLE IF EXISTS {table}")).unwrap();
+        }
+        c.batch_execute("DROP DOMAIN IF EXISTS fasten_sc_ts3").unwrap();
+    }
 
     /// Every write lands in Go's own table, the columns stay TIMESTAMPTZ,
     /// and the chain still verifies, in any session time zone.

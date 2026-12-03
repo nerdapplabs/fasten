@@ -156,6 +156,26 @@ fn writes_on_one_node_from_many_threads_make_one_chain() {
     assert!(v.ok, "{:?}", v.reason);
 }
 
+/// Calls one after another reuse the connection the store has: a pool of
+/// 4 holds one connection, not one per slot.
+#[test]
+fn sequential_calls_reuse_one_connection() {
+    let Some(dsn) = dsn() else { return };
+    let t = Table::new(&dsn, "fasten_pool_seq");
+    let app = format!("fasten_seq_{}", std::process::id());
+    let sep = if dsn.contains('?') { '&' } else { '?' };
+    let store = PostgresStore::connect_pooled(&format!("{dsn}{sep}application_name={app}"), &t.1, 4).unwrap();
+    for _ in 0..8 {
+        store.count_rows(&AuditQuery::default()).unwrap();
+    }
+    let mut admin = fasten_core::store::postgres::connect_client(&dsn).unwrap();
+    let open: i64 = admin
+        .query_one("SELECT count(*) FROM pg_stat_activity WHERE application_name = $1", &[&app])
+        .unwrap()
+        .get(0);
+    assert_eq!(open, 1);
+}
+
 /// A failed reconnect is reported by kind: the driver's message, which
 /// names the role here, is left out. The first connect says what is wrong.
 #[test]

@@ -8,6 +8,7 @@
 #![cfg(feature = "sqlite")]
 
 use fasten_core::chain::verify_chain;
+use fasten_core::replication::ReplicatedRow;
 use fasten_core::store::{AuditQuery, AuditSearch};
 use fasten_core::{Row, SqliteStore, Store};
 
@@ -35,15 +36,19 @@ fn row(id: &str, node: &str, ts: &str, tenant: Option<&str>, detail: serde_json:
     }
 }
 
-fn ids(rows: &[fasten_core::chain::ChainRow]) -> Vec<&str> {
-    rows.iter().map(|r| r.id.as_str()).collect()
+fn ids(rows: &[ReplicatedRow]) -> Vec<&str> {
+    rows.iter().map(|r| r.row.id.as_str()).collect()
+}
+
+fn flags(rows: &[ReplicatedRow]) -> Vec<bool> {
+    rows.iter().map(|r| r.pii_in_detail).collect()
 }
 
 /// Fill `store` and check every read on it.
 fn check(label: &str, store: &dyn Store) {
     let rows = [
         row("a1", "node-a", "2026-01-01T00:00:00.000000Z", Some("t1"), serde_json::json!({"note": "ÉCOLE"})),
-        row("a2", "node-a", "2026-01-02T00:00:00.000000Z", Some("t1"), serde_json::json!({"note": "100% sure"})),
+        Row { pii_in_detail: true, ..row("a2", "node-a", "2026-01-02T00:00:00.000000Z", Some("t1"), serde_json::json!({"note": "100% sure"})) },
         row("b1", "node-b", "2026-01-03T00:00:00.000000Z", Some("t2"), serde_json::json!({"note": "école"})),
         row("a3", "node-a", "2026-01-04T00:00:00.000000Z", Some(""), serde_json::json!({"note": "a_b", "n": 1.0})),
     ];
@@ -53,6 +58,8 @@ fn check(label: &str, store: &dyn Store) {
     let read = |q: AuditQuery| store.read_rows(&q).unwrap();
     // Newest first.
     assert_eq!(ids(&read(AuditQuery::default())), ["a3", "b1", "a2", "a1"], "{label}");
+    // Each row comes back with its pii_in_detail, which the hash leaves out.
+    assert_eq!(flags(&read(AuditQuery::default())), [false, false, true, false], "{label}");
     let node_a = AuditQuery { source_node_id: Some("node-a".into()), ..Default::default() };
     assert_eq!(ids(&read(node_a.clone())), ["a3", "a2", "a1"], "{label}");
     assert_eq!(store.count_rows(&node_a).unwrap(), 3, "{label}");
@@ -75,7 +82,7 @@ fn check(label: &str, store: &dyn Store) {
     assert_eq!(ids(&read(window)), ["b1", "a2"], "{label}");
     // Detail numbers read back as stored.
     let a3 = &read(AuditQuery { request_id: Some("req-a3".into()), ..Default::default() })[0];
-    assert!(a3.detail.to_string().contains(r#""n":1.0"#), "{label}: {}", a3.detail);
+    assert!(a3.row.detail.to_string().contains(r#""n":1.0"#), "{label}: {}", a3.row.detail);
     // Search: case over all of Unicode, wildcards literal, bounds, tenant.
     let search = |q: &str, tenant: Option<&str>| {
         ids(&store
@@ -102,7 +109,9 @@ fn check(label: &str, store: &dyn Store) {
     // Chain tail: the newest by seq, oldest first, and it verifies.
     let tail = store.chain_tail("node-a", 2).unwrap();
     assert_eq!(ids(&tail), ["a2", "a3"], "{label}");
-    assert!(verify_chain(&store.chain_tail("node-a", 10).unwrap()).ok, "{label}");
+    assert_eq!(flags(&tail), [true, false], "{label}");
+    let whole: Vec<_> = store.chain_tail("node-a", 10).unwrap().into_iter().map(|r| r.row).collect();
+    assert!(verify_chain(&whole).ok, "{label}");
 }
 
 #[test]
@@ -174,6 +183,9 @@ fn postgres_reads_on_a_go_table() {
     let found = store.search_rows(&AuditSearch { q: "note".into(), since: "2026-01-01".into(), until: Some("2026-01-02".into()), ..Default::default() }).unwrap();
     assert_eq!(ids(&found), ["a2", "a1"]);
     assert_eq!(store.sources(None, Some("2026-01-02")).unwrap()[0].rows, 2);
+    // An empty since is every row, here as on a text column.
+    let all = store.search_rows(&AuditSearch { q: "note".into(), ..Default::default() }).unwrap();
+    assert_eq!(ids(&all), ["a3", "b1", "a2", "a1"]);
     c.batch_execute(&format!("DROP TABLE IF EXISTS {table}")).unwrap();
 }
 

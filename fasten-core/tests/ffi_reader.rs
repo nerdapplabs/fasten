@@ -188,7 +188,8 @@ fn a_callback_store_does_not_read() {
 
 fn open_code(backend: &str, connstr: &str, table: &str, options: Option<&str>) -> Result<Store, (FastenErrorCode, String)> {
     let options = options.map(cs);
-    let (mut p, mut err) = (null_mut(), null_mut());
+    // Not NULL: a failed open must set it to NULL.
+    let (mut p, mut err) = (std::ptr::NonNull::dangling().as_ptr(), null_mut());
     let rc = unsafe {
         fasten_store_open(cs(backend).as_ptr(), cs(connstr).as_ptr(), cs(table).as_ptr(), options.as_ref().map_or(null(), |o| o.as_ptr()), &mut p, &mut err)
     };
@@ -260,9 +261,43 @@ fn check_refusals(label: &str, s: &Store, postgres: bool) {
     }
 }
 
+/// An insert the database drops, here by a trigger, wrote nothing, and
+/// sending it again cannot store it: FASTEN_ERR_ROW_REJECTED, at seq 0 and at
+/// a seq of its own.
+fn check_dropped(label: &str, s: &Store) {
+    for (id, seq) in [("drop-0", 0), ("drop-7", 7)] {
+        let (code, msg) = insert_code(s, &wire_row(id, seq, "a")).unwrap_err();
+        assert_eq!(code, FastenErrorCode::ErrRowRejected, "{label}: {msg}");
+        assert!(msg.contains("not inserted and not stored"), "{label}: {msg}");
+    }
+}
+
 #[test]
 fn refused_rows_on_sqlite() {
     check_refusals("sqlite", &open("sqlite", ":memory:", "audit_log"), false);
+    let dir = std::env::temp_dir().join(format!("fasten-ffi-drop-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("a.db").to_str().unwrap().to_string();
+    let _ = std::fs::remove_file(&path);
+    let s = open("sqlite", &path, "audit_log");
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE TRIGGER drop_all BEFORE INSERT ON audit_log BEGIN SELECT RAISE(IGNORE); END")
+        .unwrap();
+    check_dropped("sqlite", &s);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A pool_size of 0 or above 64 is refused before any connection is made.
+#[cfg(feature = "postgres")]
+#[test]
+fn pool_size_is_capped() {
+    for size in ["0", "65", "4294967295"] {
+        let opts = format!(r#"{{"pool_size": {size}}}"#);
+        let (code, msg) = open_code("postgres", "postgres://nobody@127.0.0.1:1/none", "t", Some(&opts)).err().unwrap();
+        assert_eq!(code, FastenErrorCode::ErrBadJson, "{size}: {msg}");
+    }
 }
 
 #[cfg(feature = "postgres")]
@@ -276,7 +311,14 @@ fn refused_rows_on_postgres() {
     let mut c = fasten_core::store::postgres::connect_client(&dsn).unwrap();
     let _ = c.batch_execute(&format!("DROP TABLE IF EXISTS {table}"));
     {
-        check_refusals("postgres", &open("postgres", &dsn, &table), true);
+        let s = open("postgres", &dsn, &table);
+        check_refusals("postgres", &s, true);
+        c.batch_execute(&format!(
+            "CREATE OR REPLACE FUNCTION {table}_drop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+             CREATE TRIGGER {table}_drop BEFORE INSERT ON {table} FOR EACH ROW EXECUTE FUNCTION {table}_drop();"
+        ))
+        .unwrap();
+        check_dropped("postgres", &s);
     }
-    let _ = c.batch_execute(&format!("DROP TABLE IF EXISTS {table}"));
+    let _ = c.batch_execute(&format!("DROP TABLE IF EXISTS {table}; DROP FUNCTION IF EXISTS {table}_drop()"));
 }

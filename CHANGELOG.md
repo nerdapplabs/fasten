@@ -311,6 +311,11 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - C++: fasten-core carries its own SQLite. Do not open the audit database
   file with another SQLite library in the same process, such as the system
   libsqlite3: the two do not see each other's file locks.
+- C++: `PostgresStore` no longer connects through libpq. It does not read
+  `PGHOST`, `PGUSER`, `PGPASSWORD` or the other `PG*` variables, `.pgpass`
+  or `service=`, and refuses libpq-only parameters such as `sslrootcert`:
+  put everything in the connection string. `sslmode=require` now checks
+  the server certificate and host name, as `verify-full` does.
 
 ### Changed: Python's stores are fasten-core's
 
