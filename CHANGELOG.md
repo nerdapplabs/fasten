@@ -78,7 +78,7 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   registered code. Before, the call succeeded and a later reload dropped
   the code it added.
 
-### Fixed: log lines over the size cap keep their envelope (Python, Go, JS)
+### Fixed: log lines over the size cap keep their envelope (Python, Go, JS, Swift)
 
 - A sys or api line whose fields are over the 64 KiB cap
   (`FASTEN_MAX_DETAIL_BYTES`) keeps its envelope beside the truncation

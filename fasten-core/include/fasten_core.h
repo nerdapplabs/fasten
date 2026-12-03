@@ -615,8 +615,9 @@ FastenErrorCode fasten_store_chain_nodes(
  * The node's pages come from one snapshot: a read-only repeatable-read
  * transaction on PostgreSQL, a read transaction on SQLite in WAL mode. On
  * SQLite in rollback-journal mode each page is read on its own, since a
- * held read would block writers. The handle's connection is held until the
- * node is read, so other calls on the same handle wait meanwhile.
+ * held read would block writers. Except there, the handle's connection is
+ * held until the node is read, so other calls on the same handle wait
+ * meanwhile.
  *
  * A page holds about page_rows rows in monotonic_seq order and never ends
  * inside a seq: when the limit falls among rows that share one (an older

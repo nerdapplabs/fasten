@@ -649,7 +649,8 @@ impl Store for SqliteStore {
 
     /// In WAL mode every page comes from one read transaction, so from one
     /// snapshot, and writers on other connections are not held up; this
-    /// handle's connection is held until the node is read. In rollback-journal mode a read
+    /// handle's connection is held until the node is read. Outside WAL mode
+    /// each page takes the connection on its own. In rollback-journal mode a read
     /// transaction would block writers for as long as the node takes, so each
     /// page is read on its own there, as with [`Store::chain_page`].
     fn chain_pages(
