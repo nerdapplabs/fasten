@@ -1197,6 +1197,12 @@ fn execute_insert(
     detail_str: &str,
     bare: &str,
 ) -> Result<u64, Error> {
+    if let Some(field) = nul_field(row) {
+        return Err(Error::RowRejected(format!(
+            "row {}: {field} holds a NUL byte, which PostgreSQL text cannot store",
+            row.id
+        )));
+    }
     let pii: i16 = i16::from(row.pii_in_detail);
     let tenant: Option<&str> = row.tenant_id.as_deref();
     let shipped: Option<&str> = row.shipped_at.as_deref();
@@ -1387,6 +1393,39 @@ fn schema_missing(
         pii_index,
         columns: added_columns(true).into_iter().filter(|(name, _)| !types.iter().any(|(h, _)| h == name)).collect(),
     })
+}
+
+/// The first text field of `row` that holds a NUL byte, which a `PostgreSQL`
+/// TEXT column refuses; `detail` is JSON, where a NUL is escaped.
+fn nul_field(row: &Row) -> Option<&'static str> {
+    let opt = |v: &Option<String>| v.as_deref().unwrap_or("").contains('\0');
+    [
+        ("id", row.id.contains('\0')),
+        ("wire_version", row.wire_version.contains('\0')),
+        ("origin_id", row.origin_id.contains('\0')),
+        ("timestamp", row.timestamp.contains('\0')),
+        ("code", row.code.contains('\0')),
+        ("action", row.action.contains('\0')),
+        ("severity", row.severity.contains('\0')),
+        ("service_id", row.service_id.contains('\0')),
+        ("source_node_id", row.source_node_id.contains('\0')),
+        ("tenant_id", opt(&row.tenant_id)),
+        ("actor", row.actor.contains('\0')),
+        ("actor_kind", row.actor_kind.contains('\0')),
+        ("target", row.target.contains('\0')),
+        ("category", row.category.contains('\0')),
+        ("domain", row.domain.contains('\0')),
+        ("method", row.method.contains('\0')),
+        ("request_id", row.request_id.contains('\0')),
+        ("shipped_at", opt(&row.shipped_at)),
+        ("prev_hash", opt(&row.prev_hash)),
+        ("hash", opt(&row.hash)),
+        ("canonical_form_id", opt(&row.canonical_form_id)),
+        ("detail_salt", opt(&row.detail_salt)),
+        ("detail_commitment", opt(&row.detail_commitment)),
+    ]
+    .into_iter()
+    .find_map(|(name, has)| has.then_some(name))
 }
 
 /// Whether `col` is TIMESTAMPTZ in `types`, from `column_types`.

@@ -324,7 +324,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   data error, a constraint or a size limit, SQLSTATE class 22, 23 or 54;
   on SQLite a constraint or type mismatch) is `FASTEN_ERR_ROW_REJECTED`, so
   a caller drops the row rather than retrying it; it was
-  `FASTEN_ERR_BACKEND`. A PostgreSQL error's text ends with its SQLSTATE,
+  `FASTEN_ERR_BACKEND`. So are a row with a seq of its own at a seq
+  another row holds, and, on PostgreSQL, text with a NUL byte, which the
+  error names by field. A PostgreSQL error's text ends with its SQLSTATE,
   as `(SQLSTATE 54000)`.
 - fasten-core: a PostgreSQL error from the server now carries its message,
   as `postgres: db error: <message>`, where it read only

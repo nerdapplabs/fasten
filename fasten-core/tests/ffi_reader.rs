@@ -226,3 +226,57 @@ fn open_takes_options_and_reports_codes() {
     drop(take(err));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn insert_code(s: &Store, row: &Value) -> Result<(), (FastenErrorCode, String)> {
+    let mut err = null_mut();
+    let rc = unsafe { fasten_store_insert(s.0, cs(&row.to_string()).as_ptr(), &mut err) };
+    if rc == FastenErrorCode::Ok { Ok(()) } else { Err((rc, take(err))) }
+}
+
+fn wire_row(id: &str, seq: u64, actor: &str) -> Value {
+    json!({
+        "wire_version": "1", "id": id, "origin_id": id, "monotonic_seq": seq, "timestamp": "2026-01-01T00:00:00.000000Z",
+        "code": "REFUSE", "action": "a", "severity": "info", "service_id": "svc", "source_node_id": "node-r",
+        "tenant_id": null, "actor": actor, "actor_kind": "user", "target": "t", "category": "c", "domain": "d",
+        "method": "sdk", "request_id": "r", "detail": {}, "pii_in_detail": false, "shipped_at": null
+    })
+}
+
+/// A row that can never be stored is FASTEN_ERR_ROW_REJECTED: a row with a
+/// seq of its own at a seq another row holds, and on PostgreSQL text with a
+/// NUL byte, named by its field.
+fn check_refusals(label: &str, s: &Store, postgres: bool) {
+    insert_code(s, &wire_row("own-1", 1, "a")).unwrap();
+    let (code, msg) = insert_code(s, &wire_row("own-2", 1, "a")).unwrap_err();
+    assert_eq!(code, FastenErrorCode::ErrRowRejected, "{label}: {msg}");
+    assert!(msg.contains("seq clash") && msg.contains("own-1"), "{label}: {msg}");
+    let nul = insert_code(s, &wire_row("nul-1", 0, "a\u{0}b"));
+    if postgres {
+        let (code, msg) = nul.unwrap_err();
+        assert_eq!(code, FastenErrorCode::ErrRowRejected, "{msg}");
+        assert!(msg.contains("actor holds a NUL byte"), "{msg}");
+    } else {
+        nul.unwrap();
+    }
+}
+
+#[test]
+fn refused_rows_on_sqlite() {
+    check_refusals("sqlite", &open("sqlite", ":memory:", "audit_log"), false);
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+fn refused_rows_on_postgres() {
+    let Some(dsn) = std::env::var("FASTEN_TEST_POSTGRES_DSN").ok().filter(|d| !d.is_empty()) else {
+        assert!(std::env::var("FASTEN_REQUIRE_POSTGRES").as_deref() != Ok("1"), "FASTEN_TEST_POSTGRES_DSN is not set");
+        return;
+    };
+    let table = format!("ffi_refuse_{}", std::process::id());
+    let mut c = fasten_core::store::postgres::connect_client(&dsn).unwrap();
+    let _ = c.batch_execute(&format!("DROP TABLE IF EXISTS {table}"));
+    {
+        check_refusals("postgres", &open("postgres", &dsn, &table), true);
+    }
+    let _ = c.batch_execute(&format!("DROP TABLE IF EXISTS {table}"));
+}
