@@ -60,7 +60,7 @@ const VoidPtr   = ref.refType(ref.types.void);
 const StringPtr = ref.refType('string');
 
 const lib = ffi.Library(findLib(), {
-  fasten_store_open:     [VoidPtr,   ['string', 'string', 'string', StringPtr]],
+  fasten_store_open:     ['int',     ['string', 'string', 'string', 'string', ref.refType(VoidPtr), StringPtr]],
   fasten_store_insert:   ['int',     [VoidPtr,  'string', StringPtr]],
   fasten_store_ping:     ['int',     [VoidPtr,  StringPtr]],
   fasten_store_close:    ['void',    [VoidPtr]],
@@ -95,11 +95,12 @@ export class FastenStore {
    */
   static open(backend, connstr, table = 'audit_log') {
     const outErr = ref.alloc(StringPtr, ref.NULL);
-    const handle = lib.fasten_store_open(backend, connstr, table, outErr);
-    if (handle.isNull()) {
+    const outStore = ref.alloc(VoidPtr, ref.NULL);
+    const rc = lib.fasten_store_open(backend, connstr, table, null, outStore, outErr);
+    if (rc !== 0) {
       throw new FastenStoreError(takeError(outErr));
     }
-    return new FastenStore(handle);
+    return new FastenStore(outStore.deref());
   }
 
   /** Insert one audit row (plain JS object or pre-serialised JSON string). */

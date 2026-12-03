@@ -3,10 +3,9 @@
 use std::os::raw::c_char;
 use std::panic;
 
-use serde::Deserialize;
 
 use super::util::{read_opt, read_req, set_error};
-use super::{enter, guarded, Gate, Gated};
+use super::{enter, guarded, open_options, Gate, Gated};
 use crate::error::{Error, FastenErrorCode};
 use crate::store::stream::{StreamFilter, StreamPayload, StreamStore};
 
@@ -20,13 +19,6 @@ impl Gated for FastenStreamHandle {
     fn gate(&self) -> &Gate {
         &self.gate
     }
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default, deny_unknown_fields)]
-struct OpenOptions {
-    /// `SQLite` only: WAL with `synchronous=NORMAL`. On by default.
-    wal: Option<bool>,
 }
 
 unsafe fn finish<T>(r: Result<T, (FastenErrorCode, String)>, out: impl FnOnce(T), out_err: *mut *mut c_char) -> FastenErrorCode {
@@ -95,10 +87,7 @@ pub unsafe extern "C" fn fasten_stream_open(
         let backend = read_req(backend)?;
         let connstr = read_req(connstr)?;
         let table = read_req(table)?;
-        let options: OpenOptions = match read_opt(options_json)? {
-            Some(j) => serde_json::from_str(j)?,
-            None => OpenOptions::default(),
-        };
+        let options = open_options(options_json)?;
         // Built without a backend, every name is unknown.
         #[cfg(not(any(feature = "sqlite", feature = "postgres")))]
         let _ = (connstr, table, options);

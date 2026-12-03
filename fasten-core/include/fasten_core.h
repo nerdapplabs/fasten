@@ -14,7 +14,7 @@
  *
  * Ownership rules
  * ---------------
- * 1. A handle returned by fasten_store_open() is owned by the caller.
+ * 1. A handle fasten_store_open() sets is owned by the caller.
  *    Release it with fasten_store_close().
  * 2. Error strings written into *out_err, and JSON output strings written into
  *    *out_rows_json, are heap-allocated by the library.  The caller must free
@@ -53,7 +53,7 @@ extern "C" {
 
 /**
  * Opaque audit-store handle. Do not inspect or allocate directly.
- * Obtain one via fasten_store_open(); release via fasten_store_close().
+ * Get one from fasten_store_open(); release it with fasten_store_close().
  */
 typedef struct FastenStore FastenStore;
 
@@ -95,10 +95,18 @@ typedef enum {
  *                 ("audit.audit_log"). Both parts must match
  *                 [A-Za-z_][A-Za-z0-9_]*.
  *                 The schema and table are auto-created if absent.
+ * @param options_json  NULL, or a JSON object: {"wal": false} turns off
+ *                 SQLite's WAL (on by default; PostgreSQL has nothing to
+ *                 set). Any other key is FASTEN_ERR_BAD_JSON.
+ * @param out_store  Non-null; set on success to the handle. Close it with
+ *                 fasten_store_close().
  * @param out_err  On failure: set to a heap-allocated error string (free with
  *                 fasten_store_free_str). May be NULL if not needed.
  *
- * @return  Non-null handle on success; NULL on failure (out_err set).
+ * @return  FASTEN_OK, or FASTEN_ERR_BAD_TABLE for a table name the store
+ *          refuses, FASTEN_ERR_BAD_BACKEND for an unknown backend,
+ *          FASTEN_ERR_BACKEND when the database cannot be opened or the
+ *          table cannot be created; *out_store is left NULL on failure.
  *
  * An existing PostgreSQL table whose timestamp or shipped_at is
  * TIMESTAMPTZ, as in the Go SDK's own tables, is read and written as it
@@ -107,11 +115,13 @@ typedef enum {
  * not RFC 3339 is FASTEN_ERR_ROW_REJECTED. The column types are read when
  * the store opens.
  */
-FastenStore* fasten_store_open(
-    const char* backend,
-    const char* connstr,
-    const char* table,
-    char**      out_err
+FastenErrorCode fasten_store_open(
+    const char*   backend,
+    const char*   connstr,
+    const char*   table,
+    const char*   options_json,
+    FastenStore** out_store,
+    char**        out_err
 );
 
 /**
@@ -146,13 +156,16 @@ FastenStore* fasten_store_open(
  * own PostgreSQL tables, is read in the canonical form
  * YYYY-MM-DDTHH:MM:SS.ffffffZ, the form Go hashed.
  *
- * Arguments, ownership and result as for fasten_store_open().
+ * Arguments, ownership and result as for fasten_store_open(), without
+ * options: a missing table, or one the role may not read, is
+ * FASTEN_ERR_BACKEND.
  */
-FastenStore* fasten_store_open_readonly(
-    const char* backend,
-    const char* connstr,
-    const char* table,
-    char**      out_err
+FastenErrorCode fasten_store_open_readonly(
+    const char*   backend,
+    const char*   connstr,
+    const char*   table,
+    FastenStore** out_store,
+    char**        out_err
 );
 
 /**

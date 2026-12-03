@@ -26,10 +26,12 @@ interface FastenStoreLib extends Library {
 
     // C ABI
 
-    Pointer fasten_store_open(
+    int fasten_store_open(
         String backend,
         String connstr,
         String table,
+        String optionsJson,
+        PointerByReference outStore,
         PointerByReference outErr
     );
 

@@ -183,91 +183,106 @@ unsafe fn result_to_rc(
     }
 }
 
-/// Open a store and return an opaque handle.
-///
-/// `backend`:   `"sqlite"` or `"postgres"`.
-/// `connstr`:   filesystem path (sqlite) or connection DSN (postgres).
-/// `table`:     table name, optionally schema-qualified (`"schema.table"`).
-/// `out_err`:   set to a heap-allocated error string on failure (free with
-///              `fasten_store_free_str`); may be NULL if the caller ignores
-///              error detail.
-///
-/// Returns a non-null handle on success, NULL on failure.
+/// Options for opening a store, as JSON: `{"wal": false}` turns off
+/// `SQLite`'s WAL, which is on by default; Postgres has nothing to set. Any
+/// other key is an error.
+#[derive(serde::Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct OpenOptions {
+    pub(crate) wal: Option<bool>,
+}
+
+/// The options in `json`, or the defaults when it is NULL.
+pub(crate) unsafe fn open_options(json: *const c_char) -> Result<OpenOptions, Error> {
+    Ok(match read_opt(json)? {
+        Some(j) => serde_json::from_str(j)?,
+        None => OpenOptions::default(),
+    })
+}
+
+/// Open an audit store on `backend`, read-only or not, and box its handle.
+unsafe fn open_handle(
+    backend: *const c_char,
+    connstr: *const c_char,
+    table: *const c_char,
+    options: &OpenOptions,
+    readonly: bool,
+) -> Result<*mut FastenStoreHandle, Error> {
+    let backend = read_req(backend)?;
+    let connstr = read_req(connstr)?;
+    let table = read_req(table)?;
+    // The options are SQLite's alone; built without a backend, every name
+    // is unknown.
+    #[cfg(not(feature = "sqlite"))]
+    let _ = options;
+    #[cfg(not(any(feature = "sqlite", feature = "postgres")))]
+    let _ = (connstr, table, readonly);
+    let store: Arc<dyn Store> = match backend {
+        #[cfg(feature = "sqlite")]
+        "sqlite" if readonly => Ok(Arc::new(crate::store::sqlite::SqliteStore::open_readonly(connstr, table)?) as Arc<dyn Store>),
+        #[cfg(feature = "sqlite")]
+        "sqlite" => Ok(Arc::new(crate::store::sqlite::SqliteStore::open(connstr, table, options.wal.unwrap_or(true))?) as Arc<dyn Store>),
+        #[cfg(feature = "postgres")]
+        "postgres" if readonly => {
+            Ok(Arc::new(crate::store::postgres::PostgresStore::connect_readonly(connstr, table)?) as Arc<dyn Store>)
+        }
+        #[cfg(feature = "postgres")]
+        "postgres" => Ok(Arc::new(crate::store::postgres::PostgresStore::connect(connstr, table)?) as Arc<dyn Store>),
+        other => Err(Error::UnknownBackend(other.to_owned())),
+    }?;
+    Ok(Box::into_raw(Box::new(FastenStoreHandle::new(store))))
+}
+
+/// Set `*out_store` to the handle `open` makes, or `out_err` to its error.
+unsafe fn open_into(
+    out_store: *mut *mut FastenStoreHandle,
+    out_err: *mut *mut c_char,
+    open: impl FnOnce() -> Result<*mut FastenStoreHandle, Error>,
+) -> FastenErrorCode {
+    let r = guarded(|| {
+        if out_store.is_null() {
+            return Err(Error::NullArg);
+        }
+        open()
+    });
+    match r {
+        Ok(h) => {
+            *out_store = h;
+            FastenErrorCode::Ok
+        }
+        Err((code, msg)) => {
+            set_error(out_err, &msg);
+            code
+        }
+    }
+}
+
+/// Open an audit store, creating its schema, table and indexes if absent,
+/// and set `*out_store` to its handle. `options_json` is NULL or
+/// [`OpenOptions`] as JSON.
 #[no_mangle]
 pub unsafe extern "C" fn fasten_store_open(
     backend: *const c_char,
     connstr: *const c_char,
     table: *const c_char,
+    options_json: *const c_char,
+    out_store: *mut *mut FastenStoreHandle,
     out_err: *mut *mut c_char,
-) -> *mut FastenStoreHandle {
-    let result = guarded(|| {
-        let backend = read_req(backend)?;
-        let connstr = read_req(connstr)?;
-        let table = read_req(table)?;
-        // Built without a backend, every name is unknown.
-        #[cfg(not(any(feature = "sqlite", feature = "postgres")))]
-        let _ = (connstr, table);
-
-        let store: Arc<dyn Store> = match backend {
-            #[cfg(feature = "sqlite")]
-            "sqlite" => Ok(Arc::new(crate::store::sqlite::SqliteStore::open(connstr, table, true)?) as Arc<dyn Store>),
-
-            #[cfg(feature = "postgres")]
-            "postgres" => Ok(Arc::new(crate::store::postgres::PostgresStore::connect(connstr, table)?) as Arc<dyn Store>),
-
-            other => Err(Error::UnknownBackend(other.to_owned())),
-        }?;
-
-        Ok(Box::into_raw(Box::new(FastenStoreHandle::new(store))))
-    });
-
-    match result {
-        Ok(ptr) => ptr,
-        Err((_code, msg)) => {
-            set_error(out_err, &msg);
-            std::ptr::null_mut()
-        }
-    }
+) -> FastenErrorCode {
+    open_into(out_store, out_err, || open_handle(backend, connstr, table, &open_options(options_json)?, false))
 }
 
 /// Open an existing audit table read-only: nothing is created or altered,
-/// and every write is refused. A missing table is an error. Arguments and
-/// result as for `fasten_store_open`.
+/// and every write is refused. A missing table is an error.
 #[no_mangle]
 pub unsafe extern "C" fn fasten_store_open_readonly(
     backend: *const c_char,
     connstr: *const c_char,
     table: *const c_char,
+    out_store: *mut *mut FastenStoreHandle,
     out_err: *mut *mut c_char,
-) -> *mut FastenStoreHandle {
-    let result = guarded(|| {
-        let backend = read_req(backend)?;
-        let connstr = read_req(connstr)?;
-        let table = read_req(table)?;
-        // Built without a backend, every name is unknown.
-        #[cfg(not(any(feature = "sqlite", feature = "postgres")))]
-        let _ = (connstr, table);
-
-        let store: Arc<dyn Store> = match backend {
-            #[cfg(feature = "sqlite")]
-            "sqlite" => Ok(Arc::new(crate::store::sqlite::SqliteStore::open_readonly(connstr, table)?) as Arc<dyn Store>),
-
-            #[cfg(feature = "postgres")]
-            "postgres" => Ok(Arc::new(crate::store::postgres::PostgresStore::connect_readonly(connstr, table)?) as Arc<dyn Store>),
-
-            other => Err(Error::UnknownBackend(other.to_owned())),
-        }?;
-
-        Ok(Box::into_raw(Box::new(FastenStoreHandle::new(store))))
-    });
-
-    match result {
-        Ok(ptr) => ptr,
-        Err((_code, msg)) => {
-            set_error(out_err, &msg);
-            std::ptr::null_mut()
-        }
-    }
+) -> FastenErrorCode {
+    open_into(out_store, out_err, || open_handle(backend, connstr, table, &OpenOptions::default(), true))
 }
 
 /// Insert a JSON-encoded audit row.
@@ -814,10 +829,11 @@ mod tests {
         let cs = |s: &str| CString::new(s).unwrap();
         unsafe {
             let mut err: *mut c_char = std::ptr::null_mut();
-            let h = fasten_store_open(
-                cs("sqlite").as_ptr(), cs(":memory:").as_ptr(), cs("audit_log").as_ptr(), &mut err,
+            let mut h: *mut FastenStoreHandle = std::ptr::null_mut();
+            let rc = fasten_store_open(
+                cs("sqlite").as_ptr(), cs(":memory:").as_ptr(), cs("audit_log").as_ptr(), std::ptr::null(), &mut h, &mut err,
             );
-            assert!(!h.is_null());
+            assert_eq!(rc, FastenErrorCode::Ok);
             let row = serde_json::json!({
                 "wire_version": "1", "id": "evt-1", "origin_id": "evt-1", "monotonic_seq": 0,
                 "timestamp": "2020-01-01T00:00:00.000000Z", "code": "USER_LOGIN",
@@ -861,10 +877,11 @@ mod tests {
         let cs = |s: &str| CString::new(s).unwrap();
         unsafe {
             let mut err: *mut c_char = std::ptr::null_mut();
-            let h = fasten_store_open(
-                cs("sqlite").as_ptr(), cs(":memory:").as_ptr(), cs("audit_log").as_ptr(), &mut err,
+            let mut h: *mut FastenStoreHandle = std::ptr::null_mut();
+            let rc = fasten_store_open(
+                cs("sqlite").as_ptr(), cs(":memory:").as_ptr(), cs("audit_log").as_ptr(), std::ptr::null(), &mut h, &mut err,
             );
-            assert!(!h.is_null());
+            assert_eq!(rc, FastenErrorCode::Ok);
             let chain = serde_json::json!({
                 "prev_hash": "genesis", "hash": "h1", "canonical_form_id": "2",
                 "detail_salt": "salt", "detail_commitment": "commit",

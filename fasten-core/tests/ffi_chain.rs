@@ -24,8 +24,8 @@ struct FastenStore {
 type InsertFn = unsafe extern "C" fn(*const c_char, *mut c_void) -> i32;
 
 extern "C" {
-    fn fasten_store_open(backend: *const c_char, connstr: *const c_char, table: *const c_char, out_err: *mut *mut c_char) -> *mut FastenStore;
-    fn fasten_store_open_readonly(backend: *const c_char, connstr: *const c_char, table: *const c_char, out_err: *mut *mut c_char) -> *mut FastenStore;
+    fn fasten_store_open(backend: *const c_char, connstr: *const c_char, table: *const c_char, options_json: *const c_char, out_store: *mut *mut FastenStore, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_store_open_readonly(backend: *const c_char, connstr: *const c_char, table: *const c_char, out_store: *mut *mut FastenStore, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_store_from_callback(f: Option<InsertFn>, ud: *mut c_void, out_err: *mut *mut c_char) -> *mut FastenStore;
     fn fasten_store_close(store: *mut FastenStore);
     fn fasten_store_free_str(s: *mut c_char);
@@ -351,9 +351,9 @@ impl Drop for Handle {
 }
 
 fn open(backend: &str, connstr: &str, table: &str) -> Handle {
-    let mut err: *mut c_char = null_mut();
-    let h = unsafe { fasten_store_open(cs(backend).as_ptr(), cs(connstr).as_ptr(), cs(table).as_ptr(), &mut err) };
-    assert!(!h.is_null(), "open {backend}");
+    let (mut h, mut err): (*mut FastenStore, *mut c_char) = (null_mut(), null_mut());
+    let rc = unsafe { fasten_store_open(cs(backend).as_ptr(), cs(connstr).as_ptr(), cs(table).as_ptr(), std::ptr::null(), &mut h, &mut err) };
+    assert_eq!(rc, FastenErrorCode::Ok, "open {backend}");
     Handle(h)
 }
 
@@ -609,9 +609,9 @@ fn readonly_open_reads_and_verifies_and_refuses_writes() {
     insert(&writer, &wire(0, "w-1", "n", r#"{"k":1.5}"#)).unwrap();
     insert(&writer, &wire(0, "w-2", "n", "{}")).unwrap();
 
-    let mut err: *mut c_char = null_mut();
-    let h = unsafe { fasten_store_open_readonly(cs("sqlite").as_ptr(), cs(&path).as_ptr(), cs("audit_log").as_ptr(), &mut err) };
-    assert!(!h.is_null());
+    let (mut h, mut err): (*mut FastenStore, *mut c_char) = (null_mut(), null_mut());
+    let rc = unsafe { fasten_store_open_readonly(cs("sqlite").as_ptr(), cs(&path).as_ptr(), cs("audit_log").as_ptr(), &mut h, &mut err) };
+    assert_eq!(rc, FastenErrorCode::Ok);
     let reader = Handle(h);
     let rows = chain_rows(&reader);
     let r = verify(&array(&rows), None, false);
@@ -619,7 +619,9 @@ fn readonly_open_reads_and_verifies_and_refuses_writes() {
     assert!(insert(&reader, &wire(0, "w-3", "n", "{}")).is_err());
     assert_eq!(chain_rows(&reader).len(), 2);
 
-    let missing = unsafe { fasten_store_open_readonly(cs("sqlite").as_ptr(), cs(&path).as_ptr(), cs("other").as_ptr(), &mut err) };
+    let mut missing: *mut FastenStore = null_mut();
+    let rc = unsafe { fasten_store_open_readonly(cs("sqlite").as_ptr(), cs(&path).as_ptr(), cs("other").as_ptr(), &mut missing, &mut err) };
+    assert_eq!(rc, FastenErrorCode::ErrBackend);
     assert!(missing.is_null());
     assert_eq!(unsafe { CStr::from_ptr(err) }.to_str().unwrap(), "table other does not exist");
     unsafe { fasten_store_free_str(err) };

@@ -145,9 +145,9 @@ def _configure(lib: ctypes.CDLL) -> None:
     lib.fasten_chain_verify.argtypes = [
         c_char_p, c_char_p, c_int, ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p)]
 
-    lib.fasten_store_open_readonly.restype  = vp
+    lib.fasten_store_open_readonly.restype  = c_int
     lib.fasten_store_open_readonly.argtypes = [
-        c_char_p, c_char_p, c_char_p, ctypes.POINTER(c_char_p)]
+        c_char_p, c_char_p, c_char_p, ctypes.POINTER(vp), ctypes.POINTER(c_char_p)]
 
     lib.fasten_store_chain_rows.restype  = c_int
     lib.fasten_store_chain_rows.argtypes = [
@@ -422,17 +422,10 @@ def chain_verify(rows_json: str, checkpoints_json: Optional[str], partial: bool)
 def store_open_readonly(backend: str, connstr: str, table: str) -> ctypes.c_void_p:
     """A read-only handle on an existing audit table; close it with
     store_close. Raises RuntimeError when it cannot be opened."""
-    lib = get_lib()
-    err = ctypes.c_char_p(None)
-    ptr = lib.fasten_store_open_readonly(
-        backend.encode(), connstr.encode(), table.encode(), ctypes.byref(err))
-    if not ptr:
-        msg = (err.value.decode("utf-8", errors="replace") if err.value
-               else "could not open the store")
-        if err.value:
-            lib.fasten_store_free_str(err)
-        raise RuntimeError(msg)
-    return ctypes.c_void_p(ptr)
+    handle = ctypes.c_void_p(None)
+    _call_no_out(get_lib().fasten_store_open_readonly,
+                 backend.encode(), connstr.encode(), table.encode(), ctypes.byref(handle))
+    return handle
 
 
 def store_chain_rows(handle: ctypes.c_void_p, filter_json: Optional[str]) -> str:

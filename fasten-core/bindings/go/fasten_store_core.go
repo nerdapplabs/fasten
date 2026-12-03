@@ -67,9 +67,9 @@ func Open(backend, connstr, table string) (*Store, error) {
 	defer C.free(unsafe.Pointer(cConnstr))
 	defer C.free(unsafe.Pointer(cTable))
 
+	var handle *C.FastenStore
 	var outErr *C.char
-	handle := C.fasten_store_open(cBackend, cConnstr, cTable, &outErr)
-	if handle == nil {
+	if rc := C.fasten_store_open(cBackend, cConnstr, cTable, nil, &handle, &outErr); rc != 0 {
 		return nil, takeError(outErr)
 	}
 	return &Store{handle: handle}, nil

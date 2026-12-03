@@ -260,6 +260,16 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   read back in the wire form, so its chain verifies whatever the session's
   time zone. On such a table a time that is not RFC 3339 is refused.
 
+### Changed: opening a fasten-core store (breaking for C callers)
+
+- fasten-core: `fasten_store_open` takes an options JSON (`{"wal": false}`
+  turns off SQLite's WAL) and, like `fasten_store_open_readonly`, sets the
+  handle through an out pointer and returns an error code:
+  `FASTEN_ERR_BAD_TABLE`, `FASTEN_ERR_BAD_BACKEND` or `FASTEN_ERR_BACKEND`
+  tell a refused table name, an unknown backend and a database that cannot
+  be opened apart. The Go, Python, Java, Node and Swift bindings in
+  `fasten-core/bindings` follow.
+
 ### Added: the reader's audit reads in fasten-core
 
 - fasten-core: the reader's audit reads over the C ABI on SQLite and

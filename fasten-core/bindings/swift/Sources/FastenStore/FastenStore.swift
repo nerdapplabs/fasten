@@ -33,8 +33,9 @@ public final class FastenStore {
     ///   - table:   plain or schema-qualified table name (default `"audit_log"`)
     public init(backend: String, connstr: String, table: String = "audit_log") throws {
         var errPtr: UnsafeMutablePointer<CChar>? = nil
-        let h = fasten_store_open(backend, connstr, table, &errPtr)
-        guard let h else {
+        var h: OpaquePointer? = nil
+        let rc = fasten_store_open(backend, connstr, table, nil, &h, &errPtr)
+        guard rc == FASTEN_OK, let h else {
             let msg = errPtr.map { String(cString: $0) } ?? "unknown error"
             errPtr.map { fasten_store_free_str($0) }
             throw FastenStoreError(msg)

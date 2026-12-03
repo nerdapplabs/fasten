@@ -68,11 +68,13 @@ _ffi = cffi.FFI()
 _ffi.cdef("""
     typedef struct FastenStore FastenStore;
 
-    FastenStore* fasten_store_open(
-        const char* backend,
-        const char* connstr,
-        const char* table,
-        char**      out_err
+    int fasten_store_open(
+        const char*   backend,
+        const char*   connstr,
+        const char*   table,
+        const char*   options_json,
+        FastenStore** out_store,
+        char**        out_err
     );
     int  fasten_store_insert(FastenStore* store, const char* row_json, char** out_err);
     int  fasten_store_ping  (FastenStore* store, char** out_err);
@@ -127,15 +129,18 @@ class FastenStore:
         table   : plain or schema-qualified table name
         """
         out_err_p = _ffi.new("char*[1]", [_ffi.NULL])
-        handle = _lib.fasten_store_open(
+        handle_p = _ffi.new("FastenStore*[1]", [_ffi.NULL])
+        rc = _lib.fasten_store_open(
             backend.encode(),
             connstr.encode(),
             table.encode(),
+            _ffi.NULL,
+            handle_p,
             out_err_p,
         )
-        if handle == _ffi.NULL:
+        if rc != 0:
             raise FastenStoreError(_take_error(out_err_p))
-        return cls(handle)
+        return cls(handle_p[0])
 
     # Write path
 

@@ -21,7 +21,7 @@ struct FastenStore {
 type InsertFn = unsafe extern "C" fn(*const c_char, *mut std::ffi::c_void) -> i32;
 
 extern "C" {
-    fn fasten_store_open(backend: *const c_char, connstr: *const c_char, table: *const c_char, out_err: *mut *mut c_char) -> *mut FastenStore;
+    fn fasten_store_open(backend: *const c_char, connstr: *const c_char, table: *const c_char, options_json: *const c_char, out_store: *mut *mut FastenStore, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_store_from_callback(insert: Option<InsertFn>, userdata: *mut std::ffi::c_void, out_err: *mut *mut c_char) -> *mut FastenStore;
     fn fasten_store_close(store: *mut FastenStore);
     fn fasten_store_free_str(s: *mut c_char);
@@ -63,9 +63,9 @@ impl Drop for Store {
 }
 
 fn open(backend: &str, connstr: &str, table: &str) -> Store {
-    let mut err = null_mut();
-    let p = unsafe { fasten_store_open(cs(backend).as_ptr(), cs(connstr).as_ptr(), cs(table).as_ptr(), &mut err) };
-    assert!(!p.is_null(), "{}", take(err));
+    let (mut p, mut err) = (null_mut(), null_mut());
+    let rc = unsafe { fasten_store_open(cs(backend).as_ptr(), cs(connstr).as_ptr(), cs(table).as_ptr(), null(), &mut p, &mut err) };
+    assert_eq!(rc, FastenErrorCode::Ok, "{}", take(err));
     Store(p)
 }
 
@@ -179,4 +179,45 @@ fn a_callback_store_does_not_read() {
     let (code, msg) = s.read(None).unwrap_err();
     assert_eq!(code, FastenErrorCode::ErrBackend);
     assert!(msg.contains("read_rows is not supported"), "{msg}");
+}
+
+fn open_code(backend: &str, connstr: &str, table: &str, options: Option<&str>) -> Result<Store, (FastenErrorCode, String)> {
+    let options = options.map(cs);
+    let (mut p, mut err) = (null_mut(), null_mut());
+    let rc = unsafe {
+        fasten_store_open(cs(backend).as_ptr(), cs(connstr).as_ptr(), cs(table).as_ptr(), options.as_ref().map_or(null(), |o| o.as_ptr()), &mut p, &mut err)
+    };
+    if rc == FastenErrorCode::Ok {
+        Ok(Store(p))
+    } else {
+        assert!(p.is_null(), "no handle on failure");
+        Err((rc, take(err)))
+    }
+}
+
+/// `{"wal": false}` opens a SQLite file without WAL, and each way an open
+/// fails has its code.
+#[test]
+fn open_takes_options_and_reports_codes() {
+    let dir = std::env::temp_dir().join(format!("fasten-ffi-open-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("a.db").to_str().unwrap().to_string();
+    let s = open_code("sqlite", &path, "audit_log", Some(r#"{"wal": false}"#)).unwrap();
+    s.insert("w1", "n", "2026-01-01T00:00:00.000000Z", "x");
+    drop(s);
+    let c = rusqlite::Connection::open(&path).unwrap();
+    let mode: String = c.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+    assert_eq!(mode, "delete");
+    drop(c);
+    let s = open_code("sqlite", &path, "audit_log", None).unwrap();
+    assert_eq!(s.count(None).unwrap(), 1);
+    drop(s);
+    assert_eq!(open_code("sqlite", &path, "audit_log", Some(r#"{"wall": false}"#)).err().unwrap().0, FastenErrorCode::ErrBadJson);
+    assert_eq!(open_code("sqlite", &path, "a;b", None).err().unwrap().0, FastenErrorCode::ErrBadTable);
+    assert_eq!(open_code("oracle", &path, "audit_log", None).err().unwrap().0, FastenErrorCode::ErrBadBackend);
+    let mut err = null_mut();
+    let rc = unsafe { fasten_store_open(cs("sqlite").as_ptr(), cs(":memory:").as_ptr(), cs("t").as_ptr(), null(), null_mut(), &mut err) };
+    assert_eq!(rc, FastenErrorCode::ErrNullArg);
+    drop(take(err));
+    let _ = std::fs::remove_dir_all(&dir);
 }

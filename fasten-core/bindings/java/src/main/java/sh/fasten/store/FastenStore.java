@@ -44,11 +44,11 @@ public final class FastenStore implements AutoCloseable {
      */
     public static FastenStore open(String backend, String connstr, String table) {
         var errRef = new PointerByReference(Pointer.NULL);
-        Pointer h = LIB.fasten_store_open(backend, connstr, table, errRef);
-        if (h == null) {
+        var storeRef = new PointerByReference(Pointer.NULL);
+        if (LIB.fasten_store_open(backend, connstr, table, null, storeRef, errRef) != 0) {
             throw new FastenStoreException(takeError(errRef));
         }
-        return new FastenStore(h);
+        return new FastenStore(storeRef.getValue());
     }
 
     /** Uses {@code "audit_log"} as the table name. */
