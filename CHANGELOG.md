@@ -295,6 +295,23 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   whose `pii_in_detail` is a boolean, as in older Go tables, keeps working
   without the `pii` index.
 
+### Changed: C++'s audit stores are fasten-core's
+
+- C++: `SqliteStore` and `PostgresStore` are fasten-core's stores, with the
+  same constructors and calls, so the headers no longer need sqlite3 or
+  libpq: link `-lfasten_core -pthread` only.
+- C++: rows are sealed into each node's hash chain as they are stored, so
+  `fasten verify` checks a C++ table; they were written unsealed. They are
+  sealed under form "2", so redaction keeps them verifiable.
+- C++: a new table enforces one row per node and seq and gets the
+  `unshipped` and `pii` indexes; the PostgreSQL store holds up to 4
+  connections. A row that can never be stored (a different row under its
+  id, a row with its own seq at a taken seq, text the database refuses)
+  is `InsertRejected`.
+- C++: fasten-core carries its own SQLite. Do not open the audit database
+  file with another SQLite library in the same process, such as the system
+  libsqlite3: the two do not see each other's file locks.
+
 ### Changed: Rust's PostgreSQL audit store runs on fasten-core's
 
 - Rust: `PostgresStore` is fasten-core's PostgreSQL store, as `SqliteStore`

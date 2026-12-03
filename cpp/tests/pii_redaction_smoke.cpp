@@ -2,6 +2,9 @@
 #include "fasten.hpp"
 #include "fasten_store_sqlite.hpp"
 
+// The tests read the file directly.
+#include <sqlite3.h>
+
 #include <atomic>
 #include <cassert>
 #include <chrono>

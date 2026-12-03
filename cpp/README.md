@@ -10,11 +10,16 @@ so programs must link with `-lfasten_core`.
 
 You need the headers in [`include/`](include/) and `libfasten_core`, built
 with `--features all`. A program that only includes `fasten.hpp` compiles
-with `-std=c++14` (or later) and links `-lfasten_core -pthread`. Add
-`-lsqlite3` when you include `fasten_store_sqlite.hpp`, `-lpq` (and the
-libpq include path, `-I/usr/include/postgresql` on Debian) for
-`fasten_store_postgres.hpp`, and `-lyaml-cpp` for
+with `-std=c++14` (or later) and links `-lfasten_core -pthread`. The
+stores in `fasten_store_sqlite.hpp` and `fasten_store_postgres.hpp` are
+fasten-core's, so they need nothing more. Add `-lyaml-cpp` for
 `include/fasten/codes_yaml.hpp` (it loads code catalogs from YAML).
+
+fasten-core carries its own SQLite. Do not open the audit database file
+with another SQLite library in the same process (the system libsqlite3,
+say): two SQLite libraries in one process do not see each other's file
+locks, and a write can land under another's read. Read it from another
+process, or through the store.
 `fasten_core.h` is not needed; `fasten.hpp` declares the functions it calls.
 
 ### From a GitHub release
@@ -38,11 +43,11 @@ V=vX.Y.Z
 tar xzf fasten-cpp-$V.tar.gz
 tar xzf fasten-core-$V-linux-x86_64.tar.gz
 g++ -std=c++14 -O2 -I fasten-cpp-$V/cpp/include app.cpp \
-    -L fasten-core-$V-linux-x86_64/lib -lfasten_core -lsqlite3 -pthread -o app
+    -L fasten-core-$V-linux-x86_64/lib -lfasten_core -pthread -o app
 LD_LIBRARY_PATH=$PWD/fasten-core-$V-linux-x86_64/lib ./app
 ```
 
-Drop `-lsqlite3` if you do not use `SqliteStore`. To skip
+To skip
 `LD_LIBRARY_PATH`, copy `libfasten_core.so` to a directory the loader
 searches (for example `/usr/local/lib`, then run `ldconfig`).
 
@@ -56,7 +61,7 @@ OpenSSL headers (`libssl-dev` on Debian).
 git clone https://github.com/nerdapplabs/fasten.git
 (cd fasten/fasten-core && cargo build --release --locked --features all)
 g++ -std=c++14 -O2 -I fasten/cpp/include app.cpp \
-    -L fasten/fasten-core/target/release -lfasten_core -lsqlite3 -pthread -o app
+    -L fasten/fasten-core/target/release -lfasten_core -pthread -o app
 LD_LIBRARY_PATH=$PWD/fasten/fasten-core/target/release ./app
 ```
 
@@ -73,9 +78,8 @@ project(app LANGUAGES CXX)
 set(FASTEN_BUILD_EXAMPLES OFF CACHE BOOL "")
 add_subdirectory(fasten/cpp fasten)
 find_package(Threads REQUIRED)
-find_package(SQLite3 REQUIRED)
 add_executable(app app.cpp)
-target_link_libraries(app PRIVATE fasten SQLite::SQLite3 Threads::Threads)
+target_link_libraries(app PRIVATE fasten Threads::Threads)
 ```
 
 ## Quickstart
@@ -182,8 +186,9 @@ that throw `fasten::AuditStoreError`. `fasten::queue_stats()` and
 before it is dead-lettered.
 
 `emit()` returns the row with `monotonic_seq` 0. The bundled
-`SqliteStore` and `PostgresStore` give it the node's next seq in the
-insert's transaction; rows are not sealed. A row put on a drainer that
+`SqliteStore` and `PostgresStore`, which are fasten-core's, give it the
+node's next seq and seal it into the node's hash chain in the insert's
+transaction (spec §2.1), so `fasten verify` can check the table. A row put on a drainer that
 `init()` has just replaced is reported as `audit_drain_abandoned`.
 
 ## PII retention
@@ -200,8 +205,9 @@ auto ids = fasten::redact_expired(store,
 Each row keeps its place, and its `detail` becomes `null`. An
 `AUDIT_ROW_REDACTED` row naming it is written to the store first. fasten
 runs no background job for this, so call it on a schedule. C++ rows are
-unsealed, so all of them can be redacted. A row sealed under canonical form
-`"1"` by another SDK is left alone and counted on the sys stream.
+sealed under canonical form `"2"`, which keeps `detail` out of the hash, so
+they can be redacted and still verify. A row sealed under form `"1"` by
+another SDK is left alone and counted on the sys stream.
 
 ## Reader authentication
 

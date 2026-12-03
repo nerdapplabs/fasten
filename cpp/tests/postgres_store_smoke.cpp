@@ -186,10 +186,13 @@ void test_concurrent_open_existing_table(const std::string& dsn) {
     { fasten::PostgresStore first(dsn, table); }
     PGconn* conn = PQconnectdb(dsn.c_str());
     assert(PQstatus(conn) == CONNECTION_OK);
-    PQclear(PQexec(conn, ("DROP INDEX idx_" + table + "_node_seq").c_str()));
-    // Enough rows that building the index takes a while.
-    PQclear(PQexec(conn, ("INSERT INTO " + table + " (id, origin_id, timestamp, code)"
-                          " SELECT 'evt-' || g, 'evt-' || g, '', 'TEST'"
+    // An index the store adds when it is missing; eight opens race to
+    // build it again.
+    PQclear(PQexec(conn, ("DROP INDEX idx_" + table + "_req").c_str()));
+    // Enough rows that building the index takes a while, one seq each: the
+    // table holds one row per node and seq.
+    PQclear(PQexec(conn, ("INSERT INTO " + table + " (id, origin_id, monotonic_seq, timestamp, code)"
+                          " SELECT 'evt-' || g, 'evt-' || g, g, '', 'TEST'"
                           " FROM generate_series(1, 200000) g").c_str()));
 
     std::atomic<int> failed{0};
@@ -207,7 +210,7 @@ void test_concurrent_open_existing_table(const std::string& dsn) {
     for (auto& t : threads) t.join();
 
     PGresult* res = PQexec(conn, ("SELECT 1 FROM pg_indexes WHERE indexname = 'idx_" +
-                                  table + "_node_seq'").c_str());
+                                  table + "_req'").c_str());
     assert(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1);
     PQclear(res);
     PQclear(PQexec(conn, ("DROP TABLE " + table).c_str()));
@@ -332,6 +335,7 @@ void test_id_held_by_a_different_row_is_rejected(const std::string& dsn) {
 void test_text_with_a_nul_byte_is_rejected(const std::string& dsn) {
     fasten::PostgresStore store(dsn, "fasten_cpp_pg_test");
     auto row = make_row("evt-cpp-pg-nul-1", "TEST_NUL");
+    row.monotonic_seq = 0;  // allocated, so no other test's seq 1 is in the way
     row.actor = std::string("a\0b", 3);
     bool rejected = false;
     try {
