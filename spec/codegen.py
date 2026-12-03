@@ -10,6 +10,9 @@ Usage:
 
 Covers the Python, Go, JS, Rust, C++ and Java SDKs.
 
+fasten-core's audit and stream tables are generated from
+spec/store-schema.json into fasten-core/src/store/schema.rs.
+
 Python's C ABI error codes are generated from FastenErrorCode in
 fasten-core/src/error.rs, which is their source. --check compares the copies
 written by hand (the C header, and the codes the JS, C++ and Swift binding
@@ -38,6 +41,7 @@ from typing import Callable
 
 ROOT   = pathlib.Path(__file__).parent.parent
 SCHEMA = ROOT / "spec" / "row-schema.json"
+STORE_SCHEMA = ROOT / "spec" / "store-schema.json"
 ERROR_RS = ROOT / "fasten-core" / "src" / "error.rs"
 
 MARK_B = "── FASTEN GENERATED"
@@ -227,6 +231,70 @@ def gen_rust(spec: dict) -> str:
     return "\n".join(L)
 
 
+# A store column kind as each backend declares it: (SQLite, Postgres).
+_STORE_TYPES = {
+    "text": ("TEXT", "TEXT"),
+    "bigint": ("INTEGER", "BIGINT"),
+    "smallint": ("INTEGER", "SMALLINT"),
+    "integer": ("INTEGER", "INTEGER"),
+    "serial": ("INTEGER PRIMARY KEY AUTOINCREMENT", "BIGSERIAL PRIMARY KEY"),
+}
+
+
+def _store_column(c: dict) -> str:
+    """One column as a `Column` literal: its declaration on each backend."""
+    sqlite, postgres = _STORE_TYPES[c["type"]]
+    tail = ""
+    if c["type"] != "serial":
+        if not c["null"]:
+            tail += " NOT NULL"
+        if "default" in c:
+            tail += f" DEFAULT {c['default']}"
+    return (f"Column {{ name: {dquote(c['name'])}, sqlite: {dquote(sqlite + tail)}, "
+            f"postgres: {dquote(postgres + tail)}, added: {'true' if c.get('added') else 'false'} }},")
+
+
+def _store_index(i: dict) -> str:
+    where = f"Some({dquote(i['where'])})" if "where" in i else "None"
+    return (f"Index {{ suffix: {dquote(i['suffix'])}, columns: {dquote(', '.join(i['columns']))}, "
+            f"filter: {where} }},")
+
+
+def gen_store_schema(_spec: dict) -> str:
+    """fasten-core's audit and stream tables, from spec/store-schema.json."""
+    store = json.loads(STORE_SCHEMA.read_text())
+    audit, stream = store["audit"], store["stream"]
+    L: list[str] = []
+    L.append("/// The audit table's columns, in table order.")
+    L.append(f"pub(crate) const AUDIT_COLUMNS: [Column; {len(audit['columns'])}] = [")
+    L += [f"    {_store_column(c)}" for c in audit["columns"]]
+    L.append("];")
+    L.append("")
+    L.append("/// Every audit column, as the stores read them back.")
+    L.append(f"pub(crate) const SELECT_COLUMNS: &str = {dquote(','.join(c['name'] for c in audit['columns']))};")
+    L.append("")
+    L.append(f"pub(crate) const AUDIT_PRIMARY_KEY: &str = {dquote(', '.join(audit['primary_key']))};")
+    L.append("")
+    L.append("/// The constraint that keeps one row per node and seq: its name, then")
+    L.append("/// its columns.")
+    L.append(f"pub(crate) const AUDIT_UNIQUE: (&str, &str) = ({dquote(audit['unique']['name'])}, "
+             f"{dquote(', '.join(audit['unique']['columns']))});")
+    L.append("")
+    L.append(f"pub(crate) const AUDIT_INDEXES: [Index; {len(audit['indexes'])}] = [")
+    L += [f"    {_store_index(i)}" for i in audit["indexes"]]
+    L.append("];")
+    L.append("")
+    L.append("/// The api and sys stream tables' columns, in table order.")
+    L.append(f"pub(crate) const STREAM_COLUMNS: [Column; {len(stream['columns'])}] = [")
+    L += [f"    {_store_column(c)}" for c in stream["columns"]]
+    L.append("];")
+    L.append("")
+    L.append(f"pub(crate) const STREAM_INDEXES: [Index; {len(stream['indexes'])}] = [")
+    L += [f"    {_store_index(i)}" for i in stream["indexes"]]
+    L.append("];")
+    return "\n".join(L)
+
+
 def gen_java(spec: dict) -> str:
     L: list[str] = []
     ind = "    "  # inside class body
@@ -402,6 +470,8 @@ ADAPTERS = [
             "//", gen_java),
     Adapter("python errors", ROOT / "python" / "fasten" / "core_ffi.py",
             "#", gen_python_errors, source="fasten-core/src/error.rs"),
+    Adapter("fasten-core store schema", ROOT / "fasten-core" / "src" / "store" / "schema.rs",
+            "//", gen_store_schema, source="spec/store-schema.json"),
 ]
 
 

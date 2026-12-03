@@ -661,26 +661,54 @@ pub(crate) fn chain_row(row: &Row, detail_text: &str) -> Result<ChainRow, Error>
     ChainRow::from_row(row, detail_text).map_err(|e| Error::Store(format!("row {}: detail: {e}", row.id)))
 }
 
-/// Chain columns (spec §1, §2), in table order. A table an older
-/// fasten-core created lacks them; `migrate` adds them. `detail_salt` and
-/// `detail_commitment` are written as `''` when absent, since a table the Go
-/// store created declares them NOT NULL.
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
-pub(crate) const CHAIN_COLUMNS: [(&str, &str); 5] = [
-    ("prev_hash", "TEXT NOT NULL DEFAULT ''"),
-    ("hash", "TEXT NOT NULL DEFAULT ''"),
-    ("canonical_form_id", "TEXT NOT NULL DEFAULT '1'"),
-    ("detail_salt", "TEXT"),
-    ("detail_commitment", "TEXT"),
-];
+pub(crate) use schema::SELECT_COLUMNS;
 
-/// Every column a store reads back, in the order the row mappers expect.
+/// The audit columns a table created before them lacks, as (name,
+/// declaration on this backend), in table order: opening such a table adds
+/// them.
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
-pub(crate) const SELECT_COLUMNS: &str = "id,wire_version,origin_id,monotonic_seq,timestamp,\
-     code,action,severity,service_id,source_node_id,tenant_id,\
-     actor,actor_kind,target,category,domain,method,\
-     request_id,detail,pii_in_detail,shipped_at,\
-     prev_hash,hash,canonical_form_id,detail_salt,detail_commitment";
+pub(crate) fn added_columns(postgres: bool) -> Vec<(&'static str, &'static str)> {
+    schema::AUDIT_COLUMNS
+        .iter()
+        .filter(|c| c.added)
+        .map(|c| (c.name, if postgres { c.postgres } else { c.sqlite }))
+        .collect()
+}
+
+/// The audit table's CREATE TABLE, from spec/store-schema.json.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn audit_table_sql(table: &str, bare: &str, postgres: bool) -> String {
+    let columns: Vec<String> = schema::AUDIT_COLUMNS
+        .iter()
+        .map(|c| format!("{} {}", c.name, if postgres { c.postgres } else { c.sqlite }))
+        .collect();
+    let (unique_name, unique_columns) = schema::AUDIT_UNIQUE;
+    format!(
+        "CREATE TABLE IF NOT EXISTS {table} (\n    {},\n    PRIMARY KEY ({}),\n    CONSTRAINT {} UNIQUE ({unique_columns})\n)",
+        columns.join(",\n    "),
+        schema::AUDIT_PRIMARY_KEY,
+        unique_name.replace("{bare}", bare),
+    )
+}
+
+/// The audit table's indexes, as (name, CREATE INDEX), named
+/// `idx_{bare}_{suffix}`. `pii` is false on a table whose `pii_in_detail`
+/// is not an integer (a boolean in an older Go table), where its partial
+/// index cannot be declared.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn audit_indexes(table: &str, bare: &str, pii: bool) -> Vec<(String, String)> {
+    schema::AUDIT_INDEXES
+        .iter()
+        .filter(|i| pii || i.suffix != "pii")
+        .map(|i| {
+            let name = format!("idx_{bare}_{}", i.suffix);
+            let filter = i.filter.map(|f| format!(" WHERE {f}")).unwrap_or_default();
+            let sql = format!("CREATE INDEX IF NOT EXISTS {name} ON {table} ({}){filter}", i.columns);
+            (name, sql)
+        })
+        .collect()
+}
 
 /// One page of `node`'s chain read through `rows`, as [`Store::chain_page`]
 /// describes: never ending inside a seq.
@@ -832,6 +860,10 @@ pub(crate) fn where_of(conds: &[String]) -> String {
 pub(crate) fn non_empty(v: Option<String>) -> Option<String> {
     v.filter(|s| !s.is_empty())
 }
+
+// Without a backend only the stream table is read.
+#[cfg_attr(not(any(feature = "sqlite", feature = "postgres")), allow(dead_code))]
+pub(crate) mod schema;
 
 pub mod stream;
 

@@ -184,10 +184,13 @@ mod tests {
         dsn
     }
 
+    /// A table name no other run uses: a container's test process often
+    /// gets the same pid as the last run's, so the time is in it too.
     fn uniq(prefix: &str) -> String {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        format!("{prefix}_{}_{n}", std::process::id())
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        format!("{prefix}_{}_{n}_{t}", std::process::id())
     }
 
     fn row(v: Value) -> StreamPayload {

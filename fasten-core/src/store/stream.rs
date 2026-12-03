@@ -293,7 +293,8 @@ pub fn like_pattern(q: &str) -> String {
     out
 }
 
-/// The CREATE statements for a stream table: the table, then its indexes.
+/// The CREATE statements for a stream table, from spec/store-schema.json:
+/// the table, then its indexes.
 /// `index_prefix` is the table name without a schema. `table` must be a
 /// name or `schema.name` and `index_prefix` a name, each matching
 /// `[A-Za-z_][A-Za-z0-9_]*`, as the stores require; anything else is
@@ -306,32 +307,13 @@ pub fn ddl(table: &str, index_prefix: &str, postgres: bool) -> Result<Vec<String
         return Err(Error::InvalidTableName(index_prefix.to_owned()));
     }
     validate_table_name(index_prefix)?;
-    let seq = if postgres { "BIGSERIAL PRIMARY KEY" } else { "INTEGER PRIMARY KEY AUTOINCREMENT" };
-    let mut out = vec![format!(
-        "CREATE TABLE IF NOT EXISTS {table} (
-    seq          {seq},
-    request_id   TEXT,
-    timestamp    TEXT,
-    level        TEXT,
-    service_id   TEXT,
-    event        TEXT,
-    method       TEXT,
-    path         TEXT,
-    status       INTEGER,
-    payload      TEXT NOT NULL
-)"
-    )];
-    for (suffix, col) in [
-        ("req", "request_id"),
-        ("ts", "timestamp"),
-        ("lvl", "level"),
-        ("svc", "service_id"),
-        ("evt", "event"),
-        ("mth", "method"),
-        ("pth", "path"),
-        ("sts", "status"),
-    ] {
-        out.push(format!("CREATE INDEX IF NOT EXISTS idx_{index_prefix}_{suffix} ON {table}({col})"));
+    let columns: Vec<String> = super::schema::STREAM_COLUMNS
+        .iter()
+        .map(|c| format!("{} {}", c.name, if postgres { c.postgres } else { c.sqlite }))
+        .collect();
+    let mut out = vec![format!("CREATE TABLE IF NOT EXISTS {table} (\n    {}\n)", columns.join(",\n    "))];
+    for i in super::schema::STREAM_INDEXES {
+        out.push(format!("CREATE INDEX IF NOT EXISTS idx_{index_prefix}_{} ON {table}({})", i.suffix, i.columns));
     }
     Ok(out)
 }

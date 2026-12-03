@@ -283,6 +283,17 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - Rust: `PostgresStreamStore` holds up to 4 connections, through
   fasten-core's store.
 
+### Changed: fasten-core's tables are declared in `spec/store-schema.json`
+
+- fasten-core: the audit and log tables are declared once, in
+  `spec/store-schema.json`, and generated into fasten-core, where SQLite
+  and PostgreSQL each had their own copy. A new audit table also gets
+  `idx_<table>_unshipped` (rows not yet shipped) and `idx_<table>_pii`
+  (rows with personal data), as the Python, Go and JS tables have, and
+  opening an existing table adds whichever it lacks. A PostgreSQL table
+  whose `pii_in_detail` is a boolean, as in older Go tables, keeps working
+  without the `pii` index.
+
 ### Added: the reader's audit reads in fasten-core
 
 - fasten-core: the reader's audit reads over the C ABI on SQLite and

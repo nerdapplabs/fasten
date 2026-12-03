@@ -116,9 +116,12 @@ impl Store {
     }
 }
 
+/// A name no other run uses: a container's test process often gets the
+/// same pid as the last run's, so the time is in it too.
 fn uniq(prefix: &str) -> String {
     static N: AtomicU32 = AtomicU32::new(0);
-    format!("{prefix}_{}_{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed))
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    format!("{prefix}_{}_{}_{t}", std::process::id(), N.fetch_add(1, Ordering::Relaxed))
 }
 
 /// (backend, connstr) for every backend this run can reach, each with a

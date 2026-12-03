@@ -17,14 +17,11 @@ use crate::{
 use super::{
     at_seq_sql, chain_row, chain_tips_sql, check_originated, column_seq, non_empty, purge_cutoff, purge_sql,
     sealed_at, sealed_columns, seq_taken, tip_sql, where_of, AuditQuery, AuditSearch, Outcome, RedactGate, RedactionCandidates,
-    missing_required, select_list, Source, Store, CHAIN_COLUMNS, SELECT_COLUMNS,
+    added_columns, audit_indexes, audit_table_sql, missing_required, select_list, Source, Store, SELECT_COLUMNS,
 };
 
 /// Row columns a table the Python store created lacks. `migrate` adds them
 /// with the chain columns.
-const ROW_COLUMNS: [(&str, &str); 2] =
-    [("wire_version", "TEXT NOT NULL DEFAULT '1'"), ("pii_in_detail", "INTEGER NOT NULL DEFAULT 0")];
-
 pub struct SqliteStore {
     conn: Mutex<Connection>,
     table: String,
@@ -251,7 +248,7 @@ impl SqliteStore {
             return Err(Error::Store(format!("table {table} does not exist")));
         }
         let has = |c: &str| have.iter().any(|h| h.eq_ignore_ascii_case(c));
-        let addable: Vec<_> = ROW_COLUMNS.into_iter().chain(CHAIN_COLUMNS).collect();
+        let addable = added_columns(false);
         let missing = missing_required(&addable, has);
         if !missing.is_empty() {
             return Err(Error::Store(format!("{table} is not an audit table: no {}", missing.join(", "))));
@@ -272,41 +269,6 @@ impl SqliteStore {
 
     fn migrate(&self) -> Result<(), Error> {
         let t = &self.table;
-        let chain = CHAIN_COLUMNS.iter().fold(String::new(), |mut s, (name, def)| {
-            let _ = write!(s, "{name} {def},\n                ");
-            s
-        });
-        let ddl = format!(
-            "CREATE TABLE IF NOT EXISTS {t} (
-                id              TEXT    PRIMARY KEY,
-                wire_version    TEXT    NOT NULL DEFAULT '1',
-                origin_id       TEXT    NOT NULL,
-                monotonic_seq   INTEGER NOT NULL DEFAULT 0,
-                timestamp       TEXT    NOT NULL,
-                code            TEXT    NOT NULL,
-                action          TEXT    NOT NULL DEFAULT '',
-                severity        TEXT    NOT NULL DEFAULT 'info',
-                service_id      TEXT    NOT NULL DEFAULT '',
-                source_node_id  TEXT    NOT NULL DEFAULT '',
-                tenant_id       TEXT,
-                actor           TEXT    NOT NULL DEFAULT '',
-                actor_kind      TEXT    NOT NULL DEFAULT '',
-                target          TEXT    NOT NULL DEFAULT '',
-                category        TEXT    NOT NULL DEFAULT '',
-                domain          TEXT    NOT NULL DEFAULT '',
-                method          TEXT    NOT NULL DEFAULT '',
-                request_id      TEXT    NOT NULL DEFAULT '',
-                detail          TEXT    NOT NULL DEFAULT '{{}}',
-                pii_in_detail   INTEGER NOT NULL DEFAULT 0,
-                shipped_at      TEXT,
-                {chain}UNIQUE (source_node_id, monotonic_seq)
-            );
-            CREATE INDEX IF NOT EXISTS idx_{t}_req  ON {t}(request_id);
-            CREATE INDEX IF NOT EXISTS idx_{t}_code ON {t}(code);
-            CREATE INDEX IF NOT EXISTS idx_{t}_ts   ON {t}(timestamp);
-            CREATE INDEX IF NOT EXISTS idx_{t}_svc  ON {t}(service_id);"
-        );
-
         // Probe first, so opening an up-to-date table takes no write lock.
         let mut guard = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if Self::schema_missing(&guard, t)?.is_nothing() {
@@ -315,10 +277,14 @@ impl SqliteStore {
         // One write transaction, so a second process opening the same old
         // table waits here, then sees what this one added.
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(&ddl)?;
+        tx.execute_batch(&audit_table_sql(t, t, false))?;
         let missing = Self::schema_missing(&tx, t)?;
         for (name, def) in missing.columns {
             tx.execute_batch(&format!("ALTER TABLE {t} ADD COLUMN {name} {def}"))?;
+        }
+        // After the columns: an index may be on one just added.
+        for (_, index) in audit_indexes(t, t, true) {
+            tx.execute_batch(&index)?;
         }
         // A table created before the UNIQUE constraint has no index here and
         // may already repeat seqs on a node, so this one is not unique.
@@ -351,17 +317,16 @@ impl SqliteStore {
             node_seq |= first.as_deref() == Some("source_node_id")
                 && second.as_deref() == Some("monotonic_seq");
         }
-        let indexes = ["req", "code", "ts", "svc"]
+        let indexes = audit_indexes(table, bare, true)
             .iter()
-            .all(|s| names.iter().any(|n| n.eq_ignore_ascii_case(&format!("idx_{bare}_{s}"))));
+            .all(|(name, _)| names.iter().any(|n| n.eq_ignore_ascii_case(name)));
 
         let mut stmt = conn.prepare("SELECT name FROM pragma_table_info(?1, ?2)")?;
         let have: Vec<String> = stmt
             .query_map([bare, schema], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        let columns = ROW_COLUMNS
+        let columns = added_columns(false)
             .into_iter()
-            .chain(CHAIN_COLUMNS)
             .filter(|(name, _)| !have.iter().any(|h| h.eq_ignore_ascii_case(name)))
             .collect();
         Ok(Missing { table_or_indexes: have.is_empty() || !indexes, node_seq_index: !node_seq, columns })

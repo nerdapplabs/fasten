@@ -137,6 +137,8 @@ fn reads_on_postgres() {
     );
     let Some(dsn) = dsn else { return };
     let table = format!("ffi_reader_{}", std::process::id());
+    let mut c = fasten_core::store::postgres::connect_client(&dsn).unwrap();
+    let _ = c.batch_execute(&format!("DROP TABLE IF EXISTS {table}"));
     {
         check("postgres", &open("postgres", &dsn, &table));
     }
@@ -144,7 +146,6 @@ fn reads_on_postgres() {
     assert!(open_code("postgres", &dsn, &table, Some(r#"{"pool_size": 2}"#)).is_ok());
     assert_eq!(open_code("postgres", &dsn, &table, Some(r#"{"pool_size": 0}"#)).err().unwrap().0, FastenErrorCode::ErrBadJson);
     assert!(open_code("sqlite", ":memory:", "audit_log", Some(r#"{"pool_size": 2}"#)).is_ok());
-    let mut c = fasten_core::store::postgres::connect_client(&dsn).unwrap();
     let _ = c.batch_execute(&format!("DROP TABLE IF EXISTS {table}"));
 }
 

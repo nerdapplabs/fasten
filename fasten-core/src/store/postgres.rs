@@ -16,7 +16,8 @@ use crate::{
 use super::{
     at_seq_sql, chain_row, chain_tips_sql, check_originated, column_seq, non_empty, purge_cutoff, purge_sql,
     sealed_at, sealed_columns, seq_taken, stored_seq, tip_sql, where_of, wire_ts, AuditQuery, AuditSearch, Outcome,
-    RedactGate, RedactionCandidates, Source, Store, missing_required, select_list, CHAIN_COLUMNS, SELECT_COLUMNS,
+    RedactGate, RedactionCandidates, Source, Store, added_columns, audit_indexes, audit_table_sql, missing_required,
+    select_list, SELECT_COLUMNS,
 };
 
 // The live connection and its prepared INSERT. When the connection is lost,
@@ -404,7 +405,7 @@ impl PostgresStore {
             )));
         }
         let types: Vec<(String, String)> = info.into_iter().map(|(n, t, _)| (n, t)).collect();
-        let addable: Vec<_> = ROW_COLUMNS.into_iter().chain(CHAIN_COLUMNS).collect();
+        let addable = added_columns(true);
         let missing = missing_required(&addable, |c| types.iter().any(|(n, _)| n == c));
         if !missing.is_empty() {
             return Err(Error::Store(format!("{table} is not an audit table: no {}", missing.join(", "))));
@@ -422,7 +423,7 @@ impl PostgresStore {
         pool_size: usize,
     ) -> Self {
         let tz = |col: &str| is_tz(types, col);
-        let addable: Vec<_> = ROW_COLUMNS.into_iter().chain(CHAIN_COLUMNS).collect();
+        let addable = added_columns(true);
         let columns = select_list(
             &addable,
             |c| types.iter().any(|(n, _)| n == c),
@@ -1209,41 +1210,7 @@ fn migrate(
         pg_exec(client, &format!("CREATE SCHEMA IF NOT EXISTS {s}"))?;
     }
 
-    let chain = CHAIN_COLUMNS.iter().fold(String::new(), |mut s, (name, def)| {
-        let _ = write!(s, "{name} {def},\n                ");
-        s
-    });
-    pg_exec(
-        client,
-        &format!(
-            "CREATE TABLE IF NOT EXISTS {table} (
-                id              TEXT        NOT NULL,
-                wire_version    TEXT        NOT NULL DEFAULT '1',
-                origin_id       TEXT        NOT NULL,
-                monotonic_seq   BIGINT      NOT NULL DEFAULT 0,
-                timestamp       TEXT        NOT NULL,
-                code            TEXT        NOT NULL,
-                action          TEXT        NOT NULL DEFAULT '',
-                severity        TEXT        NOT NULL DEFAULT 'info',
-                service_id      TEXT        NOT NULL DEFAULT '',
-                source_node_id  TEXT        NOT NULL DEFAULT '',
-                tenant_id       TEXT,
-                actor           TEXT        NOT NULL DEFAULT '',
-                actor_kind      TEXT        NOT NULL DEFAULT '',
-                target          TEXT        NOT NULL DEFAULT '',
-                category        TEXT        NOT NULL DEFAULT '',
-                domain          TEXT        NOT NULL DEFAULT '',
-                method          TEXT        NOT NULL DEFAULT '',
-                request_id      TEXT        NOT NULL DEFAULT '',
-                detail          TEXT        NOT NULL DEFAULT '{{}}',
-                pii_in_detail   SMALLINT    NOT NULL DEFAULT 0,
-                shipped_at      TEXT,
-                {chain}PRIMARY KEY (id),
-                -- The Go store declares the same constraint under this name.
-                CONSTRAINT uq_{bare}_node_seq UNIQUE (source_node_id, monotonic_seq)
-            )"
-        ),
-    )?;
+    pg_exec(client, &audit_table_sql(table, bare, true))?;
 
     let missing = schema_missing(client, bare, schema)?;
     // A table an older fasten-core created has no chain columns, and one the
@@ -1254,13 +1221,8 @@ fn migrate(
         pg_exec(client, &format!("ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {name} {def}"))?;
     }
 
-    for sql in &[
-        format!("CREATE INDEX IF NOT EXISTS idx_{bare}_req  ON {table} (request_id)"),
-        format!("CREATE INDEX IF NOT EXISTS idx_{bare}_code ON {table} (code)"),
-        format!("CREATE INDEX IF NOT EXISTS idx_{bare}_ts   ON {table} (timestamp)"),
-        format!("CREATE INDEX IF NOT EXISTS idx_{bare}_svc  ON {table} (service_id)"),
-    ] {
-        pg_exec(client, sql)?;
+    for (_, sql) in audit_indexes(table, bare, missing.pii_index) {
+        pg_exec(client, &sql)?;
     }
 
     // A table created before the UNIQUE constraint has no node-seq index and
@@ -1322,12 +1284,11 @@ const CANONICAL_TS: &str = "YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"";
 
 /// Row columns a table the Python store created lacks. `migrate` adds them
 /// with the chain columns.
-const ROW_COLUMNS: [(&str, &str); 2] =
-    [("wire_version", "TEXT NOT NULL DEFAULT '1'"), ("pii_in_detail", "SMALLINT NOT NULL DEFAULT 0")];
-
 struct Missing {
     indexes: bool,
     node_seq_index: bool,
+    /// Whether `pii_in_detail` can take its partial index.
+    pii_index: bool,
     columns: Vec<(&'static str, &'static str)>,
 }
 
@@ -1356,17 +1317,18 @@ fn schema_missing(
         .iter()
         .map(|r| r.get(0))
         .collect();
-    let have: Vec<String> =
-        column_types(client, &bare, schema.as_deref())?.into_iter().map(|(n, _)| n).collect();
-    let has = |n: String| names.contains(&n);
+    let types = column_types(client, &bare, schema.as_deref())?;
+    let has = |n: &str| names.iter().any(|x| x == n);
+    // A missing pii_in_detail is added as SMALLINT; a boolean one, as in an
+    // older Go table, takes no partial index on `= 1`.
+    let pii_index = types.iter().find(|(n, _)| n == "pii_in_detail").is_none_or(|(_, t)| {
+        matches!(t.as_str(), "smallint" | "integer" | "bigint")
+    });
     Ok(Missing {
-        indexes: !["req", "code", "ts", "svc"].iter().all(|s| has(format!("idx_{bare}_{s}"))),
-        node_seq_index: !has(format!("uq_{bare}_node_seq")) && !has(format!("idx_{bare}_node_seq")),
-        columns: ROW_COLUMNS
-            .into_iter()
-            .chain(CHAIN_COLUMNS)
-            .filter(|(name, _)| !have.iter().any(|h| h == name))
-            .collect(),
+        indexes: !audit_indexes(&bare, &bare, pii_index).iter().all(|(name, _)| has(name)),
+        node_seq_index: !has(&format!("uq_{bare}_node_seq")) && !has(&format!("idx_{bare}_node_seq")),
+        pii_index,
+        columns: added_columns(true).into_iter().filter(|(name, _)| !types.iter().any(|(h, _)| h == name)).collect(),
     })
 }
 
