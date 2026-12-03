@@ -799,3 +799,46 @@ def test_control_characters_in_stored_names_are_escaped(tmp_path):
     assert lines[-1] == "result: break on 1 of 1 nodes"
     assert len(lines) == 4 and lines[2].startswith("a\\x0aresult: clean")
     assert "\\x1b[8m\\u202e" in lines[2]
+
+
+def _flaky_verify(monkeypatch, changes):
+    """store_verify_node whose second call per node sees a different first
+    sealed row `changes` times, as a purge between the reads would."""
+    real = core_ffi.store_verify_node
+    calls = {"n": 0, "left": changes}
+
+    def fake(handle, node, cps_text, partial):
+        out = json.loads(real(handle, node, cps_text, partial))
+        calls["n"] += 1
+        if calls["n"] % 2 == 0 and calls["left"] > 0 and out["first_sealed"]:
+            calls["left"] -= 1
+            out["first_sealed"] = dict(out["first_sealed"], monotonic_seq=out["first_sealed"]["monotonic_seq"] + 1)
+        return json.dumps(out)
+
+    monkeypatch.setattr(core_ffi, "store_verify_node", fake)
+    return calls
+
+
+def _purge_case(sqlite_dsn, tmp_path):
+    """A table whose node needs a second read: a checkpoint from before the
+    purge above the first row."""
+    store, dsn = sqlite_dsn
+    _fill(store, _chain([1, 2, 3, 4]))
+    cp_file = _cp_file(store, tmp_path / "checkpoints.jsonl")
+    later = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return dsn, cp_file, later
+
+
+def test_a_purge_between_the_reads_of_a_node_is_read_again(sqlite_dsn, tmp_path, monkeypatch):
+    dsn, cp_file, later = _purge_case(sqlite_dsn, tmp_path)
+    calls = _flaky_verify(monkeypatch, changes=1)
+    code, r = report("--dsn", dsn, "--checkpoints", cp_file, "--purged-at", later)
+    assert (code, r["nodes"][0]["first_seq"]) == (0, 1)
+    assert calls["n"] == 4  # two reads, then two again
+
+
+def test_a_node_that_keeps_changing_is_an_error(sqlite_dsn, tmp_path, monkeypatch):
+    dsn, cp_file, later = _purge_case(sqlite_dsn, tmp_path)
+    _flaky_verify(monkeypatch, changes=10)
+    code, r = report("--dsn", dsn, "--checkpoints", cp_file, "--purged-at", later)
+    assert code == 2 and "kept changing" in r["error"]

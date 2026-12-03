@@ -32,10 +32,11 @@ pub struct Filter {
     /// Skip this many matching rows before returning results.
     pub offset:         u32,
     /// Only rows with a `monotonic_seq` above this: the cursor of the next
-    /// page of a node's chain.
-    pub after_seq:      Option<u64>,
+    /// page of a node's chain. Named apart from [`AuditQuery::after_seq`],
+    /// a reader's cursor, which keeps the seqs below it.
+    pub seq_above:      Option<u64>,
     /// Only rows with a `monotonic_seq` at or below this.
-    pub through_seq:    Option<u64>,
+    pub seq_through:    Option<u64>,
 }
 
 /// Filters for the reader's audit reads, which return rows newest first
@@ -318,8 +319,8 @@ pub trait Store: Send + Sync {
     /// Every page of `node`'s chain, as [`Store::chain_page`] reads them,
     /// passed to `visit` in order. A store that can reads them all from one
     /// snapshot of the table, so a write made meanwhile cannot show in a
-    /// later page: the `SQLite` store does in WAL mode, the Postgres store in
-    /// one read-only repeatable-read transaction.
+    /// later page: the `SQLite` store in one read transaction, the Postgres
+    /// store in one read-only repeatable-read transaction.
     fn chain_pages(
         &self,
         node: &str,
@@ -647,9 +648,6 @@ pub(crate) const SELECT_COLUMNS: &str = "id,wire_version,origin_id,monotonic_seq
      request_id,detail,pii_in_detail,shipped_at,\
      prev_hash,hash,canonical_form_id,detail_salt,detail_commitment";
 
-/// The columns of [`SELECT_COLUMNS`] that `has` lacks and that cannot be
-/// read as a default: a table without them is not an audit table.
-#[cfg(any(feature = "sqlite", feature = "postgres"))]
 /// One page of `node`'s chain read through `rows`, as [`Store::chain_page`]
 /// describes: never ending inside a seq.
 pub(crate) fn read_page(
@@ -658,7 +656,7 @@ pub(crate) fn read_page(
     limit: u32,
     mut rows: impl FnMut(&Filter) -> Result<Vec<ChainRow>, Error>,
 ) -> Result<Vec<ChainRow>, Error> {
-    let mut page = rows(&Filter { source_node_id: Some(node.to_string()), after_seq, limit, ..Filter::default() })?;
+    let mut page = rows(&Filter { source_node_id: Some(node.to_string()), seq_above: after_seq, limit, ..Filter::default() })?;
     if limit == 0 || page.len() < limit as usize {
         return Ok(page);
     }
@@ -666,8 +664,8 @@ pub(crate) fn read_page(
     page.retain(|r| r.monotonic_seq < last);
     page.extend(rows(&Filter {
         source_node_id: Some(node.to_string()),
-        after_seq: last.checked_sub(1),
-        through_seq: Some(last),
+        seq_above: last.checked_sub(1),
+        seq_through: Some(last),
         ..Filter::default()
     })?);
     Ok(page)
@@ -689,6 +687,9 @@ pub(crate) fn visit_pages(
     }
 }
 
+/// The columns of [`SELECT_COLUMNS`] that `has` lacks and that cannot be
+/// read as a default: a table without them is not an audit table.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) fn missing_required(addable: &[(&str, &str)], has: impl Fn(&str) -> bool) -> Vec<&'static str> {
     SELECT_COLUMNS
         .split(',')

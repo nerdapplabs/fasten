@@ -1231,12 +1231,12 @@ fn build_filter_where(f: &Filter, ts_tz: bool) -> Result<(String, Vec<Box<dyn To
         params.push(Box::new(bound(v)?));
         n += 1;
     }
-    if let Some(v) = f.after_seq {
+    if let Some(v) = f.seq_above {
         parts.push(format!("monotonic_seq > ${n}"));
         params.push(Box::new(i64::try_from(v).unwrap_or(i64::MAX)));
         n += 1;
     }
-    if let Some(v) = f.through_seq {
+    if let Some(v) = f.seq_through {
         parts.push(format!("monotonic_seq <= ${n}"));
         params.push(Box::new(i64::try_from(v).unwrap_or(i64::MAX)));
         n += 1;

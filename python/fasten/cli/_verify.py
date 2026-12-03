@@ -63,8 +63,8 @@ def verify_table(
 
     Each node is verified as one whole chain, read from the store a page at
     a time by fasten-core, so memory holds one page whatever the table's
-    size. A node's pages come from one snapshot on PostgreSQL and on SQLite
-    in WAL mode; nodes are read one after another. With ``checkpoints`` (a list,
+    size. A node's pages come from one snapshot; nodes are read one after
+    another. With ``checkpoints`` (a list,
     possibly empty, rather than None) each node is also verified against its
     own: a checkpointed node with no rows is broken, and a node with sealed
     rows but no checkpoint cannot be verified against them.
@@ -119,38 +119,45 @@ def verify_table(
         pre = [cp for cp in cps if purged_at is not None and cp.anchored_at < purged_at]
         post = [cp for cp in cps if cp not in pre]
         # Checkpoints from before the purge are chosen from the node's first
-        # sealed row, so the first read leaves them out.
-        r = verify(post if pre else cps)
-        first = r["first_sealed"]
-        first_seq = first["monotonic_seq"] if first else None
-        genesis = first["prev_hash"] in ("", "genesis") if first else None
-        # A purge that emptied the node lets its seqs start again at 1: such
-        # a chain starts at genesis with a row written after the purge.
-        restart = bool(genesis and purged_at is not None
-                       and canonical(first["timestamp"]) >= purged_at)
-        # Below the first row: purged. At or above it: still checked, except
-        # on a restarted chain, where it would meet a newer row at its seq.
-        dropped = [cp for cp in pre if first_seq is None or cp.monotonic_seq < first_seq]
-        above = [cp for cp in pre if cp not in dropped]
-        kept = post + ([] if restart else above)
-        if r["total_rows"] == 0 and cps and not post:
-            # Every row purged: reported as such, not left out, since deleting
-            # a whole node looks the same.
-            purged: dict[str, Any] = {
-                "node": name, "rows": 0, "sealed": 0, "unsealed": 0, "first_seq": None,
-                "starts_at_genesis": None, "first_break_at": None, "reason": None,
-                "unverified": None, "purged": True}
-            if anchored:
-                purged["checkpoints"] = 0
-                purged["checkpoints_before_purge"] = len(cps)
-            report["nodes"].append(purged)
-            return
-        if above and not restart:
-            r = verify(kept)
+        # sealed row, so the first read leaves them out. When a second read
+        # is needed and its first sealed row differs, a purge ran in between:
+        # read again rather than mix two states in one report.
+        for _attempt in range(3):
+            r = verify(post if pre else cps)
+            first = r["first_sealed"]
+            first_seq = first["monotonic_seq"] if first else None
+            genesis = first["prev_hash"] in ("", "genesis") if first else None
+            # A purge that emptied the node lets its seqs start again at 1:
+            # such a chain starts at genesis with a row written after it.
+            restart = bool(genesis and purged_at is not None
+                           and canonical(first["timestamp"]) >= purged_at)
+            # Below the first row: purged. At or above it: still checked,
+            # except on a restarted chain, where it would meet a newer row.
+            dropped = [cp for cp in pre if first_seq is None or cp.monotonic_seq < first_seq]
+            above = [cp for cp in pre if cp not in dropped]
+            kept = post + ([] if restart else above)
+            if r["total_rows"] == 0 and cps and not post:
+                # Every row purged: reported as such, not left out, since
+                # deleting a whole node looks the same.
+                purged: dict[str, Any] = {
+                    "node": name, "rows": 0, "sealed": 0, "unsealed": 0, "first_seq": None,
+                    "starts_at_genesis": None, "first_break_at": None, "reason": None,
+                    "unverified": None, "purged": True}
+                if anchored:
+                    purged["checkpoints"] = 0
+                    purged["checkpoints_before_purge"] = len(cps)
+                report["nodes"].append(purged)
+                return
+            extra = verify(kept if not restart else above) if above else None
+            if extra is None or extra["first_sealed"] == first:
+                break
+        else:
+            raise ValueError(f"node {name!r} kept changing while it was read; run verify again")
         restarted = False
-        if restart and above:
-            again = verify(above)
-            restarted = again["first_break_at"] is not None and r["first_break_at"] is None
+        if extra is not None and not restart:
+            r = extra
+        elif extra is not None:
+            restarted = extra["first_break_at"] is not None and r["first_break_at"] is None
         # The checkpoint right below the first row still pins its link: a
         # chain continued from a forged row would not reach it.
         joint = next((cp for cp in dropped

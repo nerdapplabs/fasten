@@ -647,12 +647,11 @@ impl Store for SqliteStore {
         .collect()
     }
 
-    /// In WAL mode every page comes from one read transaction, so from one
-    /// snapshot, and writers on other connections are not held up; this
-    /// handle's connection is held until the node is read. Outside WAL mode
-    /// each page takes the connection on its own. In rollback-journal mode a read
-    /// transaction would block writers for as long as the node takes, so each
-    /// page is read on its own there, as with [`Store::chain_page`].
+    /// Every page comes from one read transaction, so from one snapshot. In
+    /// WAL mode writers on other connections are not held up; in
+    /// rollback-journal mode they wait while the node is read, as they
+    /// waited for one SELECT of every row. This handle's connection is held
+    /// until the node is read.
     fn chain_pages(
         &self,
         node: &str,
@@ -660,11 +659,6 @@ impl Store for SqliteStore {
         visit: &mut dyn FnMut(&[ChainRow]) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let guard = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let wal = guard.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))?.eq_ignore_ascii_case("wal");
-        if !wal {
-            drop(guard);
-            return super::visit_pages(node, limit, |f| self.chain_rows(f), visit);
-        }
         guard.execute_batch("BEGIN")?;
         let mut snapshot = ReadSnapshot { conn: &guard, done: false };
         super::visit_pages(node, limit, |f| self.chain_rows_on(snapshot.conn, f), visit)?;
@@ -1053,11 +1047,11 @@ fn build_filter_where(f: &Filter) -> (String, Vec<Box<dyn rusqlite::ToSql>>) {
         parts.push("timestamp <= ?");
         params.push(Box::new(v.clone()));
     }
-    if let Some(v) = f.after_seq {
+    if let Some(v) = f.seq_above {
         parts.push("monotonic_seq > ?");
         params.push(Box::new(i64::try_from(v).unwrap_or(i64::MAX)));
     }
-    if let Some(v) = f.through_seq {
+    if let Some(v) = f.seq_through {
         parts.push("monotonic_seq <= ?");
         params.push(Box::new(i64::try_from(v).unwrap_or(i64::MAX)));
     }

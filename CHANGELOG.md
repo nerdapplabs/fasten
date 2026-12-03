@@ -145,15 +145,15 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   a time, and `verify_chain` hands each node to fasten-core in pages, so
   memory no longer grows with the chain. Verifying 100k rows on one node
   peaked at about 1.1 GB and now peaks at about 30 MB. A node's pages are
-  read from one snapshot (on SQLite, in WAL mode), so a write made while it
-  runs does not show in a later page.
+  read from one snapshot, so a write made while it runs does not show in a
+  later page.
 - fasten-core: `fasten_store_verify_node` verifies one node's chain from a
   store in pages and gives the result one `fasten_chain_verify` call gives
   for all its rows, along with the node's first sealed row and how many
   seqs below it hold only unsealed rows. `fasten_chain_verifier_new`,
   `_feed`, `_finish` and `_free` do the same for rows the caller holds.
   `fasten_store_chain_nodes` lists a table's nodes, and the query and
-  chain-rows filters take `after_seq` and `through_seq`.
+  chain-rows filters take `seq_above` and `seq_through`.
 
 ### Added: sealing and verifying the chain over the fasten-core C ABI
 

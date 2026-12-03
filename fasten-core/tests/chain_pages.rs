@@ -248,10 +248,10 @@ fn postgres_pages_come_from_one_snapshot() {
     }
 }
 
-/// In rollback-journal mode a node's pages are read one by one, so a held
-/// read never blocks a writer; the result still matches a batch verify.
+/// In rollback-journal mode a node is read in one read transaction too, and
+/// the result matches a batch verify.
 #[test]
-fn sqlite_rollback_journal_pages_do_not_block_writers() {
+fn sqlite_rollback_journal_pages_match_a_batch_verify() {
     let dir = std::env::temp_dir().join(format!("fasten-journal-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -261,20 +261,12 @@ fn sqlite_rollback_journal_pages_do_not_block_writers() {
     for r in &rows {
         writer.insert_sealed(r, false).unwrap();
     }
+    drop(writer);
     let reader = SqliteStore::open_readonly(&path, "audit_log").unwrap();
     let want = verify_chain_with_checkpoints(&rows, &[], CheckpointOptions::whole());
-    let got = verify_store_node(&reader, "n", &[], false, 3).unwrap();
-    assert_eq!((got.ok, got.total_rows, got.sealed_rows), (want.ok, want.total_rows, want.sealed_rows));
-    let mut first = true;
-    reader
-        .chain_pages("n", 5, &mut |_| {
-            if first {
-                first = false;
-                // Would fail with "database is locked" behind a held read.
-                append(&writer, 21, 21, &rows[19].hash);
-            }
-            Ok(())
-        })
-        .unwrap();
+    for size in [1, 3, 7] {
+        let got = verify_store_node(&reader, "n", &[], false, size).unwrap();
+        assert_eq!((got.ok, got.total_rows, got.sealed_rows), (want.ok, want.total_rows, want.sealed_rows));
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

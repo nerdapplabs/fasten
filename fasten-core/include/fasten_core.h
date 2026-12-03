@@ -257,8 +257,8 @@ FastenErrorCode fasten_store_ping(FastenStore* store, char** out_err);
  *                        "until"           timestamp <= value (ISO-8601)
  *                        "limit"           max rows (0 = no limit)
  *                        "offset"          skip this many matching rows
- *                        "after_seq"       monotonic_seq > value
- *                        "through_seq"     monotonic_seq <= value
+ *                        "seq_above"       monotonic_seq > value
+ *                        "seq_through"     monotonic_seq <= value
  *                      Any other key is FASTEN_ERR_BAD_JSON, so a misspelt
  *                      key cannot widen the filter to every row.
  * @param out_rows_json On success: set to a heap-allocated UTF-8 JSON array
@@ -613,11 +613,10 @@ FastenErrorCode fasten_store_chain_nodes(
  * holds one row per id).
  *
  * The node's pages come from one snapshot: a read-only repeatable-read
- * transaction on PostgreSQL, a read transaction on SQLite in WAL mode. On
- * SQLite in rollback-journal mode each page is read on its own, since a
- * held read would block writers. Except there, the handle's connection is
- * held until the node is read, so other calls on the same handle wait
- * meanwhile.
+ * transaction on PostgreSQL, a read transaction on SQLite. On SQLite in
+ * rollback-journal mode, writers wait while the node is read, as they wait
+ * for one query of every row. The handle's connection is held until the
+ * node is read, so other calls on the same handle wait meanwhile.
  *
  * A page holds about page_rows rows in monotonic_seq order and never ends
  * inside a seq: when the limit falls among rows that share one (an older
