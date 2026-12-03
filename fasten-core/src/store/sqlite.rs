@@ -940,11 +940,11 @@ impl IngestTx for Ingest<'_> {
 
 /// Insert `row` at `seq`, with `detail` as the text of its detail column.
 /// `put` holds the write lock and found no row with the id, so an insert
-/// that wrote nothing was dropped by the database (a trigger, say), and
-/// returning the row as stored would lose it.
+/// that wrote nothing was dropped by the database (a trigger, say). Returning
+/// the row as stored would lose it, and sending it again is dropped too.
 fn written(n: usize, row: &Row) -> Result<(), Error> {
     if n == 0 {
-        return Err(Error::Store(format!("row {}: not inserted and not stored", row.id)));
+        return Err(Error::RowRejected(format!("row {}: not inserted and not stored", row.id)));
     }
     Ok(())
 }

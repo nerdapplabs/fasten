@@ -645,9 +645,11 @@ impl PostgresStore {
             };
             let written = execute_insert(&mut tx, stmt, &stored, column_seq(&stored)?, detail, bare)?;
             if written == 0 {
-                // The id was stored under another node's lock meanwhile.
+                // The id was stored under another node's lock meanwhile; or,
+                // with no row under it, the database dropped the insert (a
+                // trigger, say), and sending it again is dropped too.
                 let held = held_row(&mut tx, &held_sql, &row.id)?
-                    .ok_or_else(|| Error::Store(format!("row {}: not inserted and not stored", row.id)))?;
+                    .ok_or_else(|| Error::RowRejected(format!("row {}: not inserted and not stored", row.id)))?;
                 tx.commit()?;
                 return Ok(held);
             }

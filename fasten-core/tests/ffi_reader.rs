@@ -260,9 +260,32 @@ fn check_refusals(label: &str, s: &Store, postgres: bool) {
     }
 }
 
+/// An insert the database drops, here by a trigger, wrote nothing, and
+/// sending it again cannot store it: FASTEN_ERR_ROW_REJECTED, at seq 0 and at
+/// a seq of its own.
+fn check_dropped(label: &str, s: &Store) {
+    for (id, seq) in [("drop-0", 0), ("drop-7", 7)] {
+        let (code, msg) = insert_code(s, &wire_row(id, seq, "a")).unwrap_err();
+        assert_eq!(code, FastenErrorCode::ErrRowRejected, "{label}: {msg}");
+        assert!(msg.contains("not inserted and not stored"), "{label}: {msg}");
+    }
+}
+
 #[test]
 fn refused_rows_on_sqlite() {
     check_refusals("sqlite", &open("sqlite", ":memory:", "audit_log"), false);
+    let dir = std::env::temp_dir().join(format!("fasten-ffi-drop-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("a.db").to_str().unwrap().to_string();
+    let _ = std::fs::remove_file(&path);
+    let s = open("sqlite", &path, "audit_log");
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE TRIGGER drop_all BEFORE INSERT ON audit_log BEGIN SELECT RAISE(IGNORE); END")
+        .unwrap();
+    check_dropped("sqlite", &s);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(feature = "postgres")]
@@ -276,7 +299,14 @@ fn refused_rows_on_postgres() {
     let mut c = fasten_core::store::postgres::connect_client(&dsn).unwrap();
     let _ = c.batch_execute(&format!("DROP TABLE IF EXISTS {table}"));
     {
-        check_refusals("postgres", &open("postgres", &dsn, &table), true);
+        let s = open("postgres", &dsn, &table);
+        check_refusals("postgres", &s, true);
+        c.batch_execute(&format!(
+            "CREATE OR REPLACE FUNCTION {table}_drop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+             CREATE TRIGGER {table}_drop BEFORE INSERT ON {table} FOR EACH ROW EXECUTE FUNCTION {table}_drop();"
+        ))
+        .unwrap();
+        check_dropped("postgres", &s);
     }
-    let _ = c.batch_execute(&format!("DROP TABLE IF EXISTS {table}"));
+    let _ = c.batch_execute(&format!("DROP TABLE IF EXISTS {table}; DROP FUNCTION IF EXISTS {table}_drop()"));
 }
