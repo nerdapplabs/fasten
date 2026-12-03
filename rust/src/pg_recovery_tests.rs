@@ -429,7 +429,7 @@ fn a_failed_reconnect_leaves_out_the_driver_message() {
         "audit store purge: cannot connect again (AuditStoreInsert)",
         "audit store: cannot connect again (AuditStoreInsert)",
         "audit store: cannot connect again (AuditStoreInsert)",
-        "stream store: cannot connect again (postgres)",
+        "stream store: cannot connect again (postgres 28000)",
     ]);
     assert!(texts.iter().all(|t| !t.contains(&role)), "{texts:?}");
 }
