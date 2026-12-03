@@ -249,8 +249,16 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - fasten-core: a TIMESTAMPTZ `timestamp` or `shipped_at`, as in the Go
   SDK's PostgreSQL tables, reads in the canonical form Go hashed. On such a
   table `since`/`until` filters, the purge cutoff and the redaction cutoff
-  compare it as a UTC time, whatever the session's time zone. Writing rows
-  to such a table is still not supported.
+  compare it as a UTC time, whatever the session's time zone.
+
+### Added: fasten-core writes to the Go SDK's PostgreSQL tables
+
+- fasten-core: a PostgreSQL table with a TIMESTAMPTZ `timestamp` or
+  `shipped_at`, as the Go SDK creates, takes every write: inserts, sealed
+  and replicated rows, marking rows shipped, redaction and purge. A row's
+  times are stored as the instants they name, and the row is sealed and
+  read back in the wire form, so its chain verifies whatever the session's
+  time zone. On such a table a time that is not RFC 3339 is refused.
 
 ### Added: an option to redact card numbers sent as numbers
 

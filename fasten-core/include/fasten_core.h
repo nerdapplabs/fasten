@@ -99,6 +99,13 @@ typedef enum {
  *                 fasten_store_free_str). May be NULL if not needed.
  *
  * @return  Non-null handle on success; NULL on failure (out_err set).
+ *
+ * An existing PostgreSQL table whose timestamp or shipped_at is
+ * TIMESTAMPTZ, as in the Go SDK's own tables, is read and written as it
+ * is: a row's times are stored as the instants they name and sealed and
+ * read back in the wire form YYYY-MM-DDTHH:MM:SS.ffffffZ; a time that is
+ * not RFC 3339 is FASTEN_ERR_ROW_REJECTED. The column types are read when
+ * the store opens.
  */
 FastenStore* fasten_store_open(
     const char* backend,

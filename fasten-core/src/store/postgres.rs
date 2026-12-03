@@ -15,7 +15,7 @@ use crate::{
 
 use super::{
     at_seq_sql, chain_row, chain_tips_sql, check_originated, column_seq, non_empty, purge_cutoff, purge_sql,
-    sealed_at, sealed_columns, seq_taken, stored_seq, tip_sql, Outcome, RedactGate, RedactionCandidates, Store,
+    sealed_at, sealed_columns, seq_taken, stored_seq, tip_sql, wire_ts, Outcome, RedactGate, RedactionCandidates, Store,
     missing_required, select_list, CHAIN_COLUMNS, SELECT_COLUMNS,
 };
 
@@ -266,6 +266,14 @@ mod tls_tests {
 /// connection still works.
 const VALID_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Which time columns are TIMESTAMPTZ, as in Go's own tables, rather than
+/// the TEXT the other stores declare.
+#[derive(Debug, Clone, Copy)]
+struct TzColumns {
+    timestamp: bool,
+    shipped_at: bool,
+}
+
 pub struct PostgresStore {
     inner: Mutex<Inner>,
     table: String,
@@ -274,7 +282,7 @@ pub struct PostgresStore {
     insert_sql: String,    // retained for re-prepare after reconnect
     readonly: bool,
     columns: String,       // the select list for this table (see `select_list`)
-    ts_tz: bool,           // `timestamp` is TIMESTAMPTZ, as in Go's own tables
+    tz: TzColumns,
     has_hash: bool,        // the table has chain columns
 }
 
@@ -307,11 +315,12 @@ impl PostgresStore {
         validate_table_name(table)?;
 
         let (schema, bare) = split_table(table);
-        let insert_sql = build_insert_sql(table);
 
         let mut client = connect_client(dsn)?;
         migrate(&mut client, table, bare, schema)?;
+        refuse_short_timestamp(&mut client, table, bare, schema)?;
         let types = column_types(&mut client, bare, schema)?;
+        let insert_sql = build_insert_sql(table, &types);
         let stmt = client.prepare(&insert_sql)?;
         Ok(Self::new(Inner { client, stmt: Some(stmt) }, table, dsn, insert_sql, false, &types))
     }
@@ -327,7 +336,8 @@ impl PostgresStore {
     pub fn connect_readonly(dsn: &str, table: &str) -> Result<Self, Error> {
         validate_table_name(table)?;
         let (schema, bare) = split_table(table);
-        let insert_sql = build_insert_sql(table);
+        // A read-only store never inserts, so the statement is not prepared.
+        let insert_sql = build_insert_sql(table, &[]);
         let inner = Inner::connect(dsn, &insert_sql, true)?;
         let mut client = inner.client;
         let info = column_info(&mut client, bare, schema)?;
@@ -363,7 +373,7 @@ impl PostgresStore {
     }
 
     fn new(inner: Inner, table: &str, dsn: &str, insert_sql: String, readonly: bool, types: &[(String, String)]) -> Self {
-        let tz = |col: &str| types.iter().any(|(n, t)| n == col && t == "timestamp with time zone");
+        let tz = |col: &str| is_tz(types, col);
         let addable: Vec<_> = ROW_COLUMNS.into_iter().chain(CHAIN_COLUMNS).collect();
         let columns = select_list(
             &addable,
@@ -382,7 +392,7 @@ impl PostgresStore {
             insert_sql,
             readonly,
             columns,
-            ts_tz: tz("timestamp"),
+            tz: TzColumns { timestamp: tz("timestamp"), shipped_at: tz("shipped_at") },
             has_hash: types.iter().any(|(n, _)| n == "hash"),
         }
     }
@@ -399,7 +409,7 @@ impl PostgresStore {
 
     /// `$n` for a timestamp cutoff, cast when the column is TIMESTAMPTZ.
     fn ts_param(&self, n: usize) -> String {
-        if self.ts_tz { format!("${n}::text::timestamptz") } else { format!("${n}") }
+        if self.tz.timestamp { format!("${n}::text::timestamptz") } else { format!("${n}") }
     }
 
     /// Run `f` against the live connection; when the connection is lost
@@ -453,6 +463,22 @@ impl PostgresStore {
     /// `None`, `row.detail` as `serde_json` renders it. A stored id is left
     /// as it is.
     fn put(&self, row: &Row, detail: Option<&str>) -> Result<Outcome, Error> {
+        // A TIMESTAMPTZ column holds the instant, so the row is written in
+        // the wire form it reads back in, and is sealed over that form.
+        let in_columns;
+        let row = if self.tz.timestamp || self.tz.shipped_at {
+            let mut r = row.clone();
+            if self.tz.timestamp {
+                r.timestamp = wire_ts(&r.id, "timestamp", &r.timestamp)?;
+            }
+            if self.tz.shipped_at {
+                r.shipped_at = r.shipped_at.as_deref().map(|s| wire_ts(&r.id, "shipped_at", s)).transpose()?;
+            }
+            in_columns = r;
+            &in_columns
+        } else {
+            row
+        };
         let cols = &self.columns;
         let rendered;
         let detail = if let Some(text) = detail {
@@ -532,7 +558,7 @@ impl PostgresStore {
     #[allow(clippy::type_complexity)]
     fn select_sql(&self, filter: &Filter, order: &str) -> Result<(String, Vec<Box<dyn ToSql + Sync>>), Error> {
         let cols = &self.columns;
-        let (where_clause, mut all_params) = build_filter_where(filter, self.ts_tz)?;
+        let (where_clause, mut all_params) = build_filter_where(filter, self.tz.timestamp)?;
         let mut sql = format!(
             "SELECT {cols} FROM {}{} ORDER BY {order}",
             self.table, where_clause
@@ -653,7 +679,7 @@ impl Store for PostgresStore {
     }
 
     fn count(&self, filter: &Filter) -> Result<u64, Error> {
-        let (where_clause, all_params) = build_filter_where(filter, self.ts_tz)?;
+        let (where_clause, all_params) = build_filter_where(filter, self.tz.timestamp)?;
         let sql = format!("SELECT COUNT(*) FROM {}{}", self.table, where_clause);
         let params_refs: Vec<&(dyn ToSql + Sync)> =
             all_params.iter().map(AsRef::as_ref).collect();
@@ -753,10 +779,8 @@ impl Store for PostgresStore {
 
         // The ids go in one array parameter: Postgres caps a statement at
         // 65,535 parameters.
-        let sql = format!(
-            "UPDATE {} SET shipped_at = $1 WHERE id = ANY($2)",
-            self.table
-        );
+        let cast = if self.tz.shipped_at { "::text::timestamptz" } else { "" };
+        let sql = format!("UPDATE {} SET shipped_at = $1{cast} WHERE id = ANY($2)", self.table);
         self.with_reconnect(|inner| {
             inner
                 .client
@@ -1112,6 +1136,40 @@ fn column_info(
     Ok(rows.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect())
 }
 
+/// Refuse a TIMESTAMPTZ `timestamp` that keeps fewer than 6 fractional
+/// digits, directly or through a domain: a sealed time would be stored cut
+/// short, and the row would no longer verify. `format_type` in
+/// [`column_info`] leaves the precision out, so it is read here.
+/// `shipped_at` is not hashed (spec §1.1), so its precision does not matter.
+fn refuse_short_timestamp(
+    client: &mut impl pg::GenericClient,
+    table: &str,
+    bare: &str,
+    schema: Option<&str>,
+) -> Result<(), Error> {
+    let row = client.query_opt(
+        "SELECT CASE WHEN t.typtype = 'd' THEN t.typtypmod ELSE a.atttypmod END, \
+                format_type(CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE a.atttypid END, NULL)::text \
+         FROM (SELECT to_regclass(CASE WHEN $1::text IS NULL THEN quote_ident($2) \
+                                  ELSE quote_ident($1) || '.' || quote_ident($2) END) AS oid) c \
+         JOIN pg_attribute a ON a.attrelid = c.oid \
+         JOIN pg_type t ON t.oid = a.atttypid \
+         WHERE a.attname = 'timestamp' AND NOT a.attisdropped",
+        &[&schema.map(str::to_lowercase), &bare.to_lowercase()],
+    )?;
+    // For TIMESTAMPTZ the typmod is the precision; -1 is the default, 6.
+    if let Some(r) = row {
+        let (typmod, ty): (i32, String) = (r.get(0), r.get(1));
+        if ty == "timestamp with time zone" && (0..6).contains(&typmod) {
+            return Err(Error::Store(format!(
+                "{table}: column timestamp is TIMESTAMPTZ({typmod}), which keeps {typmod} fractional digits; \
+                 a sealed time has 6, so stored rows would not verify"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// [`column_info`] without the privileges.
 fn column_types(
     client: &mut impl pg::GenericClient,
@@ -1174,7 +1232,18 @@ fn schema_missing(
     })
 }
 
-fn build_insert_sql(table: &str) -> String {
+/// Whether `col` is TIMESTAMPTZ in `types`, from `column_types`.
+fn is_tz(types: &[(String, String)], col: &str) -> bool {
+    types.iter().any(|(n, t)| n == col && t == "timestamp with time zone")
+}
+
+/// The INSERT for a table with these column types. The canonical timestamp
+/// text goes into a TIMESTAMPTZ `timestamp` or `shipped_at`, as in Go's own
+/// tables, through an explicit cast: text has no assignment cast to it. A
+/// canonical time keeps its microseconds and reads back in the same form.
+fn build_insert_sql(table: &str, types: &[(String, String)]) -> String {
+    let p = |n: usize, col: &str| if is_tz(types, col) { format!("${n}::text::timestamptz") } else { format!("${n}") };
+    let (ts, shipped) = (p(5, "timestamp"), p(21, "shipped_at"));
     format!(
         "INSERT INTO {table} \
          (id, wire_version, origin_id, monotonic_seq, timestamp, \
@@ -1183,7 +1252,7 @@ fn build_insert_sql(table: &str) -> String {
           request_id, detail, pii_in_detail, shipped_at, \
           prev_hash, hash, canonical_form_id, detail_salt, detail_commitment) \
          VALUES \
-         ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,\
+         ($1,$2,$3,$4,{ts},$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,{shipped},\
           $22,$23,$24,$25,$26) \
          ON CONFLICT (id) DO NOTHING"
     )
@@ -1860,6 +1929,159 @@ mod tests {
         assert_eq!(got[0].prev_hash, "genesis");
         assert!(got[0].detail_salt.is_some());
         assert!(crate::chain::verify_chain(&got).ok);
+    }
+
+    /// The table Go's PostgresStore creates (go/store_postgres.go `migrate`),
+    /// with TIMESTAMPTZ `timestamp` and `shipped_at`.
+    const GO_PG_DDL: &str = "
+CREATE TABLE IF NOT EXISTS {table} (
+    id             TEXT PRIMARY KEY,
+    origin_id      TEXT NOT NULL,
+    monotonic_seq  BIGINT NOT NULL,
+    timestamp      TIMESTAMPTZ NOT NULL,
+    code           TEXT NOT NULL,
+    action         TEXT NOT NULL,
+    severity       TEXT NOT NULL,
+    service_id     TEXT NOT NULL,
+    source_node_id TEXT NOT NULL,
+    tenant_id      TEXT,
+    actor          TEXT NOT NULL,
+    actor_kind     TEXT NOT NULL,
+    target         TEXT NOT NULL,
+    category       TEXT NOT NULL,
+    domain         TEXT NOT NULL,
+    method         TEXT NOT NULL,
+    request_id     TEXT NOT NULL,
+    detail         TEXT NOT NULL,
+    pii_in_detail  SMALLINT NOT NULL DEFAULT 0,
+    shipped_at     TIMESTAMPTZ,
+    wire_version   TEXT NOT NULL DEFAULT '1',
+    hash           TEXT NOT NULL DEFAULT '',
+    prev_hash      TEXT NOT NULL DEFAULT '',
+    canonical_form_id TEXT NOT NULL DEFAULT '1',
+    detail_salt       TEXT NOT NULL DEFAULT '',
+    detail_commitment TEXT NOT NULL DEFAULT '',
+    CONSTRAINT uq_{table}_node_seq UNIQUE (source_node_id, monotonic_seq)
+);
+CREATE INDEX IF NOT EXISTS idx_{table}_ts ON {table}(timestamp);
+CREATE INDEX IF NOT EXISTS idx_{table}_unshipped ON {table}(shipped_at) WHERE shipped_at IS NULL;";
+
+    /// A TIMESTAMPTZ `timestamp` keeping fewer than 6 fractional digits
+    /// would store a sealed time cut short, and the row would not verify: the
+    /// store refuses the table at open, through a domain too. `shipped_at` is
+    /// not hashed, and TIMESTAMPTZ(6) keeps every digit.
+    #[test]
+    fn a_timestamptz_timestamp_below_microseconds_is_refused_at_open() {
+        let Some(dsn) = dsn() else { return };
+        let mut c = connect_client(&dsn).unwrap();
+        let cases = [
+            ("fasten_sc_pg_tz3", "TIMESTAMPTZ(3)", "TIMESTAMPTZ", Some(3)),
+            ("fasten_sc_pg_tz0", "TIMESTAMPTZ(0)", "TIMESTAMPTZ", Some(0)),
+            ("fasten_sc_pg_tzd", "fasten_sc_ts3", "TIMESTAMPTZ", Some(3)),
+            ("fasten_sc_pg_tz6", "TIMESTAMPTZ(6)", "TIMESTAMPTZ(3)", None),
+        ];
+        c.batch_execute("DROP DOMAIN IF EXISTS fasten_sc_ts3 CASCADE; CREATE DOMAIN fasten_sc_ts3 AS TIMESTAMPTZ(3);").unwrap();
+        for (table, ts, shipped, refused) in cases {
+            c.batch_execute(&format!("DROP TABLE IF EXISTS {table}")).unwrap();
+            let ddl = GO_PG_DDL
+                .replace("{table}", table)
+                .replace("timestamp      TIMESTAMPTZ NOT NULL", &format!("timestamp      {ts} NOT NULL"))
+                .replace("shipped_at     TIMESTAMPTZ,", &format!("shipped_at     {shipped},"));
+            c.batch_execute(&ddl).unwrap();
+            match (PostgresStore::connect(&dsn, table), refused) {
+                (Err(e), Some(p)) => {
+                    let e = e.to_string();
+                    assert!(e.contains("column timestamp") && e.contains(&format!("{p} fractional digits")), "{table}: {e}");
+                }
+                (Ok(store), None) => {
+                    let mut r = make_row("evt-tz6", "TZ6");
+                    r.timestamp = "2026-05-07T00:00:00.123456Z".into();
+                    store.insert(&r).unwrap();
+                    assert!(crate::chain::verify_chain(&store.chain_rows(&Filter::default()).unwrap()).ok, "{table}");
+                }
+                (got, want) => panic!("{table}: got {:?}, want refused {want:?}", got.err()),
+            }
+            c.batch_execute(&format!("DROP TABLE IF EXISTS {table}")).unwrap();
+        }
+        c.batch_execute("DROP DOMAIN IF EXISTS fasten_sc_ts3").unwrap();
+    }
+
+    /// Every write lands in Go's own table, the columns stay TIMESTAMPTZ,
+    /// and the chain still verifies, in any session time zone.
+    #[test]
+    fn every_write_lands_in_a_go_table_with_timestamptz_columns() {
+        let Some(dsn) = dsn() else { return };
+        let (go, src) = ("fasten_sc_pg_go_tz", "fasten_sc_pg_go_tz_src");
+        let mut c = connect_client(&dsn).unwrap();
+        c.batch_execute(&format!("DROP TABLE IF EXISTS {go}; DROP TABLE IF EXISTS {src};")).unwrap();
+        c.batch_execute(&GO_PG_DDL.replace("{table}", go)).unwrap();
+        // Writes must not depend on the session's zone.
+        let sep = if dsn.contains('?') { '&' } else { '?' };
+        let dsn_tz = format!("{dsn}{sep}options=-c%20TimeZone%3DAsia%2FKolkata");
+        let dsn_tz = if dsn.starts_with("postgres") { dsn_tz } else { format!("{dsn} options='-c TimeZone=Asia/Kolkata'") };
+        let zone: String = connect_client(&dsn_tz).unwrap().query_one("SHOW TimeZone", &[]).unwrap().get(0);
+        assert_eq!(zone, "Asia/Kolkata", "the session zone took effect");
+        let store = PostgresStore::connect(&dsn_tz, go).unwrap();
+
+        // Allocating inserts, one with an offset and a sub-millisecond time.
+        let mut a = make_row("evt-go-1", "GO_TZ");
+        a.timestamp = "2026-05-07T00:00:00.000000Z".into();
+        store.insert(&a).unwrap();
+        let mut b = make_row("evt-go-2", "GO_TZ");
+        b.timestamp = "2026-05-07T05:30:00.123456+05:30".into();
+        let stored = store.insert_stored(&b).unwrap();
+        assert_eq!(stored.timestamp, "2026-05-07T00:00:00.123456Z");
+
+        // Rows sealed elsewhere, through each way in.
+        let other = PostgresStore::connect(&dsn, src).unwrap();
+        for (id, node) in [("evt-n2-1", "node-2"), ("evt-n2-2", "node-2"), ("evt-n3-1", "node-3")] {
+            let mut r = make_row(id, "GO_TZ");
+            r.source_node_id = node.into();
+            r.timestamp = "2026-05-06T23:59:59.999999Z".into();
+            other.insert(&r).unwrap();
+        }
+        let sealed = other.chain_rows(&Filter::default()).unwrap();
+        let by_id = |id: &str| sealed.iter().find(|r| r.id == id).unwrap().clone();
+        store.insert_sealed(&by_id("evt-n2-1"), false).unwrap();
+        let got = store.ingest_replicated(&[by_id("evt-n2-2").into()], Some("node-1")).unwrap();
+        assert_eq!(got.inserted, 1, "{got:?}");
+        store.insert_replicated(&by_id("evt-n3-1").into()).unwrap();
+
+        // Shipping stamps a TIMESTAMPTZ shipped_at.
+        let unshipped: Vec<String> = store.list_unshipped(100).unwrap().into_iter().map(|r| r.id).collect();
+        assert_eq!(unshipped.len(), 5);
+        store.mark_shipped(&unshipped).unwrap();
+        assert!(store.list_unshipped(100).unwrap().is_empty());
+
+        let rows = store.chain_rows(&Filter::default()).unwrap();
+        assert_eq!(rows.len(), 5);
+        for r in &rows {
+            let shipped = r.shipped_at.as_deref().unwrap();
+            assert!(shipped.len() == 27 && shipped.ends_with('Z'), "{shipped}");
+        }
+        let v = crate::chain::verify_chain(&rows);
+        assert!(v.ok, "{:?}", v.reason);
+        assert_eq!(v.sealed_rows, 5);
+
+        // Redaction and purge compare and keep the column type.
+        let codes = vec!["GO_TZ".to_string()];
+        let found = store.list_redaction_candidates("2026-05-07T00:00:00.000001Z", &codes).unwrap();
+        assert_eq!(found.rows.len(), 4, "{found:?}");
+        let ids: Vec<String> = found.rows.iter().map(|(id, _)| id.clone()).collect();
+        store.redact_rows(&ids).unwrap();
+        let kinds: Vec<String> = c
+            .query(
+                "SELECT data_type::text FROM information_schema.columns WHERE table_name = $1 AND column_name IN ('timestamp', 'shipped_at')",
+                &[&go],
+            )
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        assert_eq!(kinds, ["timestamp with time zone", "timestamp with time zone"]);
+        assert!(crate::chain::verify_chain(&store.chain_rows(&Filter::default()).unwrap()).ok);
+        assert_eq!(store.purge("2026-05-07T00:00:00.000001Z", false).unwrap(), 4);
+        c.batch_execute(&format!("DROP TABLE IF EXISTS {go}; DROP TABLE IF EXISTS {src};")).unwrap();
     }
 
     /// A table an older fasten-core created gets the chain columns on connect.
