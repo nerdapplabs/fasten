@@ -12,7 +12,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, cast
 
 
 def _find_lib() -> str:
@@ -140,6 +140,31 @@ def _configure(lib: ctypes.CDLL) -> None:
     lib.fasten_chain_verify.argtypes = [
         c_char_p, c_char_p, c_int, ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p)]
 
+    u32, u64 = ctypes.c_uint32, ctypes.c_uint64
+    out, err = ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p)
+    for name, args in (
+        ("fasten_store_open", [c_char_p, c_char_p, c_char_p, c_char_p, ctypes.POINTER(vp), err]),
+        ("fasten_store_insert_returning", [vp, c_char_p, out, err]),
+        ("fasten_store_insert_replicated", [vp, c_char_p, err]),
+        ("fasten_store_ingest_replicated", [vp, c_char_p, c_char_p, out, err]),
+        ("fasten_store_list_unshipped", [vp, u32, out, err]),
+        ("fasten_store_list_unshipped_sealed", [vp, u32, c_char_p, c_char_p, out, err]),
+        ("fasten_store_mark_shipped", [vp, c_char_p, err]),
+        ("fasten_store_purge", [vp, c_char_p, c_int, ctypes.POINTER(u64), err]),
+        ("fasten_store_max_monotonic_seq", [vp, ctypes.POINTER(u64), err]),
+        ("fasten_store_list_redaction_candidates",
+         [vp, c_char_p, c_char_p, out, ctypes.POINTER(u64), err]),
+        ("fasten_store_redact_rows", [vp, c_char_p, out, err]),
+        ("fasten_store_read", [vp, c_char_p, out, err]),
+        ("fasten_store_read_count", [vp, c_char_p, ctypes.POINTER(u64), err]),
+        ("fasten_store_search", [vp, c_char_p, out, err]),
+        ("fasten_store_sources", [vp, c_char_p, c_char_p, out, err]),
+        ("fasten_store_chain_tail", [vp, c_char_p, u32, out, err]),
+        ("fasten_store_chain_tips", [vp, out, err]),
+    ):
+        fn = getattr(lib, name)
+        fn.restype, fn.argtypes = c_int, args
+
     lib.fasten_store_open_readonly.restype  = c_int
     lib.fasten_store_open_readonly.argtypes = [
         c_char_p, c_char_p, c_char_p, ctypes.POINTER(vp), ctypes.POINTER(c_char_p)]
@@ -244,12 +269,23 @@ _CATALOG_CODES = frozenset({
 # ── END FASTEN GENERATED ──────────────────────────────────────────────────
 
 
+class RowRejectedError(ValueError):
+    """The store refused the row itself (ERR_ROW_REJECTED): sending it again
+    cannot succeed."""
+
+
 def _rc_to_error(rc: int, msg: str) -> Exception:
     """The exception for a nonzero return code, with the code as ``rc`` so a
     caller can tell the causes apart."""
     from .codes import AuditCatalogError
-    err: Exception = AuditCatalogError(msg) if rc in _CATALOG_CODES else RuntimeError(msg)
-    err.rc = rc  # type: ignore[attr-defined]
+    err: Exception
+    if rc in _CATALOG_CODES:
+        err = AuditCatalogError(msg)
+    elif rc == ERR_ROW_REJECTED:
+        err = RowRejectedError(msg)
+    else:
+        err = RuntimeError(msg)
+    cast(Any, err).rc = rc
     return err
 
 
@@ -393,6 +429,56 @@ def drainer_close(handle: ctypes.c_void_p) -> None:
 
 def store_close(handle: ctypes.c_void_p) -> None:
     get_lib().fasten_store_close(handle)
+
+
+def store_open(backend: str, connstr: str, table: str,
+               options: Optional[dict[str, Any]] = None) -> ctypes.c_void_p:
+    """An audit store handle; close it with store_close. The error's ``rc``
+    tells a refused table name (ERR_BAD_TABLE) from a failed open."""
+    handle = ctypes.c_void_p(None)
+    opts = json.dumps(options).encode() if options else None
+    _call_no_out(get_lib().fasten_store_open, backend.encode(), connstr.encode(),
+                 table.encode(), opts, ctypes.byref(handle))
+    return handle
+
+
+def store_call(name: str, handle: ctypes.c_void_p, *args: Any) -> str:
+    """Call the store export ``fasten_store_<name>`` whose last two arguments
+    are ``*out_json, *out_err``; return the JSON text."""
+    return _call_out_str(getattr(get_lib(), f"fasten_store_{name}"), handle, *args)
+
+
+def store_call_count(name: str, handle: ctypes.c_void_p, *args: Any) -> int:
+    """Call ``fasten_store_<name>`` whose last two arguments are
+    ``*out_u64, *out_err``; return the number."""
+    n = ctypes.c_uint64(0)
+    _call_no_out(getattr(get_lib(), f"fasten_store_{name}"), handle, *args, ctypes.byref(n))
+    return n.value
+
+
+def store_call_no_out(name: str, handle: ctypes.c_void_p, *args: Any) -> None:
+    """Call ``fasten_store_<name>``, which returns only an error."""
+    _call_no_out(getattr(get_lib(), f"fasten_store_{name}"), handle, *args)
+
+
+def store_redaction_candidates(handle: ctypes.c_void_p, before: str,
+                               codes: list[str]) -> tuple[str, int]:
+    """The candidates as a JSON array, and how many sealed rows were left out."""
+    lib, out, err = get_lib(), ctypes.c_char_p(None), ctypes.c_char_p(None)
+    skipped = ctypes.c_uint64(0)
+    rc = lib.fasten_store_list_redaction_candidates(
+        handle, before.encode(), json.dumps(codes).encode(), ctypes.byref(out),
+        ctypes.byref(skipped), ctypes.byref(err))
+    if rc != OK:
+        msg = (err.value.decode("utf-8", errors="replace") if err.value
+               else f"fasten error code {rc}")
+        if err.value:
+            lib.fasten_store_free_str(err)
+        raise _rc_to_error(rc, msg)
+    text = out.value.decode("utf-8") if out.value else "[]"
+    if out.value:
+        lib.fasten_store_free_str(out)
+    return text, skipped.value
 
 
 def chain_seal(prev_hash: str, row_json: str) -> str:

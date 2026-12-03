@@ -299,12 +299,15 @@ _LOST_LINE_REPORT_INTERVAL_S = 60.0
 
 
 def _rejects_row(exc: BaseException) -> bool:
-    """The store refused the row itself, so retrying cannot help. sqlite3 and
-    psycopg raise the DB-API DataError / IntegrityError for that; psycopg
+    """The store refused the row itself, so retrying cannot help. fasten-core's
+    stores say so with ERR_ROW_REJECTED. A store of the caller's own over
+    sqlite3 or psycopg raises the DB-API DataError / IntegrityError; psycopg
     also gives the SQLSTATE, which covers errors it files under
     OperationalError, such as a value too long for an index."""
     if isinstance(exc, ChainInputError):
         return True  # core cannot seal the row as it is
+    if getattr(exc, "rc", None) == _ffi.ERR_ROW_REJECTED:
+        return True
     sqlstate = getattr(exc, "sqlstate", None)
     if isinstance(sqlstate, str) and sqlstate[:2] in _REJECTING_SQLSTATE_CLASSES:
         return True

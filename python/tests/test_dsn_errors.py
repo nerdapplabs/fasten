@@ -3,6 +3,7 @@ import pytest
 
 from fasten.engine import _stream_store_from_dsn
 from fasten.store.sqlite import SQLiteStore
+from ._sqlite_tool import sqlite_exec
 
 
 def test_unsupported_stream_scheme_error_omits_dsn():
@@ -27,10 +28,10 @@ def test_unparsable_postgres_dsn_error_omits_dsn(cls_path):
     import importlib
     mod, name = cls_path.split(":")
     cls = getattr(importlib.import_module(mod), name)
-    with pytest.raises(ValueError) as e:
+    with pytest.raises((ValueError, RuntimeError)) as e:
         cls("postgresql://app:pa%ss@db/audit", "audit_log")
-    assert "pa%ss" not in str(e.value)
-    assert str(e.value) == "fasten: invalid Postgres connection string"
+    assert "pa%ss" not in str(e.value) and "app" not in str(e.value)
+    assert "db/audit" not in str(e.value)
 
 
 _WORDS = ("admin", "s3cret", "db.internal", "user", "pw", "host", "hunter2")
@@ -190,7 +191,6 @@ def test_a_dsn_taken_as_a_path_that_cannot_be_opened_is_not_quoted(
 ])
 def test_sqlite_audit_dsn_forms_still_open(no_dsn_env, monkeypatch, tmp_path,
                                            form, file, table, journal):
-    import sqlite3
 
     import fasten
     cwd = tmp_path / "cwd"
@@ -203,6 +203,5 @@ def test_sqlite_audit_dsn_forms_still_open(no_dsn_env, monkeypatch, tmp_path,
     db = tmp_path / file
     made = {p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*") if p.is_file()}
     assert {m for m in made if not m.endswith(("-wal", "-shm"))} == {file}
-    conn = sqlite3.connect(db)
-    assert conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 1
-    assert conn.execute("PRAGMA journal_mode").fetchone()[0] == journal
+    assert sqlite_exec(db, f"SELECT count(*) FROM {table}") == [(1,)]
+    assert sqlite_exec(db, "PRAGMA journal_mode") == [(journal,)]

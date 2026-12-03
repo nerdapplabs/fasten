@@ -1,0 +1,285 @@
+"""The audit stores are fasten-core's: SQLiteStore and PostgresStore open a
+store in libfasten_core and call it over the C ABI, so every SDK numbers,
+seals, reads and purges rows the same way."""
+from __future__ import annotations
+
+import dataclasses
+import json
+import logging
+import os
+import weakref
+from datetime import datetime
+from typing import TYPE_CHECKING, Any, NamedTuple, Optional
+
+from .. import core_ffi as _ffi
+from ..attrs import AuditRow
+from ..canonical_ts import canonical_ts, parse_canonical
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from .repo import IngestResult
+
+logger = logging.getLogger(__name__)
+
+
+class ChainTip(NamedTuple):
+    """A node's sealed row with the highest seq: what a checkpoint records."""
+    source_node_id: str
+    monotonic_seq: int
+    hash: str
+
+
+def _row_json(row: AuditRow) -> str:
+    return json.dumps(row.to_dict(), default=str)
+
+
+def _row(d: dict[str, Any]) -> AuditRow:
+    return AuditRow(
+        id=d["id"], origin_id=d["origin_id"], monotonic_seq=d["monotonic_seq"],
+        timestamp=parse_canonical(d["timestamp"]),
+        code=d["code"], action=d["action"], severity=d["severity"],
+        service_id=d["service_id"], source_node_id=d["source_node_id"],
+        tenant_id=d.get("tenant_id"),
+        actor=d["actor"], actor_kind=d["actor_kind"], target=d["target"],
+        category=d["category"], domain=d["domain"], method=d["method"],
+        request_id=d["request_id"], detail=d["detail"],
+        wire_version=d.get("wire_version") or "1",
+        shipped_at=parse_canonical(d["shipped_at"]) if d.get("shipped_at") else None,
+        canonical_form_id=d.get("canonical_form_id") or "1",
+        prev_hash=d.get("prev_hash") or "",
+        hash=d.get("hash") or "",
+        # '' (what the stores write, and what redaction leaves) is none.
+        detail_salt=d.get("detail_salt") or None,
+        detail_commitment=d.get("detail_commitment") or None,
+    )
+
+
+def _rows(text: str) -> list[AuditRow]:
+    return [_row(d) for d in json.loads(text)]
+
+
+def _reopen_in_child(ref: "weakref.ref[CoreAuditStore]") -> None:
+    """A forked child opens its own handle. The parent's may have been in a
+    call at the fork, and its SQLite locks stay with the parent. It is left
+    open: closing it would end the parent's PostgreSQL sessions."""
+    store = ref()
+    if store is None:
+        return
+    store._close.detach()
+    try:
+        store._handle = _ffi.store_open(*store._open_args)
+    except Exception as e:  # noqa: BLE001 - raised from a fork hook it would be lost
+        logger.error("fasten: the audit store could not be opened again after fork: %s", e)
+        store._handle = None  # each call now fails, rather than using the parent's
+        return
+    store._close = weakref.finalize(store, _ffi.store_close, store._handle)
+
+
+class CoreAuditStore:
+    """An AuditRepository over a fasten-core store. Thread-safe: core
+    serialises what must not overlap."""
+
+    def __init__(self, backend: str, connstr: str, table: str,
+                 options: Optional[dict[str, Any]] = None) -> None:
+        self._table = table
+        # Failed inserts the caller dropped (see note_write_failure). Any
+        # makes the reader report "store-degraded"; it never resets.
+        self._write_failures = 0
+        self._open_args = (backend, connstr, table, options)
+        try:
+            self._handle: Any = _ffi.store_open(backend, connstr, table, options)
+        except RuntimeError as e:
+            if getattr(e, "rc", None) == _ffi.ERR_BAD_TABLE:
+                raise ValueError(str(e)) from None
+            raise
+        self._close = weakref.finalize(self, _ffi.store_close, self._handle)
+        if hasattr(os, "register_at_fork") and connstr != ":memory:":
+            ref = weakref.ref(self)
+            os.register_at_fork(after_in_child=lambda: _reopen_in_child(ref))
+
+    @property
+    def handle(self) -> Any:
+        """The FastenStore* handle, for fasten-core's drainer."""
+        return self._handle
+
+    def close(self) -> None:
+        """Close the store. A call still running finishes first."""
+        self._close()
+
+    def _call(self, name: str, *args: Any) -> str:
+        return _ffi.store_call(name, self._handle, *args)
+
+    def _count(self, name: str, *args: Any) -> int:
+        return _ffi.store_call_count(name, self._handle, *args)
+
+    # Writes
+
+    def _insert(self, row: AuditRow) -> AuditRow:
+        return _row(json.loads(self._call("insert_returning", _row_json(row).encode())))
+
+    def allocate_and_insert_originated(self, row: AuditRow) -> AuditRow:
+        """Number, seal and store a row this node originated, in one
+        transaction (spec 2.1); returns it as stored. Any seq the row carries
+        is replaced. The same row again returns the stored one."""
+        return self._insert(dataclasses.replace(row, monotonic_seq=0))
+
+    def insert_originated(self, row: AuditRow) -> None:
+        """Store a row this node originated: at seq 0 numbered and sealed,
+        else unsealed at its own seq, which no other row on the node holds."""
+        self._insert(row)
+
+    def insert(self, row: AuditRow) -> None:
+        """Same as insert_originated()."""
+        self.insert_originated(row)
+
+    def insert_replicated(self, row: AuditRow) -> None:
+        """Store a row sealed on another node, as it was sealed."""
+        _ffi.store_call_no_out("insert_replicated", self._handle, _row_json(row).encode())
+
+    def ingest_replicated(
+        self, rows: list[AuditRow], local_node_id: str | None = None,
+    ) -> "IngestResult":
+        """Verify a replicated batch and store its verified prefix in one
+        transaction. A break is reported in ``rejected_from_seq``, not
+        raised. With ``local_node_id``, a row from that node stops the batch."""
+        from .repo import IngestResult
+        text = "[" + ",".join(_row_json(r) for r in rows) + "]"
+        node = local_node_id.encode() if local_node_id else None
+        res = json.loads(self._call("ingest_replicated", text.encode(), node))
+        return IngestResult(inserted=res["inserted"], rejected_from_seq=res["rejected_from_seq"],
+                            reason=res["reason"] or None)
+
+    def note_write_failure(self) -> None:
+        """Record an insert failure the caller dropped instead of raising."""
+        self._write_failures += 1
+
+    @property
+    def write_failures(self) -> int:
+        return self._write_failures
+
+    @property
+    def degraded(self) -> bool:
+        """True once any write failure has been recorded."""
+        return self._write_failures > 0
+
+    # Shipping and retention
+
+    def list_unshipped(self, limit: int = 100, service_id: str | None = None,
+                       source_node_id: str | None = None) -> list[AuditRow]:
+        """Unshipped rows, oldest first. With both ``service_id`` and
+        ``source_node_id``, only the rows that identity originated, so rows
+        it ingested are not shipped again."""
+        if service_id is not None and source_node_id is not None:
+            return _rows(self._call("list_unshipped_sealed", limit, service_id.encode(),
+                                    source_node_id.encode()))
+        return _rows(self._call("list_unshipped", limit))
+
+    def mark_shipped(self, ids: list[str]) -> None:
+        _ffi.store_call_no_out("mark_shipped", self._handle, json.dumps(ids).encode())
+
+    def purge(self, *, before: datetime, respect_unshipped: bool = True) -> int:
+        """Delete rows older than ``before``, per node only below the oldest
+        row kept, so what is left still verifies (spec 2.3)."""
+        return self._count("purge", canonical_ts(before).encode(), int(respect_unshipped))
+
+    def list_redaction_candidates(
+        self, *, before: datetime, codes: "Sequence[str]",
+    ) -> "list[tuple[str, int]]":
+        """``(id, monotonic_seq)`` of the rows redact_rows() should destroy,
+        so the caller can record each redaction first (spec 7.2). Sealed
+        form-"1" rows are left out, since their detail is hashed; they are
+        logged, since the personal data in them survives."""
+        if not codes:
+            return []
+        text, skipped = _ffi.store_redaction_candidates(
+            self._handle, canonical_ts(before), list(codes))
+        if skipped:
+            logger.warning(
+                "fasten redact_expired: %d row(s) past the PII horizon were "
+                "NOT redacted because they are sealed under form '1' — "
+                "their detail is inside the hash, so redacting would break the "
+                "chain. Personal data in these rows still exists. "
+                "Re-seal under form '2' or erase the chain segment.",
+                skipped,
+            )
+        return [(c["id"], c["monotonic_seq"]) for c in json.loads(text)]
+
+    def redact_rows(self, *, ids: "Sequence[str]") -> "list[str]":
+        """Destroy ``detail`` on the given rows whose detail no hash covers.
+        Returns ``ids`` as given, so a retry returns the same list."""
+        if not ids:
+            return []
+        self._call("redact_rows", json.dumps(list(ids)).encode())
+        return list(ids)
+
+    def redact_expired(self, *, before: datetime, codes: "Sequence[str]") -> "list[str]":
+        """Destroy ``detail`` on rows of ``codes`` older than ``before`` (spec
+        7.1). Writes no AUDIT_ROW_REDACTED records; ``Engine.redact_expired``
+        does (spec 7.2)."""
+        candidates = self.list_redaction_candidates(before=before, codes=codes)
+        return self.redact_rows(ids=[cid for cid, _ in candidates])
+
+    # Reads
+
+    def _query(self, **f: Any) -> bytes:
+        for k in ("since", "until"):
+            if isinstance(f.get(k), datetime):
+                f[k] = canonical_ts(f[k])
+        return json.dumps({k: v for k, v in f.items() if v is not None}).encode()
+
+    def query(
+        self, *, request_id: str | None = None, code: str | None = None,
+        domain: str | None = None, source_node_id: str | None = None,
+        tenant_id: str | None = None, actor: str | None = None, target: str | None = None,
+        since: datetime | None = None, until: datetime | None = None,
+        limit: int = 100, offset: int = 0, after_seq: int = 0,
+    ) -> list[AuditRow]:
+        """Rows newest first. ``tenant_id=""`` matches rows with no tenant;
+        ``after_seq`` pages by seq, ``offset`` by position."""
+        q = self._query(request_id=request_id, code=code, domain=domain,
+                        source_node_id=source_node_id, tenant_id=tenant_id, actor=actor,
+                        target=target, since=since, until=until, limit=limit,
+                        offset=offset, after_seq=after_seq)
+        return _rows(self._call("read", q))
+
+    def count(
+        self, *, request_id: str | None = None, code: str | None = None,
+        domain: str | None = None, source_node_id: str | None = None,
+        tenant_id: str | None = None, actor: str | None = None, target: str | None = None,
+        since: datetime | None = None, until: datetime | None = None,
+    ) -> int:
+        q = self._query(request_id=request_id, code=code, domain=domain,
+                        source_node_id=source_node_id, tenant_id=tenant_id, actor=actor,
+                        target=target, since=since, until=until)
+        return self._count("read_count", q)
+
+    def search(self, *, q: str, since: str, until: str | None = None, limit: int = 50,
+               tenant_id: str | None = None) -> list[AuditRow]:
+        """Rows whose detail holds ``q``, ignoring case, newest first."""
+        s = {"q": q, "since": since, "until": until, "limit": limit, "tenant_id": tenant_id}
+        return _rows(self._call("search", json.dumps(
+            {k: v for k, v in s.items() if v is not None}).encode()))
+
+    def sources(self, *, since: datetime | None = None,
+                until: datetime | None = None) -> list[dict[str, Any]]:
+        """Row count and first/last seen time per ``(source_node_id,
+        service_id, tenant_id)``, busiest first."""
+        def bound(dt: Optional[datetime]) -> Optional[bytes]:
+            return canonical_ts(dt).encode() if dt is not None else None
+        out: list[dict[str, Any]] = json.loads(self._call("sources", bound(since), bound(until)))
+        return out
+
+    def max_monotonic_seq(self) -> int:
+        """The highest seq in the table, over every node."""
+        return self._count("max_monotonic_seq")
+
+    def chain_tail(self, source_node_id: str, limit: int) -> list[AuditRow]:
+        """The node's newest ``limit`` rows by seq, oldest first: the doctor's
+        chain sample, ordered by seq so a clock step back is not a break."""
+        return _rows(self._call("chain_tail", source_node_id.encode(), limit))
+
+    def chain_tips(self) -> list[ChainTip]:
+        """Each node's sealed row with the highest seq, by node id."""
+        return [ChainTip(t["source_node_id"], t["monotonic_seq"], t["hash"])
+                for t in json.loads(self._call("chain_tips"))]

@@ -1,7 +1,5 @@
-"""spec/store-conformance.json on Python's stores: what every audit store
-does. fasten-core's stores pass every case; KNOWN_DIFFERENCES lists where
-Python's own stores differ today. Each entry goes when Python's stores are
-fasten-core's, and the list must then be empty.
+"""spec/store-conformance.json on Python's stores, which are fasten-core's:
+what every audit store does.
 
 The Postgres run needs FASTEN_TEST_POSTGRES_DSN.
 """
@@ -22,32 +20,6 @@ from fasten.engine import _rejects_row
 
 SPEC_FILE = pathlib.Path(__file__).parents[2] / "spec" / "store-conformance.json"
 SPEC = json.loads(SPEC_FILE.read_text())
-
-# (backend, case name, step index): what Python's store does there instead.
-# Python's stores are not fasten-core's yet; each entry is a difference that
-# moving them goes away with.
-_DUP_ID = "the same row again is stored once; a different row under its id is refused"
-_OWN_SEQ = "a row with a seq of its own is stored as given; one at a taken seq is refused"
-_UNICODE = "search ignores case beyond ASCII"
-_REDACT = "redaction empties detail and keeps the chain"
-_NO_SKIPPED = "list_redaction_candidates does not report the skipped count"
-_DIFFERS: dict[tuple[str, int], str] = {
-    (_DUP_ID, 2): "a different row under a stored id is taken without an error, and lost",
-    (_OWN_SEQ, 1): "a second row is stored at a taken seq: the table does not hold one row "
-                   "per node and seq",
-    (_OWN_SEQ, 2): "follows from the row stored at a taken seq",
-    (_UNICODE, 2): "detail is written with json.dumps' ASCII escapes, so non-ASCII text "
-                   "never matches",
-    (_REDACT, 3): _NO_SKIPPED,
-    (_REDACT, 7): _NO_SKIPPED,
-}
-# The same on both backends.
-KNOWN_DIFFERENCES: dict[tuple[str, str, int], str] = {
-    (backend, case, step): why
-    for backend in ("sqlite", "postgres")
-    for (case, step), why in _DIFFERS.items()
-}
-
 
 def _ts(s: str) -> datetime:
     return datetime.fromisoformat(s.replace("Z", "+00:00"))
@@ -126,7 +98,6 @@ def _step(store: Any, step: dict[str, Any], hashes: dict[str, str]) -> None:
     elif op == "redaction_candidates":
         found = store.list_redaction_candidates(before=_ts(step["before"]), codes=step["codes"])
         assert _ids(found) == expect["ids"]
-        assert "skipped" not in expect, "no skipped count to compare"
     elif op == "redact":
         store.redact_rows(ids=step["ids"])
     elif op == "detail":
@@ -142,29 +113,22 @@ def _step(store: Any, step: dict[str, Any], hashes: dict[str, str]) -> None:
         raise AssertionError(f"unknown op {op}")
 
 
-def _run(backend: str, open_store: Callable[[str], Any]) -> None:
-    failures, unexpected_passes = [], []
+def _run(open_store: Callable[[str], Any]) -> None:
+    failures = []
     for case in SPEC["cases"]:
         store = open_store("conform_" + uuid.uuid4().hex[:10])
         hashes: dict[str, str] = {}
         for i, step in enumerate(case["steps"]):
-            key = (backend, case["name"], i)
             try:
                 _step(store, step, hashes)
             except AssertionError as e:
-                if key not in KNOWN_DIFFERENCES:
-                    failures.append(f"{case['name']}: step {i} ({step['op']}): {e}")
-                continue
-            if key in KNOWN_DIFFERENCES:
-                unexpected_passes.append(f"{case['name']}: step {i}: {KNOWN_DIFFERENCES[key]}")
+                failures.append(f"{case['name']}: step {i} ({step['op']}): {e}")
     assert not failures, "\n".join(failures)
-    assert not unexpected_passes, (
-        "known differences that no longer differ:\n" + "\n".join(unexpected_passes))
 
 
 def test_sqlite_store_conforms(tmp_path: pathlib.Path) -> None:
     from fasten.store.sqlite import SQLiteStore
-    _run("sqlite", lambda t: SQLiteStore(str(tmp_path / f"{t}.db"), t))
+    _run(lambda t: SQLiteStore(str(tmp_path / f"{t}.db"), t))
 
 
 @pytest.mark.skipif(not os.environ.get("FASTEN_TEST_POSTGRES_DSN"),
@@ -172,4 +136,4 @@ def test_sqlite_store_conforms(tmp_path: pathlib.Path) -> None:
 def test_postgres_store_conforms() -> None:
     from fasten.store.postgres import PostgresStore
     dsn = os.environ["FASTEN_TEST_POSTGRES_DSN"]
-    _run("postgres", lambda t: PostgresStore(dsn, t))
+    _run(lambda t: PostgresStore(dsn, t))

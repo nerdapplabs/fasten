@@ -1,9 +1,9 @@
 """fasten doctor CLI output."""
-import sqlite3
 
 import pytest
 
 from fasten.cli import _doctor
+from ._sqlite_tool import sqlite_exec
 
 
 @pytest.fixture
@@ -70,7 +70,7 @@ def test_sqlite_dsn_shows_its_path(doctor_env, monkeypatch, capsys):
 @pytest.mark.parametrize("form", ["sqlite:///{}", "{}", "sqlite:///./{}"])
 def test_absolute_and_relative_sqlite_dsns_are_opened(doctor_env, monkeypatch, capsys, tmp_path, form):
     path = tmp_path / "abs.db" if form != "sqlite:///./{}" else "abs.db"
-    sqlite3.connect(tmp_path / "abs.db").execute("CREATE TABLE audit_log (id TEXT)")
+    sqlite_exec(tmp_path / "abs.db", "CREATE TABLE audit_log (id TEXT)")
     monkeypatch.setenv("FASTEN_AUDIT_DSN", form.format(path))
     out = _run(capsys)
     assert "SQLite file not found" not in out
@@ -98,13 +98,11 @@ def test_a_missing_sqlite_file_fails_and_is_not_created(doctor_env, monkeypatch,
 
 
 def test_doctor_does_not_alter_the_schema(doctor_env, monkeypatch, capsys, tmp_path):
-    db = sqlite3.connect(tmp_path / "audit.db")
-    db.execute("CREATE TABLE audit_log (id TEXT)")
-    db.commit()
+    sqlite_exec(tmp_path / "audit.db", "CREATE TABLE audit_log (id TEXT)")
     monkeypatch.setenv("FASTEN_AUDIT_DSN", "sqlite:///./audit.db")
     out = _run(capsys)
     assert "(connected, sample query returned 0 row[s])" in out
-    cols = [r[1] for r in db.execute("PRAGMA table_info(audit_log)")]
+    cols = [r[1] for r in sqlite_exec(tmp_path / "audit.db", "PRAGMA table_info(audit_log)")]
     assert cols == ["id"]
 
 
@@ -124,9 +122,7 @@ def test_sqlite_paths_with_a_space_or_table_param_are_opened(
         doctor_env, monkeypatch, capsys, tmp_path, dsn, table):
     path = tmp_path / dsn.split("?")[0]
     path.parent.mkdir(exist_ok=True)
-    db = sqlite3.connect(path)
-    db.execute(f"CREATE TABLE {table} (id TEXT)")
-    db.commit()
+    sqlite_exec(path, f"CREATE TABLE {table} (id TEXT)")
     monkeypatch.setenv("FASTEN_AUDIT_DSN", dsn)
     out = _run(capsys)
     assert "unrecognised DSN" not in out
@@ -169,8 +165,7 @@ def test_a_libpq_keyword_dsn_with_an_at_sign_is_reported_as_init_refuses_it(
 def test_a_path_with_a_space_before_a_key_is_a_sqlite_path_as_init_opens_it(
         doctor_env, monkeypatch, capsys, tmp_path):
     (tmp_path / "sub").mkdir()
-    sqlite3.connect(tmp_path / "sub" / "my db=1.db").execute(
-        "CREATE TABLE audit_log (id TEXT)").connection.close()
+    sqlite_exec(tmp_path / "sub" / "my db=1.db", "CREATE TABLE audit_log (id TEXT)")
     monkeypatch.setenv("FASTEN_AUDIT_DSN", "sub/my db=1.db")
     out = _run(capsys)
     assert "unrecognised DSN" not in out

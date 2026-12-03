@@ -5,13 +5,14 @@ import pytest
 from fasten.store.sqlite import SQLiteStore
 from fasten.attrs import AuditRow
 from fasten.context import mint_id
+from ._sqlite_tool import sqlite_exec
 
 
 def make_row(**overrides):
     defaults = dict(
         id=f"evt-{'a' * 20}",
         origin_id=f"evt-{'a' * 20}",
-        monotonic_seq=1,
+        monotonic_seq=0,
         timestamp=datetime.now(timezone.utc),
         code="USER_CREATED",
         action="create",
@@ -106,26 +107,6 @@ def test_query_naive_datetime_normalised_to_utc(tmp_path):
     )) == 1
 
 
-def test_per_thread_connection(tmp_path):
-    """A file-backed store opens one connection per thread."""
-    s = SQLiteStore(str(tmp_path / "perthread.db"))
-
-    seen_conns: set[int] = set()
-    barrier = threading.Barrier(4)
-
-    def worker(idx: int):
-        barrier.wait()
-        s.query(limit=1)
-        seen_conns.add(id(s._connect()))
-
-    threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    assert len(seen_conns) >= 4
-
-
 def test_memory_store_serialises_compound_ops(tmp_path):
     """`:memory:` uses one connection behind an RLock, so concurrent writers
     don't hit sqlite cursor errors."""
@@ -167,13 +148,11 @@ def test_allocate_retry_returns_the_stored_row(store):
 def test_allocate_ignored_insert_with_no_stored_row_raises(tmp_path):
     """An insert ignored for a reason other than its id being stored leaves
     nothing to read back. That is a failed insert, not a stored row."""
-    import sqlite3
     path = str(tmp_path / "a.db")
     s = SQLiteStore(path)
-    with sqlite3.connect(path) as c:
-        c.execute("CREATE TRIGGER drop_all BEFORE INSERT ON audit_log "
-                  "BEGIN SELECT RAISE(IGNORE); END")
+    sqlite_exec(path, "CREATE TRIGGER drop_all BEFORE INSERT ON audit_log "
+                      "BEGIN SELECT RAISE(IGNORE); END")
     row = make_row(monotonic_seq=0)
-    with pytest.raises(sqlite3.IntegrityError, match=row.id):
+    with pytest.raises(RuntimeError, match=f"{row.id}: not inserted and not stored"):
         s.allocate_and_insert_originated(row)
     assert s.query(limit=10) == []

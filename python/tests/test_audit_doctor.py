@@ -207,39 +207,3 @@ def test_doctor_reports_an_unchained_store_before_the_first_emit():
     fasten.init(service_id="svc", node_id="node", audit_store=store,
                 audit_store_failure_strategy="raise")
     assert _client().get("/api/v1/logs/audit/doctor").json()["chain"]["verified"] is False
-
-
-def test_chain_tail_and_seq_allocation_use_the_node_seq_index(tmp_path):
-    import sqlite3
-    path = tmp_path / "audit.db"
-    SQLiteStore(str(path))
-    conn = sqlite3.connect(path)
-    plans = [
-        " ".join(r[3] for r in conn.execute(f"EXPLAIN QUERY PLAN {sql}", ("node",)))
-        for sql in (
-            "SELECT * FROM audit_log WHERE source_node_id = ? "
-            "ORDER BY monotonic_seq DESC LIMIT 50",
-            "SELECT COALESCE(MAX(monotonic_seq), 0) FROM audit_log WHERE source_node_id = ?",
-        )
-    ]
-    conn.close()
-    for plan in plans:
-        assert "idx_audit_log_node_seq" in plan, plan
-
-
-def test_node_filtered_reads_keep_their_own_indexes(tmp_path):
-    store = SQLiteStore(str(tmp_path / "audit.db"))
-    conn = store._connect()
-    traced: list[str] = []
-    conn.set_trace_callback(traced.append)
-    store.list_unshipped(service_id="svc", source_node_id="node")
-    store.query(source_node_id="node")
-    store.chain_tail("node", 50)
-    conn.set_trace_callback(None)
-    unshipped, query, tail = (
-        " ".join(r[3] for r in conn.execute(f"EXPLAIN QUERY PLAN {sql}"))
-        for sql in traced if sql.lstrip().upper().startswith("SELECT")
-    )
-    assert "idx_audit_log_unshipped" in unshipped, unshipped
-    assert "idx_audit_log_node_seq" not in query, query
-    assert "idx_audit_log_node_seq" in tail, tail
