@@ -186,7 +186,7 @@ func (t *Transport) PushSyslog(row SyslogRow) {
 		defer t.pushes.Done()
 	}
 	t.stampRequestID(row)
-	row = SyslogRow(t.redactRow(row))
+	row = SyslogRow(t.redactRow(row, sysEnvelope))
 	t.Syslog.Push(row)
 	if current && t.SyslogStore != nil {
 		if err := t.SyslogStore.Insert(row); err != nil {
@@ -211,7 +211,7 @@ func (t *Transport) PushAPI(row APIRow) {
 		defer t.pushes.Done()
 	}
 	t.stampRequestID(row)
-	row = APIRow(t.redactRow(row))
+	row = APIRow(t.redactRow(row, apiEnvelope))
 	t.API.Push(row)
 	if current && t.APIStore != nil {
 		if err := t.APIStore.Insert(row); err != nil {
@@ -243,12 +243,13 @@ func (t *Transport) retire(next *Transport) <-chan struct{} {
 	return insertsDone(&t.pushes)
 }
 
-// redactRow applies the redact hook, if set.
-func (t *Transport) redactRow(row map[string]any) map[string]any {
+// redactRow applies the redact hook, if set, keeping the row's envelope
+// when it is over the size cap.
+func (t *Transport) redactRow(row map[string]any, envelope []string) map[string]any {
 	if t.redact == nil {
 		return row
 	}
-	return t.redact(row)
+	return redactKeepingEnvelope(t.redact, row, envelope)
 }
 
 // SyslogDepth returns the current number of syslog rows in the ring buffer.

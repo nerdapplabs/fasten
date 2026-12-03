@@ -64,19 +64,7 @@ final class StdoutTransport: @unchecked Sendable {
         // The whole line, as the other SDKs do: a secret can be in the event.
         var out = redact(obj)
         if out["_truncated"] as? Bool == true {
-            // Keep the line's envelope beside the marker, as JS does. The event
-            // is redacted on its own, then shortened.
-            var head: [String: Any] = [:]
-            for key in ["timestamp", "level", "event", "service_id", "node_id", "request_id"] {
-                if let v = obj[key] { head[key] = v }
-            }
-            var h = redact(head)
-            if h["_truncated"] as? Bool == true {
-                h = ["level": level, "event": "<truncated>"]
-            } else if let e = h["event"] as? String {
-                h["event"] = String(e.prefix(256))
-            }
-            out = h.merging(out) { _, marker in marker }
+            out = keepEnvelope(of: obj, beside: out, redact: redact)
         }
         // shape names the stream, so a caller field cannot replace it (as in Go).
         out["shape"] = "sys"
@@ -93,6 +81,36 @@ final class StdoutTransport: @unchecked Sendable {
         let line = String(decoding: data, as: UTF8.self)
         put(line)
     }
+}
+
+/// The fields a sys line keeps beside the truncation marker when the whole
+/// line is over the size cap (spec persistent-streams §1.3).
+let sysEnvelope = ["timestamp", "level", "event", "service_id", "node_id", "request_id", "logger"]
+let envelopeTextMax = 256
+
+/// `marker` with the envelope fields of `row` put back beside it, each
+/// redacted on its own. Only a scalar is put back: text cut to
+/// `envelopeTextMax` code points, a number, a boolean or null. An event over
+/// the cap on its own, or not a scalar, becomes "<truncated>".
+func keepEnvelope(of row: [String: Any], beside marker: [String: Any],
+                  redact: ([String: Any]) -> [String: Any]) -> [String: Any] {
+    var head: [String: Any] = [:]
+    for key in sysEnvelope {
+        guard let value = row[key] else { continue }
+        let r = redact([key: value])
+        if r["_truncated"] as? Bool != true, let v = r[key] {
+            if let s = v as? String {
+                head[key] = String(String.UnicodeScalarView(s.unicodeScalars.prefix(envelopeTextMax)))
+                continue
+            }
+            if v is NSNull || v is NSNumber || v is Int || v is Double || v is Bool {
+                head[key] = v
+                continue
+            }
+        }
+        if key == "event" { head[key] = "<truncated>" }
+    }
+    return head.merging(marker) { _, m in m }
 }
 
 func isoNow() -> String {
