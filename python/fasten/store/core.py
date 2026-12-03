@@ -7,6 +7,7 @@ import dataclasses
 import json
 import logging
 import os
+import threading
 import weakref
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, NamedTuple, Optional
@@ -59,22 +60,18 @@ def _rows(text: str) -> list[AuditRow]:
     return [_row(d) for d in json.loads(text)]
 
 
-def _reopen_in_child(ref: "weakref.ref[_CoreHandle]") -> None:
-    """A forked child opens its own handle. The parent's may have been in a
-    call at the fork, and its SQLite locks stay with the parent. It is left
-    open: closing it would end the parent's PostgreSQL sessions."""
-    store = ref()
-    if store is None:
-        return
-    store._close.detach()
-    try:
-        store._handle = _ffi.open_handle(f"{store._prefix}open", *store._open_args)
-    except Exception as e:  # noqa: BLE001 - raised from a fork hook it would be lost
-        logger.error("fasten: a store could not be opened again after fork: %s", e)
-        store._handle = None  # each call now fails, rather than using the parent's
-        return
-    store._close = weakref.finalize(
-        store, _ffi.close_handle, f"{store._prefix}close", store._handle)
+# Serialises the reopen in a forked child (see _CoreHandle._h). New in each
+# child, since another thread may have held it at the fork.
+_reopen_lock = threading.Lock()
+
+
+def _new_reopen_lock() -> None:
+    global _reopen_lock
+    _reopen_lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_new_reopen_lock)
 
 
 class _CoreHandle:
@@ -99,22 +96,36 @@ class _CoreHandle:
             raise
         self._close = weakref.finalize(
             self, _ffi.close_handle, f"{self._prefix}close", self._handle)
-        if hasattr(os, "register_at_fork") and connstr != ":memory:":
-            ref = weakref.ref(self)
-            os.register_at_fork(after_in_child=lambda: _reopen_in_child(ref))
+        self._pid = os.getpid()
+
+    def _h(self) -> Any:
+        """The handle, opened again on first use in a forked child: the
+        parent's may have been in a call at the fork, and its SQLite locks
+        stay with the parent. The parent's is left open, since closing it
+        would end the parent's PostgreSQL sessions. ``:memory:`` keeps the
+        copy the child inherited."""
+        if self._pid != os.getpid() and self._open_args[1] != ":memory:":
+            with _reopen_lock:
+                if self._pid != os.getpid():
+                    self._close.detach()
+                    self._handle = _ffi.open_handle(f"{self._prefix}open", *self._open_args)
+                    self._close = weakref.finalize(
+                        self, _ffi.close_handle, f"{self._prefix}close", self._handle)
+                    self._pid = os.getpid()
+        return self._handle
 
     def close(self) -> None:
         """Close the store. A call still running finishes first."""
         self._close()
 
     def _call(self, name: str, *args: Any) -> str:
-        return _ffi.call_json(self._prefix + name, self._handle, *args)
+        return _ffi.call_json(self._prefix + name, self._h(), *args)
 
     def _count(self, name: str, *args: Any) -> int:
-        return _ffi.call_count(self._prefix + name, self._handle, *args)
+        return _ffi.call_count(self._prefix + name, self._h(), *args)
 
     def _do(self, name: str, *args: Any) -> None:
-        _ffi.call(self._prefix + name, self._handle, *args)
+        _ffi.call(self._prefix + name, self._h(), *args)
 
     def note_write_failure(self) -> None:
         """Record an insert failure the caller dropped instead of raising."""
@@ -138,7 +149,7 @@ class CoreAuditStore(_CoreHandle):
     @property
     def handle(self) -> Any:
         """The FastenStore* handle, for fasten-core's drainer."""
-        return self._handle
+        return self._h()
 
     # Writes
 
@@ -207,7 +218,7 @@ class CoreAuditStore(_CoreHandle):
         if not codes:
             return []
         text, skipped = _ffi.store_redaction_candidates(
-            self._handle, canonical_ts(before), list(codes))
+            self._h(), canonical_ts(before), list(codes))
         if skipped:
             logger.warning(
                 "fasten redact_expired: %d row(s) past the PII horizon were "

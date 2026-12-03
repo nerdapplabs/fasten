@@ -895,6 +895,36 @@ def test_forked_child_gets_its_own_drainer(tmp_path):
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_a_forked_child_opens_only_the_stores_it_uses(tmp_path, monkeypatch):
+    # Every store alive at the fork, used or not, was opened again in the
+    # child's fork hook; one that was slow to open held the child up.
+    from fasten import core_ffi
+    opened: list[int] = []
+    real = core_ffi.open_handle
+
+    def counting(*args, **kwargs):
+        opened.append(os.getpid())
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(core_ffi, "open_handle", counting)
+    used = SQLiteStore(str(tmp_path / "used.db"))
+    idle = SQLiteStore(str(tmp_path / "idle.db"))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)  # fork with threads
+        pid = os.fork()
+    if pid == 0:
+        code = 99
+        try:
+            used.count()
+            code = opened.count(os.getpid())
+        finally:
+            os._exit(code)
+    _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 1
+    assert idle.count() == 0
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
 def test_fork_never_lands_mid_insert(tmp_path):
     # Forked while the parent's drain thread was inside SQLite, a child
     # inherited its global mutex or file lock state and never stored a row.
