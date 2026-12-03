@@ -87,6 +87,7 @@ impl Store for ArcStoreShim {
     }
     fn chain_rows(&self, f: &Filter) -> Result<Vec<crate::chain::ChainRow>, Error> { self.0.chain_rows(f) }
     fn chain_tips(&self) -> Result<Vec<crate::checkpoint::ChainTip>, Error> { self.0.chain_tips() }
+    fn chain_nodes(&self) -> Result<Vec<String>, Error> { self.0.chain_nodes() }
     fn count(&self, f: &Filter) -> Result<u64, Error> { self.0.count(f) }
     fn list_unshipped(&self, limit: u32) -> Result<Vec<Row>, Error> { self.0.list_unshipped(limit) }
     fn mark_shipped(&self, ids: &[String]) -> Result<(), Error> { self.0.mark_shipped(ids) }

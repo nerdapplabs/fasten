@@ -519,6 +519,18 @@ impl PostgresStore {
 
     /// The rows matching `filter`, ordered by `order`.
     fn select(&self, filter: &Filter, order: &str) -> Result<Vec<pg::Row>, Error> {
+        let (sql, all_params) = self.select_sql(filter, order)?;
+        let params_refs: Vec<&(dyn ToSql + Sync)> =
+            all_params.iter().map(AsRef::as_ref).collect();
+
+        self.with_reconnect(|inner| {
+            inner.client.query(sql.as_str(), &params_refs).map_err(Error::Postgres)
+        })
+    }
+
+    /// The SELECT for `filter`, ordered by `order`, and its parameters.
+    #[allow(clippy::type_complexity)]
+    fn select_sql(&self, filter: &Filter, order: &str) -> Result<(String, Vec<Box<dyn ToSql + Sync>>), Error> {
         let cols = &self.columns;
         let (where_clause, mut all_params) = build_filter_where(filter, self.ts_tz)?;
         let mut sql = format!(
@@ -535,12 +547,7 @@ impl PostgresStore {
             let _ = write!(sql, " OFFSET ${n}");
             all_params.push(Box::new(i64::from(filter.offset)));
         }
-        let params_refs: Vec<&(dyn ToSql + Sync)> =
-            all_params.iter().map(AsRef::as_ref).collect();
-
-        self.with_reconnect(|inner| {
-            inner.client.query(sql.as_str(), &params_refs).map_err(Error::Postgres)
-        })
+        Ok((sql, all_params))
     }
 
     fn redact_gate(&self, client: &mut pg::Client) -> Result<RedactGate, Error> {
@@ -579,7 +586,51 @@ impl Store for PostgresStore {
     }
 
     fn chain_rows(&self, filter: &Filter) -> Result<Vec<ChainRow>, Error> {
-        self.select(filter, "source_node_id, monotonic_seq")?.iter().map(chain_row_from_pg).collect()
+        self.select(filter, "source_node_id, monotonic_seq, id")?.iter().map(chain_row_from_pg).collect()
+    }
+
+    /// Every page from one read-only repeatable-read transaction, so from one
+    /// snapshot of the table.
+    fn chain_pages(
+        &self,
+        node: &str,
+        limit: u32,
+        visit: &mut dyn FnMut(&[ChainRow]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.once("chain_pages", |inner| {
+            let mut tx = inner
+                .client
+                .build_transaction()
+                .isolation_level(pg::IsolationLevel::RepeatableRead)
+                .read_only(true)
+                .start()
+                .map_err(Error::Postgres)?;
+            let r = super::visit_pages(
+                node,
+                limit,
+                |f| {
+                    let (sql, params) = self.select_sql(f, "source_node_id, monotonic_seq, id")?;
+                    let refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(AsRef::as_ref).collect();
+                    tx.query(sql.as_str(), &refs).map_err(Error::Postgres)?.iter().map(chain_row_from_pg).collect()
+                },
+                visit,
+            );
+            match r {
+                Ok(()) => tx.commit().map_err(Error::Postgres),
+                Err(e) => {
+                    let _ = tx.rollback();
+                    Err(e)
+                }
+            }
+        })
+    }
+
+    fn chain_nodes(&self) -> Result<Vec<String>, Error> {
+        let sql = format!("SELECT DISTINCT source_node_id FROM {} ORDER BY source_node_id", self.table);
+        self.with_reconnect(|inner| inner.client.query(sql.as_str(), &[]).map_err(Error::Postgres))?
+            .iter()
+            .map(|r| column(r, 0, "chain node"))
+            .collect()
     }
 
     fn chain_tips(&self) -> Result<Vec<ChainTip>, Error> {
@@ -1178,6 +1229,16 @@ fn build_filter_where(f: &Filter, ts_tz: bool) -> Result<(String, Vec<Box<dyn To
     if let Some(ref v) = f.until {
         parts.push(format!("timestamp <= ${n}{cast}"));
         params.push(Box::new(bound(v)?));
+        n += 1;
+    }
+    if let Some(v) = f.seq_above {
+        parts.push(format!("monotonic_seq > ${n}"));
+        params.push(Box::new(i64::try_from(v).unwrap_or(i64::MAX)));
+        n += 1;
+    }
+    if let Some(v) = f.seq_through {
+        parts.push(format!("monotonic_seq <= ${n}"));
+        params.push(Box::new(i64::try_from(v).unwrap_or(i64::MAX)));
         n += 1;
     }
     let _ = n;

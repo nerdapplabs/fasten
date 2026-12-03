@@ -131,6 +131,21 @@ fn uri_true(value: &str) -> bool {
 #[cfg(not(unix))]
 pub(crate) fn create_owner_only(_path: &str) {}
 
+/// A read transaction ended on every way out, a panic in the caller's
+/// visit included, so the connection is never left inside an old snapshot.
+struct ReadSnapshot<'a> {
+    conn: &'a Connection,
+    done: bool,
+}
+
+impl Drop for ReadSnapshot<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+    }
+}
+
 impl SqliteStore {
     /// Open (or create) the `SQLite` database at `path` and bootstrap the
     /// audit table + indexes.
@@ -359,11 +374,33 @@ impl SqliteStore {
             params_owned.iter().map(AsRef::as_ref).collect();
 
         let guard = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut stmt = guard.prepare(&sql)?;
-        let rows = stmt
-            .query_map(params_refs.as_slice(), |r| map(r))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Self::query_on(&guard, &sql, &params_refs, map)
+    }
+
+    fn query_on<T>(
+        conn: &Connection,
+        sql: &str,
+        params: &[&dyn rusqlite::ToSql],
+        map: impl Fn(&rusqlite::Row) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>, Error> {
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map(params, |r| map(r))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// The chain rows matching `filter`, read on `conn`, which the caller holds.
+    fn chain_rows_on(&self, conn: &Connection, filter: &Filter) -> Result<Vec<ChainRow>, Error> {
+        let cols = &self.columns;
+        let (where_clause, params_owned) = build_filter_where(filter);
+        let mut sql = format!("SELECT {cols} FROM {} {} ORDER BY source_node_id, monotonic_seq, id", self.table, where_clause);
+        if filter.limit > 0 {
+            let _ = write!(sql, " LIMIT {}", filter.limit);
+        }
+        let params_refs: Vec<&dyn rusqlite::ToSql> = params_owned.iter().map(AsRef::as_ref).collect();
+        Self::query_on(conn, &sql, &params_refs, |r| Ok((row_from_sqlite(r)?, r.get::<_, String>(18)?)))?
+            .iter()
+            .map(|(row, detail)| chain_row(row, detail))
+            .collect()
     }
 
     /// Rows read as stored, each with the text of its `detail` column, so
@@ -602,12 +639,40 @@ impl Store for SqliteStore {
     }
 
     fn chain_rows(&self, filter: &Filter) -> Result<Vec<ChainRow>, Error> {
-        self.select(filter, "source_node_id, monotonic_seq", |r| {
+        self.select(filter, "source_node_id, monotonic_seq, id", |r| {
             Ok((row_from_sqlite(r)?, r.get::<_, String>(18)?))
         })?
         .iter()
         .map(|(row, detail)| chain_row(row, detail))
         .collect()
+    }
+
+    /// Every page comes from one read transaction, so from one snapshot. In
+    /// WAL mode writers on other connections are not held up; in
+    /// rollback-journal mode they wait while the node is read, as they
+    /// waited for one SELECT of every row. This handle's connection is held
+    /// until the node is read.
+    fn chain_pages(
+        &self,
+        node: &str,
+        limit: u32,
+        visit: &mut dyn FnMut(&[ChainRow]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let guard = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.execute_batch("BEGIN")?;
+        let mut snapshot = ReadSnapshot { conn: &guard, done: false };
+        super::visit_pages(node, limit, |f| self.chain_rows_on(snapshot.conn, f), visit)?;
+        snapshot.conn.execute_batch("COMMIT")?;
+        snapshot.done = true;
+        Ok(())
+    }
+
+    fn chain_nodes(&self) -> Result<Vec<String>, Error> {
+        let guard = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt =
+            guard.prepare(&format!("SELECT DISTINCT source_node_id FROM {} ORDER BY source_node_id", self.table))?;
+        let nodes = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(nodes)
     }
 
     fn chain_tips(&self) -> Result<Vec<ChainTip>, Error> {
@@ -981,6 +1046,14 @@ fn build_filter_where(f: &Filter) -> (String, Vec<Box<dyn rusqlite::ToSql>>) {
     if let Some(ref v) = f.until {
         parts.push("timestamp <= ?");
         params.push(Box::new(v.clone()));
+    }
+    if let Some(v) = f.seq_above {
+        parts.push("monotonic_seq > ?");
+        params.push(Box::new(i64::try_from(v).unwrap_or(i64::MAX)));
+    }
+    if let Some(v) = f.seq_through {
+        parts.push("monotonic_seq <= ?");
+        params.push(Box::new(i64::try_from(v).unwrap_or(i64::MAX)));
     }
 
     let clause = if parts.is_empty() {

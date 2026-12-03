@@ -57,6 +57,7 @@
 
 pub mod catalog;
 pub mod chain;
+pub mod chain_pages;
 pub mod checkpoint;
 pub mod drainer;
 pub mod error;

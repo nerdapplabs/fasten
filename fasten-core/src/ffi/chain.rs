@@ -262,3 +262,154 @@ pub unsafe extern "C" fn fasten_store_list_unshipped_sealed(
         Ok(rows_json(rows.iter().map(ReplicatedRow::to_value)))
     })
 }
+
+fn node_result_json(node: &str, r: &crate::chain_pages::NodeVerifyResult) -> String {
+    let first_sealed = r.first_sealed.as_ref().map(|row| {
+        json!({
+            "id": row.id,
+            "monotonic_seq": row.monotonic_seq,
+            "prev_hash": row.prev_hash,
+            "timestamp": row.timestamp,
+        })
+    });
+    json!({
+        "ok": r.ok,
+        "total_rows": r.total_rows,
+        "sealed_rows": r.sealed_rows,
+        "first_break_at": r.first_break_at,
+        "first_break_node": r.first_break_at.map(|_| node),
+        "reason": r.reason,
+        "first_sealed": first_sealed,
+        "unsealed_below": r.unsealed_below,
+    })
+    .to_string()
+}
+
+fn checkpoints(json: Option<&str>) -> Result<Vec<Checkpoint>, Error> {
+    Ok(match json {
+        Some(json) => serde_json::from_str(json)?,
+        None => Vec::new(),
+    })
+}
+
+/// `Store::chain_nodes`: every `source_node_id` with a row, in order.
+#[no_mangle]
+pub unsafe extern "C" fn fasten_store_chain_nodes(
+    handle: *mut FastenStoreHandle,
+    out_nodes_json: *mut *mut c_char,
+    out_err: *mut *mut c_char,
+) -> FastenErrorCode {
+    json_out(out_nodes_json, out_err, || {
+        let h = enter(handle)?;
+        Ok(serde_json::to_string(&h.store.chain_nodes()?)?)
+    })
+}
+
+/// Verify one node's chain in the store a page at a time
+/// (`chain_pages::verify_store_node`).
+#[no_mangle]
+pub unsafe extern "C" fn fasten_store_verify_node(
+    handle: *mut FastenStoreHandle,
+    node: *const c_char,
+    checkpoints_json: *const c_char,
+    partial: c_int,
+    page_rows: u32,
+    out_result_json: *mut *mut c_char,
+    out_err: *mut *mut c_char,
+) -> FastenErrorCode {
+    json_out(out_result_json, out_err, || {
+        let h = enter(handle)?;
+        let node = read_req(node)?;
+        let cps = checkpoints(read_opt(checkpoints_json)?)?;
+        let r = crate::chain_pages::verify_store_node(h.store.as_ref(), node, &cps, partial != 0, page_rows)?;
+        Ok(node_result_json(node, &r))
+    })
+}
+
+/// Opaque handle: one node's chain verified as the caller feeds its rows.
+pub struct FastenChainVerifier {
+    node: String,
+    inner: Option<crate::chain_pages::NodeVerifier>,
+    /// A page was refused: the result would not cover it, so the verifier
+    /// takes no more pages and finish fails rather than report on the rest.
+    refused: bool,
+}
+
+/// A verifier for `node` against the checkpoints given (NULL for none),
+/// written to `out_verifier`, which must be non-NULL. Free it with
+/// `fasten_chain_verifier_free`.
+#[no_mangle]
+pub unsafe extern "C" fn fasten_chain_verifier_new(
+    node: *const c_char,
+    checkpoints_json: *const c_char,
+    partial: c_int,
+    out_verifier: *mut *mut FastenChainVerifier,
+    out_err: *mut *mut c_char,
+) -> FastenErrorCode {
+    let r = guarded(|| {
+        if out_verifier.is_null() {
+            return Err(Error::NullArg);
+        }
+        let node = read_req(node)?;
+        let cps = checkpoints(read_opt(checkpoints_json)?)?;
+        let inner = crate::chain_pages::NodeVerifier::new(node, &cps, partial != 0);
+        *out_verifier = Box::into_raw(Box::new(FastenChainVerifier { node: node.to_string(), inner: Some(inner), refused: false }));
+        Ok(())
+    });
+    result_to_rc(r, out_err)
+}
+
+/// Feed the next page: a JSON array of the node's rows in `monotonic_seq`
+/// order, every row of each seq in it, above the previous page.
+#[no_mangle]
+pub unsafe extern "C" fn fasten_chain_verifier_feed(
+    verifier: *mut FastenChainVerifier,
+    rows_json: *const c_char,
+    out_err: *mut *mut c_char,
+) -> FastenErrorCode {
+    let r = guarded(|| {
+        let v = verifier.as_mut().ok_or(Error::NullArg)?;
+        if v.refused {
+            return Err(Error::Store("an earlier page was refused; start a new verifier".into()));
+        }
+        let inner = v.inner.as_mut().ok_or_else(|| Error::Store("the verifier has already finished".into()))?;
+        let rows = array(read_req(rows_json)?)?
+            .iter()
+            .map(ChainRow::from_value)
+            .collect::<Result<Vec<_>, _>>()?;
+        inner.feed(&rows)
+    });
+    if r.is_err() {
+        // Only an open verifier is marked: a finished one says so instead.
+        if let Some(v) = verifier.as_mut().filter(|v| v.inner.is_some()) {
+            v.refused = true;
+        }
+    }
+    result_to_rc(r, out_err)
+}
+
+/// The node's result, as `fasten_store_verify_node` gives it. The verifier
+/// takes no more pages after this.
+#[no_mangle]
+pub unsafe extern "C" fn fasten_chain_verifier_finish(
+    verifier: *mut FastenChainVerifier,
+    out_result_json: *mut *mut c_char,
+    out_err: *mut *mut c_char,
+) -> FastenErrorCode {
+    json_out(out_result_json, out_err, || {
+        let v = verifier.as_mut().ok_or(Error::NullArg)?;
+        if v.refused {
+            return Err(Error::Store("a page was refused, so the result would not cover it".into()));
+        }
+        let inner = v.inner.take().ok_or_else(|| Error::Store("the verifier has already finished".into()))?;
+        Ok(node_result_json(&v.node, &inner.finish()))
+    })
+}
+
+/// Free a verifier. NULL is a no-op.
+#[no_mangle]
+pub unsafe extern "C" fn fasten_chain_verifier_free(verifier: *mut FastenChainVerifier) {
+    if !verifier.is_null() {
+        drop(Box::from_raw(verifier));
+    }
+}

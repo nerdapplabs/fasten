@@ -31,6 +31,12 @@ pub struct Filter {
     pub limit:          u32,
     /// Skip this many matching rows before returning results.
     pub offset:         u32,
+    /// Only rows with a `monotonic_seq` above this: the cursor of the next
+    /// page of a node's chain. Named apart from [`AuditQuery::after_seq`],
+    /// a reader's cursor, which keeps the seqs below it.
+    pub seq_above:      Option<u64>,
+    /// Only rows with a `monotonic_seq` at or below this.
+    pub seq_through:    Option<u64>,
 }
 
 /// Filters for the reader's audit reads, which return rows newest first
@@ -301,6 +307,34 @@ pub trait Store: Send + Sync {
     /// Each node's sealed row with the highest `monotonic_seq`, ordered by
     /// node id, for [`crate::checkpoint::checkpoints_of`]. A node with no
     /// sealed row is left out.
+    /// One page of `node`'s chain: rows with a `monotonic_seq` above
+    /// `after_seq` (all when `None`), in seq order, about `limit` of them.
+    /// A page never ends inside a seq: when the limit falls among rows that
+    /// share one (an older table can repeat seq 0), the page takes them all.
+    /// Pass the last row's seq as the next `after_seq`.
+    fn chain_page(&self, node: &str, after_seq: Option<u64>, limit: u32) -> Result<Vec<ChainRow>, Error> {
+        read_page(node, after_seq, limit, |f| self.chain_rows(f))
+    }
+
+    /// Every page of `node`'s chain, as [`Store::chain_page`] reads them,
+    /// passed to `visit` in order. A store that can reads them all from one
+    /// snapshot of the table, so a write made meanwhile cannot show in a
+    /// later page: the `SQLite` store in one read transaction, the Postgres
+    /// store in one read-only repeatable-read transaction.
+    fn chain_pages(
+        &self,
+        node: &str,
+        limit: u32,
+        visit: &mut dyn FnMut(&[ChainRow]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        visit_pages(node, limit, |f| self.chain_rows(f), visit)
+    }
+
+    /// Every `source_node_id` with a row, in order.
+    fn chain_nodes(&self) -> Result<Vec<String>, Error> {
+        Err(Error::Unsupported("chain_nodes"))
+    }
+
     fn chain_tips(&self) -> Result<Vec<ChainTip>, Error> {
         Err(Error::Unsupported("chain_tips"))
     }
@@ -613,6 +647,45 @@ pub(crate) const SELECT_COLUMNS: &str = "id,wire_version,origin_id,monotonic_seq
      actor,actor_kind,target,category,domain,method,\
      request_id,detail,pii_in_detail,shipped_at,\
      prev_hash,hash,canonical_form_id,detail_salt,detail_commitment";
+
+/// One page of `node`'s chain read through `rows`, as [`Store::chain_page`]
+/// describes: never ending inside a seq.
+pub(crate) fn read_page(
+    node: &str,
+    after_seq: Option<u64>,
+    limit: u32,
+    mut rows: impl FnMut(&Filter) -> Result<Vec<ChainRow>, Error>,
+) -> Result<Vec<ChainRow>, Error> {
+    let mut page = rows(&Filter { source_node_id: Some(node.to_string()), seq_above: after_seq, limit, ..Filter::default() })?;
+    if limit == 0 || page.len() < limit as usize {
+        return Ok(page);
+    }
+    let last = page.last().map_or(0, |r| r.monotonic_seq);
+    page.retain(|r| r.monotonic_seq < last);
+    page.extend(rows(&Filter {
+        source_node_id: Some(node.to_string()),
+        seq_above: last.checked_sub(1),
+        seq_through: Some(last),
+        ..Filter::default()
+    })?);
+    Ok(page)
+}
+
+/// Every page of `node`'s chain read through `rows`, passed to `visit`.
+pub(crate) fn visit_pages(
+    node: &str,
+    limit: u32,
+    mut rows: impl FnMut(&Filter) -> Result<Vec<ChainRow>, Error>,
+    visit: &mut dyn FnMut(&[ChainRow]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut after = None;
+    loop {
+        let page = read_page(node, after, limit, &mut rows)?;
+        let Some(last) = page.last() else { return Ok(()) };
+        after = Some(last.monotonic_seq);
+        visit(&page)?;
+    }
+}
 
 /// The columns of [`SELECT_COLUMNS`] that `has` lacks and that cannot be
 /// read as a default: a table without them is not an audit table.

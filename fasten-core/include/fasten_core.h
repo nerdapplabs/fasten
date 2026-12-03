@@ -257,6 +257,8 @@ FastenErrorCode fasten_store_ping(FastenStore* store, char** out_err);
  *                        "until"           timestamp <= value (ISO-8601)
  *                        "limit"           max rows (0 = no limit)
  *                        "offset"          skip this many matching rows
+ *                        "seq_above"       monotonic_seq > value
+ *                        "seq_through"     monotonic_seq <= value
  *                      Any other key is FASTEN_ERR_BAD_JSON, so a misspelt
  *                      key cannot widen the filter to every row.
  * @param out_rows_json On success: set to a heap-allocated UTF-8 JSON array
@@ -575,11 +577,11 @@ FastenErrorCode fasten_store_ingest_replicated(
 
 /**
  * Rows matching a filter as they were hashed, for fasten_chain_verify(),
- * ordered by source_node_id, then monotonic_seq.
+ * ordered by source_node_id, then monotonic_seq, then id.
  *
  * Every matching row is read into memory at once and inserts wait
- * meanwhile; page with the filter's limit and offset, and verify a page with
- * partial set.
+ * meanwhile. To verify a large chain without holding it, use
+ * fasten_store_verify_node(), which reads it in pages.
  *
  * @param filter_json    As for fasten_store_query(); NULL for all rows.
  * @param out_rows_json  On success: a JSON array of rows. Free with
@@ -591,6 +593,113 @@ FastenErrorCode fasten_store_chain_rows(
     char**       out_rows_json,
     char**       out_err
 );
+
+/**
+ * Every source_node_id with a row in the table, in order.
+ *
+ * @param out_nodes_json  On success: a JSON array of strings. Free with
+ *                        fasten_store_free_str().
+ */
+FastenErrorCode fasten_store_chain_nodes(
+    FastenStore* store,
+    char**       out_nodes_json,
+    char**       out_err
+);
+
+/**
+ * Verify one node's chain, reading it from the store a page at a time, so
+ * memory holds one page whatever the chain's length. The result is the one
+ * fasten_chain_verify() gives for all the node's rows at once (a table
+ * holds one row per id).
+ *
+ * The node's pages come from one snapshot: a read-only repeatable-read
+ * transaction on PostgreSQL, a read transaction on SQLite. On SQLite in
+ * rollback-journal mode, writers wait while the node is read, as they wait
+ * for one query of every row. The handle's connection is held until the
+ * node is read, so other calls on the same handle wait meanwhile.
+ *
+ * A page holds about page_rows rows in monotonic_seq order and never ends
+ * inside a seq: when the limit falls among rows that share one (an older
+ * table can repeat seq 0), the page takes them all. Each page is verified
+ * with the previous page's last row in front, so the link between pages is
+ * checked; unless partial is set, checkpoints outside the node's rows are
+ * then checked as a whole-chain verify checks them.
+ *
+ * @param node              Non-null source_node_id.
+ * @param checkpoints_json  JSON array of checkpoints, or NULL for none.
+ * @param partial           Non-zero when the rows are not the whole chain.
+ * @param page_rows         Rows per page; 0 for 1000.
+ * @param out_result_json   On success: {"ok", "total_rows", "sealed_rows",
+ *                          "first_break_at", "first_break_node", "reason",
+ *                          "first_sealed", "unsealed_below"}, where
+ *                          first_sealed is the node's first sealed row
+ *                          ({"id", "monotonic_seq", "prev_hash",
+ *                          "timestamp"}) or null, and unsealed_below counts
+ *                          the seqs below it that hold only unsealed rows.
+ *                          Free with fasten_store_free_str().
+ */
+FastenErrorCode fasten_store_verify_node(
+    FastenStore* store,
+    const char*  node,
+    const char*  checkpoints_json,
+    int          partial,
+    uint32_t     page_rows,
+    char**       out_result_json,
+    char**       out_err
+);
+
+/** Opaque handle: one node's chain verified as the caller feeds its rows. */
+typedef struct FastenChainVerifier FastenChainVerifier;
+
+/**
+ * A verifier for one node's rows held by the caller, fed a page at a time
+ * with fasten_chain_verifier_feed(). Free it with
+ * fasten_chain_verifier_free().
+ *
+ * @param node              Non-null source_node_id.
+ * @param checkpoints_json  JSON array of checkpoints, or NULL for none;
+ *                          JSON that is not checkpoints is
+ *                          FASTEN_ERR_BAD_JSON.
+ * @param partial           As for fasten_store_verify_node().
+ * @param out_verifier      Non-null; set on success.
+ */
+FastenErrorCode fasten_chain_verifier_new(
+    const char*           node,
+    const char*           checkpoints_json,
+    int                   partial,
+    FastenChainVerifier** out_verifier,
+    char**                out_err
+);
+
+/**
+ * Verify the next page: a JSON array of the node's rows in monotonic_seq
+ * order, every row of each seq in it, all above the previous page, one copy
+ * per id: copies of an id on two pages are not compared as
+ * fasten_chain_verify() compares them, so rows that may hold copies belong
+ * in one fasten_chain_verify() call. A row of another node, or a page out
+ * of order, is FASTEN_ERR_BAD_JSON. Once a page is refused the verifier
+ * refuses every later call, finish included, since its result would not
+ * cover that page.
+ */
+FastenErrorCode fasten_chain_verifier_feed(
+    FastenChainVerifier* verifier,
+    const char*          rows_json,
+    char**               out_err
+);
+
+/**
+ * The node's result, as fasten_store_verify_node() gives it. The verifier
+ * takes no more pages afterwards; a second finish, or a finish after a
+ * refused page, is FASTEN_ERR_BACKEND and says which.
+ */
+FastenErrorCode fasten_chain_verifier_finish(
+    FastenChainVerifier* verifier,
+    char**               out_result_json,
+    char**               out_err
+);
+
+/** Free a verifier. NULL is a no-op. */
+void fasten_chain_verifier_free(FastenChainVerifier* verifier);
 
 /**
  * Each node's sealed row with the highest monotonic_seq, ordered by node

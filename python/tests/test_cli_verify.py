@@ -531,10 +531,11 @@ def test_a_malformed_checkpoints_file_is_an_error(sqlite_dsn, tmp_path):
 
 
 def test_an_unexpected_error_is_unverified_not_a_break(sqlite_dsn, monkeypatch):
-    _, dsn = sqlite_dsn
+    store, dsn = sqlite_dsn
+    _fill(store, _chain([1]))
     def boom(*_args):
         raise MemoryError
-    monkeypatch.setattr(core_ffi, "store_chain_rows", boom)
+    monkeypatch.setattr(core_ffi, "store_verify_node", boom)
     code, r = report("--dsn", dsn)
     assert (code, r["error"]) == (2, "MemoryError")
 
@@ -753,22 +754,26 @@ def test_a_chain_continued_from_a_forged_row_breaks_at_the_checkpoint_below(sqli
     assert report("--dsn", dsn, "--checkpoints", cp_file, "--purged-at", later)[0] == 0
 
 
-def test_every_node_comes_from_one_read(sqlite_dsn, tmp_path, monkeypatch):
-    """A writer between reads cannot mix two states: the table is read once."""
+def test_a_node_emptied_while_verify_runs_is_not_reported_clean(sqlite_dsn, tmp_path, monkeypatch):
+    """Each node is read in its own pages, one node after another: a node
+    whose rows are deleted after the list of nodes was read shows as having
+    nothing sealed, never as clean."""
     store, dsn = sqlite_dsn
     _fill(store, _chain([1, 2]) + _chain([1, 2], node="node-2"))
+    real = core_ffi.store_verify_node
     calls = []
-    real = core_ffi.store_chain_rows
 
-    def once(handle, f):
-        calls.append(f)
-        out = real(handle, f)
+    def then_delete(handle, node, cps, partial, page_rows=0):
+        calls.append(node)
+        out = real(handle, node, cps, partial, page_rows)
         _delete(tmp_path / "audit.db", "source_node_id = 'node-2'")
         return out
 
-    monkeypatch.setattr(core_ffi, "store_chain_rows", once)
+    monkeypatch.setattr(core_ffi, "store_verify_node", then_delete)
     code, r = report("--dsn", dsn)
-    assert (code, calls, [n["rows"] for n in r["nodes"]]) == (0, [None], [2, 2])
+    assert calls == ["node-1", "node-2"]
+    assert (code, [(n["node"], n["rows"], n["unverified"]) for n in r["nodes"]]) == (
+        2, [("node-1", 2, None), ("node-2", 0, "nothing sealed")])
 
 
 def test_rows_keep_their_stored_text_when_split_by_node(sqlite_dsn, tmp_path):
@@ -794,3 +799,46 @@ def test_control_characters_in_stored_names_are_escaped(tmp_path):
     assert lines[-1] == "result: break on 1 of 1 nodes"
     assert len(lines) == 4 and lines[2].startswith("a\\x0aresult: clean")
     assert "\\x1b[8m\\u202e" in lines[2]
+
+
+def _flaky_verify(monkeypatch, changes):
+    """store_verify_node whose second call per node sees a different first
+    sealed row `changes` times, as a purge between the reads would."""
+    real = core_ffi.store_verify_node
+    calls = {"n": 0, "left": changes}
+
+    def fake(handle, node, cps_text, partial):
+        out = json.loads(real(handle, node, cps_text, partial))
+        calls["n"] += 1
+        if calls["n"] % 2 == 0 and calls["left"] > 0 and out["first_sealed"]:
+            calls["left"] -= 1
+            out["first_sealed"] = dict(out["first_sealed"], monotonic_seq=out["first_sealed"]["monotonic_seq"] + 1)
+        return json.dumps(out)
+
+    monkeypatch.setattr(core_ffi, "store_verify_node", fake)
+    return calls
+
+
+def _purge_case(sqlite_dsn, tmp_path):
+    """A table whose node needs a second read: a checkpoint from before the
+    purge above the first row."""
+    store, dsn = sqlite_dsn
+    _fill(store, _chain([1, 2, 3, 4]))
+    cp_file = _cp_file(store, tmp_path / "checkpoints.jsonl")
+    later = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return dsn, cp_file, later
+
+
+def test_a_purge_between_the_reads_of_a_node_is_read_again(sqlite_dsn, tmp_path, monkeypatch):
+    dsn, cp_file, later = _purge_case(sqlite_dsn, tmp_path)
+    calls = _flaky_verify(monkeypatch, changes=1)
+    code, r = report("--dsn", dsn, "--checkpoints", cp_file, "--purged-at", later)
+    assert (code, r["nodes"][0]["first_seq"]) == (0, 1)
+    assert calls["n"] == 4  # two reads, then two again
+
+
+def test_a_node_that_keeps_changing_is_an_error(sqlite_dsn, tmp_path, monkeypatch):
+    dsn, cp_file, later = _purge_case(sqlite_dsn, tmp_path)
+    _flaky_verify(monkeypatch, changes=10)
+    code, r = report("--dsn", dsn, "--checkpoints", cp_file, "--purged-at", later)
+    assert code == 2 and "kept changing" in r["error"]

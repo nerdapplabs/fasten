@@ -23,13 +23,6 @@ func maxDetailBytes() int {
 	return MaxDetailBytesDefault
 }
 
-// redactDetail returns a redacted copy of d using fasten-core and this
-// Engine's extra keys and replacement.
-//
-// Input over the byte cap (FASTEN_MAX_DETAIL_BYTES) is replaced with a
-// truncation marker before the core call, and a core failure (e.g.
-// serde_json's 128-depth limit) gives an unredactable marker. Neither path
-// returns the original map.
 // The fields a sys or api line keeps beside the truncation marker when the
 // whole row is over the size cap (spec persistent-streams §1.3).
 var (
@@ -84,6 +77,13 @@ func redactKeepingEnvelope(redact func(map[string]any) map[string]any, row map[s
 	return head
 }
 
+// redactDetail returns a redacted copy of d using fasten-core and this
+// Engine's extra keys and replacement.
+//
+// Input over the byte cap (FASTEN_MAX_DETAIL_BYTES) is replaced with a
+// truncation marker before the core call, and a core failure (e.g.
+// serde_json's 128-depth limit) gives an unredactable marker. Neither path
+// returns the original map.
 func (e *Engine) redactDetail(d map[string]any) map[string]any {
 	return e.redact(d, false)
 }
