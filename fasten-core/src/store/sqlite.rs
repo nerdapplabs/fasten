@@ -16,7 +16,7 @@ use crate::{
 
 use super::{
     at_seq_sql, chain_row, chain_tips_sql, check_originated, column_seq, non_empty, purge_cutoff, purge_sql,
-    sealed_at, sealed_columns, seq_taken, tip_sql, AuditQuery, AuditSearch, Outcome, RedactGate, RedactionCandidates,
+    sealed_at, sealed_columns, seq_taken, tip_sql, where_of, AuditQuery, AuditSearch, Outcome, RedactGate, RedactionCandidates,
     missing_required, select_list, Source, Store, CHAIN_COLUMNS, SELECT_COLUMNS,
 };
 
@@ -437,110 +437,6 @@ impl SqliteStore {
         rows.iter().map(|(row, detail)| chain_row(row, detail)).collect()
     }
 
-    /// Rows matching `q`, newest first (timestamp, then seq), at most
-    /// `q.limit` (0 for all) after skipping `q.offset`. Read as stored, so
-    /// detail numbers are exact.
-    pub fn read_rows(&self, q: &AuditQuery) -> Result<Vec<ChainRow>, Error> {
-        let cols = &self.columns;
-        // Unary +: without statistics SQLite would pick the node/seq index
-        // and sort the node's whole history instead of walking idx_ts.
-        let (mut conds, params) = q.conditions("+source_node_id", |n| format!("?{n}"), |n| format!("?{n}"));
-        let mut values: Vec<Box<dyn rusqlite::ToSql>> = params.into_iter().map(|p| Box::new(p) as Box<dyn rusqlite::ToSql>).collect();
-        if q.after_seq > 0 {
-            values.push(Box::new(i64::try_from(q.after_seq).unwrap_or(i64::MAX)));
-            conds.push(format!("monotonic_seq < ?{}", values.len()));
-        }
-        values.push(Box::new(q.sql_limit()));
-        let limit = values.len();
-        values.push(Box::new(i64::try_from(q.offset).unwrap_or(i64::MAX)));
-        let sql = format!(
-            "SELECT {cols} FROM {} {} ORDER BY timestamp DESC, monotonic_seq DESC LIMIT ?{limit} OFFSET ?{}",
-            self.table,
-            where_of(&conds),
-            limit + 1
-        );
-        let refs: Vec<&dyn rusqlite::ToSql> = values.iter().map(AsRef::as_ref).collect();
-        self.chain_select(&sql, &refs)
-    }
-
-    /// How many rows match `q`, ignoring `limit`, `offset` and `after_seq`.
-    pub fn count_rows(&self, q: &AuditQuery) -> Result<u64, Error> {
-        let (conds, params) = q.conditions("+source_node_id", |n| format!("?{n}"), |n| format!("?{n}"));
-        let sql = format!("SELECT COUNT(*) FROM {} {}", self.table, where_of(&conds));
-        let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p as &dyn rusqlite::ToSql).collect();
-        let guard = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let n: i64 = guard.prepare(&sql)?.query_row(refs.as_slice(), |r| r.get(0))?;
-        Ok(n.unsigned_abs())
-    }
-
-    /// Case-insensitive substring search of the `detail` text, newest first.
-    pub fn search_rows(&self, s: &AuditSearch) -> Result<Vec<ChainRow>, Error> {
-        let cols = &self.columns;
-        let mut conds = vec!["COALESCE(timestamp, '') >= ?1".to_string(), "fasten_fold(detail) LIKE ?2 ESCAPE '\\'".to_string()];
-        let mut values: Vec<Box<dyn rusqlite::ToSql>> =
-            vec![Box::new(s.since.clone()), Box::new(super::stream::like_pattern(&s.q.to_lowercase()))];
-        if let Some(u) = s.until.as_deref().filter(|u| !u.is_empty()) {
-            values.push(Box::new(u.to_string()));
-            conds.push(format!("COALESCE(timestamp, '') <= ?{}", values.len()));
-        }
-        if let Some(t) = &s.tenant_id {
-            values.push(Box::new(t.clone()));
-            conds.push(format!("tenant_id = ?{}", values.len()));
-        }
-        values.push(Box::new(s.sql_limit()));
-        let sql = format!(
-            "SELECT {cols} FROM {} {} ORDER BY timestamp DESC, monotonic_seq DESC LIMIT ?{}",
-            self.table,
-            where_of(&conds),
-            values.len()
-        );
-        let refs: Vec<&dyn rusqlite::ToSql> = values.iter().map(AsRef::as_ref).collect();
-        self.chain_select(&sql, &refs)
-    }
-
-    /// Row count and first and last timestamp per `(source_node_id,
-    /// service_id, tenant_id)` within `[since, until]`, busiest first.
-    pub fn sources(&self, since: Option<&str>, until: Option<&str>) -> Result<Vec<Source>, Error> {
-        let q = AuditQuery { since: since.map(str::to_string), until: until.map(str::to_string), ..Default::default() };
-        let (conds, params) = q.conditions("source_node_id", |n| format!("?{n}"), |n| format!("?{n}"));
-        let sql = format!(
-            "SELECT source_node_id, service_id, tenant_id, COUNT(*) AS n, MIN(timestamp), MAX(timestamp) \
-             FROM {} {} GROUP BY source_node_id, service_id, tenant_id ORDER BY n DESC, source_node_id, service_id",
-            self.table,
-            where_of(&conds)
-        );
-        let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p as &dyn rusqlite::ToSql).collect();
-        let guard = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut stmt = guard.prepare(&sql)?;
-        let out = stmt
-            .query_map(refs.as_slice(), |r| {
-                Ok(Source {
-                    source_node_id: r.get(0)?,
-                    service_id: r.get(1)?,
-                    tenant_id: r.get(2)?,
-                    rows: r.get::<_, i64>(3)?.unsigned_abs(),
-                    first_seen: r.get(4)?,
-                    last_seen: r.get(5)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(out)
-    }
-
-    /// The node's newest `limit` rows by `monotonic_seq`, oldest first, read
-    /// as stored: the doctor's chain sample. Ordering by seq, not time, so a
-    /// clock step back does not read as a break.
-    pub fn chain_tail(&self, source_node_id: &str, limit: u32) -> Result<Vec<ChainRow>, Error> {
-        let cols = &self.columns;
-        let sql = format!(
-            "SELECT {cols} FROM {} WHERE source_node_id = ?1 ORDER BY monotonic_seq DESC LIMIT ?2",
-            self.table
-        );
-        let mut rows = self.chain_select(&sql, &[&source_node_id, &i64::from(limit)])?;
-        rows.reverse();
-        Ok(rows)
-    }
-
     /// Write `row`, with `detail` as the text of its detail column or, when
     /// `None`, `row.detail` as `serde_json` renders it. A stored id is left
     /// as it is.
@@ -636,6 +532,110 @@ fn placeholders(from: usize, n: usize) -> String {
 }
 
 impl Store for SqliteStore {
+    /// Rows matching `q`, newest first (timestamp, then seq), at most
+    /// `q.limit` (0 for all) after skipping `q.offset`. Read as stored, so
+    /// detail numbers are exact.
+    fn read_rows(&self, q: &AuditQuery) -> Result<Vec<ChainRow>, Error> {
+        let cols = &self.columns;
+        // Unary +: without statistics SQLite would pick the node/seq index
+        // and sort the node's whole history instead of walking idx_ts.
+        let (mut conds, params) = q.conditions("+source_node_id", |n| format!("?{n}"), |n| format!("?{n}"));
+        let mut values: Vec<Box<dyn rusqlite::ToSql>> = params.into_iter().map(|p| Box::new(p) as Box<dyn rusqlite::ToSql>).collect();
+        if q.after_seq > 0 {
+            values.push(Box::new(i64::try_from(q.after_seq).unwrap_or(i64::MAX)));
+            conds.push(format!("monotonic_seq < ?{}", values.len()));
+        }
+        values.push(Box::new(q.sql_limit()));
+        let limit = values.len();
+        values.push(Box::new(i64::try_from(q.offset).unwrap_or(i64::MAX)));
+        let sql = format!(
+            "SELECT {cols} FROM {} {} ORDER BY timestamp DESC, monotonic_seq DESC LIMIT ?{limit} OFFSET ?{}",
+            self.table,
+            where_of(&conds),
+            limit + 1
+        );
+        let refs: Vec<&dyn rusqlite::ToSql> = values.iter().map(AsRef::as_ref).collect();
+        self.chain_select(&sql, &refs)
+    }
+
+    /// How many rows match `q`, ignoring `limit`, `offset` and `after_seq`.
+    fn count_rows(&self, q: &AuditQuery) -> Result<u64, Error> {
+        let (conds, params) = q.conditions("+source_node_id", |n| format!("?{n}"), |n| format!("?{n}"));
+        let sql = format!("SELECT COUNT(*) FROM {} {}", self.table, where_of(&conds));
+        let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p as &dyn rusqlite::ToSql).collect();
+        let guard = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let n: i64 = guard.prepare(&sql)?.query_row(refs.as_slice(), |r| r.get(0))?;
+        Ok(n.unsigned_abs())
+    }
+
+    /// Case-insensitive substring search of the `detail` text, newest first.
+    fn search_rows(&self, s: &AuditSearch) -> Result<Vec<ChainRow>, Error> {
+        let cols = &self.columns;
+        let mut conds = vec!["COALESCE(timestamp, '') >= ?1".to_string(), "fasten_fold(detail) LIKE ?2 ESCAPE '\\'".to_string()];
+        let mut values: Vec<Box<dyn rusqlite::ToSql>> =
+            vec![Box::new(s.since.clone()), Box::new(super::stream::like_pattern(&s.q.to_lowercase()))];
+        if let Some(u) = s.until.as_deref().filter(|u| !u.is_empty()) {
+            values.push(Box::new(u.to_string()));
+            conds.push(format!("COALESCE(timestamp, '') <= ?{}", values.len()));
+        }
+        if let Some(t) = &s.tenant_id {
+            values.push(Box::new(t.clone()));
+            conds.push(format!("tenant_id = ?{}", values.len()));
+        }
+        values.push(Box::new(s.sql_limit()));
+        let sql = format!(
+            "SELECT {cols} FROM {} {} ORDER BY timestamp DESC, monotonic_seq DESC LIMIT ?{}",
+            self.table,
+            where_of(&conds),
+            values.len()
+        );
+        let refs: Vec<&dyn rusqlite::ToSql> = values.iter().map(AsRef::as_ref).collect();
+        self.chain_select(&sql, &refs)
+    }
+
+    /// Row count and first and last timestamp per `(source_node_id,
+    /// service_id, tenant_id)` within `[since, until]`, busiest first.
+    fn sources(&self, since: Option<&str>, until: Option<&str>) -> Result<Vec<Source>, Error> {
+        let q = AuditQuery { since: since.map(str::to_string), until: until.map(str::to_string), ..Default::default() };
+        let (conds, params) = q.conditions("source_node_id", |n| format!("?{n}"), |n| format!("?{n}"));
+        let sql = format!(
+            "SELECT source_node_id, service_id, tenant_id, COUNT(*) AS n, MIN(timestamp), MAX(timestamp) \
+             FROM {} {} GROUP BY source_node_id, service_id, tenant_id ORDER BY n DESC, source_node_id, service_id",
+            self.table,
+            where_of(&conds)
+        );
+        let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p as &dyn rusqlite::ToSql).collect();
+        let guard = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = guard.prepare(&sql)?;
+        let out = stmt
+            .query_map(refs.as_slice(), |r| {
+                Ok(Source {
+                    source_node_id: r.get(0)?,
+                    service_id: r.get(1)?,
+                    tenant_id: r.get(2)?,
+                    rows: r.get::<_, i64>(3)?.unsigned_abs(),
+                    first_seen: r.get(4)?,
+                    last_seen: r.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(out)
+    }
+
+    /// The node's newest `limit` rows by `monotonic_seq`, oldest first, read
+    /// as stored: the doctor's chain sample. Ordering by seq, not time, so a
+    /// clock step back does not read as a break.
+    fn chain_tail(&self, source_node_id: &str, limit: u32) -> Result<Vec<ChainRow>, Error> {
+        let cols = &self.columns;
+        let sql = format!(
+            "SELECT {cols} FROM {} WHERE source_node_id = ?1 ORDER BY monotonic_seq DESC LIMIT ?2",
+            self.table
+        );
+        let mut rows = self.chain_select(&sql, &[&source_node_id, &i64::from(limit)])?;
+        rows.reverse();
+        Ok(rows)
+    }
+
     fn insert(&self, row: &Row) -> Result<(), Error> {
         self.put(row, None).map(|_| ())
     }
@@ -1098,13 +1098,6 @@ fn seq_column(r: &rusqlite::Row, idx: usize, owner: &str) -> rusqlite::Result<u6
     })
 }
 
-fn where_of(conds: &[String]) -> String {
-    if conds.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {}", conds.join(" AND "))
-    }
-}
 
 /// Map a rusqlite `Row` (column order from our SELECT) to a `Row` struct.
 fn row_from_sqlite(r: &rusqlite::Row) -> rusqlite::Result<Row> {

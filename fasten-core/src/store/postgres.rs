@@ -15,8 +15,8 @@ use crate::{
 
 use super::{
     at_seq_sql, chain_row, chain_tips_sql, check_originated, column_seq, non_empty, purge_cutoff, purge_sql,
-    sealed_at, sealed_columns, seq_taken, stored_seq, tip_sql, wire_ts, Outcome, RedactGate, RedactionCandidates, Store,
-    missing_required, select_list, CHAIN_COLUMNS, SELECT_COLUMNS,
+    sealed_at, sealed_columns, seq_taken, stored_seq, tip_sql, where_of, wire_ts, AuditQuery, AuditSearch, Outcome,
+    RedactGate, RedactionCandidates, Source, Store, missing_required, select_list, CHAIN_COLUMNS, SELECT_COLUMNS,
 };
 
 // The live connection and its prepared INSERT. When the connection is lost,
@@ -542,6 +542,26 @@ impl PostgresStore {
         })
     }
 
+    /// A time bound as a TIMESTAMPTZ column compares it: a canonical UTC
+    /// time, since Postgres would read a bound without a zone in the
+    /// session's zone. Text that is not a time is left for Postgres to
+    /// refuse; a TEXT column compares the bound as given.
+    fn utc_bound(&self, bound: &str) -> String {
+        if self.tz.timestamp { purge_cutoff(bound).unwrap_or_else(|_| bound.to_string()) } else { bound.to_string() }
+    }
+
+    fn utc_bounds(&self, q: &AuditQuery) -> AuditQuery {
+        let bound = |b: &Option<String>| b.as_deref().filter(|s| !s.is_empty()).map(|s| self.utc_bound(s));
+        AuditQuery { since: bound(&q.since), until: bound(&q.until), ..q.clone() }
+    }
+
+    /// Chain rows from a statement over this table's select list.
+    fn chain_read(&self, sql: &str, values: &[Box<dyn ToSql + Sync>]) -> Result<Vec<ChainRow>, Error> {
+        let refs: Vec<&(dyn ToSql + Sync)> = values.iter().map(AsRef::as_ref).collect();
+        let rows = self.with_reconnect(|inner| Ok(inner.client.query(sql, &refs)?))?;
+        rows.iter().map(chain_row_from_pg).collect()
+    }
+
     /// The rows matching `filter`, ordered by `order`.
     fn select(&self, filter: &Filter, order: &str) -> Result<Vec<pg::Row>, Error> {
         let (sql, all_params) = self.select_sql(filter, order)?;
@@ -583,6 +603,103 @@ impl PostgresStore {
 }
 
 impl Store for PostgresStore {
+    fn read_rows(&self, q: &AuditQuery) -> Result<Vec<ChainRow>, Error> {
+        let q = &self.utc_bounds(q);
+        let (mut conds, params) = q.conditions("source_node_id", |n| self.ts_param(n), |n| format!("${n}"));
+        let mut values: Vec<Box<dyn ToSql + Sync>> = params.into_iter().map(|p| Box::new(p) as Box<dyn ToSql + Sync>).collect();
+        if q.after_seq > 0 {
+            values.push(Box::new(i64::try_from(q.after_seq).unwrap_or(i64::MAX)));
+            conds.push(format!("monotonic_seq < ${}", values.len()));
+        }
+        // LIMIT and OFFSET are integers, so writing them into the SQL is safe.
+        let sql = format!(
+            "SELECT {} FROM {} {} ORDER BY timestamp DESC, monotonic_seq DESC LIMIT {} OFFSET {}",
+            self.columns,
+            self.table,
+            where_of(&conds),
+            q.sql_limit(),
+            i64::try_from(q.offset).unwrap_or(i64::MAX)
+        );
+        self.chain_read(&sql, &values)
+    }
+
+    fn count_rows(&self, q: &AuditQuery) -> Result<u64, Error> {
+        let q = &self.utc_bounds(q);
+        let (conds, params) = q.conditions("source_node_id", |n| self.ts_param(n), |n| format!("${n}"));
+        let sql = format!("SELECT COUNT(*) FROM {} {}", self.table, where_of(&conds));
+        let refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
+        let n: i64 = self.with_reconnect(|inner| Ok(inner.client.query_one(sql.as_str(), &refs)?.try_get(0)?))?;
+        Ok(n.unsigned_abs())
+    }
+
+    fn search_rows(&self, s: &AuditSearch) -> Result<Vec<ChainRow>, Error> {
+        // A TIMESTAMPTZ column is never NULL-coalesced to text.
+        let ts = if self.tz.timestamp { "timestamp" } else { "COALESCE(timestamp, '')" };
+        // E'\\' is one backslash whatever standard_conforming_strings says.
+        let mut conds = vec![format!("{ts} >= {}", self.ts_param(1)), "detail ILIKE $2 ESCAPE E'\\\\'".to_string()];
+        let mut values: Vec<Box<dyn ToSql + Sync>> =
+            vec![Box::new(self.utc_bound(&s.since)), Box::new(super::stream::like_pattern(&s.q))];
+        if let Some(u) = s.until.as_deref().filter(|u| !u.is_empty()) {
+            values.push(Box::new(self.utc_bound(u)));
+            conds.push(format!("{ts} <= {}", self.ts_param(values.len())));
+        }
+        if let Some(t) = &s.tenant_id {
+            values.push(Box::new(t.clone()));
+            conds.push(format!("tenant_id = ${}", values.len()));
+        }
+        let sql = format!(
+            "SELECT {} FROM {} {} ORDER BY timestamp DESC, monotonic_seq DESC LIMIT {}",
+            self.columns,
+            self.table,
+            where_of(&conds),
+            s.sql_limit()
+        );
+        self.chain_read(&sql, &values)
+    }
+
+    fn sources(&self, since: Option<&str>, until: Option<&str>) -> Result<Vec<Source>, Error> {
+        let q = self.utc_bounds(&AuditQuery { since: since.map(str::to_string), until: until.map(str::to_string), ..Default::default() });
+        let (conds, params) = q.conditions("source_node_id", |n| self.ts_param(n), |n| format!("${n}"));
+        let (first, last) = if self.tz.timestamp {
+            (
+                format!("to_char(MIN(timestamp) AT TIME ZONE 'UTC', '{CANONICAL_TS}')"),
+                format!("to_char(MAX(timestamp) AT TIME ZONE 'UTC', '{CANONICAL_TS}')"),
+            )
+        } else {
+            ("MIN(timestamp)".to_string(), "MAX(timestamp)".to_string())
+        };
+        let sql = format!(
+            "SELECT source_node_id, service_id, tenant_id, COUNT(*) AS n, {first}, {last} FROM {} {} \
+             GROUP BY source_node_id, service_id, tenant_id ORDER BY n DESC, source_node_id, service_id",
+            self.table,
+            where_of(&conds)
+        );
+        let refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
+        let rows = self.with_reconnect(|inner| Ok(inner.client.query(sql.as_str(), &refs)?))?;
+        rows.iter()
+            .map(|r| {
+                Ok(Source {
+                    source_node_id: r.try_get(0)?,
+                    service_id: r.try_get(1)?,
+                    tenant_id: r.try_get(2)?,
+                    rows: r.try_get::<_, i64>(3)?.unsigned_abs(),
+                    first_seen: r.try_get(4)?,
+                    last_seen: r.try_get(5)?,
+                })
+            })
+            .collect()
+    }
+
+    fn chain_tail(&self, source_node_id: &str, limit: u32) -> Result<Vec<ChainRow>, Error> {
+        let sql = format!(
+            "SELECT {} FROM {} WHERE source_node_id = $1 ORDER BY monotonic_seq DESC LIMIT {limit}",
+            self.columns, self.table
+        );
+        let mut rows = self.chain_read(&sql, &[Box::new(source_node_id.to_string()) as Box<dyn ToSql + Sync>])?;
+        rows.reverse();
+        Ok(rows)
+    }
+
     fn insert(&self, row: &Row) -> Result<(), Error> {
         self.put(row, None).map(|_| ())
     }

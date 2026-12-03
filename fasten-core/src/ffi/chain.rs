@@ -21,7 +21,7 @@ use crate::{
 
 /// Run `f` and write the JSON it returns to `out`, which must be non-null:
 /// these calls exist for their output.
-unsafe fn json_out<F>(out: *mut *mut c_char, out_err: *mut *mut c_char, f: F) -> FastenErrorCode
+pub(crate) unsafe fn json_out<F>(out: *mut *mut c_char, out_err: *mut *mut c_char, f: F) -> FastenErrorCode
 where
     F: FnOnce() -> Result<String, Error>,
 {
@@ -49,7 +49,7 @@ fn array(text: &str) -> Result<Vec<Json>, Error> {
     Ok(Json::parse_list(text)?)
 }
 
-fn rows_json(rows: impl Iterator<Item = Json>) -> String {
+pub(crate) fn rows_json(rows: impl Iterator<Item = Json>) -> String {
     Json::Array(rows.collect()).to_string()
 }
 

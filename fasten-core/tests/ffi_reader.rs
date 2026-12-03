@@ -1,0 +1,182 @@
+//! The reader's audit reads over the C ABI: `fasten_store_read`,
+//! `_read_count`, `_search`, `_sources` and `_chain_tail`.
+//!
+//! The Postgres run needs `FASTEN_TEST_POSTGRES_DSN`; without it it is
+//! skipped, unless `FASTEN_REQUIRE_POSTGRES=1`.
+
+#![cfg(feature = "sqlite")]
+
+use std::ffi::{CStr, CString};
+use std::os::raw::c_char;
+use std::ptr::{null, null_mut};
+
+use fasten_core::FastenErrorCode;
+use serde_json::{json, Value};
+
+#[repr(C)]
+struct FastenStore {
+    _private: [u8; 0],
+}
+
+type InsertFn = unsafe extern "C" fn(*const c_char, *mut std::ffi::c_void) -> i32;
+
+extern "C" {
+    fn fasten_store_open(backend: *const c_char, connstr: *const c_char, table: *const c_char, out_err: *mut *mut c_char) -> *mut FastenStore;
+    fn fasten_store_from_callback(insert: Option<InsertFn>, userdata: *mut std::ffi::c_void, out_err: *mut *mut c_char) -> *mut FastenStore;
+    fn fasten_store_close(store: *mut FastenStore);
+    fn fasten_store_free_str(s: *mut c_char);
+    fn fasten_store_insert(store: *mut FastenStore, row_json: *const c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_store_read(store: *mut FastenStore, query_json: *const c_char, out_rows_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_store_read_count(store: *mut FastenStore, query_json: *const c_char, out_count: *mut u64, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_store_search(store: *mut FastenStore, search_json: *const c_char, out_rows_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_store_sources(store: *mut FastenStore, since: *const c_char, until: *const c_char, out_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_store_chain_tail(store: *mut FastenStore, node: *const c_char, limit: u32, out_rows_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
+}
+
+fn cs(s: &str) -> CString {
+    CString::new(s).unwrap()
+}
+
+fn take(p: *mut c_char) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    let s = unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
+    unsafe { fasten_store_free_str(p) };
+    s
+}
+
+/// Run an export that writes one string, and take it (or the error).
+fn call(f: impl FnOnce(*mut *mut c_char, *mut *mut c_char) -> FastenErrorCode) -> Result<String, (FastenErrorCode, String)> {
+    let (mut out, mut err) = (null_mut(), null_mut());
+    let rc = f(&mut out, &mut err);
+    let (out, err) = (take(out), take(err));
+    if rc == FastenErrorCode::Ok { Ok(out) } else { Err((rc, err)) }
+}
+
+struct Store(*mut FastenStore);
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        unsafe { fasten_store_close(self.0) };
+    }
+}
+
+fn open(backend: &str, connstr: &str, table: &str) -> Store {
+    let mut err = null_mut();
+    let p = unsafe { fasten_store_open(cs(backend).as_ptr(), cs(connstr).as_ptr(), cs(table).as_ptr(), &mut err) };
+    assert!(!p.is_null(), "{}", take(err));
+    Store(p)
+}
+
+impl Store {
+    fn insert(&self, id: &str, node: &str, ts: &str, note: &str) {
+        let row = json!({
+            "wire_version": "1", "id": id, "origin_id": id, "monotonic_seq": 0, "timestamp": ts,
+            "code": "READ", "action": "read", "severity": "info", "service_id": "svc",
+            "source_node_id": node, "tenant_id": null, "actor": "a", "actor_kind": "user",
+            "target": "t", "category": "c", "domain": "d", "method": "sdk", "request_id": format!("req-{id}"),
+            "detail": {"note": note, "n": 1.0}, "pii_in_detail": false, "shipped_at": null
+        });
+        let mut err = null_mut();
+        let rc = unsafe { fasten_store_insert(self.0, cs(&row.to_string()).as_ptr(), &mut err) };
+        assert_eq!(rc, FastenErrorCode::Ok, "{}", take(err));
+    }
+
+    fn read(&self, query: Option<&str>) -> Result<Vec<Value>, (FastenErrorCode, String)> {
+        let q = query.map(cs);
+        call(|out, err| unsafe { fasten_store_read(self.0, q.as_ref().map_or(null(), |c| c.as_ptr()), out, err) })
+            .map(|t| serde_json::from_str(&t).unwrap())
+    }
+
+    fn count(&self, query: Option<&str>) -> Result<u64, (FastenErrorCode, String)> {
+        let q = query.map(cs);
+        let (mut n, mut err) = (0u64, null_mut());
+        let rc = unsafe { fasten_store_read_count(self.0, q.as_ref().map_or(null(), |c| c.as_ptr()), &mut n, &mut err) };
+        if rc == FastenErrorCode::Ok { Ok(n) } else { Err((rc, take(err))) }
+    }
+}
+
+fn ids(rows: &[Value]) -> Vec<&str> {
+    rows.iter().map(|r| r["id"].as_str().unwrap()).collect()
+}
+
+fn check(label: &str, s: &Store) {
+    s.insert("a1", "node-a", "2026-01-01T00:00:00.000000Z", "ÉCOLE");
+    s.insert("a2", "node-a", "2026-01-02T00:00:00.000000Z", "100% sure");
+    s.insert("b1", "node-b", "2026-01-03T00:00:00.000000Z", "école");
+    assert_eq!(ids(&s.read(None).unwrap()), ["b1", "a2", "a1"], "{label}");
+    assert_eq!(ids(&s.read(Some(r#"{"source_node_id": "node-a", "limit": 1}"#)).unwrap()), ["a2"], "{label}");
+    assert_eq!(ids(&s.read(Some(r#"{"source_node_id": "node-a", "after_seq": 2}"#)).unwrap()), ["a1"], "{label}");
+    // Detail numbers read back as written.
+    assert!(serde_json::to_string(&s.read(Some(r#"{"request_id": "req-a1"}"#)).unwrap()[0]["detail"]).unwrap().contains("1.0"), "{label}");
+    assert_eq!(s.count(Some(r#"{"until": "2026-01-02T00:00:00.000000Z", "limit": 1}"#)).unwrap(), 2, "{label}");
+    let found = call(|out, err| unsafe { fasten_store_search(s.0, cs(r#"{"q": "École", "since": "2026-01-01"}"#).as_ptr(), out, err) }).unwrap();
+    assert_eq!(ids(&serde_json::from_str::<Vec<Value>>(&found).unwrap()), ["b1", "a1"], "{label}");
+    let sources = call(|out, err| unsafe { fasten_store_sources(s.0, null(), cs("").as_ptr(), out, err) }).unwrap();
+    let sources: Vec<Value> = serde_json::from_str(&sources).unwrap();
+    assert_eq!(sources[0]["source_node_id"], "node-a", "{label}: {sources:?}");
+    assert_eq!(sources[0]["rows"], 2, "{label}");
+    assert_eq!(sources[0]["first_seen"], "2026-01-01T00:00:00.000000Z", "{label}");
+    let tail = call(|out, err| unsafe { fasten_store_chain_tail(s.0, cs("node-a").as_ptr(), 1, out, err) }).unwrap();
+    assert_eq!(ids(&serde_json::from_str::<Vec<Value>>(&tail).unwrap()), ["a2"], "{label}");
+}
+
+#[test]
+fn reads_on_sqlite() {
+    check("sqlite", &open("sqlite", ":memory:", "audit_log"));
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+fn reads_on_postgres() {
+    let dsn = std::env::var("FASTEN_TEST_POSTGRES_DSN").ok().filter(|d| !d.is_empty());
+    assert!(
+        dsn.is_some() || std::env::var("FASTEN_REQUIRE_POSTGRES").as_deref() != Ok("1"),
+        "FASTEN_REQUIRE_POSTGRES=1 but FASTEN_TEST_POSTGRES_DSN is not set"
+    );
+    let Some(dsn) = dsn else { return };
+    let table = format!("ffi_reader_{}", std::process::id());
+    {
+        check("postgres", &open("postgres", &dsn, &table));
+    }
+    let mut c = fasten_core::store::postgres::connect_client(&dsn).unwrap();
+    let _ = c.batch_execute(&format!("DROP TABLE IF EXISTS {table}"));
+}
+
+#[test]
+fn bad_input_is_refused_with_its_code() {
+    let s = open("sqlite", ":memory:", "audit_log");
+    assert_eq!(s.read(Some(r#"{"node": "x"}"#)).unwrap_err().0, FastenErrorCode::ErrBadJson);
+    assert_eq!(s.count(Some(r#"{"limit": -1}"#)).unwrap_err().0, FastenErrorCode::ErrBadJson);
+    let err = call(|out, err| unsafe { fasten_store_search(s.0, cs(r#"{"query": "x"}"#).as_ptr(), out, err) }).unwrap_err();
+    assert_eq!(err.0, FastenErrorCode::ErrBadJson);
+    // NULL where a value is required, and NULL out-pointers.
+    let err = call(|out, err| unsafe { fasten_store_search(s.0, null(), out, err) }).unwrap_err();
+    assert_eq!(err.0, FastenErrorCode::ErrNullArg);
+    let err = call(|out, err| unsafe { fasten_store_chain_tail(s.0, null(), 1, out, err) }).unwrap_err();
+    assert_eq!(err.0, FastenErrorCode::ErrNullArg);
+    let mut err = null_mut();
+    assert_eq!(unsafe { fasten_store_read(s.0, null(), null_mut(), &mut err) }, FastenErrorCode::ErrNullArg);
+    drop(take(err));
+    let mut err = null_mut();
+    assert_eq!(unsafe { fasten_store_read_count(s.0, null(), null_mut(), &mut err) }, FastenErrorCode::ErrNullArg);
+    drop(take(err));
+    let err = call(|out, err| unsafe { fasten_store_read(null_mut(), null(), out, err) }).unwrap_err();
+    assert_eq!(err.0, FastenErrorCode::ErrNullArg);
+}
+
+/// A callback store holds no rows to read, and says so.
+#[test]
+fn a_callback_store_does_not_read() {
+    unsafe extern "C" fn ok(_: *const c_char, _: *mut std::ffi::c_void) -> i32 {
+        0
+    }
+    let mut err = null_mut();
+    let p = unsafe { fasten_store_from_callback(Some(ok), null_mut(), &mut err) };
+    assert!(!p.is_null(), "{}", take(err));
+    let s = Store(p);
+    let (code, msg) = s.read(None).unwrap_err();
+    assert_eq!(code, FastenErrorCode::ErrBackend);
+    assert!(msg.contains("read_rows is not supported"), "{msg}");
+}

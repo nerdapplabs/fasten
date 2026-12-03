@@ -708,6 +708,95 @@ FastenErrorCode fasten_chain_verifier_finish(
 /** Free a verifier. NULL is a no-op. */
 void fasten_chain_verifier_free(FastenChainVerifier* verifier);
 
+/* Reader reads */
+
+/*
+ * The audit reads the HTTP readers serve: newest first (timestamp, then
+ * monotonic_seq), with the reader's filters. Rows come out as in the Chain
+ * functions above, with every detail token as stored. A callback store does
+ * not read and returns FASTEN_ERR_BACKEND. Every output pointer must be
+ * non-NULL.
+ *
+ * On a PostgreSQL table with a TIMESTAMPTZ timestamp, as in the Go SDK's
+ * own tables, a time bound that is an RFC 3339 timestamp or a date is
+ * compared as that UTC instant, whatever the session's zone.
+ */
+
+/**
+ * Rows matching a query, newest first.
+ *
+ * @param query_json  NULL for every row, or a JSON object with any of
+ *                    "request_id", "code", "domain", "source_node_id",
+ *                    "actor", "target" (exact text; empty is no filter),
+ *                    "tenant_id" (exact; "" matches only rows stored with
+ *                    an empty tenant), "since" and "until" (canonical
+ *                    timestamps, inclusive), "limit" (0 for all),
+ *                    "offset", and "after_seq" (above 0, only rows with a
+ *                    lower monotonic_seq: the cursor of the next page).
+ *                    Any other key is FASTEN_ERR_BAD_JSON.
+ * @param out_rows_json  Set to a JSON array of rows.
+ */
+FastenErrorCode fasten_store_read(
+    FastenStore* store,
+    const char*  query_json,
+    char**       out_rows_json,
+    char**       out_err
+);
+
+/** How many rows match `query_json`, ignoring limit, offset and after_seq. */
+FastenErrorCode fasten_store_read_count(
+    FastenStore* store,
+    const char*  query_json,
+    uint64_t*    out_count,
+    char**       out_err
+);
+
+/**
+ * A free-text search of detail (spec persistent-streams.md §9): rows whose
+ * detail holds "q", ignoring case over all of Unicode, newest first. "%",
+ * "_" and "\" in "q" match literally.
+ *
+ * @param search_json  Non-null JSON object: "q", "since" (rows at or after
+ *                     it; "" for all), "until" (inclusive), "limit" (0 for
+ *                     all), "tenant_id". Any other key is
+ *                     FASTEN_ERR_BAD_JSON.
+ */
+FastenErrorCode fasten_store_search(
+    FastenStore* store,
+    const char*  search_json,
+    char**       out_rows_json,
+    char**       out_err
+);
+
+/**
+ * Rows per (source_node_id, service_id, tenant_id) within [since, until],
+ * busiest first: a JSON array of objects with source_node_id, service_id,
+ * tenant_id, rows, first_seen and last_seen (canonical timestamps).
+ *
+ * @param since  NULL or "" for no lower bound.
+ * @param until  NULL or "" for no upper bound.
+ */
+FastenErrorCode fasten_store_sources(
+    FastenStore* store,
+    const char*  since,
+    const char*  until,
+    char**       out_json,
+    char**       out_err
+);
+
+/**
+ * A node's newest `limit` rows by monotonic_seq, oldest first: a sample of
+ * its chain to verify. Ordered by seq, not time, so a clock step back does
+ * not read as a break.
+ */
+FastenErrorCode fasten_store_chain_tail(
+    FastenStore* store,
+    const char*  node,
+    uint32_t     limit,
+    char**       out_rows_json,
+    char**       out_err
+);
+
 /**
  * Each node's sealed row with the highest monotonic_seq, ordered by node
  * id: what a checkpoint records. A node with no sealed row is left out.

@@ -47,7 +47,8 @@ pub struct Filter {
 /// never widens a read to every tenant. `since` and `until` are canonical
 /// timestamps (spec §4.3), inclusive. `after_seq`, when above 0, keeps rows
 /// with a lower `monotonic_seq`: the cursor of the next page.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct AuditQuery {
     pub request_id:     Option<String>,
     pub code:           Option<String>,
@@ -100,7 +101,8 @@ impl AuditQuery {
 /// A free-text search of audit `detail` (spec §9): a case-insensitive
 /// substring match within `[since, until]`, newest first. `%`, `_` and `\`
 /// in `q` match literally. `tenant_id` scopes it to one tenant.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct AuditSearch {
     pub q:         String,
     pub since:     String,
@@ -341,6 +343,36 @@ pub trait Store: Send + Sync {
 
     /// Return the count of rows matching `filter`.
     fn count(&self, filter: &Filter) -> Result<u64, Error>;
+
+    /// The reader's read: rows matching `q`, newest first (timestamp, then
+    /// `monotonic_seq`), at most `q.limit` (0 for all) after skipping
+    /// `q.offset`, read as stored.
+    fn read_rows(&self, _q: &AuditQuery) -> Result<Vec<ChainRow>, Error> {
+        Err(Error::Unsupported("read_rows"))
+    }
+
+    /// How many rows match `q`, ignoring `limit`, `offset` and `after_seq`.
+    fn count_rows(&self, _q: &AuditQuery) -> Result<u64, Error> {
+        Err(Error::Unsupported("count_rows"))
+    }
+
+    /// A free-text search of `detail` (spec §9), newest first.
+    fn search_rows(&self, _s: &AuditSearch) -> Result<Vec<ChainRow>, Error> {
+        Err(Error::Unsupported("search_rows"))
+    }
+
+    /// Row count and first and last timestamp per `(source_node_id,
+    /// service_id, tenant_id)` within `[since, until]`, busiest first.
+    fn sources(&self, _since: Option<&str>, _until: Option<&str>) -> Result<Vec<Source>, Error> {
+        Err(Error::Unsupported("sources"))
+    }
+
+    /// The node's newest `limit` rows by `monotonic_seq`, oldest first, read
+    /// as stored: the doctor's chain sample. Ordered by seq, not time, so a
+    /// clock step back does not read as a break.
+    fn chain_tail(&self, _source_node_id: &str, _limit: u32) -> Result<Vec<ChainRow>, Error> {
+        Err(Error::Unsupported("chain_tail"))
+    }
 
     /// Return up to `limit` rows whose `shipped_at` is NULL, ordered by
     /// `monotonic_seq ASC`.  `limit == 0` returns all unshipped rows.
@@ -783,6 +815,16 @@ pub(crate) fn purge_cutoff(before: &str) -> Result<String, Error> {
             .and_utc(),
     };
     Ok(utc.to_rfc3339_opts(chrono::SecondsFormat::Micros, true))
+}
+
+/// `WHERE` and `conds` joined with `AND`, or nothing when there are none.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn where_of(conds: &[String]) -> String {
+    if conds.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", conds.join(" AND "))
+    }
 }
 
 /// `''` and NULL both mean "no salt" or "no commitment".

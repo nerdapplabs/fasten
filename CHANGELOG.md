@@ -260,6 +260,14 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   read back in the wire form, so its chain verifies whatever the session's
   time zone. On such a table a time that is not RFC 3339 is refused.
 
+### Added: the reader's audit reads in fasten-core
+
+- fasten-core: the reader's audit reads over the C ABI on SQLite and
+  PostgreSQL: `fasten_store_read`, `_read_count`, `_search`, `_sources`
+  and `_chain_tail`, newest first with the reader's filters and paging.
+  On a table the Go SDK created, a time bound compares as a UTC instant
+  whatever the session's time zone.
+
 ### Added: api and sys log stores in fasten-core
 
 - fasten-core: `fasten_stream_open`, `_insert`, `_query`, `_count`,
