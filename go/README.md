@@ -50,11 +50,9 @@ package main
 
 import (
     "context"
-    "database/sql"
     "time"
 
     fasten "github.com/nerdapplabs/fasten/go"
-    _ "modernc.org/sqlite" // pure-Go SQLite driver
 )
 
 func main() {
@@ -65,8 +63,11 @@ func main() {
             Emitter: "auth-service", RetentionClass: fasten.RetLong,
         },
     })
-    db, _ := sql.Open("sqlite", "./fasten-audit.db")
-    store, _ := fasten.NewSQLiteStore(db, "fasten_audit")
+    store, err := fasten.NewSQLiteStore("./fasten-audit.db", "fasten_audit")
+    if err != nil {
+        panic(err)
+    }
+    defer store.Close()
 
     if err := fasten.Init(fasten.Config{
         ServiceID:  "auth-service",
@@ -168,10 +169,8 @@ not a durable record, and `completeness` says so. `api` and `sys` are
 ring-only unless you attach a `StreamStore` via `Config.APIStore` /
 `Config.SyslogStore`, or set `FASTEN_API_DSN` / `FASTEN_SYSLOG_DSN` (see
 [Stores from the environment](#stores-from-the-environment)). Persistence is write-through: one synchronous INSERT
-per pushed row. With WAL and `synchronous=NORMAL` there is no fsync per
-commit, but it is still a disk write per row. `OpenStreamStore` adds both
-pragmas to the DSN; if you build the store with `NewStreamStore` on your own
-`*sql.DB`, set them in your DSN so every pooled connection gets them.
+per pushed row. With WAL there is no fsync per commit, but it is still a
+disk write per row.
 
 ## Stores from the environment
 
@@ -192,37 +191,27 @@ wins over the environment. The scheme is compared in lower case.
 `OpenStreamStore` takes the same SQLite forms. As in Python, JS and Rust, a
 `file:` URI and a drive letter (`C:/x.db`) are refused.
 
-SQLite uses the `modernc.org/sqlite` driver the SDK already imports. For a
-Postgres DSN, import a `database/sql` driver registered as `postgres`:
+The stores are fasten-core's, so no `database/sql` driver is needed. A
+Postgres store holds up to 4 connections; `fasten.WithPoolSize(n)` sets
+another number, and `fasten.WithoutWAL()` turns WAL off on SQLite. Call
+`Close` on a store you opened when you are done with it.
 
-```go
-import _ "github.com/lib/pq"
-```
-
-pgx registers itself as `pgx`, so with pgx register its driver under
-`postgres` as well. Only one driver can be registered as `postgres`, so do
-not also import lib/pq:
-
-```go
-import (
-	"database/sql"
-
-	"github.com/jackc/pgx/v5/stdlib"
-)
-
-func init() { sql.Register("postgres", stdlib.GetDefaultDriver()) }
-```
+fasten-core carries its own SQLite. Don't open a store's SQLite file through
+another SQLite library in the same process, such as `modernc.org/sqlite` or
+`mattn/go-sqlite3`, while the store is open: two SQLite libraries in one
+process don't see each other's file locks, and closing the other
+connection drops the store's, which can corrupt the file. Read it from
+another process, or through the store.
 
 `Init` checks every DSN before it opens any store. Any other scheme
 (`mysql://`, `postgresql+psycopg://`), libpq's keyword form (`host=db
 dbname=app`), a SQLite DSN with no path or in a directory that does not
-exist, a table name that is not an SQL identifier, and a Postgres DSN with
-no driver registered make `Init` return an error naming the variable and
-no part of the DSN. A DSN error names a scheme only when `//` follows it,
+exist, and a table name that is not an SQL identifier make `Init` return an
+error naming the variable and no part of the DSN. A DSN error names a scheme only when `//` follows it,
 or when it is `sqlite`, `postgres` or `postgresql`; otherwise it says
 "DSN form not recognised", as for `host:5432/db`, `file:a.db` or
 `C:/x.db`. A store that cannot be opened (a wrong host or password) fails
-`Init` with the variable, scheme and error type only, since the driver's
+`Init` with the variable, scheme and error type only, since the server's
 message can quote the user or database name. Every other `Init` check runs before any
 store opens. A failed `Init` keeps the stores, retention and drainer it
 had; if a store fails to open, the stores that `Init` opened are closed
@@ -257,10 +246,10 @@ fasten-core queue, drained by a background thread with exponential backoff
 `QueueDrainMaxAttempts`. A failed insert doesn't fail the request, but
 when the queue is full `Emit()` blocks until a slot frees, so in a long
 outage it waits on the drainer's retries; size `QueueCapacity` and the
-retry settings for that. A row the store rejects outright (a Postgres
-class 22, 23 or 54 error, a SQLite constraint or datatype mismatch) is
-dead-lettered at once
-rather than retried. `Emit()` returns the row before it is stored, so its
+retry settings for that. A row the store can never take (a different row
+under a stored id, a value too long for an index) is dead-lettered at once
+rather than retried. A store of your own says so with a Postgres class 22,
+23 or 54 error or a SQLite constraint or datatype mismatch. `Emit()` returns the row before it is stored, so its
 `MonotonicSeq` and `Hash` are zero; the store seals it. Set
 `Config.AuditStoreFailureStrategy = "raise"` for synchronous writes that
 return `*fasten.AuditStoreError` and the sealed row.
@@ -269,7 +258,7 @@ return `*fasten.AuditStoreError` and the sealed row.
 shutdown so a row still being retried is stored or reported. `Close`
 returns within about `timeout`, reports rows not stored by then as
 `audit_drain_lost_at_stop`, and returns false if any row was lost. A store
-call still running then, such as a lib/pq query to a server that stopped
+call still running then, such as a query to a server that stopped
 answering, is left to finish in the background.
 
 ## Verifying the chain

@@ -2,7 +2,6 @@ package fasten
 
 import (
 	"context"
-	"database/sql"
 	"os"
 	"path/filepath"
 	"strings"
@@ -42,9 +41,9 @@ func TestOpenStreamStore_SqliteURL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sqlite:/// URL DSN with ?table= should be accepted: %v", err)
 	}
-	defer s.db.Close()
-	if s.table != "my_sys" {
-		t.Errorf("?table= override ignored: got %q, want my_sys", s.table)
+	defer s.Close()
+	if !hasTable(t, dir+"/streams.db", "my_sys") {
+		t.Error("?table= override ignored: no table my_sys")
 	}
 }
 
@@ -162,16 +161,7 @@ func emitAndVerify(t *testing.T, e *Engine, n, want int) {
 
 func journalMode(t *testing.T, path string) string {
 	t.Helper()
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	var mode string
-	if err := db.QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil {
-		t.Fatal(err)
-	}
-	return mode
+	return sqliteExec(t, path, "PRAGMA journal_mode")[0][0].(string)
 }
 
 func TestEnvAuditDSN_SQLiteForms(t *testing.T) {
@@ -193,12 +183,11 @@ func TestEnvAuditDSN_SQLiteForms(t *testing.T) {
 			if err := initRaise(e, Config{}); err != nil {
 				t.Fatalf("Init: %v", err)
 			}
-			s, ok := e.auditStore.(*SQLiteStore)
-			if !ok {
+			if _, ok := e.auditStore.(*SQLiteStore); !ok {
 				t.Fatalf("audit store is %T, want *SQLiteStore", e.auditStore)
 			}
-			if s.table != c.table {
-				t.Fatalf("table %q, want %q", s.table, c.table)
+			if !hasTable(t, c.file, c.table) {
+				t.Fatalf("no table %q", c.table)
 			}
 			if got := e.streamSource("audit"); got != "store" {
 				t.Fatalf("audit streamSource=%q, want store", got)
@@ -219,20 +208,12 @@ func TestEnvAuditDSN_ExplicitConfigWins(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("FASTEN_AUDIT_DSN", dir+"/env.db")
 	t.Setenv("FASTEN_API_DSN", dir+"/env-api.db")
-	db, err := sql.Open("sqlite", dir+"/mine.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
-	store, err := NewSQLiteStore(db, "audit_log")
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := fileSQLiteStore(t, dir+"/mine.db", "audit_log")
 	api, err := OpenStreamStore(dir+"/mine-api.db", "api_log")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { api.db.Close() })
+	t.Cleanup(func() { api.Close() })
 	if err := initRaise(e, Config{AuditStore: store, APIStore: api}); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
@@ -334,6 +315,8 @@ func TestEnvDSN_SameDSNKeepsStoreOtherDSNClosesIt(t *testing.T) {
 	}
 	first := e.auditStore.(*SQLiteStore)
 	sys := e.syslogStore.(*StreamStore)
+	firstClose := spyOnClose(e.envStores["FASTEN_AUDIT_DSN"])
+	sysClose := spyOnClose(e.envStores["FASTEN_SYSLOG_DSN"])
 	if err := initRaise(e, Config{}); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
@@ -349,30 +332,22 @@ func TestEnvDSN_SameDSNKeepsStoreOtherDSNClosesIt(t *testing.T) {
 	if e.auditStore == first {
 		t.Fatal("a new DSN must open a new store")
 	}
-	if err := first.db.Ping(); err == nil {
+	if !firstClose.closed() {
 		t.Fatal("the store for the old DSN is still open")
 	}
-	if err := sys.db.Ping(); err != nil {
-		t.Fatalf("the unchanged sys store was closed: %v", err)
+	if sysClose.closed() {
+		t.Fatal("the unchanged sys store was closed")
 	}
 	emitAndVerify(t, e, 1, 1)
 
 	// A store passed in Config replaces the one from the environment,
 	// which is closed.
-	second := e.auditStore.(*SQLiteStore)
-	db, err := sql.Open("sqlite", dir+"/mine.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
-	mine, err := NewSQLiteStore(db, "audit_log")
-	if err != nil {
-		t.Fatal(err)
-	}
+	secondClose := spyOnClose(e.envStores["FASTEN_AUDIT_DSN"])
+	mine := fileSQLiteStore(t, dir+"/mine.db", "audit_log")
 	if err := initRaise(e, Config{AuditStore: mine}); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	if err := second.db.Ping(); err == nil {
+	if !secondClose.closed() {
 		t.Fatal("the store from the environment is still open")
 	}
 }
@@ -386,16 +361,15 @@ func TestEnvDSN_CloseClosesEnvStores(t *testing.T) {
 	if err := e.Init(Config{ServiceID: "svc", NodeID: "node"}); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	dbs := []*sql.DB{
-		e.auditStore.(*SQLiteStore).db,
-		e.apiStore.(*StreamStore).db,
-		e.syslogStore.(*StreamStore).db,
+	var spies []*closeSpy
+	for _, name := range []string{"FASTEN_AUDIT_DSN", "FASTEN_API_DSN", "FASTEN_SYSLOG_DSN"} {
+		spies = append(spies, spyOnClose(e.envStores[name]))
 	}
 	if !e.Close(5 * time.Second) {
 		t.Fatal("Close returned false")
 	}
-	for i, db := range dbs {
-		if err := db.Ping(); err == nil {
+	for i, spy := range spies {
+		if !spy.closed() {
 			t.Fatalf("store %d still open after Close", i)
 		}
 	}
@@ -403,7 +377,7 @@ func TestEnvDSN_CloseClosesEnvStores(t *testing.T) {
 	if err := initRaise(e, Config{}); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	if err := e.auditStore.(*SQLiteStore).db.Ping(); err != nil {
+	if _, err := e.auditStore.Query(context.Background(), Filter{Limit: 1}); err != nil {
 		t.Fatalf("Init after Close: %v", err)
 	}
 	emitAndVerify(t, e, 1, 1)

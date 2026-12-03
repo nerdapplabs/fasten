@@ -43,15 +43,11 @@ func wgDone(wg *sync.WaitGroup, timeout time.Duration) bool {
 // auditRows reads the audit rows in the SQLite file at path.
 func auditRows(t *testing.T, path string) []Row {
 	t.Helper()
-	db, err := sql.Open("sqlite", path)
+	s, err := NewSQLiteStore(path, "audit_log")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
-	s, err := NewSQLiteStore(db, "audit_log")
-	if err != nil {
-		t.Fatal(err)
-	}
+	defer s.Close()
 	rows, err := s.Query(context.Background(), Filter{Limit: 10000})
 	if err != nil {
 		t.Fatal(err)
@@ -62,16 +58,14 @@ func auditRows(t *testing.T, path string) []Row {
 // streamCount counts the rows in the stream table of the SQLite file at path.
 func streamCount(t *testing.T, path, table string) int {
 	t.Helper()
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	var n int
-	if err := db.QueryRow("SELECT COUNT(*) FROM " + table).Scan(&n); err != nil {
-		t.Fatal(err)
-	}
-	return n
+	return int(sqliteExec(t, path, "SELECT COUNT(*) FROM "+table)[0][0].(float64))
+}
+
+// hasTable reports whether the SQLite file at path holds table.
+func hasTable(t *testing.T, path, table string) bool {
+	t.Helper()
+	rows := sqliteExec(t, path, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?", table)
+	return rows[0][0] == float64(1)
 }
 
 func exists(path string) bool {
@@ -254,6 +248,7 @@ func TestEnvDSN_CloseDoesNotWaitOnARunningPurge(t *testing.T) {
 		t.Fatalf("Init: %v", err)
 	}
 	held := e.envStores["FASTEN_SYSLOG_DSN"]
+	heldClose := spyOnClose(held)
 	blocking := &blockingPurgeStore{
 		StreamRepository: e.syslogStore,
 		entered:          make(chan struct{}),
@@ -275,11 +270,11 @@ func TestEnvDSN_CloseDoesNotWaitOnARunningPurge(t *testing.T) {
 	if took := time.Since(start); took > 2*time.Second {
 		t.Fatalf("Close took %v", took)
 	}
-	if err := held.db.Ping(); err != nil {
-		t.Fatalf("the store was closed under the running purge: %v", err)
+	if heldClose.closed() {
+		t.Fatal("the store was closed under the running purge")
 	}
 	close(blocking.release)
-	waitFor(t, 5*time.Second, "the store to close", func() bool { return held.db.Ping() != nil })
+	waitFor(t, 5*time.Second, "the store to close", heldClose.closed)
 }
 
 // A slog handler writes to the engine's current transport, so it follows
@@ -368,20 +363,12 @@ func TestEnvDSN_CloseStopsRetentionKeepsConfigStores(t *testing.T) {
 	e := envEngine(t)
 	dir := t.TempDir()
 	t.Setenv("FASTEN_API_DSN", dir+"/api.db")
-	db, err := sql.Open("sqlite", dir+"/mine.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
-	mine, err := NewSQLiteStore(db, "audit_log")
-	if err != nil {
-		t.Fatal(err)
-	}
+	mine := fileSQLiteStore(t, dir+"/mine.db", "audit_log")
 	sys, err := OpenStreamStore(dir+"/mine-sys.db", "syslog")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { sys.db.Close() })
+	t.Cleanup(func() { sys.Close() })
 	err = e.Init(Config{
 		ServiceID: "svc", NodeID: "node", AuditStore: mine, SyslogStore: sys,
 		RetentionSyslog: time.Hour, RetentionAPI: time.Hour,
@@ -399,10 +386,10 @@ func TestEnvDSN_CloseStopsRetentionKeepsConfigStores(t *testing.T) {
 	if e.retentionCancel != nil || !wgDone(wg, 5*time.Second) {
 		t.Fatal("Close did not stop retention")
 	}
-	if err := db.Ping(); err != nil {
+	if _, err := mine.Count(context.Background()); err != nil {
 		t.Fatalf("Close closed the audit store passed in Config: %v", err)
 	}
-	if err := sys.db.Ping(); err != nil {
+	if _, err := sys.Count(); err != nil {
 		t.Fatalf("Close closed the sys store passed in Config: %v", err)
 	}
 	if e.auditStore != mine || e.syslogStore != sys || e.GetTransport().SyslogStore != sys {
@@ -431,7 +418,11 @@ func TestEnvDSN_OpenFailureRollsBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	var opened []*envStore
-	testHookEnvOpened = func(es *envStore) { opened = append(opened, es) }
+	var openedClose []*closeSpy
+	testHookEnvOpened = func(es *envStore) {
+		opened = append(opened, es)
+		openedClose = append(openedClose, spyOnClose(es))
+	}
 	t.Cleanup(func() { testHookEnvOpened = nil })
 
 	t.Setenv("FASTEN_AUDIT_DSN", dir+"/new.db")
@@ -445,13 +436,13 @@ func TestEnvDSN_OpenFailureRollsBack(t *testing.T) {
 	if !strings.HasPrefix(msg, prefix) || !strings.HasSuffix(msg, ")") || strings.Contains(msg, dir) {
 		t.Fatalf("error %q", msg)
 	}
-	if typ := strings.TrimSuffix(strings.TrimPrefix(msg, prefix), ")"); typ != "*sqlite.Error" {
+	if typ := strings.TrimSuffix(strings.TrimPrefix(msg, prefix), ")"); typ != "*fasten.coreError" {
 		t.Fatalf("error type %q", typ)
 	}
 	if len(opened) != 1 || opened[0].name != "FASTEN_AUDIT_DSN" {
 		t.Fatalf("opened %v, want the new audit store", opened)
 	}
-	if err := opened[0].db.Ping(); err == nil {
+	if !openedClose[0].closed() {
 		t.Fatal("the store this Init opened is still open")
 	}
 	if !exists(filepath.Join(dir, "new.db")) || !exists(bad) {
@@ -476,6 +467,8 @@ func TestEnvDSN_ReinitQueueModeKeepsQueuedRowsInOldStore(t *testing.T) {
 	}
 	old := e.auditStore.(*SQLiteStore)
 	oldSys := e.syslogStore.(*StreamStore)
+	oldClose := spyOnClose(e.envStores["FASTEN_AUDIT_DSN"])
+	oldSysClose := spyOnClose(e.envStores["FASTEN_SYSLOG_DSN"])
 	const n = 50
 	for i := 0; i < n; i++ {
 		if _, err := e.Emit(context.Background(), "USER_CREATED", Target("u-1")); err != nil {
@@ -489,10 +482,10 @@ func TestEnvDSN_ReinitQueueModeKeepsQueuedRowsInOldStore(t *testing.T) {
 	if err := e.Init(cfg); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	if err := old.db.Ping(); err == nil {
+	if !oldClose.closed() {
 		t.Fatal("the old audit store is still open")
 	}
-	if err := oldSys.db.Ping(); err == nil {
+	if !oldSysClose.closed() {
 		t.Fatal("the old sys store is still open")
 	}
 	if old.Degraded() || oldSys.Degraded() {
@@ -513,14 +506,9 @@ func TestEnvDSN_ReinitQueueModeKeepsQueuedRowsInOldStore(t *testing.T) {
 			t.Fatalf("%d %s events", rows, ev)
 		}
 	}
-	db, err := sql.Open("sqlite", dir+"/s1.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	var marked int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM syslog WHERE event = 'before_switch'`).Scan(&marked); err != nil || marked != 1 {
-		t.Fatalf("s1.db before_switch rows %d, %v; want 1", marked, err)
+	marked := sqliteExec(t, dir+"/s1.db", `SELECT COUNT(*) FROM syslog WHERE event = 'before_switch'`)
+	if marked[0][0] != float64(1) {
+		t.Fatalf("s1.db before_switch rows %v; want 1", marked[0][0])
 	}
 	if got, _ := e.syslogStore.CountMatching(map[string]string{"event": "before_switch"}, "", ""); got != 0 {
 		t.Fatalf("s2.db holds %d rows from before the switch", got)
@@ -587,9 +575,8 @@ func TestEnvStreamDSN_Init(t *testing.T) {
 	if err := initRaise(e, Config{}); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	api, sys := e.apiStore.(*StreamStore), e.syslogStore.(*StreamStore)
-	if api.table != "api_log" || sys.table != "syslog" {
-		t.Fatalf("tables %q, %q; want api_log, syslog", api.table, sys.table)
+	if !hasTable(t, dir+"/api.db", "api_log") || !hasTable(t, dir+"/sys.db", "syslog") {
+		t.Fatal("want tables api_log and syslog")
 	}
 	if got := journalMode(t, dir+"/sys.db"); got != "wal" {
 		t.Fatalf("journal_mode %q, want wal", got)
@@ -600,9 +587,10 @@ func TestEnvStreamDSN_Init(t *testing.T) {
 	if err := initRaise(e, Config{}); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	api2, sys2 := e.apiStore.(*StreamStore), e.syslogStore.(*StreamStore)
-	if api2.table != "my_api" || sys2.table != "my_sys" {
-		t.Fatalf("tables %q, %q; want my_api, my_sys", api2.table, sys2.table)
+	api2 := e.apiStore.(*StreamStore)
+	sys2Close := spyOnClose(e.envStores["FASTEN_SYSLOG_DSN"])
+	if !hasTable(t, dir+"/api2.db", "my_api") || !hasTable(t, dir+"/sys2.db", "my_sys") {
+		t.Fatal("want tables my_api and my_sys")
 	}
 	e.GetTransport().PushAPI(APIRow{"method": "GET", "path": "/x"})
 	if got := streamCount(t, dir+"/api2.db", "my_api"); got != 1 {
@@ -619,7 +607,7 @@ func TestEnvStreamDSN_Init(t *testing.T) {
 	if err := initRaise(e, Config{}); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	if err := sys2.db.Ping(); err == nil {
+	if !sys2Close.closed() {
 		t.Fatal("the sys store for the removed DSN is still open")
 	}
 	if e.syslogStore != nil || e.GetTransport().SyslogStore != nil {
@@ -644,7 +632,7 @@ func TestOpenStreamStore_RefusesFileURIAndDriveLetter(t *testing.T) {
 		{"C:/uri.db", "DSN form not recognised"},
 	} {
 		if s, err := OpenStreamStore(c.dsn, "syslog"); err == nil {
-			s.db.Close()
+			s.Close()
 			t.Fatalf("%s: want an error", c.dsn)
 		} else if !strings.Contains(err.Error(), c.want) {
 			t.Fatalf("%s: error %q", c.dsn, err)

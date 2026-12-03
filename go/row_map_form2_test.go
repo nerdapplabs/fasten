@@ -47,8 +47,7 @@ func TestRowToMap_OmitsEmptySaltAndCommitment(t *testing.T) {
 func TestEmit_SealedStdoutLineVerifies(t *testing.T) {
 	registerTestCodes(t)
 	resetGlobals(t)
-	store, cleanup := newMemStore(t, "fasten_audit")
-	t.Cleanup(cleanup)
+	store := memSQLiteStore(t, "fasten_audit")
 	if err := Init(Config{ServiceID: "svc-1", NodeID: "node-1", AuditStore: store,
 		AuditStoreFailureStrategy: "raise"}); err != nil {
 		t.Fatalf("Init: %v", err)

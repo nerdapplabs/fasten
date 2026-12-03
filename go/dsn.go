@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -216,60 +217,44 @@ func (d storeDSN) check() error {
 type envStore struct {
 	name  string // the variable
 	dsn   string
-	store any // AuditRepository or StreamRepository
-	db    *sql.DB
+	store any       // AuditRepository or StreamRepository
+	db    io.Closer // the store itself
 }
 
 // openAuditStore opens the audit store for d.
 func openAuditStore(d storeDSN) (*envStore, error) {
 	if d.scheme == "postgres" {
-		db, err := sql.Open("postgres", d.conn)
+		s, err := NewPostgresStore(d.conn, d.table)
 		if err != nil {
 			return nil, err
 		}
-		s, err := NewPostgresStore(db, d.table)
-		if err != nil {
-			db.Close()
-			return nil, err
-		}
-		return &envStore{store: s, db: db}, nil
+		return &envStore{store: s, db: s}, nil
 	}
-	createOwnerOnly(d.conn)
-	db, err := sql.Open("sqlite", d.conn)
+	var opts []StoreOption
+	if !d.wal {
+		opts = append(opts, WithoutWAL())
+	}
+	s, err := NewSQLiteStore(d.conn, d.table, opts...)
 	if err != nil {
 		return nil, err
 	}
-	if d.conn == ":memory:" {
-		// Each connection to :memory: is its own database.
-		db.SetMaxOpenConns(1)
-	}
-	s, err := newSQLiteStore(db, d.table, d.wal)
-	if err != nil {
-		db.Close()
-		return nil, err
-	}
-	return &envStore{store: s, db: db}, nil
+	return &envStore{store: s, db: s}, nil
 }
 
 // openStreamStore opens the api or sys stream store for d.
 func openStreamStore(d storeDSN) (*envStore, error) {
 	if d.scheme == "postgres" {
-		db, err := sql.Open("postgres", d.conn)
+		s, err := NewPostgresStreamStore(d.conn, d.table)
 		if err != nil {
 			return nil, err
 		}
-		s, err := NewPostgresStreamStore(db, d.table)
-		if err != nil {
-			db.Close()
-			return nil, err
-		}
-		return &envStore{store: s, db: db}, nil
+		return &envStore{store: s, db: s}, nil
 	}
 	s, err := openSQLiteStreamStore(d)
 	if err != nil {
 		return nil, err
 	}
-	return &envStore{store: s, db: s.db}, nil
+	return &envStore{store: s, db: s}, nil
 }
 
 // errorType names the innermost error, as open failures report it: the

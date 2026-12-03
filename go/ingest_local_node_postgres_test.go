@@ -11,10 +11,7 @@ func TestIngestForRefusesRowsContinuingTheLocalChainPostgres(t *testing.T) {
 	db := pgDB(t)
 	table := uniqueTable("ingest_local")
 	t.Cleanup(func() { dropTable(t, db, table) })
-	s, err := NewPostgresStore(db, table)
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := pgStore(t, table)
 	ctx := context.Background()
 	own := makeRemoteChain(3, "svc-agg", "agg")
 	if _, err := s.IngestReplicated(ctx, own[:2]); err != nil {
@@ -34,10 +31,7 @@ func TestIngestRepeatedAndUnsealedRowsPostgres(t *testing.T) {
 	db := pgDB(t)
 	table := uniqueTable("ingest_repeat")
 	t.Cleanup(func() { dropTable(t, db, table) })
-	s, err := NewPostgresStore(db, table)
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := pgStore(t, table)
 	ctx := context.Background()
 	rows := unsealedHead()
 	res, err := s.IngestReplicated(ctx, append(rows, rows[2]))
@@ -55,10 +49,6 @@ func TestIngestAnUnsealedRowAfterStoredRowsIsABreakPostgres(t *testing.T) {
 	checkUnsealedAfterStoredRows(t, func() ingestQuerier {
 		table := uniqueTable("ingest_unsealed")
 		t.Cleanup(func() { dropTable(t, db, table) })
-		s, err := NewPostgresStore(db, table)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return s
+		return pgStore(t, table)
 	})
 }

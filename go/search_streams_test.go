@@ -2,7 +2,6 @@ package fasten
 
 import (
 	"context"
-	"database/sql"
 	"strings"
 	"testing"
 
@@ -18,29 +17,14 @@ func initSearchFull(t *testing.T, withStores bool) {
 	registerTestCodes(t)
 	cfg := Config{ServiceID: "svc", NodeID: "node", SearchEnabled: true}
 	if withStores {
-		adb, _ := sql.Open("sqlite", ":memory:")
-		t.Cleanup(func() { adb.Close() })
-		audit, err := NewSQLiteStore(adb, "audit_srch")
-		if err != nil {
-			t.Fatalf("NewSQLiteStore: %v", err)
-		}
+		audit := memSQLiteStore(t, "audit_srch")
 		cfg.AuditStore = audit
 		cfg.AuditStoreFailureStrategy = "raise"
 
-		sdb, _ := sql.Open("sqlite", ":memory:")
-		t.Cleanup(func() { sdb.Close() })
-		sys, err := NewStreamStore(sdb, "sys_srch")
-		if err != nil {
-			t.Fatalf("NewStreamStore(sys): %v", err)
-		}
+		sys := newStreamStore(t, "sys_srch")
 		cfg.SyslogStore = sys
 
-		apdb, _ := sql.Open("sqlite", ":memory:")
-		t.Cleanup(func() { apdb.Close() })
-		api, err := NewStreamStore(apdb, "api_srch")
-		if err != nil {
-			t.Fatalf("NewStreamStore(api): %v", err)
-		}
+		api := newStreamStore(t, "api_srch")
 		cfg.APIStore = api
 	}
 	if err := Init(cfg); err != nil {
@@ -136,9 +120,7 @@ func TestSearchStreams_MissingStorePerStreamError(t *testing.T) {
 	// rather than counts.api=0.
 	resetGlobals(t)
 	registerTestCodes(t)
-	sdb, _ := sql.Open("sqlite", ":memory:")
-	t.Cleanup(func() { sdb.Close() })
-	sys, _ := NewStreamStore(sdb, "sys_partial")
+	sys := newStreamStore(t, "sys_partial")
 	if err := Init(Config{ServiceID: "svc", NodeID: "node",
 		SearchEnabled: true, SyslogStore: sys}); err != nil {
 		t.Fatalf("Init: %v", err)

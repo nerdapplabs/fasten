@@ -2,8 +2,8 @@ package fasten
 
 import (
 	"context"
-	"database/sql"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -18,25 +18,18 @@ import (
 // result to the resolved tenant. Tenant B cannot see tenant A's rows via
 // any known attack vector.
 
-func initSharedStore(t *testing.T) *SQLiteStore {
+// initSharedStore returns the audit store and its file.
+func initSharedStore(t *testing.T) (*SQLiteStore, string) {
 	t.Helper()
 	resetGlobals(t)
 	registerTestCodes(t)
 	// Two tenants writing to the same physical store — mirror a hosted
 	// multi-tenant deployment where each tenant's process has its own
 	// Engine.tenantID but all write into a shared audit table.
-	db, _ := sql.Open("sqlite", ":memory:")
-	t.Cleanup(func() { db.Close() })
-	audit, err := NewSQLiteStore(db, "audit_shared")
-	if err != nil {
-		t.Fatalf("NewSQLiteStore: %v", err)
-	}
-	sysDB, _ := sql.Open("sqlite", ":memory:")
-	t.Cleanup(func() { sysDB.Close() })
-	sysStore, _ := NewStreamStore(sysDB, "sys_shared")
-	apiDB, _ := sql.Open("sqlite", ":memory:")
-	t.Cleanup(func() { apiDB.Close() })
-	apiStore, _ := NewStreamStore(apiDB, "api_shared")
+	path := filepath.Join(t.TempDir(), "audit.db")
+	audit := fileSQLiteStore(t, path, "audit_shared")
+	sysStore := newStreamStore(t, "sys_shared")
+	apiStore := newStreamStore(t, "api_shared")
 
 	for _, tenant := range []string{"tenant-a", "tenant-b"} {
 		rid := "req-" + tenant
@@ -66,7 +59,7 @@ func initSharedStore(t *testing.T) *SQLiteStore {
 	Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: audit,
 		APIStore: apiStore, SyslogStore: sysStore,
 		AuditStoreFailureStrategy: "raise", SearchEnabled: true})
-	return audit
+	return audit, path
 }
 
 // ── baseline: no scope hook, behaviour unchanged ─────────────────────────
@@ -226,7 +219,7 @@ var _ = strings.ToLower
 // ── /audit/doctor ────────────────────────────────────────────────────────
 
 func TestTenantScope_DoctorCountsOnlyTheCallersRows(t *testing.T) {
-	audit := initSharedStore(t)
+	audit, _ := initSharedStore(t)
 	Init(Config{ServiceID: "svc", NodeID: "node", TenantID: "tenant-b",
 		AuditStore: audit, AuditStoreFailureStrategy: "raise"})
 
@@ -252,14 +245,9 @@ func TestTenantScope_DoctorCountsOnlyTheCallersRows(t *testing.T) {
 }
 
 func TestTenantScope_DoctorHidesTheBrokenRowFromAScopedCaller(t *testing.T) {
-	audit := initSharedStore(t)
-	var id string
-	if err := audit.db.QueryRow(`SELECT id FROM audit_shared WHERE tenant_id = 'tenant-b'`).Scan(&id); err != nil {
-		t.Fatalf("select: %v", err)
-	}
-	if _, err := audit.db.Exec(`UPDATE audit_shared SET hash = 'x' WHERE id = ?`, id); err != nil {
-		t.Fatalf("update: %v", err)
-	}
+	_, path := initSharedStore(t)
+	id := sqliteExec(t, path, `SELECT id FROM audit_shared WHERE tenant_id = 'tenant-b'`)[0][0].(string)
+	sqliteExec(t, path, `UPDATE audit_shared SET hash = 'x' WHERE id = ?`, id)
 
 	body, _ := getJSON(t, NewReader(WithoutAuth()), "/audit/doctor")
 	chain := body["chain"].(map[string]any)

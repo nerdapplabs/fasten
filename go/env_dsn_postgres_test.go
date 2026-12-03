@@ -54,11 +54,11 @@ func TestEnvDSN_PostgresRoundTrip(t *testing.T) {
 	}
 	emitAndVerify(t, e, 4, 7)
 
-	pgAudit := e.auditStore.(*PostgresStore)
+	auditClose := spyOnClose(e.envStores["FASTEN_AUDIT_DSN"])
 	if !e.Close(5 * time.Second) {
 		t.Fatal("Close returned false")
 	}
-	if err := pgAudit.db.Ping(); err == nil {
+	if !auditClose.closed() {
 		t.Fatal("the Postgres store is still open after Close")
 	}
 }
@@ -74,10 +74,10 @@ func TestEnvSyslogDSN_PostgresDefaultTable(t *testing.T) {
 	if err := initRaise(e, Config{}); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	ps, ok := e.syslogStore.(*PostgresStreamStore)
-	if !ok {
+	if _, ok := e.syslogStore.(*PostgresStreamStore); !ok {
 		t.Fatalf("sys store is %T, want *PostgresStreamStore", e.syslogStore)
 	}
+	sysClose := spyOnClose(e.envStores["FASTEN_SYSLOG_DSN"])
 	e.LogSys(context.Background(), "info", "pg_sys", nil)
 	var n int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM syslog`).Scan(&n); err != nil || n != 1 {
@@ -86,7 +86,7 @@ func TestEnvSyslogDSN_PostgresDefaultTable(t *testing.T) {
 	if !e.Close(5 * time.Second) {
 		t.Fatal("Close returned false")
 	}
-	if err := ps.db.Ping(); err == nil {
+	if !sysClose.closed() {
 		t.Fatal("the Postgres sys store is still open after Close")
 	}
 }
