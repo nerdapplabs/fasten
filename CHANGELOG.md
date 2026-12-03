@@ -314,6 +314,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - fasten-core and Rust: search on SQLite, audit and log stores alike,
   ignores case for every letter, as on PostgreSQL. It ignored case for
   ASCII letters only, so `école` did not find `ÉCOLE`.
+- fasten-core: a PostgreSQL store that loses its connection and cannot
+  connect again reports `cannot connect again (postgres)` (or `(tls)`),
+  leaving out the driver's message, which can name the role. The first
+  connect, when a store opens, still says what is wrong.
 - fasten-core: a PostgreSQL error from the server now carries its message,
   as `postgres: db error: <message>`, where it read only
   `postgres: db error`.

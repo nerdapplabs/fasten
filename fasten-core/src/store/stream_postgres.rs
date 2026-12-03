@@ -3,7 +3,7 @@
 
 use pg::types::ToSql;
 
-use super::postgres::{connect_client, connection_lost, Pool, DEFAULT_POOL_SIZE};
+use super::postgres::{connect_client, connection_lost, reconnect_failed, Pool, DEFAULT_POOL_SIZE};
 use super::stream::{
     count_sql, ddl, insert_sql, lifted_values, purge_sql, search_sql, select_sql, StreamFilter, StreamParam,
     StreamPayload, StreamStore, INDEXED_FIELDS,
@@ -46,17 +46,9 @@ fn refs(boxed: &[Box<dyn ToSql + Sync>]) -> Vec<&(dyn ToSql + Sync)> {
     boxed.iter().map(AsRef::as_ref).collect()
 }
 
-/// A client to replace a lost or closed one. A failed reconnect is reported
-/// by kind only, since the driver's message can name the user.
+/// A client to replace a lost or closed one.
 fn reconnect(dsn: &str) -> Result<pg::Client, Error> {
-    connect_client(dsn).map_err(|e| {
-        let kind = match e {
-            Error::Postgres(_) => "postgres",
-            Error::TlsUnavailable(_) | Error::TlsConnector(_) => "tls",
-            _ => "store",
-        };
-        Error::Store(format!("cannot connect again ({kind})"))
-    })
+    connect_client(dsn).map_err(|e| reconnect_failed(&e))
 }
 
 impl PostgresStreamStore {

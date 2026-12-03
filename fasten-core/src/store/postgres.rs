@@ -43,6 +43,18 @@ impl Inner {
     }
 }
 
+/// A failed reconnect, reported by kind only: the driver's message can name
+/// the role or the user. The first connect, when a store opens, reports the
+/// driver's message, so a misconfigured DSN says what is wrong.
+pub(crate) fn reconnect_failed(e: &Error) -> Error {
+    let kind = match e {
+        Error::Postgres(_) => "postgres",
+        Error::TlsUnavailable(_) | Error::TlsConnector(_) => "tls",
+        _ => "store",
+    };
+    Error::Store(format!("cannot connect again ({kind})"))
+}
+
 /// Whether `e` means the connection is gone, so a new one can help, as the
 /// Python and JS stores decide: a closed client, a socket error, or a
 /// SQLSTATE of class 08 (connection exception) or 57 (operator
@@ -478,14 +490,14 @@ impl PostgresStore {
         let mut slot = self.pool.checkout();
         let inner = match slot.as_mut() {
             Some(inner) if !inner.client.is_closed() => inner,
-            _ => slot.insert(Inner::connect(&self.dsn, &self.insert_sql, self.readonly)?),
+            _ => slot.insert(Inner::connect(&self.dsn, &self.insert_sql, self.readonly).map_err(|e| reconnect_failed(&e))?),
         };
         let r = f(inner);
         if !matches!(&r, Err(Error::Postgres(e)) if connection_lost(e) || inner.client.is_closed()) {
             return r;
         }
         *slot = None;
-        f(slot.insert(Inner::connect(&self.dsn, &self.insert_sql, self.readonly)?))
+        f(slot.insert(Inner::connect(&self.dsn, &self.insert_sql, self.readonly).map_err(|e| reconnect_failed(&e))?))
     }
 
     /// Run `f` once on the live connection, replacing a connection that
@@ -500,7 +512,7 @@ impl PostgresStore {
         let healthy = slot.as_mut().is_some_and(|i| !i.client.is_closed() && i.client.is_valid(VALID_TIMEOUT).is_ok());
         if !healthy {
             *slot = None;
-            *slot = Some(Inner::connect(&self.dsn, &self.insert_sql, self.readonly)?);
+            *slot = Some(Inner::connect(&self.dsn, &self.insert_sql, self.readonly).map_err(|e| reconnect_failed(&e))?);
         }
         let Some(inner) = slot.as_mut() else {
             return Err(Error::Store(format!("{what}: no connection")));

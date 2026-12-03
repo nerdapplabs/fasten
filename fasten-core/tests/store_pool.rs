@@ -132,3 +132,36 @@ fn writes_on_one_node_from_many_threads_make_one_chain() {
     let v = verify_chain(&rows);
     assert!(v.ok, "{:?}", v.reason);
 }
+
+/// A failed reconnect is reported by kind: the driver's message, which
+/// names the role here, is left out. The first connect says what is wrong.
+#[test]
+fn a_failed_reconnect_leaves_out_the_driver_message() {
+    let Some(dsn) = dsn() else { return };
+    let t = Table::new(&dsn, "fasten_pool_rec");
+    let role = format!("fasten_rec_{}", std::process::id());
+    let mut admin = fasten_core::store::postgres::connect_client(&dsn).unwrap();
+    admin.batch_execute(&format!("DROP ROLE IF EXISTS {role}")).ok();
+    admin.batch_execute(&format!("CREATE ROLE {role} LOGIN PASSWORD 'pw'; GRANT CREATE ON SCHEMA public TO {role}")).unwrap();
+    let sep = if dsn.contains('?') { '&' } else { '?' };
+    let as_role = format!("{dsn}{sep}user={role}&password=pw&application_name={role}");
+    let store = PostgresStore::connect_pooled(&as_role, &t.1, 1).unwrap();
+    store.insert(&row("r-1", "node-r")).unwrap();
+    admin.batch_execute(&format!("ALTER ROLE {role} NOLOGIN")).unwrap();
+    admin
+        .query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1", &[&role])
+        .unwrap();
+    let errs = [
+        store.count_rows(&AuditQuery::default()).unwrap_err().to_string(),
+        store.purge("2021-01-01", false).unwrap_err().to_string(),
+        store.insert(&row("r-2", "node-r")).unwrap_err().to_string(),
+    ];
+    for e in &errs {
+        assert_eq!(e, "cannot connect again (postgres)");
+        assert!(!e.contains(&role), "{e}");
+    }
+    let first = PostgresStore::connect(&as_role, &t.1).err().unwrap().to_string();
+    assert!(first.contains("not permitted to log in"), "{first}");
+    drop(store);
+    admin.batch_execute(&format!("DROP TABLE IF EXISTS {}; REVOKE CREATE ON SCHEMA public FROM {role}; DROP ROLE IF EXISTS {role}", t.1)).ok();
+}
