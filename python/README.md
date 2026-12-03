@@ -283,9 +283,12 @@ whatever the table's size. A node's pages all come from one snapshot (a
 read-only transaction on PostgreSQL, a read transaction on a SQLite
 database in WAL mode), so a write made while it runs does not show in a
 later page; nodes are read one after another, so a later node can include
-newer rows. On a SQLite database in rollback-journal mode each page is read
-on its own, since a held read would block the service's writes. A SQLite database in WAL mode may get the `-wal` and
-`-shm` files SQLite needs to read it; the database itself is not changed.
+newer rows. With `--purged-at` and checkpoints taken before the purge, a
+node is read once to find its first row and again to check it, each read a
+snapshot of its own. On a SQLite database in rollback-journal mode each
+page is read on its own, since a held read would block the service's
+writes. A SQLite database in WAL mode may get the `-wal` and `-shm` files
+SQLite needs to read it; the database itself is not changed.
 
 ## Chain checkpoints
 

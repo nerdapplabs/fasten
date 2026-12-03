@@ -216,18 +216,28 @@ fn the_feed_handle_matches_a_batch_and_refuses_bad_input() {
     }
     let got: Value = serde_json::from_str(&call(|o, e| unsafe { fasten_chain_verifier_finish(v, o, e) }).unwrap()).unwrap();
     assert_eq!(shared(&got), shared(&batch(&rows, None, false)));
-    // Finished: no more pages, no second result.
-    assert_eq!(status(|e| unsafe { fasten_chain_verifier_feed(v, cs("[]").as_ptr(), e) }).unwrap_err().0, FastenErrorCode::ErrNullArg);
-    assert_eq!(call(|o, e| unsafe { fasten_chain_verifier_finish(v, o, e) }).unwrap_err().0, FastenErrorCode::ErrNullArg);
+    // Finished: no more pages, no second result, and each says why.
+    let (rc, msg) = status(|e| unsafe { fasten_chain_verifier_feed(v, cs("[]").as_ptr(), e) }).unwrap_err();
+    assert_eq!((rc, msg.contains("already finished")), (FastenErrorCode::ErrBackend, true), "{msg}");
+    let (rc, msg) = call(|o, e| unsafe { fasten_chain_verifier_finish(v, o, e) }).unwrap_err();
+    assert_eq!((rc, msg.contains("already finished")), (FastenErrorCode::ErrBackend, true), "{msg}");
     unsafe { fasten_chain_verifier_free(v) };
 
-    // Out of order, or another node's row, is bad JSON.
+    // Out of order, or another node's row, is bad JSON; after a refused page
+    // the verifier refuses everything, finish included, so a caller that
+    // carries on cannot get a result that leaves the page out.
     let w = new_verifier("n", None).unwrap();
     status(|e| unsafe { fasten_chain_verifier_feed(w, cs(&array(&rows[3..])).as_ptr(), e) }).unwrap();
     assert_eq!(status(|e| unsafe { fasten_chain_verifier_feed(w, cs(&array(&rows[..3])).as_ptr(), e) }).unwrap_err().0, FastenErrorCode::ErrBadJson);
-    let other = chain("other", 1);
-    assert_eq!(status(|e| unsafe { fasten_chain_verifier_feed(w, cs(&array(&other)).as_ptr(), e) }).unwrap_err().0, FastenErrorCode::ErrBadJson);
+    let (rc, msg) = call(|o, e| unsafe { fasten_chain_verifier_finish(w, o, e) }).unwrap_err();
+    assert_eq!((rc, msg.contains("refused")), (FastenErrorCode::ErrBackend, true), "{msg}");
     unsafe { fasten_chain_verifier_free(w) };
+    let x = new_verifier("n", None).unwrap();
+    let other = chain("other", 1);
+    assert_eq!(status(|e| unsafe { fasten_chain_verifier_feed(x, cs(&array(&other)).as_ptr(), e) }).unwrap_err().0, FastenErrorCode::ErrBadJson);
+    let (rc, _) = status(|e| unsafe { fasten_chain_verifier_feed(x, cs(&array(&rows)).as_ptr(), e) }).unwrap_err();
+    assert_eq!(rc, FastenErrorCode::ErrBackend);
+    unsafe { fasten_chain_verifier_free(x) };
 
     // NULL arguments, and checkpoints that are not checkpoints.
     assert_eq!(status(|e| unsafe { fasten_chain_verifier_new(null(), null(), 0, &mut null_mut(), e) }).unwrap_err().0, FastenErrorCode::ErrNullArg);

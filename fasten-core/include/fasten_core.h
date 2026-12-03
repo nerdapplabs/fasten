@@ -609,7 +609,14 @@ FastenErrorCode fasten_store_chain_nodes(
 /**
  * Verify one node's chain, reading it from the store a page at a time, so
  * memory holds one page whatever the chain's length. The result is the one
- * fasten_chain_verify() gives for all the node's rows at once.
+ * fasten_chain_verify() gives for all the node's rows at once (a table
+ * holds one row per id).
+ *
+ * The node's pages come from one snapshot: a read-only repeatable-read
+ * transaction on PostgreSQL, a read transaction on SQLite in WAL mode. On
+ * SQLite in rollback-journal mode each page is read on its own, since a
+ * held read would block writers. The handle's connection is held until the
+ * node is read, so other calls on the same handle wait meanwhile.
  *
  * A page holds about page_rows rows in monotonic_seq order and never ends
  * inside a seq: when the limit falls among rows that share one (an older
@@ -667,8 +674,12 @@ FastenErrorCode fasten_chain_verifier_new(
 /**
  * Verify the next page: a JSON array of the node's rows in monotonic_seq
  * order, every row of each seq in it, all above the previous page, one copy
- * per id. A row of another node, or a page out of order, is
- * FASTEN_ERR_BAD_JSON.
+ * per id: copies of an id on two pages are not compared as
+ * fasten_chain_verify() compares them, so rows that may hold copies belong
+ * in one fasten_chain_verify() call. A row of another node, or a page out
+ * of order, is FASTEN_ERR_BAD_JSON. Once a page is refused the verifier
+ * refuses every later call, finish included, since its result would not
+ * cover that page.
  */
 FastenErrorCode fasten_chain_verifier_feed(
     FastenChainVerifier* verifier,
@@ -678,7 +689,8 @@ FastenErrorCode fasten_chain_verifier_feed(
 
 /**
  * The node's result, as fasten_store_verify_node() gives it. The verifier
- * takes no more pages afterwards.
+ * takes no more pages afterwards; a second finish, or a finish after a
+ * refused page, is FASTEN_ERR_BACKEND and says which.
  */
 FastenErrorCode fasten_chain_verifier_finish(
     FastenChainVerifier* verifier,

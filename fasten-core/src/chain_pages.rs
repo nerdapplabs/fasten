@@ -55,6 +55,9 @@ pub struct NodeVerifier {
     first_sealed: Option<ChainRow>,
     unsealed_below: usize,
     found: Option<(u64, String)>,
+    /// Whether `found` is a break in the chain itself rather than against a
+    /// checkpoint: only a chain break wins a tie with a range break.
+    found_in_chain: bool,
 }
 
 impl NodeVerifier {
@@ -73,6 +76,7 @@ impl NodeVerifier {
             first_sealed: None,
             unsealed_below: 0,
             found: None,
+            found_in_chain: false,
         }
     }
 
@@ -112,6 +116,10 @@ impl NodeVerifier {
             let rows: Vec<ChainRow> = self.highest.iter().cloned().chain(page.iter().cloned()).collect();
             let r = verify_chain_with_checkpoints(&rows, &self.checkpoints, CheckpointOptions::partial());
             if let (Some(at), Some(reason)) = (r.first_break_at, r.reason) {
+                // Once: is the break the chain's own? Checked without the
+                // checkpoints, as a batch ranks a chain break first.
+                let plain = verify_chain_with_checkpoints(&rows, &[], CheckpointOptions::partial());
+                self.found_in_chain = plain.first_break_at == Some(at);
                 self.found = Some((at, reason));
             }
         }
@@ -145,8 +153,10 @@ impl NodeVerifier {
                 by_node.insert(self.node.as_str(), ends);
             }
             if let Some(b) = checkpoint_break(&by_node, &outside, false) {
-                // A chain break at the same seq is reported first, as in a batch.
-                if found.as_ref().is_none_or(|(at, _)| b.seq < *at) {
+                // At one seq a batch reports a chain break before a checkpoint
+                // break, and among checkpoint breaks the one checked first,
+                // which is a range break below the rows.
+                if found.as_ref().is_none_or(|(at, _)| b.seq < *at || (b.seq == *at && !self.found_in_chain)) {
                     found = Some((b.seq, b.reason));
                 }
             }

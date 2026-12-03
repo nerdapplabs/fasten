@@ -123,6 +123,13 @@ fn pages_match_a_batch_verify() {
     assert_same("no rows", &[], &[cp(r, 3, &clean[2].hash)]);
     // A tie at one seq: the chain break is reported, as in a batch.
     assert_same("tie", &tampered, &[cp(r, 5, &"f".repeat(64))]);
+    // A checkpoint below the rows and a mismatch at the first row break at
+    // one seq: the range break, checked first, is the one a batch reports.
+    assert_same(
+        "checkpoint below and mismatch at the first row",
+        &head_purged,
+        &[cp(r, 2, &clean[1].hash), cp(r, 4, &"f".repeat(64))],
+    );
 }
 
 #[test]
@@ -239,4 +246,35 @@ fn postgres_pages_come_from_one_snapshot() {
     if let Ok(mut c) = fasten_core::store::postgres::connect_client(&dsn) {
         let _ = c.batch_execute(&format!("DROP TABLE IF EXISTS {table}"));
     }
+}
+
+/// In rollback-journal mode a node's pages are read one by one, so a held
+/// read never blocks a writer; the result still matches a batch verify.
+#[test]
+fn sqlite_rollback_journal_pages_do_not_block_writers() {
+    let dir = std::env::temp_dir().join(format!("fasten-journal-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("a.db").to_str().unwrap().to_owned();
+    let writer = SqliteStore::open(&path, "audit_log", false).unwrap();
+    let rows = chain(1, 20);
+    for r in &rows {
+        writer.insert_sealed(r, false).unwrap();
+    }
+    let reader = SqliteStore::open_readonly(&path, "audit_log").unwrap();
+    let want = verify_chain_with_checkpoints(&rows, &[], CheckpointOptions::whole());
+    let got = verify_store_node(&reader, "n", &[], false, 3).unwrap();
+    assert_eq!((got.ok, got.total_rows, got.sealed_rows), (want.ok, want.total_rows, want.sealed_rows));
+    let mut first = true;
+    reader
+        .chain_pages("n", 5, &mut |_| {
+            if first {
+                first = false;
+                // Would fail with "database is locked" behind a held read.
+                append(&writer, 21, 21, &rows[19].hash);
+            }
+            Ok(())
+        })
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }

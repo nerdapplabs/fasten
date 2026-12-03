@@ -268,3 +268,27 @@ def test_emit_takes_a_uuid_target_or_actor_as_its_text():
     row = fasten.emit(code="USER_CREATED", target=what, actor=who)
     assert (row.target, row.actor) == (str(what), str(who))
     assert verify_chain(store.query()).ok
+
+
+@pytest.mark.parametrize("page_rows", [1, 2, 3])
+def test_verify_in_many_pages_matches_one_core_call(monkeypatch, page_rows):
+    """With pages of a few rows, a run of rows at one seq that crosses a page
+    boundary, a break and checkpoints still give the one-call result."""
+    monkeypatch.setattr(chain, "_PAGE_ROWS", page_rows)
+    zeros = [dataclasses.replace(_row(0), id=f"zero-{i}", origin_id=f"zero-{i}", hash="")
+             for i in range(5)]
+    rows = zeros + _chain(range(1, 9))
+    broken = list(rows)
+    broken[9] = dataclasses.replace(broken[9], target="x")
+    cps = [Checkpoint("node-1", 8, rows[-1].hash, "2026-06-16T00:00:00.000000Z"),
+           Checkpoint("node-1", 3, "b" * 64, "2026-06-16T00:00:00.000000Z")]
+    for case in (rows, broken):
+        for given in (None, cps):
+            for partial in (False, True):
+                got = verify_chain(case, given, partial=partial)
+                want = json.loads(core_ffi.chain_verify(
+                    json.dumps([r.to_dict() for r in case], default=str),
+                    json.dumps([c.to_dict() for c in given]) if given else None, partial))
+                assert (got.ok, got.total_rows, got.sealed_rows, got.first_break_at, got.reason) == (
+                    want["ok"], want["total_rows"], want["sealed_rows"], want["first_break_at"],
+                    want["reason"]), (page_rows, given, partial)

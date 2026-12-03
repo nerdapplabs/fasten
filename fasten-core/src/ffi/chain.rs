@@ -330,6 +330,9 @@ pub unsafe extern "C" fn fasten_store_verify_node(
 pub struct FastenChainVerifier {
     node: String,
     inner: Option<crate::chain_pages::NodeVerifier>,
+    /// A page was refused: the result would not cover it, so the verifier
+    /// takes no more pages and finish fails rather than report on the rest.
+    refused: bool,
 }
 
 /// A verifier for `node` against the checkpoints given (NULL for none),
@@ -350,7 +353,7 @@ pub unsafe extern "C" fn fasten_chain_verifier_new(
         let node = read_req(node)?;
         let cps = checkpoints(read_opt(checkpoints_json)?)?;
         let inner = crate::chain_pages::NodeVerifier::new(node, &cps, partial != 0);
-        *out_verifier = Box::into_raw(Box::new(FastenChainVerifier { node: node.to_string(), inner: Some(inner) }));
+        *out_verifier = Box::into_raw(Box::new(FastenChainVerifier { node: node.to_string(), inner: Some(inner), refused: false }));
         Ok(())
     });
     result_to_rc(r, out_err)
@@ -366,12 +369,22 @@ pub unsafe extern "C" fn fasten_chain_verifier_feed(
 ) -> FastenErrorCode {
     let r = guarded(|| {
         let v = verifier.as_mut().ok_or(Error::NullArg)?;
+        if v.refused {
+            return Err(Error::Store("an earlier page was refused; start a new verifier".into()));
+        }
+        let inner = v.inner.as_mut().ok_or_else(|| Error::Store("the verifier has already finished".into()))?;
         let rows = array(read_req(rows_json)?)?
             .iter()
             .map(ChainRow::from_value)
             .collect::<Result<Vec<_>, _>>()?;
-        v.inner.as_mut().ok_or(Error::NullArg)?.feed(&rows)
+        inner.feed(&rows)
     });
+    if r.is_err() {
+        // Only an open verifier is marked: a finished one says so instead.
+        if let Some(v) = verifier.as_mut().filter(|v| v.inner.is_some()) {
+            v.refused = true;
+        }
+    }
     result_to_rc(r, out_err)
 }
 
@@ -385,7 +398,10 @@ pub unsafe extern "C" fn fasten_chain_verifier_finish(
 ) -> FastenErrorCode {
     json_out(out_result_json, out_err, || {
         let v = verifier.as_mut().ok_or(Error::NullArg)?;
-        let inner = v.inner.take().ok_or(Error::NullArg)?;
+        if v.refused {
+            return Err(Error::Store("a page was refused, so the result would not cover it".into()));
+        }
+        let inner = v.inner.take().ok_or_else(|| Error::Store("the verifier has already finished".into()))?;
         Ok(node_result_json(&v.node, &inner.finish()))
     })
 }

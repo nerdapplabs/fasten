@@ -63,8 +63,8 @@ def verify_table(
 
     Each node is verified as one whole chain, read from the store a page at
     a time by fasten-core, so memory holds one page whatever the table's
-    size. Rows written while it runs may be included in a node's later
-    pages. With ``checkpoints`` (a list,
+    size. A node's pages come from one snapshot on PostgreSQL and on SQLite
+    in WAL mode; nodes are read one after another. With ``checkpoints`` (a list,
     possibly empty, rather than None) each node is also verified against its
     own: a checkpointed node with no rows is broken, and a node with sealed
     rows but no checkpoint cannot be verified against them.

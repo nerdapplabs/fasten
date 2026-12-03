@@ -131,6 +131,21 @@ fn uri_true(value: &str) -> bool {
 #[cfg(not(unix))]
 pub(crate) fn create_owner_only(_path: &str) {}
 
+/// A read transaction ended on every way out, a panic in the caller's
+/// visit included, so the connection is never left inside an old snapshot.
+struct ReadSnapshot<'a> {
+    conn: &'a Connection,
+    done: bool,
+}
+
+impl Drop for ReadSnapshot<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+    }
+}
+
 impl SqliteStore {
     /// Open (or create) the `SQLite` database at `path` and bootstrap the
     /// audit table + indexes.
@@ -633,7 +648,8 @@ impl Store for SqliteStore {
     }
 
     /// In WAL mode every page comes from one read transaction, so from one
-    /// snapshot, and writers are not held up. In rollback-journal mode a read
+    /// snapshot, and writers on other connections are not held up; this
+    /// handle's connection is held until the node is read. In rollback-journal mode a read
     /// transaction would block writers for as long as the node takes, so each
     /// page is read on its own there, as with [`Store::chain_page`].
     fn chain_pages(
@@ -643,18 +659,16 @@ impl Store for SqliteStore {
         visit: &mut dyn FnMut(&[ChainRow]) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let guard = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let wal = guard
-            .query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
-            .is_ok_and(|m| m.eq_ignore_ascii_case("wal"));
+        let wal = guard.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))?.eq_ignore_ascii_case("wal");
         if !wal {
             drop(guard);
             return super::visit_pages(node, limit, |f| self.chain_rows(f), visit);
         }
         guard.execute_batch("BEGIN")?;
-        let r = super::visit_pages(node, limit, |f| self.chain_rows_on(&guard, f), visit);
-        let end = guard.execute_batch(if r.is_ok() { "COMMIT" } else { "ROLLBACK" });
-        r?;
-        end?;
+        let mut snapshot = ReadSnapshot { conn: &guard, done: false };
+        super::visit_pages(node, limit, |f| self.chain_rows_on(snapshot.conn, f), visit)?;
+        snapshot.conn.execute_batch("COMMIT")?;
+        snapshot.done = true;
         Ok(())
     }
 
