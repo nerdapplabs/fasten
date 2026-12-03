@@ -85,10 +85,10 @@ def _close_if_owner(export: str, handle: Any, pid: int) -> None:
 
 
 class _CoreHandle:
-    """A fasten-core store handle: ``_prefix`` names its exports, and
-    ``_open`` the one that opens it
-    (``fasten_store_`` or ``fasten_stream_``). Thread-safe: core serialises
-    what must not overlap, and ``close`` waits for calls running here."""
+    """A fasten-core store handle. ``_prefix`` names its exports
+    (``fasten_store_`` or ``fasten_stream_``) and ``_open`` the one that
+    opens it. Thread-safe: core serialises what must not overlap, and
+    ``close`` waits for calls running here."""
 
     _prefix: str
     _open: str
