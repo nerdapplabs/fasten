@@ -454,7 +454,7 @@ pub(crate) fn column_seq(row: &Row) -> Result<i64, Error> {
 }
 
 /// A seq read from the BIGINT column. A negative one is not a seq.
-#[cfg(any(feature = "sqlite", feature = "postgres"))]
+#[cfg(feature = "postgres")]
 pub(crate) fn stored_seq(id: &str, seq: i64) -> Result<u64, Error> {
     u64::try_from(seq).map_err(|_| Error::Store(format!("row {id}: monotonic_seq {seq} is negative")))
 }
@@ -769,6 +769,7 @@ pub fn purge_sql(table: &str, param: &str, respect_unshipped: bool, postgres: bo
 /// `InvalidTimestamp` error. As given, an offset or a lowercase `t` sorts
 /// differently from the stored form and deletes too much, and a string
 /// like "tomorrow" sorts after every row.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) fn purge_cutoff(before: &str) -> Result<String, Error> {
     let bad = || Error::InvalidTimestamp(before.to_string());
     let utc = match chrono::DateTime::parse_from_rfc3339(before) {
@@ -783,6 +784,7 @@ pub(crate) fn purge_cutoff(before: &str) -> Result<String, Error> {
 }
 
 /// `''` and NULL both mean "no salt" or "no commitment".
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) fn non_empty(v: Option<String>) -> Option<String> {
     v.filter(|s| !s.is_empty())
 }

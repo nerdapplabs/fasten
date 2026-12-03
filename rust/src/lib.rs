@@ -2839,6 +2839,8 @@ mod replication_tests;
 
 #[cfg(all(test, feature = "store-postgres", feature = "store-sqlite"))]
 mod pg_recovery_tests;
+#[cfg(all(test, feature = "store-postgres"))]
+mod pg_test_support;
 #[cfg(feature = "store-sqlite")]
 pub use sqlite_store::SqliteStore;
 

@@ -94,17 +94,24 @@ impl Gate {
         self.calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Refuse new calls. False when another close already started.
-    pub(crate) fn start_close(&self) -> bool {
+    /// Refuse new calls, and own the close: `None` when another close
+    /// already started.
+    pub(crate) fn start_close(&self) -> Option<Closing<'_>> {
         let mut c = self.calls();
-        !std::mem::replace(&mut c.closing, true)
+        (!std::mem::replace(&mut c.closing, true)).then_some(Closing(self))
     }
+}
 
+/// The close of a [`Gate`], owned by one caller.
+pub(crate) struct Closing<'a>(&'a Gate);
+
+impl Closing<'_> {
     /// Wait until no call is running.
-    pub(crate) fn wait_idle(&self) {
-        let mut c = self.calls();
+    pub(crate) fn wait_idle(self) {
+        let gate = self.0;
+        let mut c = gate.calls();
         while c.running > 0 {
-            c = self.idle.wait(c).unwrap_or_else(std::sync::PoisonError::into_inner);
+            c = gate.idle.wait(c).unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
 }
@@ -196,20 +203,19 @@ pub unsafe extern "C" fn fasten_store_open(
         let backend = read_req(backend)?;
         let connstr = read_req(connstr)?;
         let table = read_req(table)?;
+        // Built without a backend, every name is unknown.
+        #[cfg(not(any(feature = "sqlite", feature = "postgres")))]
+        let _ = (connstr, table);
 
         let store: Arc<dyn Store> = match backend {
             #[cfg(feature = "sqlite")]
-            "sqlite" => Arc::new(crate::store::sqlite::SqliteStore::open(
-                connstr, table, true,
-            )?),
+            "sqlite" => Ok(Arc::new(crate::store::sqlite::SqliteStore::open(connstr, table, true)?) as Arc<dyn Store>),
 
             #[cfg(feature = "postgres")]
-            "postgres" => Arc::new(crate::store::postgres::PostgresStore::connect(
-                connstr, table,
-            )?),
+            "postgres" => Ok(Arc::new(crate::store::postgres::PostgresStore::connect(connstr, table)?) as Arc<dyn Store>),
 
-            other => return Err(Error::UnknownBackend(other.to_owned())),
-        };
+            other => Err(Error::UnknownBackend(other.to_owned())),
+        }?;
 
         Ok(Box::into_raw(Box::new(FastenStoreHandle::new(store))))
     });
@@ -237,16 +243,19 @@ pub unsafe extern "C" fn fasten_store_open_readonly(
         let backend = read_req(backend)?;
         let connstr = read_req(connstr)?;
         let table = read_req(table)?;
+        // Built without a backend, every name is unknown.
+        #[cfg(not(any(feature = "sqlite", feature = "postgres")))]
+        let _ = (connstr, table);
 
         let store: Arc<dyn Store> = match backend {
             #[cfg(feature = "sqlite")]
-            "sqlite" => Arc::new(crate::store::sqlite::SqliteStore::open_readonly(connstr, table)?),
+            "sqlite" => Ok(Arc::new(crate::store::sqlite::SqliteStore::open_readonly(connstr, table)?) as Arc<dyn Store>),
 
             #[cfg(feature = "postgres")]
-            "postgres" => Arc::new(crate::store::postgres::PostgresStore::connect_readonly(connstr, table)?),
+            "postgres" => Ok(Arc::new(crate::store::postgres::PostgresStore::connect_readonly(connstr, table)?) as Arc<dyn Store>),
 
-            other => return Err(Error::UnknownBackend(other.to_owned())),
-        };
+            other => Err(Error::UnknownBackend(other.to_owned())),
+        }?;
 
         Ok(Box::into_raw(Box::new(FastenStoreHandle::new(store))))
     });
@@ -695,12 +704,12 @@ pub unsafe extern "C" fn fasten_store_close(handle: *mut FastenStoreHandle) {
     }
     let closed = panic::catch_unwind(panic::AssertUnwindSafe(|| {
         let h = &*handle;
-        if !h.gate.start_close() {
+        let Some(closing) = h.gate.start_close() else {
             return; // another close owns the handle
-        }
+        };
         // Stopping the drainer releases an enqueue waiting on a full queue.
         stop_drainers(h);
-        h.gate.wait_idle();
+        closing.wait_idle();
         // An install that was running may have added a drainer.
         stop_drainers(h);
         drop(Box::from_raw(handle));

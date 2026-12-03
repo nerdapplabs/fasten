@@ -2337,11 +2337,11 @@ mod tests {
 
     /// A store on its own table whose connection is named after the table,
     /// and a row sealed on a node of its own.
-    fn named_store(dsn: &str) -> (std::sync::Arc<PostgresStore>, String, crate::replication_tests::pg::DropTable) {
-        let table = crate::replication_tests::pg::table("readback");
+    fn named_store(dsn: &str) -> (std::sync::Arc<PostgresStore>, String, crate::pg_test_support::DropTable) {
+        let table = crate::pg_test_support::table("readback");
         let sep = if dsn.contains('?') { '&' } else { '?' };
         let store = PostgresStore::new(&format!("{dsn}{sep}application_name={table}"), table.clone()).unwrap();
-        (std::sync::Arc::new(store), table.clone(), crate::replication_tests::pg::DropTable(dsn.to_string(), table))
+        (std::sync::Arc::new(store), table.clone(), crate::pg_test_support::DropTable(dsn.to_string(), table))
     }
 
     fn sealed(id: &str, node: &str, target: &str) -> ChainRow {

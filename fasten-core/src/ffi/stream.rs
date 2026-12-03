@@ -99,21 +99,24 @@ pub unsafe extern "C" fn fasten_stream_open(
             Some(j) => serde_json::from_str(j)?,
             None => OpenOptions::default(),
         };
+        // Built without a backend, every name is unknown.
+        #[cfg(not(any(feature = "sqlite", feature = "postgres")))]
+        let _ = (connstr, table, options);
         let store: Box<dyn StreamStore> = match backend {
             #[cfg(feature = "sqlite")]
-            "sqlite" => Box::new(crate::store::stream_sqlite::SqliteStreamStore::open(
+            "sqlite" => Ok(Box::new(crate::store::stream_sqlite::SqliteStreamStore::open(
                 connstr,
                 table,
                 options.wal.unwrap_or(true),
-            )?),
+            )?) as Box<dyn StreamStore>),
             #[cfg(feature = "postgres")]
             "postgres" => {
                 // WAL is SQLite's alone.
                 let _ = options.wal;
-                Box::new(crate::store::stream_postgres::PostgresStreamStore::connect(connstr, table)?)
+                Ok(Box::new(crate::store::stream_postgres::PostgresStreamStore::connect(connstr, table)?) as Box<dyn StreamStore>)
             }
-            other => return Err(Error::UnknownBackend(other.to_owned())),
-        };
+            other => Err(Error::UnknownBackend(other.to_owned())),
+        }?;
         Ok(Box::into_raw(Box::new(FastenStreamHandle { store, gate: Gate::default() })))
     });
     finish(r, |p| *out_store = p, out_err)
@@ -129,10 +132,8 @@ pub unsafe extern "C" fn fasten_stream_close(handle: *mut FastenStreamHandle) {
     }
     let closed = panic::catch_unwind(panic::AssertUnwindSafe(|| {
         let h = &*handle;
-        if !h.gate.start_close() {
-            return;
-        }
-        h.gate.wait_idle();
+        let Some(closing) = h.gate.start_close() else { return };
+        closing.wait_idle();
         drop(Box::from_raw(handle));
     }));
     if closed.is_err() {
@@ -199,8 +200,7 @@ pub unsafe extern "C" fn fasten_stream_count(
     finish(r, |n| *out_count = n, out_err)
 }
 
-/// Rows whose payload holds `q`, ignoring case (for stored text on `SQLite`,
-/// ASCII letters only), with a timestamp at or
+/// Rows whose payload holds `q`, ignoring case, with a timestamp at or
 /// after `since` and, unless `until` is NULL or empty, at or before it;
 /// newest first, at most `limit` (0 for all). `%`, `_` and `\` in `q` match
 /// literally.

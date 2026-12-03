@@ -51,6 +51,7 @@ impl SqliteStreamStore {
         let ddl = ddl(table, table, false)?;
         super::sqlite::create_owner_only(path);
         let conn = Connection::open(path)?;
+        super::sqlite::register_fold(&conn)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         if wal && path != ":memory:" {
             conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;

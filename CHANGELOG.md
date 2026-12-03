@@ -261,6 +261,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   JSON text given and read back unchanged, so a large integer or a float
   written `1.0` comes back as written. `{"wal": false}` turns off SQLite's
   WAL.
+- fasten-core and Rust: search on SQLite, audit and log stores alike,
+  ignores case for every letter, as on PostgreSQL. It ignored case for
+  ASCII letters only, so `école` did not find `ÉCOLE`.
 - fasten-core: a PostgreSQL error from the server now carries its message,
   as `postgres: db error: <message>`, where it read only
   `postgres: db error`.

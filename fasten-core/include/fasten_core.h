@@ -1257,9 +1257,8 @@ FastenErrorCode fasten_stream_count(
 );
 
 /**
- * Rows whose stored JSON holds `q`, ignoring case (on SQLite, for ASCII
- * letters only in the stored text), newest first. "%", "_" and "\" in `q`
- * match literally. A linear scan.
+ * Rows whose stored JSON holds `q`, ignoring case over all of Unicode,
+ * newest first. "%", "_" and "\" in `q` match literally. A linear scan.
  *
  * @param since          Non-null; rows with a timestamp at or after it (""
  *                       for all).

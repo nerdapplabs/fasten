@@ -3,6 +3,8 @@
 //! The Postgres runs need `FASTEN_TEST_POSTGRES_DSN`; without it they are
 //! skipped, unless `FASTEN_REQUIRE_POSTGRES=1`.
 
+#![cfg(feature = "sqlite")]
+
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::ptr::{null, null_mut};
@@ -125,6 +127,9 @@ fn backends() -> Vec<(&'static str, String)> {
     let dir = std::env::temp_dir().join(uniq("fasten-ffi-stream"));
     std::fs::create_dir_all(&dir).unwrap();
     let mut out = vec![("sqlite", dir.join("streams.db").to_str().unwrap().to_string())];
+    if !cfg!(feature = "postgres") {
+        return out;
+    }
     match std::env::var("FASTEN_TEST_POSTGRES_DSN") {
         Ok(dsn) => out.push(("postgres", dsn)),
         Err(_) => assert!(
@@ -299,4 +304,15 @@ fn close_waits_for_a_running_stream_call() {
     close.join().unwrap();
     let again = open("sqlite", &path, "syslog", None).unwrap();
     assert_eq!(again.count(None).unwrap(), 1);
+}
+
+#[test]
+fn search_ignores_case_beyond_ascii() {
+    for (backend, connstr) in backends() {
+        let s = open(backend, &connstr, &uniq("syslog"), None).unwrap();
+        s.insert(r#"{"note": "ÉCOLE"}"#).unwrap();
+        s.insert(r#"{"note": "école"}"#).unwrap();
+        s.insert(r#"{"note": "ecole"}"#).unwrap();
+        assert_eq!(s.search("École", "", None).len(), 2, "{backend}");
+    }
 }

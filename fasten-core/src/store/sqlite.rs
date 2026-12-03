@@ -51,6 +51,25 @@ fn is_plain_path(path: &str) -> bool {
     !(path.starts_with("file:") || path == ":memory:" || path.is_empty())
 }
 
+/// Registers `fasten_fold(text)`, the text lowercased over all of Unicode,
+/// for case-insensitive search: `SQLite`'s own `lower()` folds only ASCII
+/// letters. Anything but text folds to NULL.
+pub(crate) fn register_fold(conn: &Connection) -> rusqlite::Result<()> {
+    use rusqlite::functions::FunctionFlags;
+    use rusqlite::types::ValueRef;
+    conn.create_scalar_function(
+        "fasten_fold",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            Ok(match ctx.get_raw(0) {
+                ValueRef::Text(t) => Some(String::from_utf8_lossy(t).to_lowercase()),
+                _ => None,
+            })
+        },
+    )
+}
+
 /// Create a missing database file with mode 0600, so `SQLite` does not create
 /// it with the umask. An existing file keeps its mode. If the file cannot be
 /// created, `Connection::open` reports the error.
@@ -161,6 +180,7 @@ impl SqliteStore {
 
         create_owner_only(path);
         let conn = Connection::open(path)?;
+        register_fold(&conn)?;
         // Another handle on the same file may hold the write lock while it
         // allocates a seq; wait for it instead of failing with SQLITE_BUSY.
         // rusqlite's default is also 5 s; set here so we don't rely on it.
@@ -213,6 +233,7 @@ impl SqliteStore {
         let open = |target: &str| -> Result<(Connection, Vec<String>), Error> {
             let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
             let conn = Connection::open_with_flags(target, flags)?;
+            register_fold(&conn)?;
             conn.busy_timeout(Duration::from_secs(5))?;
             let have = Self::table_columns(&conn, table)?;
             Ok((conn, have))
@@ -455,7 +476,7 @@ impl SqliteStore {
     /// Case-insensitive substring search of the `detail` text, newest first.
     pub fn search_rows(&self, s: &AuditSearch) -> Result<Vec<ChainRow>, Error> {
         let cols = &self.columns;
-        let mut conds = vec!["COALESCE(timestamp, '') >= ?1".to_string(), "lower(detail) LIKE ?2 ESCAPE '\\'".to_string()];
+        let mut conds = vec!["COALESCE(timestamp, '') >= ?1".to_string(), "fasten_fold(detail) LIKE ?2 ESCAPE '\\'".to_string()];
         let mut values: Vec<Box<dyn rusqlite::ToSql>> =
             vec![Box::new(s.since.clone()), Box::new(super::stream::like_pattern(&s.q.to_lowercase()))];
         if let Some(u) = s.until.as_deref().filter(|u| !u.is_empty()) {

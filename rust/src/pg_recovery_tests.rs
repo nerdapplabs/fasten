@@ -9,7 +9,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::replication_tests::pg::{client, dsn, table, DropTable};
+use crate::pg_test_support::{client, dsn, table, DropTable};
 use crate::{verify_chain, AuditStore, PostgresStore, ReplicatedRow};
 
 /// `dsn` with one more connection parameter.

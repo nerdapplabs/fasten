@@ -2,6 +2,8 @@
 //! rows gives, for every page size, and a store reads its chain in pages
 //! that never split a seq.
 
+#![cfg(feature = "sqlite")]
+
 use fasten_core::chain::{seal, verify_chain_with_checkpoints, ChainRow};
 use fasten_core::chain_pages::{verify_store_node, NodeVerifier};
 use fasten_core::checkpoint::{Checkpoint, CheckpointOptions};

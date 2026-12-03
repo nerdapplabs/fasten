@@ -6,6 +6,8 @@
 //! The Postgres test needs `FASTEN_TEST_POSTGRES_DSN`; without it it returns
 //! early, unless `FASTEN_REQUIRE_POSTGRES=1`.
 
+#![cfg(feature = "sqlite")]
+
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int};
 use std::ptr::{null, null_mut};
@@ -181,6 +183,7 @@ fn sqlite_store_verify_node() {
     store_verify_matches_a_batch(&open("sqlite", ":memory:", "audit_log"));
 }
 
+#[cfg(feature = "postgres")]
 #[test]
 fn postgres_store_verify_node() {
     let dsn = std::env::var("FASTEN_TEST_POSTGRES_DSN").ok().filter(|d| !d.is_empty());

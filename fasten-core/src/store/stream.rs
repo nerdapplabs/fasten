@@ -191,8 +191,7 @@ pub trait StreamStore: Send + Sync {
     fn count_matching(&self, filter: &StreamFilter) -> Result<u64, Error>;
 
     /// The payload texts of rows within `[since, until]` whose payload holds
-    /// `q`, ignoring case (for stored text on `SQLite`, ASCII letters only),
-    /// newest first, at most `limit` (0 for all). `%`,
+    /// `q`, ignoring case, newest first, at most `limit` (0 for all). `%`,
     /// `_` and `\` in `q` match literally.
     fn search_payloads(&self, q: &str, since: &str, until: Option<&str>, limit: u32) -> Result<Vec<String>, Error>;
 
@@ -218,18 +217,21 @@ fn decode(texts: &[String]) -> Result<Vec<StreamRow>, Error> {
 
 /// `SELECT payload` for a read: `clause` from [`StreamFilter::where_clause`],
 /// newest first.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) fn select_sql(table: &str, clause: &str, limit: u32) -> String {
     // LIMIT is an integer, so writing it into the SQL is safe.
     format!("SELECT payload FROM {table}{clause} ORDER BY seq DESC LIMIT {}", super::sql_limit(limit))
 }
 
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) fn count_sql(table: &str, clause: &str) -> String {
     format!("SELECT COUNT(*) FROM {table}{clause}")
 }
 
-/// The search query and its values. `SQLite` compares `lower(payload)`, which
-/// folds only ASCII letters, with `LIKE`; Postgres uses `ILIKE`, where `E'\\'` is one backslash whatever
+/// The search query and its values. `SQLite` compares `fasten_fold(payload)`
+/// (see `register_fold`) with `LIKE`; Postgres uses `ILIKE`, where `E'\\'` is one backslash whatever
 /// `standard_conforming_strings` says.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) fn search_sql(
     table: &str,
     q: &str,
@@ -242,7 +244,7 @@ pub(crate) fn search_sql(
     let (matches, pattern) = if postgres {
         (format!("payload ILIKE {} ESCAPE E'\\\\'", p(2)), like_pattern(q))
     } else {
-        (format!("lower(payload) LIKE {} ESCAPE '\\'", p(2)), like_pattern(&q.to_lowercase()))
+        (format!("fasten_fold(payload) LIKE {} ESCAPE '\\'", p(2)), like_pattern(&q.to_lowercase()))
     };
     let mut conds = vec![format!("COALESCE(timestamp, '') >= {}", p(1)), matches];
     let mut values = vec![StreamParam::Text(since.to_string()), StreamParam::Text(pattern)];
@@ -256,6 +258,7 @@ pub(crate) fn search_sql(
 
 /// The purge statement and its cutoff value, from [`StreamStore::purge`]'s
 /// `before`.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) fn purge_sql(table: &str, before: &str, placeholder: &str) -> Result<(String, String), Error> {
     Ok((format!("DELETE FROM {table} WHERE timestamp < {placeholder}"), super::purge_cutoff(before)?))
 }
@@ -409,6 +412,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
     fn search_sql_escapes_per_backend() {
         let (sql, v) = search_sql("t", "Ab%", "s", Some("u"), 5, true);
         assert_eq!(
@@ -417,7 +421,7 @@ mod tests {
         );
         assert_eq!(v[1], StreamParam::Text(r"%Ab\%%".into()));
         let (sql, v) = search_sql("t", "Ab", "s", None, 0, false);
-        assert_eq!(sql, "SELECT payload FROM t WHERE COALESCE(timestamp, '') >= ?1 AND lower(payload) LIKE ?2 ESCAPE '\\' ORDER BY seq DESC LIMIT 9223372036854775807");
+        assert_eq!(sql, "SELECT payload FROM t WHERE COALESCE(timestamp, '') >= ?1 AND fasten_fold(payload) LIKE ?2 ESCAPE '\\' ORDER BY seq DESC LIMIT 9223372036854775807");
         assert_eq!(v[1], StreamParam::Text("%ab%".into()));
     }
 
