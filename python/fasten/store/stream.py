@@ -11,7 +11,6 @@ from __future__ import annotations
 import os
 
 from .core import CoreStreamStore
-from .sqlite import _create_owner_only
 
 
 class StreamStore(CoreStreamStore):
@@ -21,5 +20,4 @@ class StreamStore(CoreStreamStore):
         path = os.fspath(path)
         # Read by the engine and the doctor: the file this store writes.
         self._path = path
-        _create_owner_only(path)
         super().__init__("sqlite", path, table, None if wal else {"wal": False})

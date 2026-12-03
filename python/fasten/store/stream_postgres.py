@@ -29,7 +29,8 @@ class PostgresStreamStore(CoreStreamStore):
     @classmethod
     def from_dsn(cls, dsn: str, default_table: str) -> "PostgresStreamStore":
         """Build a store from ``postgres[ql]://...?table=X``. ``table`` is
-        removed before connecting, since libpq rejects unknown parameters;
+        removed before connecting, since fasten-core's DSN parser rejects unknown
+        parameters;
         ``default_table`` is used when it is absent."""
         u = urlparse(dsn)
         q = {k: v[0] for k, v in parse_qs(u.query).items()}

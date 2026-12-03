@@ -26,7 +26,8 @@ class PostgresStore(CoreAuditStore):
     @classmethod
     def from_dsn(cls, dsn: str) -> "PostgresStore":
         """Build a store from a ``postgres[ql]://...?table=X`` DSN. ``table`` is
-        removed before connecting, since libpq rejects unknown parameters."""
+        removed before connecting, since fasten-core's DSN parser rejects unknown
+        parameters."""
         u = urlparse(dsn)
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         table = q.pop("table", "audit_log")

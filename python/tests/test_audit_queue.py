@@ -925,6 +925,72 @@ def test_a_forked_child_opens_only_the_stores_it_uses(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_a_forked_child_never_closes_the_parents_handle(tmp_path, monkeypatch):
+    # A child dropping a store it never used must not close the copy of the
+    # parent's handle it inherited: on Postgres that ends the parent's
+    # sessions.
+    import gc
+
+    from fasten import core_ffi
+    closed: list[int] = []
+    real = core_ffi.close_handle
+
+    def counting(*args, **kwargs):
+        closed.append(os.getpid())
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(core_ffi, "close_handle", counting)
+    store = SQLiteStore(str(tmp_path / "a.db"))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)  # fork with threads
+        pid = os.fork()
+    if pid == 0:
+        code = 99
+        try:
+            del store
+            gc.collect()
+            code = closed.count(os.getpid())
+        finally:
+            os._exit(code)
+    _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 0
+    assert store.count() == 0
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_a_forked_child_whose_reopen_fails_tries_again(tmp_path, monkeypatch):
+    # A failed reopen fails the call and leaves the child unable to use the
+    # parent's handle: the next call opens one of its own.
+    from fasten import core_ffi
+    store = SQLiteStore(str(tmp_path / "a.db"))
+    real = core_ffi.open_handle
+    failures = [1]
+
+    def failing_once(*args, **kwargs):
+        if failures:
+            failures.pop()
+            raise RuntimeError("fasten: cannot open")
+        return real(*args, **kwargs)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)  # fork with threads
+        pid = os.fork()
+    if pid == 0:
+        code = 99
+        try:
+            monkeypatch.setattr(core_ffi, "open_handle", failing_once)
+            try:
+                store.count()
+                code = 1
+            except RuntimeError:
+                code = 0 if store.count() == 0 else 2
+        finally:
+            os._exit(code)
+    _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 0
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
 def test_fork_never_lands_mid_insert(tmp_path):
     # Forked while the parent's drain thread was inside SQLite, a child
     # inherited its global mutex or file lock state and never stored a row.

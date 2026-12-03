@@ -10,7 +10,7 @@ import os
 import threading
 import weakref
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, NamedTuple, Optional
+from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Optional, TypeVar
 
 from .. import core_ffi as _ffi
 from ..attrs import AuditRow
@@ -22,6 +22,8 @@ if TYPE_CHECKING:
     from .repo import IngestResult
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 
 class ChainTip(NamedTuple):
@@ -74,10 +76,18 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_new_reopen_lock)
 
 
+def _close_if_owner(export: str, handle: Any, pid: int) -> None:
+    """Close ``handle`` only in the process that opened it. A forked child
+    closing the copy it inherited would end the parent's PostgreSQL sessions,
+    and could wait forever for calls the parent had running at the fork."""
+    if os.getpid() == pid:
+        _ffi.close_handle(export, handle)
+
+
 class _CoreHandle:
     """A fasten-core store handle: ``_prefix`` names its exports
     (``fasten_store_`` or ``fasten_stream_``). Thread-safe: core serialises
-    what must not overlap."""
+    what must not overlap, and ``close`` waits for calls running here."""
 
     _prefix: str
 
@@ -88,44 +98,76 @@ class _CoreHandle:
         # makes the reader report "store-degraded"; it never resets.
         self._write_failures = 0
         self._open_args = (backend, connstr, table, options)
+        self._closed = False
+        self._calls = 0     # calls inside core; close waits for them
+        self._idle = threading.Condition()
         try:
-            self._handle: Any = _ffi.open_handle(f"{self._prefix}open", *self._open_args)
+            self._adopt(_ffi.open_handle(f"{self._prefix}open", *self._open_args))
         except RuntimeError as e:
             if getattr(e, "rc", None) == _ffi.ERR_BAD_TABLE:
                 raise ValueError(str(e)) from None
             raise
-        self._close = weakref.finalize(
-            self, _ffi.close_handle, f"{self._prefix}close", self._handle)
-        self._pid = os.getpid()
 
-    def _h(self) -> Any:
-        """The handle, opened again on first use in a forked child: the
-        parent's may have been in a call at the fork, and its SQLite locks
-        stay with the parent. The parent's is left open, since closing it
-        would end the parent's PostgreSQL sessions. ``:memory:`` keeps the
-        copy the child inherited."""
-        if self._pid != os.getpid() and self._open_args[1] != ":memory:":
+    def _adopt(self, handle: Any) -> None:
+        self._handle: Any = handle
+        self._pid = os.getpid()
+        self._close = weakref.finalize(
+            self, _close_if_owner, f"{self._prefix}close", handle, self._pid)
+        # Not at exit: close waits for calls still running, such as one
+        # Engine.close gave up on, and the OS frees the handle anyway.
+        self._close.atexit = False
+
+    def _enter(self) -> Any:
+        """The handle for a call, counted until ``_leave``. A forked child
+        opens its own on first use: the parent's may have been in a call at
+        the fork, and its SQLite locks stay with the parent. ``:memory:``
+        keeps the copy the child inherited."""
+        if self._pid != os.getpid():
             with _reopen_lock:
                 if self._pid != os.getpid():
-                    self._close.detach()
-                    self._handle = _ffi.open_handle(f"{self._prefix}open", *self._open_args)
-                    self._close = weakref.finalize(
-                        self, _ffi.close_handle, f"{self._prefix}close", self._handle)
-                    self._pid = os.getpid()
-        return self._handle
+                    # Another thread may have held these at the fork.
+                    self._idle, self._calls = threading.Condition(), 0
+                    if self._closed or self._open_args[1] == ":memory:":
+                        self._pid = os.getpid()
+                    else:
+                        self._adopt(_ffi.open_handle(f"{self._prefix}open", *self._open_args))
+        with self._idle:
+            if self._closed:
+                raise RuntimeError("fasten: the store is closed")
+            self._calls += 1
+            return self._handle
+
+    def _leave(self) -> None:
+        with self._idle:
+            self._calls -= 1
+            if not self._calls:
+                self._idle.notify_all()
+
+    def _using(self, fn: Callable[[Any], _T]) -> _T:
+        handle = self._enter()
+        try:
+            return fn(handle)
+        finally:
+            self._leave()
 
     def close(self) -> None:
-        """Close the store. A call still running finishes first."""
+        """Close the store, once the calls running on other threads return.
+        A call after it raises RuntimeError."""
+        with self._idle:
+            if self._closed:
+                return
+            self._closed = True
+            self._idle.wait_for(lambda: not self._calls)
         self._close()
 
     def _call(self, name: str, *args: Any) -> str:
-        return _ffi.call_json(self._prefix + name, self._h(), *args)
+        return self._using(lambda h: _ffi.call_json(self._prefix + name, h, *args))
 
     def _count(self, name: str, *args: Any) -> int:
-        return _ffi.call_count(self._prefix + name, self._h(), *args)
+        return self._using(lambda h: _ffi.call_count(self._prefix + name, h, *args))
 
     def _do(self, name: str, *args: Any) -> None:
-        _ffi.call(self._prefix + name, self._h(), *args)
+        self._using(lambda h: _ffi.call(self._prefix + name, h, *args))
 
     def note_write_failure(self) -> None:
         """Record an insert failure the caller dropped instead of raising."""
@@ -146,11 +188,6 @@ class CoreAuditStore(_CoreHandle):
 
     _prefix = "fasten_store_"
 
-    @property
-    def handle(self) -> Any:
-        """The FastenStore* handle, for fasten-core's drainer."""
-        return self._h()
-
     # Writes
 
     def _insert(self, row: AuditRow) -> AuditRow:
@@ -164,7 +201,7 @@ class CoreAuditStore(_CoreHandle):
 
     def insert_originated(self, row: AuditRow) -> None:
         """Store a row this node originated: at seq 0 numbered and sealed,
-        else unsealed at its own seq, which no other row on the node holds."""
+        else as given at its own seq, which no other row on the node may hold."""
         self._insert(row)
 
     def insert(self, row: AuditRow) -> None:
@@ -217,12 +254,12 @@ class CoreAuditStore(_CoreHandle):
         logged, since the personal data in them survives."""
         if not codes:
             return []
-        text, skipped = _ffi.store_redaction_candidates(
-            self._h(), canonical_ts(before), list(codes))
+        text, skipped = self._using(lambda h: _ffi.store_redaction_candidates(
+            h, canonical_ts(before), list(codes)))
         if skipped:
             logger.warning(
                 "fasten redact_expired: %d row(s) past the PII horizon were "
-                "NOT redacted because they are sealed under form '1' — "
+                "NOT redacted because they are sealed under form '1': "
                 "their detail is inside the hash, so redacting would break the "
                 "chain. Personal data in these rows still exists. "
                 "Re-seal under form '2' or erase the chain segment.",
@@ -260,8 +297,9 @@ class CoreAuditStore(_CoreHandle):
         since: datetime | None = None, until: datetime | None = None,
         limit: int = 100, offset: int = 0, after_seq: int = 0,
     ) -> list[AuditRow]:
-        """Rows newest first. ``tenant_id=""`` matches rows with no tenant;
-        ``after_seq`` pages by seq, ``offset`` by position."""
+        """Rows newest first. ``tenant_id=""`` matches only rows stored with
+        an empty tenant, never every tenant; ``after_seq`` pages by seq,
+        ``offset`` by position."""
         q = self._query(request_id=request_id, code=code, domain=domain,
                         source_node_id=source_node_id, tenant_id=tenant_id, actor=actor,
                         target=target, since=since, until=until, limit=limit,
@@ -331,7 +369,8 @@ class CoreStreamStore(_CoreHandle):
         event: str | None = None, status: int | None = None, since: str | None = None,
         until: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Up to ``limit`` rows, newest first. Every filter is an exact match."""
+        """Up to ``limit`` rows, newest first. Every filter but ``since`` and
+        ``until`` is an exact match; those bound the timestamp, inclusive."""
         f = self._filter(dict(level=level, request_id=request_id, service_id=service_id,
                               method=method, path=path, event=event, status=status,
                               since=since, until=until))

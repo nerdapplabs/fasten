@@ -5,6 +5,7 @@ a queue of rows to send upstream. SQLite and Postgres implementations are includ
 """
 from __future__ import annotations
 
+from ..core_ffi import RowRejectedError
 from .repo import (
     AuditChainError,
     AuditOutboxRepository,
@@ -18,5 +19,6 @@ __all__ = [
     "AuditOutboxRepository",
     "AuditChainError",
     "IngestResult",
+    "RowRejectedError",
     "verified_prefix",
 ]

@@ -146,7 +146,7 @@ def _store_from_dsn(dsn: str) -> Any:
     if scheme in ("postgres", "postgresql"):
         from .store.postgres import PostgresStore
         # from_dsn rebuilds the URL with urlunparse, which writes the scheme
-        # in lowercase: libpq reads a URL only in that case.
+        # in lowercase: fasten-core reads a URL only in that case.
         return PostgresStore.from_dsn(dsn)
     from .store.sqlite import SQLiteStore
     return SQLiteStore.from_dsn(dsn)

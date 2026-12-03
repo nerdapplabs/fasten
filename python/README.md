@@ -174,7 +174,7 @@ queue, drained by a background thread with exponential backoff (100 ms to
 when the queue is full `emit()` blocks until a slot frees, so in a long
 outage it waits on the drainer's retries; size `queue_capacity` and the
 retry settings for that. A row the store rejects outright is dead-lettered
-at once rather than retried: the bundled stores raise `RowRejectedError`
+at once rather than retried: the bundled stores raise `fasten.store.RowRejectedError`
 (a `ValueError`) for a row they can never store, such as a different row
 under a stored id or a value too long for an index; a store of your own
 does so by raising a DB-API `DataError` or `IntegrityError`, or a Postgres

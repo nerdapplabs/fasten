@@ -2,7 +2,9 @@
 import threading
 from datetime import datetime, timezone, timedelta
 import pytest
+from fasten.store import RowRejectedError
 from fasten.store.sqlite import SQLiteStore
+from fasten.store.stream import StreamStore
 from fasten.attrs import AuditRow
 from fasten.context import mint_id
 from ._sqlite_tool import sqlite_exec
@@ -153,6 +155,38 @@ def test_allocate_ignored_insert_with_no_stored_row_raises(tmp_path):
     sqlite_exec(path, "CREATE TRIGGER drop_all BEFORE INSERT ON audit_log "
                       "BEGIN SELECT RAISE(IGNORE); END")
     row = make_row(monotonic_seq=0)
-    with pytest.raises(RuntimeError, match=f"{row.id}: not inserted and not stored"):
+    with pytest.raises(RowRejectedError, match=f"{row.id}: not inserted and not stored"):
         s.allocate_and_insert_originated(row)
     assert s.query(limit=10) == []
+
+
+def test_a_call_after_close_raises_and_close_is_idempotent(tmp_path):
+    s = SQLiteStore(str(tmp_path / "a.db"))
+    s.insert(make_row(monotonic_seq=0))
+    s.close()
+    s.close()
+    for call in (s.count, lambda: s.query(limit=1), lambda: s.insert(make_row(monotonic_seq=0))):
+        with pytest.raises(RuntimeError, match="the store is closed"):
+            call()
+
+
+def test_close_waits_for_a_running_call(tmp_path):
+    s = SQLiteStore(str(tmp_path / "a.db"))
+    s._calls += 1               # a call inside core
+    closed = threading.Event()
+    t = threading.Thread(target=lambda: (s.close(), closed.set()))
+    t.start()
+    assert not closed.wait(0.2), "close returned with a call running"
+    s._leave()
+    assert closed.wait(5)
+    t.join()
+
+
+@pytest.mark.parametrize("open_store", [
+    lambda: SQLiteStore(":memory:", table="x;drop"),
+    lambda: StreamStore(":memory:", "a.b"),
+])
+def test_a_table_name_the_store_refuses_is_a_value_error(open_store):
+    with pytest.raises(ValueError):
+        open_store()
+
