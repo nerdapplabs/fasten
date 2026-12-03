@@ -279,7 +279,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - fasten-core: a PostgreSQL store, audit or log, holds up to 4 connections
   (`{"pool_size": n}` when opening sets another number), so reads that
   overlap no longer wait for each other or for a write. Connections open as
-  calls overlap; writes on one node still make one chain.
+  calls overlap; when the server refuses another, the call waits for one
+  the store already has. Writes on one node still make one chain.
 - Rust: `PostgresStreamStore` holds up to 4 connections, through
   fasten-core's store.
 
@@ -315,16 +316,17 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   ignores case for every letter, as on PostgreSQL. It ignored case for
   ASCII letters only, so `école` did not find `ÉCOLE`.
 - fasten-core: a PostgreSQL store that loses its connection and cannot
-  connect again reports `cannot connect again (postgres)` (or `(tls)`),
-  leaving out the driver's message, which can name the role. The first
-  connect, when a store opens, still says what is wrong.
+  connect again reports `cannot connect again (postgres <SQLSTATE>)` (or
+  `(tls)`), such as `(postgres 53300)` for too many clients, leaving out
+  the driver's message, which can name the role. The first connect, when a
+  store opens, still says what is wrong.
 - fasten-core: a PostgreSQL error from the server now carries its message,
   as `postgres: db error: <message>`, where it read only
   `postgres: db error`.
 - Rust: `PostgresStreamStore` now runs on fasten-core's store, and its
   errors read as fasten-core's: a database error as
   `stream store: postgres: db error: <message>`, a failed reconnect as
-  `stream store: cannot connect again (postgres)` (or `(tls)`). A purge
+  `stream store: cannot connect again (postgres <SQLSTATE>)` (or `(tls)`). A purge
   that loses its connection now fails instead of running again, so its
   count is never a second run's.
 

@@ -43,14 +43,19 @@ impl Inner {
     }
 }
 
-/// A failed reconnect, reported by kind only: the driver's message can name
-/// the role or the user. The first connect, when a store opens, reports the
+/// A failed reconnect, reported by kind and SQLSTATE only: the driver's
+/// message can name the role or the user. The first connect, when a store opens, reports the
 /// driver's message, so a misconfigured DSN says what is wrong.
 pub(crate) fn reconnect_failed(e: &Error) -> Error {
     let kind = match e {
-        Error::Postgres(_) => "postgres",
-        Error::TlsUnavailable(_) | Error::TlsConnector(_) => "tls",
-        _ => "store",
+        // The SQLSTATE names no one and says what failed: 53300 for too
+        // many clients, 28000 or 28P01 for a refused login.
+        Error::Postgres(pg) => match pg.code() {
+            Some(code) => format!("postgres {}", code.code()),
+            None => "postgres".to_owned(),
+        },
+        Error::TlsUnavailable(_) | Error::TlsConnector(_) => "tls".to_owned(),
+        _ => "store".to_owned(),
     };
     Error::Store(format!("cannot connect again ({kind})"))
 }
@@ -308,6 +313,39 @@ impl<T> Pool<T> {
         }
         self.slots[start].lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+
+    /// A slot holding a connection `healthy` accepts: the next free slot's
+    /// own, or a new one from `connect`. When a new one cannot be opened (the
+    /// server is at its connection limit, say) another slot's connection is
+    /// taken instead, waiting for it while it is busy, and only a store with
+    /// none fails.
+    pub(crate) fn take(
+        &self,
+        healthy: impl Fn(&mut T) -> bool,
+        connect: impl FnOnce() -> Result<T, Error>,
+    ) -> Result<std::sync::MutexGuard<'_, Option<T>>, Error> {
+        let mut slot = self.checkout();
+        if slot.as_mut().is_some_and(&healthy) {
+            return Ok(slot);
+        }
+        *slot = None;
+        match connect() {
+            Ok(c) => {
+                *slot = Some(c);
+                Ok(slot)
+            }
+            Err(e) => {
+                drop(slot);
+                for s in &self.slots {
+                    let mut other = s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if other.as_mut().is_some_and(&healthy) {
+                        return Ok(other);
+                    }
+                }
+                Err(e)
+            }
+        }
+    }
 }
 
 /// How long a call that must run once waits to learn whether an idle
@@ -487,10 +525,12 @@ impl PostgresStore {
     where
         F: Fn(&mut Inner) -> Result<R, Error>,
     {
-        let mut slot = self.pool.checkout();
-        let inner = match slot.as_mut() {
-            Some(inner) if !inner.client.is_closed() => inner,
-            _ => slot.insert(Inner::connect(&self.dsn, &self.insert_sql, self.readonly).map_err(|e| reconnect_failed(&e))?),
+        let mut slot = self.pool.take(
+            |i| !i.client.is_closed(),
+            || Inner::connect(&self.dsn, &self.insert_sql, self.readonly).map_err(|e| reconnect_failed(&e)),
+        )?;
+        let Some(inner) = slot.as_mut() else {
+            return Err(Error::Store("no connection".into()));
         };
         let r = f(inner);
         if !matches!(&r, Err(Error::Postgres(e)) if connection_lost(e) || inner.client.is_closed()) {
@@ -515,12 +555,10 @@ impl PostgresStore {
     where
         F: FnOnce(&mut Inner) -> Result<R, Error>,
     {
-        let mut slot = self.pool.checkout();
-        let healthy = slot.as_mut().is_some_and(|i| !i.client.is_closed() && i.client.is_valid(VALID_TIMEOUT).is_ok());
-        if !healthy {
-            *slot = None;
-            *slot = Some(Inner::connect(&self.dsn, &self.insert_sql, self.readonly).map_err(|e| reconnect_failed(&e))?);
-        }
+        let mut slot = self.pool.take(
+            |i| !i.client.is_closed() && i.client.is_valid(VALID_TIMEOUT).is_ok(),
+            || Inner::connect(&self.dsn, &self.insert_sql, self.readonly).map_err(|e| reconnect_failed(&e)),
+        )?;
         let Some(inner) = slot.as_mut() else {
             return Err(Error::Store(format!("{what}: no connection")));
         };

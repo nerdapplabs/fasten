@@ -75,7 +75,7 @@ impl PostgresStreamStore {
     /// has closed. With `retry`, a call that loses its connection runs once
     /// more on a new one.
     fn call<T>(&self, retry: bool, f: impl Fn(&mut pg::Client) -> Result<T, pg::Error>) -> Result<T, Error> {
-        let mut guard = self.pool.checkout();
+        let mut guard = self.pool.take(|c| !c.is_closed(), || reconnect(&self.dsn))?;
         for attempt in 0..2 {
             if guard.as_ref().is_none_or(pg::Client::is_closed) {
                 *guard = None;

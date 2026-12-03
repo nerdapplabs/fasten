@@ -157,7 +157,8 @@ fn a_failed_reconnect_leaves_out_the_driver_message() {
         store.insert(&row("r-2", "node-r")).unwrap_err().to_string(),
     ];
     for e in &errs {
-        assert_eq!(e, "cannot connect again (postgres)");
+        // 28000: the login was refused; the SQLSTATE names no one.
+        assert_eq!(e, "cannot connect again (postgres 28000)");
         assert!(!e.contains(&role), "{e}");
     }
     let first = PostgresStore::connect(&as_role, &t.1).err().unwrap().to_string();
@@ -204,4 +205,46 @@ fn a_write_lost_twice_leaves_no_dead_connection() {
     store.insert(&row("ok-1", "node-k")).unwrap();
     assert_eq!(store.chain_rows(&Filter { source_node_id: Some("node-k".into()), ..Default::default() }).unwrap().len(), 1);
     admin.batch_execute(&format!("DROP TABLE IF EXISTS {table}; DROP SEQUENCE IF EXISTS {table}_calls; DROP FUNCTION IF EXISTS {table}_kill()")).ok();
+}
+
+/// When the server refuses another connection, an overlapping call waits
+/// for one the store already has rather than failing.
+#[test]
+fn a_refused_new_connection_waits_for_an_existing_one() {
+    let Some(dsn) = dsn() else { return };
+    let t = Table::new(&dsn, "fasten_pool_limit");
+    let role = format!("fasten_lim_{}", std::process::id());
+    let mut admin = fasten_core::store::postgres::connect_client(&dsn).unwrap();
+    admin.batch_execute(&format!("DROP ROLE IF EXISTS {role}")).ok();
+    admin
+        .batch_execute(&format!("CREATE ROLE {role} LOGIN PASSWORD 'pw' CONNECTION LIMIT 1; GRANT CREATE ON SCHEMA public TO {role}"))
+        .unwrap();
+    let sep = if dsn.contains('?') { '&' } else { '?' };
+    let as_role = format!("{dsn}{sep}user={role}&password=pw");
+    let store = Arc::new(PostgresStore::connect_pooled(&as_role, &t.1, 2).unwrap());
+    store.insert(&row("l-1", "node-a")).unwrap();
+    // The paged read holds the one connection the role may have; the count
+    // cannot open a second, so it waits, and runs once the read is done.
+    let (started_tx, started_rx) = mpsc::channel();
+    let counter = {
+        let store = Arc::clone(&store);
+        std::thread::spawn(move || {
+            started_rx.recv().unwrap();
+            store.count_rows(&AuditQuery::default())
+        })
+    };
+    let mut sent = false;
+    store
+        .chain_pages("node-a", 10, &mut |_page| {
+            if !sent {
+                started_tx.send(()).unwrap();
+                sent = true;
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(counter.join().unwrap().unwrap(), 1);
+    drop(store);
+    admin.batch_execute(&format!("DROP TABLE IF EXISTS {}; REVOKE CREATE ON SCHEMA public FROM {role}; DROP ROLE IF EXISTS {role}", t.1)).ok();
 }
