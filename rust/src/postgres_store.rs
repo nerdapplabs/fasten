@@ -12,7 +12,7 @@ use fasten_core::checkpoint::ChainTip;
 use fasten_core::replication::{self, IngestResult, IngestTx, ReplicatedRow, StoredRow, Verified};
 use fasten_core::store::postgres::connection_lost;
 
-use crate::pg_runtime::{off_runtime, Conn, OffRuntime};
+use crate::pg_runtime::{off_runtime, Conn};
 use pg::types::ToSql;
 
 // Table names must match ^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$
@@ -387,7 +387,7 @@ impl PostgresStore {
         let cols = inspect_columns(&mut client, schema_opt.as_deref(), &bare)?;
 
         Ok(Self {
-            client: Mutex::new(OffRuntime(Some(client))),
+            client: Mutex::new(Conn::new(client)),
             dsn: dsn.to_owned(),
             table,
             idx: bare,
@@ -414,11 +414,11 @@ impl PostgresStore {
         off_runtime(|| {
             let mut client = self.lock();
             if client.is_closed() {
-                *client = OffRuntime(Some(reconnect(&self.dsn, crate::Error::AuditStoreInsert)?));
+                *client = Conn::new(reconnect(&self.dsn, crate::Error::AuditStoreInsert)?);
             }
             match f(&mut client) {
                 Err(Fail::Lost(_)) => {
-                    *client = OffRuntime(Some(reconnect(&self.dsn, crate::Error::AuditStoreInsert)?));
+                    *client = Conn::new(reconnect(&self.dsn, crate::Error::AuditStoreInsert)?);
                     f(&mut client)
                 }
                 other => other,
@@ -1171,7 +1171,7 @@ impl crate::AuditStore for PostgresStore {
             let mut client = self.lock();
             // A connection that ended while idle is replaced before the DELETE.
             if client.is_closed() || client.is_valid(VALID_TIMEOUT).is_err() {
-                *client = OffRuntime(Some(reconnect(&self.dsn, crate::Error::AuditStorePurge)?));
+                *client = Conn::new(reconnect(&self.dsn, crate::Error::AuditStorePurge)?);
             }
             // Not run again after a lost connection: the DELETE may have
             // committed, and a second run would return only what it deleted.

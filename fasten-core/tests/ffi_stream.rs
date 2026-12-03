@@ -17,7 +17,7 @@ struct FastenStreamStore {
 }
 
 extern "C" {
-    fn fasten_stream_open(backend: *const c_char, connstr: *const c_char, table: *const c_char, options_json: *const c_char, out_err: *mut *mut c_char) -> *mut FastenStreamStore;
+    fn fasten_stream_open(backend: *const c_char, connstr: *const c_char, table: *const c_char, options_json: *const c_char, out_store: *mut *mut FastenStreamStore, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_stream_close(store: *mut FastenStreamStore);
     fn fasten_stream_insert(store: *mut FastenStreamStore, row_json: *const c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_stream_query(store: *mut FastenStreamStore, filter_json: *const c_char, limit: u32, out_rows_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
@@ -53,13 +53,23 @@ impl Drop for Store {
     }
 }
 
-fn open(backend: &str, connstr: &str, table: &str, options: Option<&str>) -> Result<Store, String> {
+fn open_code(backend: &str, connstr: &str, table: &str, options: Option<&str>) -> Result<Store, (FastenErrorCode, String)> {
     let options = options.map(cs);
-    let mut err = null_mut();
-    let p = unsafe {
-        fasten_stream_open(cs(backend).as_ptr(), cs(connstr).as_ptr(), cs(table).as_ptr(), options.as_ref().map_or(null(), |o| o.as_ptr()), &mut err)
+    let (mut p, mut err) = (null_mut(), null_mut());
+    let rc = unsafe {
+        fasten_stream_open(cs(backend).as_ptr(), cs(connstr).as_ptr(), cs(table).as_ptr(), options.as_ref().map_or(null(), |o| o.as_ptr()), &mut p, &mut err)
     };
-    if p.is_null() { Err(take(err)) } else { Ok(Store(p)) }
+    if rc == FastenErrorCode::Ok {
+        assert!(!p.is_null());
+        Ok(Store(p))
+    } else {
+        assert!(p.is_null(), "no handle on failure");
+        Err((rc, take(err)))
+    }
+}
+
+fn open(backend: &str, connstr: &str, table: &str, options: Option<&str>) -> Result<Store, String> {
+    open_code(backend, connstr, table, options).map_err(|(_, msg)| msg)
 }
 
 impl Store {
@@ -175,16 +185,23 @@ fn bad_input_is_refused_with_its_code() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("s.db");
     let path = path.to_str().unwrap();
-    assert!(open("sqlite", path, "main.syslog", None).is_err(), "SQLite takes no schema");
-    assert!(open("sqlite", path, "syslog", Some(r#"{"wall": false}"#)).is_err());
-    assert!(open("oracle", path, "syslog", None).unwrap_err().contains("unknown backend"));
+    assert_eq!(open_code("sqlite", path, "main.syslog", None).unwrap_err().0, FastenErrorCode::ErrBadTable, "SQLite takes no schema");
+    assert_eq!(open_code("sqlite", path, "syslog", Some(r#"{"wall": false}"#)).unwrap_err().0, FastenErrorCode::ErrBadJson);
+    let (code, msg) = open_code("oracle", path, "syslog", None).unwrap_err();
+    assert_eq!(code, FastenErrorCode::ErrBadBackend);
+    assert!(msg.contains("unknown backend"), "{msg}");
 }
 
 #[test]
 fn null_arguments_are_refused() {
+    let (mut p, mut err) = (null_mut(), null_mut());
+    let rc = unsafe { fasten_stream_open(null(), null(), null(), null(), &mut p, &mut err) };
+    assert_eq!(rc, FastenErrorCode::ErrNullArg);
+    assert!(p.is_null() && !take(err).is_empty());
     let mut err = null_mut();
-    assert!(unsafe { fasten_stream_open(null(), null(), null(), null(), &mut err) }.is_null());
-    assert!(!take(err).is_empty());
+    let rc = unsafe { fasten_stream_open(cs("sqlite").as_ptr(), cs(":memory:").as_ptr(), cs("syslog").as_ptr(), null(), null_mut(), &mut err) };
+    assert_eq!(rc, FastenErrorCode::ErrNullArg);
+    drop(take(err));
     let mut err = null_mut();
     let rc = unsafe { fasten_stream_insert(null_mut(), cs("{}").as_ptr(), &mut err) };
     assert_eq!(rc, FastenErrorCode::ErrNullArg);
@@ -239,4 +256,47 @@ fn one_handle_takes_writes_from_many_threads() {
         }
         assert_eq!(s.count(Some(r#"{"event": "e"}"#)).unwrap(), 200, "{backend}");
     }
+}
+
+/// Close waits for a call running on another thread before it frees the
+/// handle, and refuses calls made while it waits.
+#[test]
+fn close_waits_for_a_running_stream_call() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let dir = std::env::temp_dir().join(uniq("fasten-ffi-close"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("s.db").to_str().unwrap().to_string();
+    let store = open("sqlite", &path, "syslog", None).unwrap();
+    let raw = store.0 as usize;
+    std::mem::forget(store);
+    // Another connection holds the write lock, so the insert waits on it.
+    let locker = rusqlite::Connection::open(&path).unwrap();
+    locker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let insert = std::thread::spawn(move || {
+        let mut err = null_mut();
+        let rc = unsafe { fasten_stream_insert(raw as *mut FastenStreamStore, cs(r#"{"event": "x"}"#).as_ptr(), &mut err) };
+        (rc, take(err))
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    let (done_tx, done_rx) = mpsc::channel();
+    let close = std::thread::spawn(move || {
+        unsafe { fasten_stream_close(raw as *mut FastenStreamStore) };
+        done_tx.send(()).unwrap();
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(done_rx.try_recv().is_err(), "close returned while a call was running");
+    // The running insert keeps the handle alive, so this call is safe, and
+    // it is refused.
+    let (mut n, mut err) = (0u64, null_mut());
+    let rc = unsafe { fasten_stream_count(raw as *mut FastenStreamStore, null(), &mut n, &mut err) };
+    assert_eq!(rc, FastenErrorCode::ErrNullArg);
+    assert_eq!(take(err), "store handle is closed");
+    locker.execute_batch("COMMIT").unwrap();
+    let (rc, err) = insert.join().unwrap();
+    assert_eq!(rc, FastenErrorCode::Ok, "{err}");
+    done_rx.recv_timeout(Duration::from_secs(5)).expect("close returns once the call does");
+    close.join().unwrap();
+    let again = open("sqlite", &path, "syslog", None).unwrap();
+    assert_eq!(again.count(None).unwrap(), 1);
 }

@@ -8,15 +8,15 @@ use rusqlite::types::ToSqlOutput;
 use rusqlite::Connection;
 
 use super::stream::{
-    count_sql, ddl, insert_sql, lifted_values, purge_sql, search_sql, select_sql, StreamFilter, StreamParam, StreamRow,
-    StreamStore,
+    count_sql, ddl, insert_sql, lifted_values, purge_sql, search_sql, select_sql, StreamFilter, StreamParam,
+    StreamPayload, StreamStore,
 };
 use crate::error::Error;
 
 /// One stream's table in a `SQLite` file.
 ///
-/// A file database uses WAL with `synchronous=NORMAL`, so a commit is a WAL
-/// append without an fsync. A writer waits up to 5 s for another
+/// A file database opened with `wal` uses WAL with `synchronous=NORMAL`, so a
+/// commit is a WAL append without an fsync. A writer waits up to 5 s for another
 /// connection's write lock.
 pub struct SqliteStreamStore {
     conn: Mutex<Connection>,
@@ -75,9 +75,9 @@ impl SqliteStreamStore {
 }
 
 impl StreamStore for SqliteStreamStore {
-    fn insert_payload(&self, row: &StreamRow, payload: &str) -> Result<(), Error> {
-        let mut values: Vec<Option<StreamParam>> = lifted_values(row);
-        values.push(Some(StreamParam::Text(payload.to_owned())));
+    fn insert(&self, payload: &StreamPayload) -> Result<(), Error> {
+        let mut values: Vec<Option<StreamParam>> = lifted_values(payload.row());
+        values.push(Some(StreamParam::Text(payload.text().to_owned())));
         let refs: Vec<&dyn rusqlite::ToSql> = values.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
         self.lock().prepare_cached(&self.insert_sql)?.execute(refs.as_slice())?;
         Ok(())
@@ -111,9 +111,9 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn row(v: serde_json::Value) -> StreamRow {
+    fn row(v: serde_json::Value) -> StreamPayload {
         match v {
-            serde_json::Value::Object(m) => m,
+            serde_json::Value::Object(m) => StreamPayload::from_row(m),
             _ => unreachable!(),
         }
     }

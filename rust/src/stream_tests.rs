@@ -427,3 +427,26 @@ async fn postgres_stream_store_works_from_a_tokio_runtime() {
     .await
     .expect("cleanup");
 }
+
+// The real stores forward the failure count the writer keeps, which the
+// reader reads as degraded.
+#[test]
+fn real_stream_stores_count_failed_writes_as_degraded() {
+    let dir = std::env::temp_dir().join(uniq("fasten_degraded"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sqlite = crate::SqliteStreamStore::open(dir.join("s.db").to_str().unwrap(), "syslog").unwrap();
+    let check = |d: &dyn StreamStore, failures: &dyn Fn() -> u64| {
+        assert!(!d.degraded());
+        assert_eq!(failures(), 0);
+        d.note_write_failure();
+        assert!(d.degraded());
+        assert_eq!(failures(), 1);
+    };
+    check(&sqlite, &|| sqlite.write_failures());
+    #[cfg(feature = "store-postgres")]
+    if let Some(dsn) = crate::test_support::pg_dsn() {
+        let pg = crate::PostgresStreamStore::new(&dsn, &uniq("degraded")).unwrap();
+        check(&pg, &|| pg.write_failures());
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

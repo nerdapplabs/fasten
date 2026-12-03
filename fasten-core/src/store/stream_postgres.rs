@@ -8,7 +8,7 @@ use pg::types::ToSql;
 use super::postgres::{connect_client, connection_lost};
 use super::stream::{
     count_sql, ddl, insert_sql, lifted_values, purge_sql, search_sql, select_sql, StreamFilter, StreamParam,
-    StreamRow, StreamStore, INDEXED_FIELDS,
+    StreamPayload, StreamStore, INDEXED_FIELDS,
 };
 use crate::error::Error;
 use crate::validate::{split_table, validate_table_name};
@@ -16,10 +16,10 @@ use crate::validate::{split_table, validate_table_name};
 /// One stream's table in Postgres.
 ///
 /// The store holds one connection. A connection found closed is opened again
-/// before the next call. A read or purge that loses its connection (a socket
-/// error, a closed client, or SQLSTATE class 08 or 57 other than 57014) runs
-/// once more on a new one. An INSERT is never run again, since it may have
-/// committed: the write fails.
+/// before the next call. A read that loses its connection (a socket error, a
+/// closed client, or SQLSTATE class 08 or 57 other than 57014) runs once more
+/// on a new one. An insert or purge is never run again: it may have
+/// committed, and a second purge would report another count, so it fails.
 pub struct PostgresStreamStore {
     dsn: String,
     table: String,
@@ -123,9 +123,9 @@ fn bootstrap(client: &mut pg::Client, table: &str, schema: Option<&str>, ddl: &[
 }
 
 impl StreamStore for PostgresStreamStore {
-    fn insert_payload(&self, row: &StreamRow, payload: &str) -> Result<(), Error> {
+    fn insert(&self, payload: &StreamPayload) -> Result<(), Error> {
         // A NULL is bound with its column's type: INTEGER for status.
-        let mut values: Vec<Box<dyn ToSql + Sync>> = lifted_values(row)
+        let mut values: Vec<Box<dyn ToSql + Sync>> = lifted_values(payload.row())
             .iter()
             .zip(INDEXED_FIELDS)
             .map(|(v, field)| match v {
@@ -134,7 +134,7 @@ impl StreamStore for PostgresStreamStore {
                 None => Box::new(None::<String>),
             })
             .collect();
-        values.push(Box::new(payload.to_owned()));
+        values.push(Box::new(payload.text().to_owned()));
         let refs = refs(&values);
         self.call(false, |c| c.execute(self.insert_sql.as_str(), &refs)).map(|_| ())
     }
@@ -160,9 +160,7 @@ impl StreamStore for PostgresStreamStore {
 
     fn purge(&self, before: &str) -> Result<u64, Error> {
         let (sql, cutoff) = purge_sql(&self.table, before, "$1")?;
-        // Run again after a lost connection it deletes what is left of the
-        // same rows; the count is then the second run's.
-        self.call(true, |c| c.execute(sql.as_str(), &[&cutoff]))
+        self.call(false, |c| c.execute(sql.as_str(), &[&cutoff]))
     }
 }
 
@@ -188,9 +186,9 @@ mod tests {
         format!("{prefix}_{}_{n}", std::process::id())
     }
 
-    fn row(v: Value) -> StreamRow {
+    fn row(v: Value) -> StreamPayload {
         match v {
-            Value::Object(m) => m,
+            Value::Object(m) => StreamPayload::from_row(m),
             _ => unreachable!(),
         }
     }
@@ -245,6 +243,51 @@ mod tests {
         assert_eq!(s.count_matching(&StreamFilter::default()).unwrap(), 1);
         s.insert(&row(json!({ "request_id": "after" }))).unwrap();
         assert_eq!(s.count_matching(&StreamFilter::default()).unwrap(), 2, "each row once");
+    }
+
+    /// End the sessions whose last query named `table`; how many.
+    fn kill(dsn: &str, table: &str) -> u64 {
+        let mut admin = connect_client(dsn).unwrap();
+        admin
+            .query(
+                &format!(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND datname = current_database() AND query LIKE '%{table}%'"
+                ),
+                &[],
+            )
+            .unwrap()
+            .len() as u64
+    }
+
+    #[test]
+    fn a_lost_connection_reruns_reads_but_not_a_purge() {
+        let Some(dsn) = dsn() else { return };
+        let table = uniq("rerun");
+        let s = PostgresStreamStore::connect(&dsn, &table).unwrap();
+        s.insert(&row(json!({ "request_id": "a", "timestamp": "2026-01-01T00:00:00.000000Z" }))).unwrap();
+        s.insert(&row(json!({ "request_id": "b" }))).unwrap();
+        assert_eq!(kill(&dsn, &table), 1);
+        assert_eq!(s.payloads(&StreamFilter::default(), 0).unwrap().len(), 2);
+        assert_eq!(kill(&dsn, &table), 1);
+        assert_eq!(s.search_payloads("request_id", "", None, 0).unwrap().len(), 2);
+        assert_eq!(kill(&dsn, &table), 1);
+        assert_eq!(s.count_matching(&StreamFilter::default()).unwrap(), 2);
+        // A purge whose connection is lost fails rather than run again.
+        assert_eq!(kill(&dsn, &table), 1);
+        assert!(s.purge("2026-01-02").is_err());
+        assert_eq!(s.purge("2026-01-02").unwrap(), 1);
+        assert_eq!(s.count_matching(&StreamFilter::default()).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_server_error_carries_the_server_message() {
+        let Some(dsn) = dsn() else { return };
+        let table = uniq("nul");
+        let s = PostgresStreamStore::connect(&dsn, &table).unwrap();
+        // Postgres refuses a NUL in a text column.
+        let err = s.insert(&StreamPayload::parse("{\"event\": \"a\\u0000b\"}").unwrap()).unwrap_err().to_string();
+        assert!(err.starts_with("postgres: db error: "), "{err}");
+        assert!(err.len() > "postgres: db error: ".len(), "{err}");
     }
 
     #[test]

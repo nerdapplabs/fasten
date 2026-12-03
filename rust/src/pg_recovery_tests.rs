@@ -387,10 +387,10 @@ impl Drop for Role {
     }
 }
 
-// A failed reconnect is reported by error type. The driver's message, which
-// here names the role, is left out.
+// A failed reconnect is reported by error type (audit) or backend kind
+// (stream). The driver's message, which here names the role, is left out.
 #[test]
-fn a_failed_reconnect_is_reported_by_error_type() {
+fn a_failed_reconnect_leaves_out_the_driver_message() {
     let Some(dsn) = dsn() else { return };
     let role = table("rec_role");
     let mut admin = client(&dsn);

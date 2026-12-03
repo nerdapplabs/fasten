@@ -139,13 +139,49 @@ pub fn lifted_values(row: &StreamRow) -> Vec<Option<StreamParam>> {
         .collect()
 }
 
+/// A row to store: the JSON object and its text, which are the same row by
+/// construction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StreamPayload {
+    row: StreamRow,
+    text: String,
+}
+
+impl StreamPayload {
+    /// A row from JSON text as a writer rendered it, kept as given. Anything
+    /// but a JSON object is `BadRow`.
+    pub fn parse(text: &str) -> Result<Self, Error> {
+        let text = text.trim();
+        let Value::Object(row) = serde_json::from_str(text)? else {
+            return Err(Error::BadRow("a stream row must be a JSON object".into()));
+        };
+        Ok(Self { row, text: text.to_owned() })
+    }
+
+    /// `row`, rendered as compact JSON.
+    pub fn from_row(row: StreamRow) -> Self {
+        let text = payload_text(&row);
+        Self { row, text }
+    }
+
+    pub fn row(&self) -> &StreamRow {
+        &self.row
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+}
+
 /// One stream's table. A row is stored with its payload text as the writer
-/// rendered it, so a read returns that text unchanged: an integer past 64
-/// bits or a float written `1.0` reads back as written.
+/// rendered it. `payloads` and `search_payloads` return that text unchanged,
+/// so an integer past 64 bits or a float written `1.0` reads back as
+/// written; `query` and `search` decode it, and an integer past 64 bits
+/// becomes a float.
 pub trait StreamStore: Send + Sync {
-    /// Store `row` with `payload` as its payload text. `payload` must be
-    /// `row` as JSON; the lifted columns are taken from `row`.
-    fn insert_payload(&self, row: &StreamRow, payload: &str) -> Result<(), Error>;
+    /// Store one row: its text as the payload, its lifted fields in their
+    /// columns.
+    fn insert(&self, payload: &StreamPayload) -> Result<(), Error>;
 
     /// The payload texts of up to `limit` rows matching `filter`, newest
     /// first; 0 means no limit.
@@ -155,7 +191,8 @@ pub trait StreamStore: Send + Sync {
     fn count_matching(&self, filter: &StreamFilter) -> Result<u64, Error>;
 
     /// The payload texts of rows within `[since, until]` whose payload holds
-    /// `q`, ignoring case, newest first, at most `limit` (0 for all). `%`,
+    /// `q`, ignoring case (for stored text on `SQLite`, ASCII letters only),
+    /// newest first, at most `limit` (0 for all). `%`,
     /// `_` and `\` in `q` match literally.
     fn search_payloads(&self, q: &str, since: &str, until: Option<&str>, limit: u32) -> Result<Vec<String>, Error>;
 
@@ -163,11 +200,6 @@ pub trait StreamStore: Send + Sync {
     /// `before` is an RFC 3339 timestamp or a date, compared in the
     /// canonical form. Rows without a timestamp are kept.
     fn purge(&self, before: &str) -> Result<u64, Error>;
-
-    /// Store `row`, rendered as compact JSON.
-    fn insert(&self, row: &StreamRow) -> Result<(), Error> {
-        self.insert_payload(row, &payload_text(row))
-    }
 
     /// [`StreamStore::payloads`], decoded.
     fn query(&self, filter: &StreamFilter, limit: u32) -> Result<Vec<StreamRow>, Error> {
@@ -195,8 +227,8 @@ pub(crate) fn count_sql(table: &str, clause: &str) -> String {
     format!("SELECT COUNT(*) FROM {table}{clause}")
 }
 
-/// The search query and its values. `SQLite` compares lowercased text with
-/// `LIKE`; Postgres uses `ILIKE`, where `E'\\'` is one backslash whatever
+/// The search query and its values. `SQLite` compares `lower(payload)`, which
+/// folds only ASCII letters, with `LIKE`; Postgres uses `ILIKE`, where `E'\\'` is one backslash whatever
 /// `standard_conforming_strings` says.
 pub(crate) fn search_sql(
     table: &str,

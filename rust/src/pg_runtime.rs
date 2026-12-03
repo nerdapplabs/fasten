@@ -19,11 +19,17 @@ pub(crate) fn off_runtime<T: Send>(f: impl FnOnce() -> T + Send) -> T {
 
 /// A value that runs a Postgres client's runtime when dropped: a client, or
 /// a store holding one. On a runtime thread it is dropped on a thread of
-/// its own instead. `None` only once dropped.
-pub(crate) struct OffRuntime<T: Send + 'static>(pub(crate) Option<T>);
+/// its own instead.
+pub(crate) struct DropOffRuntime<T: Send + 'static>(Option<T>);
+
+impl<T: Send + 'static> DropOffRuntime<T> {
+    pub(crate) fn new(value: T) -> Self {
+        Self(Some(value))
+    }
+}
 
 /// A store's connection.
-pub(crate) type Conn = OffRuntime<pg::Client>;
+pub(crate) type Conn = DropOffRuntime<pg::Client>;
 
 /// Drops `value` on a new thread. If the OS refuses one, it is leaked
 /// rather than dropped here: dropping it on the runtime thread panics, and
@@ -38,20 +44,20 @@ fn drop_off_runtime<T: Send + 'static>(value: T) {
     }
 }
 
-impl<T: Send + 'static> std::ops::Deref for OffRuntime<T> {
+impl<T: Send + 'static> std::ops::Deref for DropOffRuntime<T> {
     type Target = T;
     fn deref(&self) -> &T {
         self.0.as_ref().expect("the value is taken only on drop")
     }
 }
 
-impl<T: Send + 'static> std::ops::DerefMut for OffRuntime<T> {
+impl<T: Send + 'static> std::ops::DerefMut for DropOffRuntime<T> {
     fn deref_mut(&mut self) -> &mut T {
         self.0.as_mut().expect("the value is taken only on drop")
     }
 }
 
-impl<T: Send + 'static> Drop for OffRuntime<T> {
+impl<T: Send + 'static> Drop for DropOffRuntime<T> {
     fn drop(&mut self) {
         if let Some(value) = self.0.take().filter(|_| in_runtime()) {
             drop_off_runtime(value);

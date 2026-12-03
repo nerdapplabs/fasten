@@ -34,9 +34,10 @@ pub enum Error {
     #[error("sqlite: {0}")]
     Sqlite(#[from] rusqlite::Error),
 
-    /// `PostgreSQL` backend error.
+    /// `PostgreSQL` backend error, with the server's message when it sent
+    /// one: the driver's own text for a server error is only "db error".
     #[cfg(feature = "postgres")]
-    #[error("postgres: {0}")]
+    #[error("postgres: {}", postgres_text(.0))]
     Postgres(#[from] pg::Error),
 
     // Catalog errors
@@ -245,5 +246,13 @@ mod tests {
         assert_eq!(code(Error::CallbackFailed(-7)), FastenErrorCode::ErrRowRejected);
         assert_eq!(code(Error::CallbackFailed(1)), FastenErrorCode::ErrBackend);
         assert_eq!(code(Error::SeqClash("s".into())), FastenErrorCode::ErrBackend);
+    }
+}
+
+#[cfg(feature = "postgres")]
+fn postgres_text(e: &pg::Error) -> String {
+    match e.as_db_error() {
+        Some(db) => format!("{e}: {}", db.message()),
+        None => e.to_string(),
     }
 }

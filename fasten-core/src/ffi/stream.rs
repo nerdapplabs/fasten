@@ -4,12 +4,11 @@ use std::os::raw::c_char;
 use std::panic;
 
 use serde::Deserialize;
-use serde_json::Value;
 
 use super::util::{read_opt, read_req, set_error};
 use super::{enter, guarded, Gate, Gated};
 use crate::error::{Error, FastenErrorCode};
-use crate::store::stream::{StreamFilter, StreamStore};
+use crate::store::stream::{StreamFilter, StreamPayload, StreamStore};
 
 /// A stream store behind `FastenStreamStore*`.
 pub struct FastenStreamHandle {
@@ -73,21 +72,26 @@ fn read_filter(json: Option<&str>) -> Result<StreamFilter, Error> {
     })
 }
 
-/// Open a stream table, creating it and its indexes if absent.
+/// Open a stream table, creating it and its indexes if absent, and set
+/// `out_store` to its handle.
 ///
 /// `backend` is `"sqlite"` or `"postgres"`; `connstr` a file path or DSN;
 /// `table` a name (`SQLite`) or a name or `schema.name` (Postgres).
 /// `options_json` is NULL or an object: `{"wal": false}` turns `SQLite`'s WAL
-/// off. Returns NULL on failure, with `out_err` set.
+/// off.
 #[no_mangle]
 pub unsafe extern "C" fn fasten_stream_open(
     backend: *const c_char,
     connstr: *const c_char,
     table: *const c_char,
     options_json: *const c_char,
+    out_store: *mut *mut FastenStreamHandle,
     out_err: *mut *mut c_char,
-) -> *mut FastenStreamHandle {
+) -> FastenErrorCode {
     let r = guarded(|| {
+        if out_store.is_null() {
+            return Err(Error::NullArg);
+        }
         let backend = read_req(backend)?;
         let connstr = read_req(connstr)?;
         let table = read_req(table)?;
@@ -112,13 +116,7 @@ pub unsafe extern "C" fn fasten_stream_open(
         };
         Ok(Box::into_raw(Box::new(FastenStreamHandle { store, gate: Gate::default() })))
     });
-    match r {
-        Ok(p) => p,
-        Err((_, msg)) => {
-            set_error(out_err, &msg);
-            std::ptr::null_mut()
-        }
-    }
+    finish(r, |p| *out_store = p, out_err)
 }
 
 /// Close a stream store. New calls are refused from here on; close waits for
@@ -152,11 +150,7 @@ pub unsafe extern "C" fn fasten_stream_insert(
 ) -> FastenErrorCode {
     let r = guarded(|| {
         let h = enter(handle)?;
-        let text = read_req(row_json)?;
-        let Value::Object(row): Value = serde_json::from_str(text)? else {
-            return Err(Error::BadRow("a stream row must be a JSON object".into()));
-        };
-        h.store.insert_payload(&row, text.trim())
+        h.store.insert(&StreamPayload::parse(read_req(row_json)?)?)
     });
     finish(r, |()| {}, out_err)
 }
@@ -205,7 +199,8 @@ pub unsafe extern "C" fn fasten_stream_count(
     finish(r, |n| *out_count = n, out_err)
 }
 
-/// Rows whose payload holds `q`, ignoring case, with a timestamp at or
+/// Rows whose payload holds `q`, ignoring case (for stored text on `SQLite`,
+/// ASCII letters only), with a timestamp at or
 /// after `since` and, unless `until` is NULL or empty, at or before it;
 /// newest first, at most `limit` (0 for all). `%`, `_` and `\` in `q` match
 /// literally.

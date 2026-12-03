@@ -1163,8 +1163,8 @@ void fasten_drainer_close(FastenStore* store);
 
 /**
  * Opaque handle: one api or sys stream table (spec persistent-streams.md
- * §2), the table every SDK's stream store uses. Thread-safe; calls on one
- * handle run one at a time.
+ * §2), the table every SDK's stream store uses. Thread-safe; the database
+ * work of calls on one handle runs one call at a time.
  *
  * A row is stored with its JSON text as given, as its payload, and reads
  * return that text unchanged, so a number reads back as it was written.
@@ -1181,22 +1181,27 @@ typedef struct FastenStreamStore FastenStreamStore;
  *                      schema is created if absent.
  * @param options_json  NULL, or a JSON object: {"wal": false} turns off
  *                      SQLite's WAL (on by default; PostgreSQL ignores it).
- *                      Any other key fails the open.
+ *                      Any other key is FASTEN_ERR_BAD_JSON.
+ * @param out_store     Non-null; set on success to the handle. Close it
+ *                      with fasten_stream_close().
  * @param out_err       Set on failure; may be NULL.
  *
- * @return A handle, or NULL on failure. Close it with fasten_stream_close().
+ * @return FASTEN_OK, or FASTEN_ERR_BAD_TABLE for a table name the store
+ *         refuses, FASTEN_ERR_BAD_BACKEND for an unknown backend,
+ *         FASTEN_ERR_BACKEND when the database cannot be opened.
  *
  * A PostgreSQL store holds one connection, opened again when found closed.
- * A read, count or purge that loses its connection runs once more on a new
- * one; an insert is never run again, since it may have committed, so it
- * fails instead.
+ * A read or count that loses its connection runs once more on a new one.
+ * An insert or purge is never run again, since it may have committed, so
+ * it fails instead.
  */
-FastenStreamStore* fasten_stream_open(
-    const char* backend,
-    const char* connstr,
-    const char* table,
-    const char* options_json,
-    char**      out_err
+FastenErrorCode fasten_stream_open(
+    const char*         backend,
+    const char*         connstr,
+    const char*         table,
+    const char*         options_json,
+    FastenStreamStore** out_store,
+    char**              out_err
 );
 
 /**
@@ -1208,7 +1213,8 @@ void fasten_stream_close(FastenStreamStore* store);
 /**
  * Store one row. request_id, timestamp, level, service_id, event, method
  * and path fill their columns when they are strings, status when it is an
- * integer or a string of digits that fits 32 bits.
+ * integer, or a string of digits (optionally signed, surrounding spaces
+ * ignored), that fits 32 bits.
  *
  * @param row_json  A JSON object; anything else is FASTEN_ERR_BAD_JSON.
  */
@@ -1231,7 +1237,8 @@ FastenErrorCode fasten_stream_insert(
  * @param limit          0 for no limit.
  * @param out_rows_json  Non-null; set to a JSON array of the rows as stored.
  *                       A stored payload that is not a JSON object comes
- *                       back as {"payload": <it>}.
+ *                       back as {"payload": <it>}; one that is not JSON
+ *                       fails the call with FASTEN_ERR_BAD_JSON.
  */
 FastenErrorCode fasten_stream_query(
     FastenStreamStore* store,
@@ -1250,12 +1257,15 @@ FastenErrorCode fasten_stream_count(
 );
 
 /**
- * Rows whose stored JSON holds `q`, ignoring case, newest first. "%", "_"
- * and "\" in `q` match literally. A linear scan.
+ * Rows whose stored JSON holds `q`, ignoring case (on SQLite, for ASCII
+ * letters only in the stored text), newest first. "%", "_" and "\" in `q`
+ * match literally. A linear scan.
  *
- * @param since  Non-null; rows with a timestamp at or after it ("" for all).
- * @param until  NULL or "" for no upper bound, else inclusive.
- * @param limit  0 for no limit.
+ * @param since          Non-null; rows with a timestamp at or after it (""
+ *                       for all).
+ * @param until          NULL or "" for no upper bound, else inclusive.
+ * @param limit          0 for no limit.
+ * @param out_rows_json  As for fasten_stream_query().
  */
 FastenErrorCode fasten_stream_search(
     FastenStreamStore* store,
@@ -1270,8 +1280,9 @@ FastenErrorCode fasten_stream_search(
 /**
  * Delete rows with a timestamp before `before`, an RFC 3339 timestamp or a
  * date (midnight UTC); anything else is FASTEN_ERR_NULL_ARG. Rows without a
- * timestamp are kept. Sets `out_deleted` to how many were deleted; after a
- * lost connection the purge runs again and the count is the second run's.
+ * timestamp are kept. Sets `out_deleted` to how many were deleted. A purge
+ * that loses its connection fails rather than run again, since its count
+ * would then be the second run's.
  */
 FastenErrorCode fasten_stream_purge(
     FastenStreamStore* store,

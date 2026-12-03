@@ -5,7 +5,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, Utc};
-use fasten_core::store::stream::StreamStore as CoreStore;
+use fasten_core::store::stream::{StreamPayload, StreamStore as CoreStore};
 
 use crate::streams::{StreamFilter, StreamRow};
 use crate::Error;
@@ -39,7 +39,7 @@ impl Runner for OffTokio {
         crate::pg_runtime::off_runtime(f)
     }
     fn dispose<S: Send + 'static>(store: S) {
-        drop(crate::pg_runtime::OffRuntime(Some(store)));
+        drop(crate::pg_runtime::DropOffRuntime::new(store));
     }
 }
 
@@ -77,7 +77,7 @@ impl<S: CoreStore + 'static, R: Runner> CoreStream<S, R> {
     }
 
     pub(crate) fn insert(&self, row: &StreamRow) -> Result<(), Error> {
-        self.call(|s| s.insert(row))
+        self.call(|s| s.insert(&StreamPayload::from_row(row.clone())))
     }
 
     pub(crate) fn query(&self, filter: &StreamFilter, limit: u32) -> Result<Vec<StreamRow>, Error> {
