@@ -260,7 +260,7 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   read back in the wire form, so its chain verifies whatever the session's
   time zone. On such a table a time that is not RFC 3339 is refused.
 
-### Changed: opening a fasten-core store (breaking for C callers)
+### Changed: opening a fasten-core store and installing its drainer (breaking for C callers)
 
 - fasten-core: `fasten_store_open` takes an options JSON (`{"wal": false}`
   turns off SQLite's WAL) and, like `fasten_store_open_readonly`, sets the
@@ -269,6 +269,13 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   tell a refused table name, an unknown backend and a database that cannot
   be opened apart. The Go, Python, Java, Node and Swift bindings in
   `fasten-core/bindings` follow.
+- fasten-core: one `fasten_drainer_install(store, config_json, sys_log,
+  sys_log_userdata, on_stored, on_stored_userdata, out_err)` replaces
+  `fasten_drainer_install` and `fasten_drainer_install_with_sys_log`. The
+  settings are a JSON object (`capacity`, `retry_initial_ms`,
+  `retry_max_ms`, `retry_jitter`, `max_attempts`), each above 0 when
+  given; an unknown key is an error. `on_stored` receives each row as the
+  store sealed it.
 
 ### Added: the reader's audit reads in fasten-core
 

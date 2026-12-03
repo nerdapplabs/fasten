@@ -66,6 +66,8 @@ class EnqueueError(RuntimeError):
 
 # Receives one drainer sys event as a JSON line.
 SysLogCallbackFn = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_void_p)
+# Receives each row the drainer stored, as JSON.
+StoredRowCallbackFn = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_void_p)
 
 
 def _configure(lib: ctypes.CDLL) -> None:
@@ -107,16 +109,9 @@ def _configure(lib: ctypes.CDLL) -> None:
     lib.fasten_store_from_callback.restype  = vp
     lib.fasten_store_from_callback.argtypes = [InsertCallbackFn, vp, ctypes.POINTER(c_char_p)]
 
-    lib.fasten_drainer_install_with_sys_log.restype  = c_int
-    lib.fasten_drainer_install_with_sys_log.argtypes = [
-        vp, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
-        c_int, ctypes.c_uint32, SysLogCallbackFn, vp, ctypes.POINTER(c_char_p),
-    ]
-
     lib.fasten_drainer_install.restype  = c_int
     lib.fasten_drainer_install.argtypes = [
-        vp, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
-        c_int, ctypes.c_uint32, ctypes.POINTER(c_char_p),
+        vp, c_char_p, SysLogCallbackFn, vp, StoredRowCallbackFn, vp, ctypes.POINTER(c_char_p),
     ]
 
     lib.fasten_drainer_enqueue.restype  = c_int
@@ -341,21 +336,15 @@ def drainer_install(
 ) -> None:
     """``sys_log``, a SysLogCallbackFn, receives the drainer's sys events
     instead of stderr. The caller keeps it alive until drainer_close."""
-    lib = get_lib()
-    err = ctypes.c_char_p(None)
-    if sys_log is None:
-        rc = lib.fasten_drainer_install(
-            handle, capacity, retry_initial_ms, retry_max_ms,
-            int(retry_jitter), max_attempts, ctypes.byref(err),
-        )
-    else:
-        rc = lib.fasten_drainer_install_with_sys_log(
-            handle, capacity, retry_initial_ms, retry_max_ms,
-            int(retry_jitter), max_attempts, sys_log, None, ctypes.byref(err),
-        )
-    if rc != 0:
-        msg = err.value.decode("utf-8", errors="replace") if err.value else f"rc={rc}"
-        raise RuntimeError(f"fasten_drainer_install: {msg}")
+    # 0 means the default, as fasten.init_config documents: left out.
+    settings = {"capacity": capacity, "retry_initial_ms": retry_initial_ms,
+                "retry_max_ms": retry_max_ms, "max_attempts": max_attempts}
+    config = json.dumps({**{k: v for k, v in settings.items() if v},
+                         "retry_jitter": bool(retry_jitter)})
+    # A function-pointer argument takes a NULL instance of its type, not None.
+    _call_no_out(get_lib().fasten_drainer_install,
+                 handle, config.encode(), sys_log or SysLogCallbackFn(), None,
+                 StoredRowCallbackFn(), None)
 
 
 def drainer_enqueue(handle: ctypes.c_void_p, row_json: str) -> None:

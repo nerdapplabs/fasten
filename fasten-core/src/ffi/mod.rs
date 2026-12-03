@@ -60,16 +60,19 @@ pub struct FastenStoreHandle {
     // Signalled when a drainer leaves `retiring`.
     retired: Condvar,
     gate: Gate,
+    // A host callback store, which holds no rows to read or return.
+    callback: bool,
 }
 
 impl FastenStoreHandle {
-    fn new(store: Arc<dyn Store>) -> Self {
+    fn new(store: Arc<dyn Store>, callback: bool) -> Self {
         Self {
             store,
             drainer: Mutex::new(None),
             retiring: Mutex::new(Vec::new()),
             retired: Condvar::new(),
             gate: Gate::default(),
+            callback,
         }
     }
 }
@@ -230,7 +233,7 @@ unsafe fn open_handle(
         "postgres" => Ok(Arc::new(crate::store::postgres::PostgresStore::connect(connstr, table)?) as Arc<dyn Store>),
         other => Err(Error::UnknownBackend(other.to_owned())),
     }?;
-    Ok(Box::into_raw(Box::new(FastenStoreHandle::new(store))))
+    Ok(Box::into_raw(Box::new(FastenStoreHandle::new(store, false))))
 }
 
 /// Set `*out_store` to the handle `open` makes, or `out_err` to its error.
@@ -697,7 +700,7 @@ pub unsafe extern "C" fn fasten_store_from_callback(
             ud: SendRawPtr(userdata),
             lock: Mutex::new(()),
         });
-        Ok(Box::into_raw(Box::new(FastenStoreHandle::new(store))))
+        Ok(Box::into_raw(Box::new(FastenStoreHandle::new(store, true))))
     });
     match result {
         Ok(ptr) => ptr,

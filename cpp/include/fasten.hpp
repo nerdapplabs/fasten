@@ -82,16 +82,12 @@ extern "C" {
     struct FastenStore* fasten_store_from_callback(
         FastenInsertCallbackFn fn, void* userdata, char** out_err);
     void fasten_store_close(struct FastenStore* store);
-    int32_t fasten_drainer_install(
-        struct FastenStore* store, uint64_t capacity,
-        uint64_t retry_initial_ms, uint64_t retry_max_ms,
-        int retry_jitter, uint32_t max_attempts, char** out_err);
     typedef void (*FastenSysLogFn)(const char* event_json, void* userdata);
-    int32_t fasten_drainer_install_with_sys_log(
-        struct FastenStore* store, uint64_t capacity,
-        uint64_t retry_initial_ms, uint64_t retry_max_ms,
-        int retry_jitter, uint32_t max_attempts,
-        FastenSysLogFn sys_log, void* userdata, char** out_err);
+    typedef void (*FastenStoredRowFn)(const char* row_json, void* userdata);
+    int32_t fasten_drainer_install(
+        struct FastenStore* store, const char* config_json,
+        FastenSysLogFn sys_log, void* sys_log_userdata,
+        FastenStoredRowFn on_stored, void* on_stored_userdata, char** out_err);
     int32_t fasten_drainer_enqueue(
         struct FastenStore* store, const char* row_json, char** out_err);
     int32_t fasten_drainer_flush(
@@ -965,18 +961,20 @@ class CFastenDrainer {
             throw std::runtime_error(msg);
         }
         sink_ref_ = ref;
-        int jitter = retry_jitter ? 1 : 0;
-        int32_t rc = fasten_drainer_install_with_sys_log(
-            store_,
-            static_cast<uint64_t>(capacity),
-            static_cast<uint64_t>(retry_initial.count()),
-            static_cast<uint64_t>(retry_max.count()),
-            jitter,
-            static_cast<uint32_t>(max_attempts),
-            &CFastenDrainer::sys_log_,
-            this,
-            &err
-        );
+        // 0 means the default: left out of the config.
+        std::string config = std::string("{\"retry_jitter\":") + (retry_jitter ? "true" : "false");
+        const std::pair<const char*, uint64_t> settings[] = {
+            {"capacity", static_cast<uint64_t>(capacity)},
+            {"retry_initial_ms", static_cast<uint64_t>(retry_initial.count())},
+            {"retry_max_ms", static_cast<uint64_t>(retry_max.count())},
+            {"max_attempts", static_cast<uint64_t>(max_attempts)},
+        };
+        for (const auto& kv : settings) {
+            if (kv.second > 0) config += std::string(",\"") + kv.first + "\":" + std::to_string(kv.second);
+        }
+        config += "}";
+        int32_t rc = fasten_drainer_install(
+            store_, config.c_str(), &CFastenDrainer::sys_log_, this, nullptr, nullptr, &err);
         if (rc != 0) {
             std::string msg = err ? err : "fasten_drainer_install failed";
             if (err) fasten_store_free_str(err);

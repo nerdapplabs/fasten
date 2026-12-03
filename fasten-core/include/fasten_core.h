@@ -1144,6 +1144,21 @@ FastenStore* fasten_store_from_callback(
 /* Drainer */
 
 /**
+ * Receives one drainer sys event as a NUL-terminated JSON object with
+ * `shape`, `level`, `event`, `timestamp` and the event's fields. The string
+ * is valid only during the call.
+ */
+typedef void (*FastenSysLogFn)(const char* event_json, void* userdata);
+
+/**
+ * Receives one row the drainer stored, as a NUL-terminated JSON object: the
+ * row as the store holds it, with the seq and chain fields it was given, or
+ * for an id already stored, that row. The string is valid only during the
+ * call.
+ */
+typedef void (*FastenStoredRowFn)(const char* row_json, void* userdata);
+
+/**
  * Attach a background-drain queue to an existing store handle.
  *
  * Must be called before fasten_drainer_enqueue. The drainer shares the
@@ -1152,55 +1167,46 @@ FastenStore* fasten_store_from_callback(
  * and then stopped. Rows it could not write are reported in an
  * `audit_drain_install_incomplete` sys event.
  *
- * @param store            Non-null handle returned by fasten_store_open().
- * @param capacity         Max queued + in-flight slots (0 = default 100).
- * @param retry_initial_ms First backoff window ms (0 = default 100).
- * @param retry_max_ms     Backoff ceiling ms (0 = default 60 000).
- * @param retry_jitter     Non-zero = apply +/-20% uniform jitter.
- * @param max_attempts     Dead-letter threshold (0 = default 50).
- * @param out_err          Set on error; may be NULL.
+ * @param store        Non-null handle from fasten_store_open() or
+ *                     fasten_store_from_callback().
+ * @param config_json  NULL for the defaults, or a JSON object with any of
+ *                     "capacity" (max queued + in-flight rows, default
+ *                     100), "retry_initial_ms" (first backoff, default
+ *                     100), "retry_max_ms" (backoff ceiling, default
+ *                     60000), "retry_jitter" (true: +/-20% uniform jitter,
+ *                     the default) and "max_attempts" (dead-letter
+ *                     threshold, default 50). Numbers must be above 0; a
+ *                     bad value or any other key is FASTEN_ERR_BAD_JSON.
+ * @param sys_log      Receives the drainer's sys events (audit_drain_*,
+ *                     audit_queue_*); NULL sends them to stderr. Called
+ *                     with no drainer lock held, from the drain thread or
+ *                     from a thread calling enqueue, install or close on
+ *                     this handle; it must not call fasten_drainer_enqueue,
+ *                     flush, close or install on the same handle.
+ * @param sys_log_userdata  Passed to `sys_log`.
+ * @param on_stored    Receives each row the drainer stored, from the drain
+ *                     thread, once per row; NULL for none. When set, rows
+ *                     are written as fasten_store_insert_returning() writes
+ *                     them. A callback store holds no rows to return, so
+ *                     setting it there is FASTEN_ERR_BACKEND.
+ * @param on_stored_userdata  Passed to `on_stored`.
+ * @param out_err      Set on error; may be NULL.
+ *
+ * Both callbacks and their userdata must stay valid until
+ * fasten_drainer_close (or an install that replaces this drainer) returns;
+ * close waits for enqueue calls still running, so none calls them after
+ * that.
  *
  * @return FASTEN_OK on success, error code otherwise.
  */
 FastenErrorCode fasten_drainer_install(
-    FastenStore* store,
-    uint64_t     capacity,
-    uint64_t     retry_initial_ms,
-    uint64_t     retry_max_ms,
-    int          retry_jitter,
-    uint32_t     max_attempts,
-    char**       out_err
-);
-
-/**
- * Receives one drainer sys event as a NUL-terminated JSON object with
- * `shape`, `level`, `event`, `timestamp` and the event's fields. The string
- * is valid only during the call.
- */
-typedef void (*FastenSysLogFn)(const char* event_json, void* userdata);
-
-/**
- * fasten_drainer_install, with the drainer's sys events (audit_drain_*,
- * audit_queue_*) sent to `sys_log` instead of stderr. NULL = stderr.
- *
- * `sys_log` is called with no drainer lock held, from the drain thread or
- * from a thread calling enqueue, install or close on this handle. It must
- * not call fasten_drainer_enqueue, flush, close or install on the same
- * handle. It
- * and `userdata` must stay valid until fasten_drainer_close (or an install
- * that replaces this drainer) returns; close waits for enqueue calls still
- * running, so none calls `sys_log` after that.
- */
-FastenErrorCode fasten_drainer_install_with_sys_log(
-    FastenStore*   store,
-    uint64_t       capacity,
-    uint64_t       retry_initial_ms,
-    uint64_t       retry_max_ms,
-    int            retry_jitter,
-    uint32_t       max_attempts,
-    FastenSysLogFn sys_log,
-    void*          userdata,
-    char**         out_err
+    FastenStore*      store,
+    const char*       config_json,
+    FastenSysLogFn    sys_log,
+    void*             sys_log_userdata,
+    FastenStoredRowFn on_stored,
+    void*             on_stored_userdata,
+    char**            out_err
 );
 
 /**

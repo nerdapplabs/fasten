@@ -135,6 +135,7 @@ struct DrainerInner {
     panicked: AtomicBool,
     stats: Mutex<InternalStats>,
     sys_log: Option<SysLog>,
+    on_stored: Option<StoredRow>,
     /// FFI calls still using this drainer; see `begin_call`.
     calls: Mutex<usize>,
     calls_cv: Condvar,
@@ -143,6 +144,18 @@ struct DrainerInner {
 /// Receives each sys event as one JSON line (`shape`, `level`, `event`,
 /// `timestamp` and the event's fields).
 pub type SysLog = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Receives each row the drainer stored, as the store holds it: the seq and
+/// chain fields it was given, or for an id already stored, that row.
+pub type StoredRow = Arc<dyn Fn(&Row) + Send + Sync>;
+
+/// Where the drainer reports: sys events (stderr when `None`), and each
+/// stored row (written through `Store::insert_stored` when set).
+#[derive(Default, Clone)]
+pub struct DrainerHooks {
+    pub sys_log: Option<SysLog>,
+    pub on_stored: Option<StoredRow>,
+}
 
 // SAFETY: `Box<dyn Store>` is `Send` (Store trait requires `Send`).
 // The inner mutex protects all shared state.
@@ -161,17 +174,17 @@ impl Drainer {
     ///
     /// Panics if the OS cannot spawn the drain thread.
     pub fn new(store: Box<dyn Store>, cfg: DrainerConfig) -> Arc<Self> {
-        Self::with_sys_log(store, cfg, None)
+        Self::with_hooks(store, cfg, DrainerHooks::default())
     }
 
-    /// Like `new`, but sys events go to `sys_log` instead of stderr. It is
-    /// called with no drainer lock held, from the drain thread or from the
-    /// thread calling enqueue or stop.
+    /// Like `new`, with `hooks`. The sys log is called with no drainer lock
+    /// held, from the drain thread or from the thread calling enqueue or
+    /// stop; `on_stored` from the drain thread, once per stored row.
     ///
     /// # Panics
     ///
     /// Panics if the OS cannot spawn the drain thread.
-    pub fn with_sys_log(store: Box<dyn Store>, mut cfg: DrainerConfig, sys_log: Option<SysLog>) -> Arc<Self> {
+    pub fn with_hooks(store: Box<dyn Store>, mut cfg: DrainerConfig, hooks: DrainerHooks) -> Arc<Self> {
         // Zero slots would block every enqueue forever, and stop() resets the
         // slots to the same zero, so nothing could wake them. Zero means the
         // default here, as it does at the C ABI.
@@ -192,7 +205,8 @@ impl Drainer {
             exited: AtomicBool::new(false),
             panicked: AtomicBool::new(false),
             stats: Mutex::new(InternalStats::default()),
-            sys_log,
+            sys_log: hooks.sys_log,
+            on_stored: hooks.on_stored,
             calls: Mutex::new(0),
             calls_cv: Condvar::new(),
         });
@@ -420,7 +434,10 @@ fn drain_rows(inner: &Arc<DrainerInner>) {
 
         loop {
             // Don't let a panicking Store impl kill the thread.
-            let call = panic::catch_unwind(panic::AssertUnwindSafe(|| inner.store.insert(&row)));
+            let call = panic::catch_unwind(panic::AssertUnwindSafe(|| match &inner.on_stored {
+                Some(_) => inner.store.insert_stored(&row).map(Some),
+                None => inner.store.insert(&row).map(|()| None),
+            }));
             let Ok(result) = call else {
                 if in_shutdown || inner.stop.load(Ordering::Acquire) {
                     on_lost_at_stop(inner, &row, "panic");
@@ -430,7 +447,11 @@ fn drain_rows(inner: &Arc<DrainerInner>) {
                 break;
             };
             match result {
-                Ok(()) => {
+                Ok(stored) => {
+                    if let (Some(hook), Some(stored)) = (&inner.on_stored, stored) {
+                        // A panicking host hook must not take the drain thread down.
+                        let _ = panic::catch_unwind(panic::AssertUnwindSafe(|| hook(&stored)));
+                    }
                     on_success(inner);
                     break;
                 }
@@ -890,15 +911,15 @@ mod stop_tests {
         let events = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
         let sink = events.clone();
         let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let d = Drainer::with_sys_log(Box::new(TypedFailStore(attempts.clone())), DrainerConfig {
+        let d = Drainer::with_hooks(Box::new(TypedFailStore(attempts.clone())), DrainerConfig {
             capacity: 4,
             retry_initial: Duration::from_millis(5),
             retry_max: Duration::from_millis(5),
             retry_jitter: false,
             max_attempts: 50,
-        }, Some(Arc::new(move |line: &str| {
+        }, DrainerHooks { sys_log: Some(Arc::new(move |line: &str| {
             sink.lock().unwrap().push(serde_json::from_str(line).unwrap());
-        })));
+        })), ..DrainerHooks::default() });
         assert!(d.enqueue(Row { id: "r-1".into(), ..Row::default() }));
         let deadline = Instant::now() + Duration::from_secs(5);
         while attempts.load(Ordering::SeqCst) < 3 {
@@ -958,15 +979,15 @@ mod stop_tests {
     fn drain_events(store: Box<dyn Store>, max_attempts: usize, ids: &[&str]) -> Vec<String> {
         let events = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
         let sink = events.clone();
-        let d = Drainer::with_sys_log(store, DrainerConfig {
+        let d = Drainer::with_hooks(store, DrainerConfig {
             capacity: 4,
             retry_initial: Duration::from_millis(5),
             retry_max: Duration::from_millis(5),
             retry_jitter: false,
             max_attempts,
-        }, Some(Arc::new(move |line: &str| {
+        }, DrainerHooks { sys_log: Some(Arc::new(move |line: &str| {
             sink.lock().unwrap().push(serde_json::from_str(line).unwrap());
-        })));
+        })), ..DrainerHooks::default() });
         for id in ids {
             assert!(d.enqueue(Row { id: (*id).into(), ..Row::default() }));
         }
@@ -1027,15 +1048,15 @@ mod stop_tests {
             let events = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
             let sink = events.clone();
             let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let d = Drainer::with_sys_log(Box::new(ErrStore(make, attempts.clone())), DrainerConfig {
+            let d = Drainer::with_hooks(Box::new(ErrStore(make, attempts.clone())), DrainerConfig {
                 capacity: 4,
                 retry_initial: Duration::from_millis(5),
                 retry_max: Duration::from_millis(5),
                 retry_jitter: false,
                 max_attempts: 2,
-            }, Some(Arc::new(move |line: &str| {
+            }, DrainerHooks { sys_log: Some(Arc::new(move |line: &str| {
                 sink.lock().unwrap().push(serde_json::from_str(line).unwrap());
-            })));
+            })), ..DrainerHooks::default() });
             assert!(d.enqueue(Row { id: "r-1".into(), ..Row::default() }));
             let deadline = Instant::now() + Duration::from_secs(5);
             while d.stats().dead_lettered_total == 0 {
@@ -1063,15 +1084,15 @@ mod stop_tests {
             let events = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
             let sink = events.clone();
             let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let d = Drainer::with_sys_log(Box::new(ErrStore(make, attempts.clone())), DrainerConfig {
+            let d = Drainer::with_hooks(Box::new(ErrStore(make, attempts.clone())), DrainerConfig {
                 capacity: 4,
                 retry_initial: Duration::from_secs(60),
                 retry_max: Duration::from_secs(60),
                 retry_jitter: false,
                 max_attempts: 50,
-            }, Some(Arc::new(move |line: &str| {
+            }, DrainerHooks { sys_log: Some(Arc::new(move |line: &str| {
                 sink.lock().unwrap().push(serde_json::from_str(line).unwrap());
-            })));
+            })), ..DrainerHooks::default() });
             assert!(d.enqueue(Row { id: "r-1".into(), ..Row::default() }));
             assert!(d.flush(Duration::from_secs(5)), "the queue did not drain");
             d.stop(Duration::from_secs(2));

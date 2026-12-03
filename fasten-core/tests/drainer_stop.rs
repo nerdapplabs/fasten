@@ -5,7 +5,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use fasten_core::drainer::{Drainer, DrainerConfig};
+use fasten_core::drainer::{Drainer, DrainerConfig, DrainerHooks};
 use fasten_core::error::Error;
 use fasten_core::row::Row;
 use fasten_core::store::{Filter, Store};
@@ -121,7 +121,7 @@ fn no_retry_after_stop() {
         let events = events.clone();
         Arc::new(move |line: &str| events.lock().unwrap().push(line.to_owned()))
     };
-    let d = Drainer::with_sys_log(Box::new(store), cfg(4, Duration::from_secs(10)), Some(sink));
+    let d = Drainer::with_hooks(Box::new(store), cfg(4, Duration::from_secs(10)), DrainerHooks { sys_log: Some(sink), ..DrainerHooks::default() });
     d.enqueue(row("r-1"));
     thread::sleep(Duration::from_millis(50)); // first attempt failed, now backing off
     within(Duration::from_secs(5), {
@@ -171,7 +171,7 @@ fn a_store_panic_during_stop_loses_the_row() {
         Arc::new(move |line: &str| events.lock().unwrap().push(line.to_owned()))
     };
     let store = PanicAfterGate { gate: Mutex::new(gate) };
-    let d = Drainer::with_sys_log(Box::new(store), cfg(4, Duration::from_secs(10)), Some(sink));
+    let d = Drainer::with_hooks(Box::new(store), cfg(4, Duration::from_secs(10)), DrainerHooks { sys_log: Some(sink), ..DrainerHooks::default() });
     d.enqueue(row("r-1"));
     thread::sleep(Duration::from_millis(50)); // the drain thread is inside insert
     let stopper = {
@@ -228,9 +228,9 @@ fn drain_events_are_out_before_flush_returns() {
             let events = events.clone();
             Arc::new(move |line: &str| events.lock().unwrap().push(line.to_owned()))
         };
-        let d = Drainer::with_sys_log(Box::new(TestStore::new(true, Duration::ZERO)),
+        let d = Drainer::with_hooks(Box::new(TestStore::new(true, Duration::ZERO)),
                                       DrainerConfig { max_attempts: 1, ..cfg(4, Duration::from_millis(1)) },
-                                      Some(sink));
+                                      DrainerHooks { sys_log: Some(sink), ..DrainerHooks::default() });
         d.enqueue(row("r-1"));
         assert!(d.flush(Duration::from_secs(5)));
         assert!(events.lock().unwrap().iter().any(|l| l.contains("audit_drain_dead_letter")));

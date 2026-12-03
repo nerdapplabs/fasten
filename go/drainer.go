@@ -19,12 +19,9 @@ static inline FastenStore* fasten_store_from_handle(
 }
 
 static inline FastenErrorCode fasten_drainer_install_with_handle(
-    FastenStore* store, uint64_t capacity, uint64_t retry_initial_ms,
-    uint64_t retry_max_ms, int retry_jitter, uint32_t max_attempts,
-    uintptr_t h, char** out_err) {
-    return fasten_drainer_install_with_sys_log(store, capacity, retry_initial_ms,
-        retry_max_ms, retry_jitter, max_attempts,
-        (FastenSysLogFn)goSysLogCallback, (void*)h, out_err);
+    FastenStore* store, const char* config_json, uintptr_t h, char** out_err) {
+    return fasten_drainer_install(store, config_json,
+        (FastenSysLogFn)goSysLogCallback, (void*)h, NULL, NULL, out_err);
 }
 */
 import "C"
@@ -170,20 +167,25 @@ func newCFastenDrainer(
 		return nil, fmt.Errorf("fasten_store_from_callback: %s", msg)
 	}
 
-	jitter := C.int(0)
-	if retryJitter {
-		jitter = 1
+	// 0 means the default: left out of the config.
+	config := map[string]any{"retry_jitter": retryJitter}
+	for k, v := range map[string]uint64{
+		"capacity": uint64(capacity), "retry_initial_ms": uint64(retryInitialMs),
+		"retry_max_ms": uint64(retryMaxMs), "max_attempts": uint64(maxAttempts),
+	} {
+		if v > 0 {
+			config[k] = v
+		}
 	}
-	rc := C.fasten_drainer_install_with_handle(
-		storePtr,
-		C.uint64_t(capacity),
-		C.uint64_t(retryInitialMs),
-		C.uint64_t(retryMaxMs),
-		jitter,
-		C.uint32_t(maxAttempts),
-		C.uintptr_t(h),
-		&errStr,
-	)
+	configJSON, err := json.Marshal(config)
+	if err != nil {
+		C.fasten_store_close(storePtr)
+		h.Delete()
+		return nil, fmt.Errorf("fasten_drainer_install: %w", err)
+	}
+	cConfig := C.CString(string(configJSON))
+	defer C.free(unsafe.Pointer(cConfig))
+	rc := C.fasten_drainer_install_with_handle(storePtr, cConfig, C.uintptr_t(h), &errStr)
 	if rc != C.FASTEN_OK {
 		msg := "unknown"
 		if errStr != nil {
