@@ -176,7 +176,7 @@ impl SqliteStore {
         validate_table_name(table)?;
 
         create_owner_only(path);
-        let conn = Connection::open(path)?;
+        let conn = opened(Connection::open(path))?;
         register_fold(&conn)?;
         // Another handle on the same file may hold the write lock while it
         // allocates a seq; wait for it instead of failing with SQLITE_BUSY.
@@ -229,7 +229,7 @@ impl SqliteStore {
         }
         let open = |target: &str| -> Result<(Connection, Vec<String>), Error> {
             let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-            let conn = Connection::open_with_flags(target, flags)?;
+            let conn = opened(Connection::open_with_flags(target, flags))?;
             register_fold(&conn)?;
             conn.busy_timeout(Duration::from_secs(5))?;
             let have = Self::table_columns(&conn, table)?;
@@ -949,6 +949,15 @@ fn written(n: usize, row: &Row) -> Result<(), Error> {
     Ok(())
 }
 
+/// The connection, or the open error without the message rusqlite adds,
+/// which ends in the path: a DSN taken for a path can carry a password.
+pub(crate) fn opened(conn: rusqlite::Result<Connection>) -> Result<Connection, Error> {
+    conn.map_err(|e| match e {
+        rusqlite::Error::SqliteFailure(code, _) => Error::Sqlite(rusqlite::Error::SqliteFailure(code, None)),
+        e => Error::Sqlite(e),
+    })
+}
+
 fn insert_row(conn: &Connection, insert_sql: &str, row: &Row, seq: i64, detail: &str) -> Result<usize, Error> {
     let pii: i64 = i64::from(row.pii_in_detail);
     let mut stmt = conn.prepare_cached(insert_sql)?;
@@ -1141,6 +1150,26 @@ mod tests {
             pii_in_detail: false,
             shipped_at: None,
             ..Default::default()
+        }
+    }
+
+    /// A database that cannot be opened is reported without its path: a DSN
+    /// taken for a path can carry a password.
+    #[test]
+    fn a_failed_open_leaves_out_the_path() {
+        let path = "/no-such-dir/postgres:/u:pw@h/db";
+        let audit = SqliteStore::open(path, "audit_log", false).err().unwrap().to_string();
+        let stream = crate::store::stream_sqlite::SqliteStreamStore::open(path, "api_log", false)
+            .err()
+            .unwrap()
+            .to_string();
+        let readonly = SqliteStore::open_readonly("file:/no-such-dir/u:pw@h/db?mode=ro", "audit_log")
+            .err()
+            .unwrap()
+            .to_string();
+        for e in [audit, stream, readonly] {
+            assert!(!e.contains("pw@h"), "{e}");
+            assert!(e.to_lowercase().contains("unable to open the database file"), "{e}");
         }
     }
 
