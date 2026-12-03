@@ -35,7 +35,7 @@ def redact_keeping_envelope(
     row over the size cap comes back as the truncation marker; its
     ``envelope`` fields are then put back beside it, each redacted on its
     own, so the line still says when, where and what, as the JS SDK does.
-    Only a scalar value (text cut to 256 characters, a number, a boolean or
+    Only a scalar value (text cut to 256 code points, a number, a boolean or
     null) is put back: anything larger could carry the line past the cap
     again, and a store could not hold it as the column it fills."""
     redacted = redact(row)

@@ -1374,7 +1374,7 @@ export class Engine {
 	// event. A row over the size cap comes back as the truncation marker;
 	// its envelope fields are then put back beside it, each redacted on its
 	// own (spec persistent-streams §1.3). Only a scalar value is put back,
-	// text cut to 256 characters; an event over the cap becomes "<truncated>".
+	// text cut to 256 code points; an event over the cap becomes "<truncated>".
 	_redactKeepingEnvelope(row, envelope) {
 		const out = this._redact(row);
 		if (!out?._truncated) return out;
@@ -1385,7 +1385,9 @@ export class Engine {
 			if (r && !r._truncated && k in r) {
 				const v = r[k];
 				if (typeof v === "string") {
-					head[k] = v.slice(0, ENVELOPE_TEXT_MAX);
+					// By code points, as Python and Go cut, so a surrogate pair
+					// is never split.
+					head[k] = Array.from(v).slice(0, ENVELOPE_TEXT_MAX).join("");
 					continue;
 				}
 				if (v === null || ["number", "boolean", "bigint"].includes(typeof v)) {

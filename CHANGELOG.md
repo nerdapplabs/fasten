@@ -86,13 +86,15 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `timestamp`, `level`, `event`, `service_id`, `node_id`, `request_id` and
   `logger` on sys lines, and `timestamp`, `method`, `path`, `status`,
   `duration_ms` and `request_id` on api lines. Each is still redacted. A
-  text value is cut to 256 characters, a value that is not text, a number,
+  text value is cut to 256 code points, a value that is not text, a number,
   a boolean or null is left out, and an event over the cap on its own
   becomes `"<truncated>"`.
 - Python: lines from the `logging` bridge keep their envelope and their
   `request_id` too. Go: its own sys lines and the rows pushed with
   `PushSyslog` and `PushAPI`. JS: the rows pushed with `pushSyslog`,
-  `writeApi` and `pushApi`, as its sys lines already did.
+  `writeApi` and `pushApi`, as its sys lines already did. Swift: its sys
+  lines keep `logger` too, and a line whose event alone is over the cap
+  keeps the rest of its envelope.
 
 ### Fixed: Swift ids and stdout lines match the other SDKs
 

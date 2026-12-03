@@ -80,7 +80,7 @@ the ring row and the stored row still say when, where and what:
   `request_id`.
 
 Each field the row has is redacted on its own. A text value is cut to 256
-characters; a number, boolean or null is kept as it is; any other value
+Unicode code points (not UTF-16 units or grapheme clusters); a number, boolean or null is kept as it is; any other value
 (an array or object) is left out, since it could carry the row past the
 cap again or not fit its column. An `event` that is over the cap on its own,
 or is not a scalar, becomes `"<truncated>"`. The marker's fields win over an

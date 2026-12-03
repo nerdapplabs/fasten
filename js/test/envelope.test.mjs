@@ -30,6 +30,13 @@ describe('envelope of an oversize row', () => {
         assert.deepEqual([row.event, row.level, row.request_id], ['big.payload', 'warn', 'req-big']);
     });
 
+    test('text is cut at code points, never inside a surrogate pair', () => {
+        e.pushSyslog({ event: `${'a'.repeat(255)}😀tail`, request_id: 'r', blob: 'x'.repeat(100_000) });
+        const row = e._readerState().streams.sys.ring.query({})[0];
+        assert.equal(Array.from(row.event).length, 256);
+        assert.ok(row.event.endsWith('😀'));
+    });
+
     test('only scalar envelope values are put back, text cut to 256', () => {
         e.pushSyslog({ event: 'e'.repeat(300), service_id: ['s'.repeat(2000)], node_id: { k: 'v' },
             request_id: 'r', blob: 'x'.repeat(100_000) });
