@@ -275,9 +275,9 @@ def gen_store_schema(_spec: dict) -> str:
     L.append("")
     L.append(f"pub(crate) const AUDIT_PRIMARY_KEY: &str = {dquote(', '.join(audit['primary_key']))};")
     L.append("")
-    L.append("/// The constraint that keeps one row per node and seq: its name, then")
-    L.append("/// its columns.")
-    L.append(f"pub(crate) const AUDIT_UNIQUE: (&str, &str) = ({dquote(audit['unique']['name'])}, "
+    L.append("/// The constraint that keeps one row per node and seq: the suffix of its")
+    L.append("/// name, then its columns.")
+    L.append(f"pub(crate) const AUDIT_UNIQUE: (&str, &str) = ({dquote(audit['unique']['suffix'])}, "
              f"{dquote(', '.join(audit['unique']['columns']))});")
     L.append("")
     L.append(f"pub(crate) const AUDIT_INDEXES: [Index; {len(audit['indexes'])}] = [")

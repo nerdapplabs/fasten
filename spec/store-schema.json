@@ -1,5 +1,5 @@
 {
-  "$comment": "The audit and stream tables fasten-core creates, generated into fasten-core/src/store/schema.rs by spec/codegen.py. A column's type is a kind: text, bigint (INTEGER on SQLite, BIGINT on Postgres), smallint (INTEGER, SMALLINT), integer (INTEGER on both) or serial (the stream table's row number). \"added\": a table created before the column has none, and opening it adds the column. An index with \"where\" is partial. {table} is the table name, {bare} the name without its schema.",
+  "$comment": "The audit and stream tables fasten-core creates, generated into fasten-core/src/store/schema.rs by spec/codegen.py. A column's type is a kind: text, bigint (INTEGER on SQLite, BIGINT on Postgres), smallint (INTEGER, SMALLINT), integer (INTEGER on both) or serial (the stream table's row number). \"added\": a table created before the column has none, and opening it adds the column. An index with \"where\" is partial. An index is named idx_<table>_<suffix> and the unique constraint uq_<table>_<suffix>, the table without its schema; fasten-core shortens a name past Postgres's 63 bytes.",
   "audit": {
     "columns": [
       {"name": "id",                "type": "text",     "null": false},
@@ -30,7 +30,7 @@
       {"name": "detail_commitment", "type": "text",     "null": true, "added": true}
     ],
     "primary_key": ["id"],
-    "unique": {"name": "uq_{bare}_node_seq", "columns": ["source_node_id", "monotonic_seq"]},
+    "unique": {"suffix": "node_seq", "columns": ["source_node_id", "monotonic_seq"]},
     "indexes": [
       {"suffix": "req",       "columns": ["request_id"]},
       {"suffix": "code",      "columns": ["code"]},

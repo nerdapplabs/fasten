@@ -57,9 +57,9 @@ pub(crate) const SELECT_COLUMNS: &str = "id,wire_version,origin_id,monotonic_seq
 
 pub(crate) const AUDIT_PRIMARY_KEY: &str = "id";
 
-/// The constraint that keeps one row per node and seq: its name, then
-/// its columns.
-pub(crate) const AUDIT_UNIQUE: (&str, &str) = ("uq_{bare}_node_seq", "source_node_id, monotonic_seq");
+/// The constraint that keeps one row per node and seq: the suffix of its
+/// name, then its columns.
+pub(crate) const AUDIT_UNIQUE: (&str, &str) = ("node_seq", "source_node_id, monotonic_seq");
 
 pub(crate) const AUDIT_INDEXES: [Index; 6] = [
     Index { suffix: "req", columns: "request_id", filter: None },

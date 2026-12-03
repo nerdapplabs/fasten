@@ -283,7 +283,7 @@ impl SqliteStore {
             tx.execute_batch(&format!("ALTER TABLE {t} ADD COLUMN {name} {def}"))?;
         }
         // After the columns: an index may be on one just added.
-        for (_, index) in audit_indexes(t, t, true) {
+        for (_, index) in audit_indexes(t, t, true, false) {
             tx.execute_batch(&index)?;
         }
         // A table created before the UNIQUE constraint has no index here and
@@ -317,7 +317,7 @@ impl SqliteStore {
             node_seq |= first.as_deref() == Some("source_node_id")
                 && second.as_deref() == Some("monotonic_seq");
         }
-        let indexes = audit_indexes(table, bare, true)
+        let indexes = audit_indexes(table, bare, true, false)
             .iter()
             .all(|(name, _)| names.iter().any(|n| n.eq_ignore_ascii_case(name)));
 

@@ -313,7 +313,8 @@ pub fn ddl(table: &str, index_prefix: &str, postgres: bool) -> Result<Vec<String
         .collect();
     let mut out = vec![format!("CREATE TABLE IF NOT EXISTS {table} (\n    {}\n)", columns.join(",\n    "))];
     for i in super::schema::STREAM_INDEXES {
-        out.push(format!("CREATE INDEX IF NOT EXISTS idx_{index_prefix}_{} ON {table}({})", i.suffix, i.columns));
+        let name = super::object_name("idx", index_prefix, i.suffix, postgres);
+        out.push(format!("CREATE INDEX IF NOT EXISTS {name} ON {table}({})", i.columns));
     }
     Ok(out)
 }

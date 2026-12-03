@@ -676,6 +676,25 @@ pub(crate) fn added_columns(postgres: bool) -> Vec<(&'static str, &'static str)>
         .collect()
 }
 
+/// `{prefix}_{bare}_{suffix}`, the name of one of a table's indexes or
+/// constraints. On Postgres a name over 63 bytes would be cut short, and two
+/// cut the same way would collide, so it keeps as much of `bare` as fits
+/// and an FNV-1a hash of all of it (folded: unquoted `Foo` and `foo` are one
+/// table), as the Rust SDK's store named them.
+pub(crate) fn object_name(prefix: &str, bare: &str, suffix: &str, postgres: bool) -> String {
+    const MAX: usize = 63;
+    let name = format!("{prefix}_{bare}_{suffix}");
+    if !postgres || name.len() <= MAX {
+        return name;
+    }
+    let mut h: u32 = 0x811c_9dc5;
+    for b in bare.to_ascii_lowercase().bytes() {
+        h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
+    }
+    let keep = MAX.saturating_sub(prefix.len() + 3 + 8 + suffix.len()).min(bare.len());
+    format!("{prefix}_{}_{h:08x}_{suffix}", &bare[..keep])
+}
+
 /// The audit table's CREATE TABLE, from spec/store-schema.json.
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) fn audit_table_sql(table: &str, bare: &str, postgres: bool) -> String {
@@ -683,26 +702,26 @@ pub(crate) fn audit_table_sql(table: &str, bare: &str, postgres: bool) -> String
         .iter()
         .map(|c| format!("{} {}", c.name, if postgres { c.postgres } else { c.sqlite }))
         .collect();
-    let (unique_name, unique_columns) = schema::AUDIT_UNIQUE;
+    let (unique_suffix, unique_columns) = schema::AUDIT_UNIQUE;
     format!(
         "CREATE TABLE IF NOT EXISTS {table} (\n    {},\n    PRIMARY KEY ({}),\n    CONSTRAINT {} UNIQUE ({unique_columns})\n)",
         columns.join(",\n    "),
         schema::AUDIT_PRIMARY_KEY,
-        unique_name.replace("{bare}", bare),
+        object_name("uq", bare, unique_suffix, postgres),
     )
 }
 
-/// The audit table's indexes, as (name, CREATE INDEX), named
-/// `idx_{bare}_{suffix}`. `pii` is false on a table whose `pii_in_detail`
-/// is not an integer (a boolean in an older Go table), where its partial
-/// index cannot be declared.
+/// The audit table's indexes, as (name, CREATE INDEX), named as
+/// [`object_name`] names them. `pii` is false on a table whose
+/// `pii_in_detail` is not an integer (a boolean in an older Go table), where
+/// its partial index cannot be declared.
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
-pub(crate) fn audit_indexes(table: &str, bare: &str, pii: bool) -> Vec<(String, String)> {
+pub(crate) fn audit_indexes(table: &str, bare: &str, pii: bool, postgres: bool) -> Vec<(String, String)> {
     schema::AUDIT_INDEXES
         .iter()
         .filter(|i| pii || i.suffix != "pii")
         .map(|i| {
-            let name = format!("idx_{bare}_{}", i.suffix);
+            let name = object_name("idx", bare, i.suffix, postgres);
             let filter = i.filter.map(|f| format!(" WHERE {f}")).unwrap_or_default();
             let sql = format!("CREATE INDEX IF NOT EXISTS {name} ON {table} ({}){filter}", i.columns);
             (name, sql)
@@ -882,6 +901,27 @@ pub mod stream_postgres;
 #[cfg(test)]
 mod tests {
     use super::Filter;
+
+    #[test]
+    fn object_names_fit_postgres_identifiers() {
+        use super::object_name;
+        assert_eq!(object_name("idx", "audit_logs", "node_seq", true), "idx_audit_logs_node_seq");
+        let long = "a".repeat(63);
+        let names: std::collections::HashSet<String> =
+            ["req", "code", "ts", "svc", "unshipped", "pii", "node_seq"].iter().map(|s| object_name("idx", &long, s, true)).collect();
+        assert_eq!(names.len(), 7);
+        assert!(names.iter().all(|n| n.len() <= 63), "{names:?}");
+        let other = format!("{}b", "a".repeat(62));
+        assert_ne!(object_name("idx", &long, "node_seq", true), object_name("idx", &other, "node_seq", true));
+        assert!(object_name("uq", &long, "node_seq", true).len() <= 63);
+        // Folded: unquoted Foo and foo are one table.
+        assert_eq!(
+            object_name("idx", &"F".repeat(63), "ts", true).to_lowercase(),
+            object_name("idx", &"f".repeat(63), "ts", true)
+        );
+        // SQLite has no limit, and tables other SDKs created keep their names.
+        assert_eq!(object_name("idx", &long, "ts", false), format!("idx_{long}_ts"));
+    }
 
     /// Every key is optional in the JSON form, `limit` and `offset` included.
     #[test]

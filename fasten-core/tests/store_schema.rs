@@ -136,6 +136,29 @@ mod postgres {
         c.batch_execute(&format!("DROP TABLE IF EXISTS {table}")).unwrap();
     }
 
+    /// A long table name: every index and constraint fits Postgres's 63
+    /// bytes under a name of its own, so none is cut short into another.
+    #[test]
+    fn a_long_table_name_gets_every_index() {
+        let Some(dsn) = dsn() else { return };
+        let table = format!("schema_long_{}", "x".repeat(48));
+        assert_eq!(table.len(), 60);
+        let mut c = connect_client(&dsn).unwrap();
+        c.batch_execute(&format!("DROP TABLE IF EXISTS {table}")).unwrap();
+        let store = PostgresStore::connect(&dsn, &table).unwrap();
+        store.insert(&row("e-1")).unwrap();
+        let got = indexes(&mut c, &table);
+        // Primary key, the node/seq constraint, and the six spec indexes.
+        assert_eq!(got.len(), 8, "{got:?}");
+        assert!(got.iter().all(|(n, _)| n.len() <= 63), "{got:?}");
+        assert!(got.iter().any(|(_, d)| d.contains("UNIQUE INDEX") && d.contains("(source_node_id, monotonic_seq)")), "{got:?}");
+        drop(store);
+        // Up to date: opening it again finds every index and adds none.
+        PostgresStore::connect(&dsn, &table).unwrap();
+        assert_eq!(indexes(&mut c, &table).len(), 8);
+        c.batch_execute(&format!("DROP TABLE IF EXISTS {table}")).unwrap();
+    }
+
     /// An older Go table with a boolean pii_in_detail opens, gets every
     /// index but the pii one, and is not migrated again on the next open.
     #[test]

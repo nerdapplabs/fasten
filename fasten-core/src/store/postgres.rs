@@ -17,7 +17,7 @@ use super::{
     at_seq_sql, chain_row, chain_tips_sql, check_originated, column_seq, non_empty, purge_cutoff, purge_sql,
     sealed_at, sealed_columns, seq_taken, stored_seq, tip_sql, where_of, wire_ts, AuditQuery, AuditSearch, Outcome,
     RedactGate, RedactionCandidates, Source, Store, added_columns, audit_indexes, audit_table_sql, missing_required,
-    select_list, SELECT_COLUMNS,
+    object_name, select_list, SELECT_COLUMNS,
 };
 
 // The live connection and its prepared INSERT. When the connection is lost,
@@ -1068,7 +1068,7 @@ impl Store for PostgresStore {
 fn seq_clash(e: pg::Error, bare: &str) -> Error {
     let clash = e.as_db_error().is_some_and(|db| {
         *db.code() == pg::error::SqlState::UNIQUE_VIOLATION
-            && db.constraint().is_some_and(|c| c.eq_ignore_ascii_case(&format!("uq_{bare}_node_seq")))
+            && db.constraint().is_some_and(|c| c.eq_ignore_ascii_case(&object_name("uq", bare, "node_seq", true)))
     });
     if clash {
         Error::SeqClash(e.to_string())
@@ -1221,7 +1221,7 @@ fn migrate(
         pg_exec(client, &format!("ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {name} {def}"))?;
     }
 
-    for (_, sql) in audit_indexes(table, bare, missing.pii_index) {
+    for (_, sql) in audit_indexes(table, bare, missing.pii_index, true) {
         pg_exec(client, &sql)?;
     }
 
@@ -1231,8 +1231,8 @@ fn migrate(
         pg_exec(
             client,
             &format!(
-                "CREATE INDEX IF NOT EXISTS idx_{bare}_node_seq \
-                 ON {table} (source_node_id, monotonic_seq)"
+                "CREATE INDEX IF NOT EXISTS {} ON {table} (source_node_id, monotonic_seq)",
+                object_name("idx", bare, "node_seq", true)
             ),
         )?;
     }
@@ -1325,8 +1325,8 @@ fn schema_missing(
         matches!(t.as_str(), "smallint" | "integer" | "bigint")
     });
     Ok(Missing {
-        indexes: !audit_indexes(&bare, &bare, pii_index).iter().all(|(name, _)| has(name)),
-        node_seq_index: !has(&format!("uq_{bare}_node_seq")) && !has(&format!("idx_{bare}_node_seq")),
+        indexes: !audit_indexes(&bare, &bare, pii_index, true).iter().all(|(name, _)| has(name)),
+        node_seq_index: !has(&object_name("uq", &bare, "node_seq", true)) && !has(&object_name("idx", &bare, "node_seq", true)),
         pii_index,
         columns: added_columns(true).into_iter().filter(|(name, _)| !types.iter().any(|(h, _)| h == name)).collect(),
     })
