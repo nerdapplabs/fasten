@@ -131,6 +131,8 @@ def _configure(lib: ctypes.CDLL) -> None:
 
     lib.fasten_store_close.restype  = None
     lib.fasten_store_close.argtypes = [vp]
+    lib.fasten_stream_close.restype  = None
+    lib.fasten_stream_close.argtypes = [vp]
 
     lib.fasten_chain_seal.restype  = c_int
     lib.fasten_chain_seal.argtypes = [
@@ -161,6 +163,12 @@ def _configure(lib: ctypes.CDLL) -> None:
         ("fasten_store_sources", [vp, c_char_p, c_char_p, out, err]),
         ("fasten_store_chain_tail", [vp, c_char_p, u32, out, err]),
         ("fasten_store_chain_tips", [vp, out, err]),
+        ("fasten_stream_open", [c_char_p, c_char_p, c_char_p, c_char_p, ctypes.POINTER(vp), err]),
+        ("fasten_stream_insert", [vp, c_char_p, err]),
+        ("fasten_stream_query", [vp, c_char_p, u32, out, err]),
+        ("fasten_stream_count", [vp, c_char_p, ctypes.POINTER(u64), err]),
+        ("fasten_stream_search", [vp, c_char_p, c_char_p, c_char_p, u32, out, err]),
+        ("fasten_stream_purge", [vp, c_char_p, ctypes.POINTER(u64), err]),
     ):
         fn = getattr(lib, name)
         fn.restype, fn.argtypes = c_int, args
@@ -431,34 +439,39 @@ def store_close(handle: ctypes.c_void_p) -> None:
     get_lib().fasten_store_close(handle)
 
 
-def store_open(backend: str, connstr: str, table: str,
-               options: Optional[dict[str, Any]] = None) -> ctypes.c_void_p:
-    """An audit store handle; close it with store_close. The error's ``rc``
-    tells a refused table name (ERR_BAD_TABLE) from a failed open."""
+def open_handle(export: str, backend: str, connstr: str, table: str,
+                options: Optional[dict[str, Any]] = None) -> ctypes.c_void_p:
+    """A handle from ``fasten_store_open`` or ``fasten_stream_open``. The
+    error's ``rc`` tells a refused table name (ERR_BAD_TABLE) from a failed
+    open."""
     handle = ctypes.c_void_p(None)
     opts = json.dumps(options).encode() if options else None
-    _call_no_out(get_lib().fasten_store_open, backend.encode(), connstr.encode(),
+    _call_no_out(getattr(get_lib(), export), backend.encode(), connstr.encode(),
                  table.encode(), opts, ctypes.byref(handle))
     return handle
 
 
-def store_call(name: str, handle: ctypes.c_void_p, *args: Any) -> str:
-    """Call the store export ``fasten_store_<name>`` whose last two arguments
-    are ``*out_json, *out_err``; return the JSON text."""
-    return _call_out_str(getattr(get_lib(), f"fasten_store_{name}"), handle, *args)
+def close_handle(export: str, handle: ctypes.c_void_p) -> None:
+    getattr(get_lib(), export)(handle)
 
 
-def store_call_count(name: str, handle: ctypes.c_void_p, *args: Any) -> int:
-    """Call ``fasten_store_<name>`` whose last two arguments are
-    ``*out_u64, *out_err``; return the number."""
+def call_json(export: str, *args: Any) -> str:
+    """Call an export whose last two arguments are ``*out_json, *out_err``;
+    return the JSON text."""
+    return _call_out_str(getattr(get_lib(), export), *args)
+
+
+def call_count(export: str, *args: Any) -> int:
+    """Call an export whose last two arguments are ``*out_u64, *out_err``;
+    return the number."""
     n = ctypes.c_uint64(0)
-    _call_no_out(getattr(get_lib(), f"fasten_store_{name}"), handle, *args, ctypes.byref(n))
+    _call_no_out(getattr(get_lib(), export), *args, ctypes.byref(n))
     return n.value
 
 
-def store_call_no_out(name: str, handle: ctypes.c_void_p, *args: Any) -> None:
-    """Call ``fasten_store_<name>``, which returns only an error."""
-    _call_no_out(getattr(get_lib(), f"fasten_store_{name}"), handle, *args)
+def call(export: str, *args: Any) -> None:
+    """Call an export that returns only an error."""
+    _call_no_out(getattr(get_lib(), export), *args)
 
 
 def store_redaction_candidates(handle: ctypes.c_void_p, before: str,

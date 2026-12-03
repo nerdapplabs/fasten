@@ -3,7 +3,6 @@ connection was lost."""
 import sqlite3
 
 from fasten.engine import _rejects_row
-from fasten.store.postgres import _connection_lost
 
 
 class _PgError(Exception):
@@ -28,11 +27,8 @@ def test_dbapi_data_and_integrity_errors_reject():
     assert not _rejects_row(RuntimeError("down"))
 
 
-def test_connection_lost_only_for_connection_errors():
-    # No SQLSTATE: the server never answered.
-    assert _connection_lost(_PgError(None))
-    assert _connection_lost(_PgError("08006"))
-    assert _connection_lost(_PgError("57P01"))
-    # The server answered over a working connection.
-    assert not _connection_lost(_PgError("54000"))
-    assert not _connection_lost(_PgError("22021"))
+def test_a_row_fasten_core_refused_rejects():
+    from fasten import core_ffi
+    refused = core_ffi._rc_to_error(core_ffi.ERR_ROW_REJECTED, "row evt-1: differs")
+    assert isinstance(refused, ValueError) and _rejects_row(refused)
+    assert not _rejects_row(core_ffi._rc_to_error(core_ffi.ERR_BACKEND, "down"))

@@ -77,7 +77,7 @@ def test_file_uri_is_0600(tmp_path, umask_022):
 
 def test_read_only_file_uri_creates_nothing(tmp_path, umask_022):
     path = tmp_path / "store.db"
-    with pytest.raises(sqlite3.OperationalError):
+    with pytest.raises(RuntimeError):
         StreamStore(f"file:{path}?mode=ro", "t")
     assert not path.exists()
 
@@ -85,7 +85,7 @@ def test_read_only_file_uri_creates_nothing(tmp_path, umask_022):
 @pytest.mark.parametrize("param", ["immutable=1", "vfs=memdb"])
 def test_file_uri_without_a_file_to_create_creates_nothing(tmp_path, umask_022, param):
     path = tmp_path / "store.db"
-    with contextlib.suppress(sqlite3.Error):
+    with contextlib.suppress(RuntimeError):
         StreamStore(f"file:{path}?{param}", "t")
     # Some SQLite versions create an empty file for immutable=1 themselves,
     # with the umask; fasten must not create one 0600 first.

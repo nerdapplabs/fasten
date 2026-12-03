@@ -10,7 +10,7 @@ v1.0 GA tag.
 ```bash
 pip install ./python                # core
 pip install ./python[fastapi]       # + ASGI router for the /logs/* reader
-pip install ./python[postgres]      # + Postgres store
+pip install ./python[postgres]      # + the Postgres probe in fasten doctor
 pip install ./python[tui]           # + fasten tui, the terminal viewer
 ```
 
@@ -70,6 +70,14 @@ fasten.flush()  # block until the audit row reaches the store
 Both lines go to stdout as NDJSON with the same `request_id`. The audit row
 is also stored in `./fasten-audit.db`. `FASTEN_AUDIT_DSN` is optional:
 without it (and without `audit_store=`), audit rows go to stdout only.
+
+The stores (`SQLiteStore`, `PostgresStore`, `StreamStore`,
+`PostgresStreamStore`) are fasten-core's, which bundles its own SQLite. Don't
+open a store's SQLite file with the `sqlite3` module in the same process
+while the store is open: two SQLite libraries in one process don't see each
+other's locks, and closing the `sqlite3` connection drops the store's, which
+then fails with "disk I/O error" and can corrupt the file. Read it from
+another process, or through the store.
 
 To send the lines somewhere else, such as a file or a log shipper, pass a
 function that takes each line: one JSON object, without a newline. It runs
@@ -165,10 +173,12 @@ queue, drained by a background thread with exponential backoff (100 ms to
 `queue_drain_max_attempts`. A failed insert doesn't fail the request, but
 when the queue is full `emit()` blocks until a slot frees, so in a long
 outage it waits on the drainer's retries; size `queue_capacity` and the
-retry settings for that. A row the store rejects outright (a DB-API
-`DataError` or `IntegrityError`, or a Postgres SQLSTATE class 22, 23 or 54
-error such as a value too long for an index) is dead-lettered at once
-rather than retried. `emit()` returns the row before it is stored, so its
+retry settings for that. A row the store rejects outright is dead-lettered
+at once rather than retried: the bundled stores raise `RowRejectedError`
+(a `ValueError`) for a row they can never store, such as a different row
+under a stored id or a value too long for an index; a store of your own
+does so by raising a DB-API `DataError` or `IntegrityError`, or a Postgres
+SQLSTATE class 22, 23 or 54 error. `emit()` returns the row before it is stored, so its
 `monotonic_seq` and `hash` are not set yet; the store seals it. Pass
 `audit_store_failure_strategy="raise"` for synchronous writes that raise
 `AuditStoreError` and return the sealed row. `fasten.queue_stats()` and

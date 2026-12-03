@@ -11,28 +11,6 @@ from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 from .core import CoreAuditStore
 
 
-def _connection_lost(exc: BaseException) -> bool:
-    """Whether a psycopg error means the connection is gone, so a reconnect
-    can help. An error the server answered with a SQLSTATE outside class 08
-    (connection exception) and 57 (operator intervention, such as a
-    shutdown) came over a working connection."""
-    sqlstate = getattr(exc, "sqlstate", None)
-    return not isinstance(sqlstate, str) or sqlstate[:2] in ("08", "57")
-
-
-def check_conninfo(dsn: str) -> None:
-    """Raise ValueError if libpq can't parse ``dsn``. The error names no part
-    of the string."""
-    try:
-        from psycopg import conninfo
-    except ImportError:  # the postgres extra isn't installed; connect fails later
-        return
-    try:
-        conninfo.conninfo_to_dict(dsn)
-    except Exception:
-        raise ValueError("fasten: invalid Postgres connection string") from None
-
-
 class PostgresStore(CoreAuditStore):
     """fasten-core's PostgreSQL audit store. It holds up to ``pool_size``
     connections (fasten-core's default, 4, when None), opened as calls

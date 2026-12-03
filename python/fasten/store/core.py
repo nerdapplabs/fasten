@@ -59,7 +59,7 @@ def _rows(text: str) -> list[AuditRow]:
     return [_row(d) for d in json.loads(text)]
 
 
-def _reopen_in_child(ref: "weakref.ref[CoreAuditStore]") -> None:
+def _reopen_in_child(ref: "weakref.ref[_CoreHandle]") -> None:
     """A forked child opens its own handle. The parent's may have been in a
     call at the fork, and its SQLite locks stay with the parent. It is left
     open: closing it would end the parent's PostgreSQL sessions."""
@@ -68,17 +68,21 @@ def _reopen_in_child(ref: "weakref.ref[CoreAuditStore]") -> None:
         return
     store._close.detach()
     try:
-        store._handle = _ffi.store_open(*store._open_args)
+        store._handle = _ffi.open_handle(f"{store._prefix}open", *store._open_args)
     except Exception as e:  # noqa: BLE001 - raised from a fork hook it would be lost
-        logger.error("fasten: the audit store could not be opened again after fork: %s", e)
+        logger.error("fasten: a store could not be opened again after fork: %s", e)
         store._handle = None  # each call now fails, rather than using the parent's
         return
-    store._close = weakref.finalize(store, _ffi.store_close, store._handle)
+    store._close = weakref.finalize(
+        store, _ffi.close_handle, f"{store._prefix}close", store._handle)
 
 
-class CoreAuditStore:
-    """An AuditRepository over a fasten-core store. Thread-safe: core
-    serialises what must not overlap."""
+class _CoreHandle:
+    """A fasten-core store handle: ``_prefix`` names its exports
+    (``fasten_store_`` or ``fasten_stream_``). Thread-safe: core serialises
+    what must not overlap."""
+
+    _prefix: str
 
     def __init__(self, backend: str, connstr: str, table: str,
                  options: Optional[dict[str, Any]] = None) -> None:
@@ -88,30 +92,53 @@ class CoreAuditStore:
         self._write_failures = 0
         self._open_args = (backend, connstr, table, options)
         try:
-            self._handle: Any = _ffi.store_open(backend, connstr, table, options)
+            self._handle: Any = _ffi.open_handle(f"{self._prefix}open", *self._open_args)
         except RuntimeError as e:
             if getattr(e, "rc", None) == _ffi.ERR_BAD_TABLE:
                 raise ValueError(str(e)) from None
             raise
-        self._close = weakref.finalize(self, _ffi.store_close, self._handle)
+        self._close = weakref.finalize(
+            self, _ffi.close_handle, f"{self._prefix}close", self._handle)
         if hasattr(os, "register_at_fork") and connstr != ":memory:":
             ref = weakref.ref(self)
             os.register_at_fork(after_in_child=lambda: _reopen_in_child(ref))
-
-    @property
-    def handle(self) -> Any:
-        """The FastenStore* handle, for fasten-core's drainer."""
-        return self._handle
 
     def close(self) -> None:
         """Close the store. A call still running finishes first."""
         self._close()
 
     def _call(self, name: str, *args: Any) -> str:
-        return _ffi.store_call(name, self._handle, *args)
+        return _ffi.call_json(self._prefix + name, self._handle, *args)
 
     def _count(self, name: str, *args: Any) -> int:
-        return _ffi.store_call_count(name, self._handle, *args)
+        return _ffi.call_count(self._prefix + name, self._handle, *args)
+
+    def _do(self, name: str, *args: Any) -> None:
+        _ffi.call(self._prefix + name, self._handle, *args)
+
+    def note_write_failure(self) -> None:
+        """Record an insert failure the caller dropped instead of raising."""
+        self._write_failures += 1
+
+    @property
+    def write_failures(self) -> int:
+        return self._write_failures
+
+    @property
+    def degraded(self) -> bool:
+        """True once any write failure has been recorded."""
+        return self._write_failures > 0
+
+
+class CoreAuditStore(_CoreHandle):
+    """An AuditRepository over a fasten-core audit store."""
+
+    _prefix = "fasten_store_"
+
+    @property
+    def handle(self) -> Any:
+        """The FastenStore* handle, for fasten-core's drainer."""
+        return self._handle
 
     # Writes
 
@@ -135,7 +162,7 @@ class CoreAuditStore:
 
     def insert_replicated(self, row: AuditRow) -> None:
         """Store a row sealed on another node, as it was sealed."""
-        _ffi.store_call_no_out("insert_replicated", self._handle, _row_json(row).encode())
+        self._do("insert_replicated", _row_json(row).encode())
 
     def ingest_replicated(
         self, rows: list[AuditRow], local_node_id: str | None = None,
@@ -150,19 +177,6 @@ class CoreAuditStore:
         return IngestResult(inserted=res["inserted"], rejected_from_seq=res["rejected_from_seq"],
                             reason=res["reason"] or None)
 
-    def note_write_failure(self) -> None:
-        """Record an insert failure the caller dropped instead of raising."""
-        self._write_failures += 1
-
-    @property
-    def write_failures(self) -> int:
-        return self._write_failures
-
-    @property
-    def degraded(self) -> bool:
-        """True once any write failure has been recorded."""
-        return self._write_failures > 0
-
     # Shipping and retention
 
     def list_unshipped(self, limit: int = 100, service_id: str | None = None,
@@ -176,7 +190,7 @@ class CoreAuditStore:
         return _rows(self._call("list_unshipped", limit))
 
     def mark_shipped(self, ids: list[str]) -> None:
-        _ffi.store_call_no_out("mark_shipped", self._handle, json.dumps(ids).encode())
+        self._do("mark_shipped", json.dumps(ids).encode())
 
     def purge(self, *, before: datetime, respect_unshipped: bool = True) -> int:
         """Delete rows older than ``before``, per node only below the oldest
@@ -283,3 +297,62 @@ class CoreAuditStore:
         """Each node's sealed row with the highest seq, by node id."""
         return [ChainTip(t["source_node_id"], t["monotonic_seq"], t["hash"])
                 for t in json.loads(self._call("chain_tips"))]
+
+
+class CoreStreamStore(_CoreHandle):
+    """An api or sys stream table in a fasten-core stream store. A row is
+    stored with its JSON text as given and read back unchanged."""
+
+    _prefix = "fasten_stream_"
+
+    def insert(self, row: dict[str, Any]) -> None:
+        """Store one row."""
+        # Non-ASCII text unescaped, so search() matches it as written.
+        self._do("insert", json.dumps(row, default=str, ensure_ascii=False).encode())
+
+    @staticmethod
+    def _filter(f: dict[str, Any]) -> bytes:
+        return json.dumps({k: v for k, v in f.items() if v is not None and v != ""}).encode()
+
+    def query(
+        self, *, limit: int = 100, level: str | None = None, request_id: str | None = None,
+        service_id: str | None = None, method: str | None = None, path: str | None = None,
+        event: str | None = None, status: int | None = None, since: str | None = None,
+        until: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Up to ``limit`` rows, newest first. Every filter is an exact match."""
+        f = self._filter(dict(level=level, request_id=request_id, service_id=service_id,
+                              method=method, path=path, event=event, status=status,
+                              since=since, until=until))
+        out: list[dict[str, Any]] = json.loads(self._call("query", f, limit))
+        return out
+
+    def count_matching(
+        self, *, level: str | None = None, request_id: str | None = None,
+        service_id: str | None = None, method: str | None = None, path: str | None = None,
+        event: str | None = None, status: int | None = None, since: str | None = None,
+        until: str | None = None,
+    ) -> int:
+        """Number of rows matching the same filters as query(), with no limit."""
+        return self._count("count", self._filter(dict(
+            level=level, request_id=request_id, service_id=service_id, method=method,
+            path=path, event=event, status=status, since=since, until=until)))
+
+    def count(self) -> int:
+        return self._count("count", None)
+
+    def purge(self, *, before: "datetime | str") -> int:
+        """Delete rows older than ``before`` (a datetime or a canonical
+        timestamp) and return how many. Rows without a timestamp are kept."""
+        if not isinstance(before, str):
+            before = canonical_ts(before)
+        return self._count("purge", before.encode())
+
+    def search(self, *, q: str, since: str, until: str | None = None,
+               limit: int = 50) -> list[dict[str, Any]]:
+        """Rows whose stored JSON holds ``q``, ignoring case, within
+        ``[since, until]``, newest first. ``%``, ``_`` and ``\\`` match
+        literally."""
+        out: list[dict[str, Any]] = json.loads(self._call(
+            "search", q.encode(), since.encode(), until.encode() if until else None, limit))
+        return out
