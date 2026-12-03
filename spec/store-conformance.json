@@ -1,0 +1,163 @@
+{
+  "$comment": "What every audit store does: fasten-core's stores, and each SDK store until it is fasten-core's. Each case runs on a fresh table, its steps in order. A step's row lists only the fields that matter; a runner fills the rest from \"row_defaults\". \"expect\" holds the result: ids in the order returned, seqs, counts, or \"rejected\" for a row that can never be stored. Times are canonical (spec persistent-streams.md §4.3).",
+  "row_defaults": {
+    "wire_version": "1",
+    "monotonic_seq": 0,
+    "timestamp": "2026-01-01T00:00:00.000000Z",
+    "code": "CONFORM",
+    "action": "act",
+    "severity": "info",
+    "service_id": "svc",
+    "source_node_id": "node-a",
+    "tenant_id": null,
+    "actor": "user-1",
+    "actor_kind": "user",
+    "target": "res-1",
+    "category": "test",
+    "domain": "conform",
+    "method": "sdk",
+    "request_id": "req-1",
+    "detail": {"k": "v"},
+    "pii_in_detail": false
+  },
+  "cases": [
+    {
+      "name": "allocation seals one chain per node",
+      "steps": [
+        {"op": "insert", "row": {"id": "a1"}, "expect": {"monotonic_seq": 1, "prev_hash": "genesis"}},
+        {"op": "insert", "row": {"id": "a2"}, "expect": {"monotonic_seq": 2, "prev_is": "a1"}},
+        {"op": "insert", "row": {"id": "b1", "source_node_id": "node-b"}, "expect": {"monotonic_seq": 1, "prev_hash": "genesis"}},
+        {"op": "insert", "row": {"id": "a3"}, "expect": {"monotonic_seq": 3, "prev_is": "a2"}},
+        {"op": "verify", "node": "node-a", "expect": {"ok": true, "total": 3, "sealed": 3}},
+        {"op": "verify", "node": "node-b", "expect": {"ok": true, "total": 1, "sealed": 1}}
+      ]
+    },
+    {
+      "name": "the same row again is stored once; a different row under its id is refused",
+      "steps": [
+        {"op": "insert", "row": {"id": "r1"}, "expect": {"monotonic_seq": 1}},
+        {"op": "insert", "row": {"id": "r1"}, "expect": {"monotonic_seq": 1}},
+        {"op": "insert", "row": {"id": "r1", "request_id": "req-other"}, "expect": "rejected"},
+        {"op": "insert", "row": {"id": "r2"}, "expect": {"monotonic_seq": 2}},
+        {"op": "count", "filter": {}, "expect": {"count": 2}},
+        {"op": "verify", "node": "node-a", "expect": {"ok": true, "total": 2, "sealed": 2}}
+      ]
+    },
+    {
+      "name": "a row with a seq of its own is stored as given; one at a taken seq is refused",
+      "steps": [
+        {"op": "insert", "row": {"id": "o1", "monotonic_seq": 5, "origin_id": "o1"}, "expect": {"monotonic_seq": 5, "sealed": false}},
+        {"op": "insert", "row": {"id": "o2", "monotonic_seq": 5}, "expect": "rejected"},
+        {"op": "query", "filter": {}, "expect": {"ids": ["o1"]}}
+      ]
+    },
+    {
+      "name": "reads are newest first, with exact filters and paging",
+      "steps": [
+        {"op": "insert", "row": {"id": "q1", "timestamp": "2026-01-01T00:00:00.000000Z", "tenant_id": "t1", "actor": "alice", "request_id": "req-q1"}},
+        {"op": "insert", "row": {"id": "q2", "timestamp": "2026-01-02T00:00:00.000000Z", "tenant_id": "t1", "actor": "bob", "request_id": "req-q2"}},
+        {"op": "insert", "row": {"id": "q3", "timestamp": "2026-01-03T00:00:00.000000Z", "source_node_id": "node-b", "tenant_id": "t2", "request_id": "req-q3"}},
+        {"op": "insert", "row": {"id": "q4", "timestamp": "2026-01-04T00:00:00.000000Z", "tenant_id": "", "code": "OTHER", "request_id": "req-q4"}},
+        {"op": "query", "filter": {}, "expect": {"ids": ["q4", "q3", "q2", "q1"]}},
+        {"op": "query", "filter": {"source_node_id": "node-a"}, "expect": {"ids": ["q4", "q2", "q1"]}},
+        {"op": "query", "filter": {"source_node_id": "node-a", "limit": 2}, "expect": {"ids": ["q4", "q2"]}},
+        {"op": "query", "filter": {"source_node_id": "node-a", "limit": 2, "offset": 2}, "expect": {"ids": ["q1"]}},
+        {"op": "query", "filter": {"source_node_id": "node-a", "after_seq": 3}, "expect": {"ids": ["q2", "q1"]}},
+        {"op": "query", "filter": {"tenant_id": "t1"}, "expect": {"ids": ["q2", "q1"]}},
+        {"op": "query", "filter": {"tenant_id": ""}, "expect": {"ids": ["q4"]}},
+        {"op": "query", "filter": {"actor": "bob"}, "expect": {"ids": ["q2"]}},
+        {"op": "query", "filter": {"code": "OTHER"}, "expect": {"ids": ["q4"]}},
+        {"op": "query", "filter": {"request_id": "req-q3"}, "expect": {"ids": ["q3"]}},
+        {"op": "query", "filter": {"since": "2026-01-02T00:00:00.000000Z", "until": "2026-01-03T00:00:00.000000Z"}, "expect": {"ids": ["q3", "q2"]}},
+        {"op": "count", "filter": {"source_node_id": "node-a", "limit": 1, "after_seq": 2}, "expect": {"count": 3}},
+        {"op": "count", "filter": {"tenant_id": "t1"}, "expect": {"count": 2}}
+      ]
+    },
+    {
+      "name": "search matches detail text, case and wildcards aside, within bounds",
+      "steps": [
+        {"op": "insert", "row": {"id": "s1", "timestamp": "2026-01-01T00:00:00.000000Z", "tenant_id": "t1", "detail": {"note": "Disk FULL on host"}}},
+        {"op": "insert", "row": {"id": "s2", "timestamp": "2026-01-02T00:00:00.000000Z", "tenant_id": "t1", "detail": {"note": "100% done"}}},
+        {"op": "insert", "row": {"id": "s3", "timestamp": "2026-01-03T00:00:00.000000Z", "tenant_id": "t2", "detail": {"note": "disk full again"}}},
+        {"op": "insert", "row": {"id": "s4", "timestamp": "2026-01-04T00:00:00.000000Z", "detail": {"note": "a_b"}}},
+        {"op": "search", "q": "disk full", "since": "2026-01-01T00:00:00.000000Z", "expect": {"ids": ["s3", "s1"]}},
+        {"op": "search", "q": "%", "since": "2026-01-01T00:00:00.000000Z", "expect": {"ids": ["s2"]}},
+        {"op": "search", "q": "a_b", "since": "2026-01-01T00:00:00.000000Z", "expect": {"ids": ["s4"]}},
+        {"op": "search", "q": "disk full", "since": "2026-01-02T00:00:00.000000Z", "expect": {"ids": ["s3"]}},
+        {"op": "search", "q": "disk full", "since": "2026-01-01T00:00:00.000000Z", "until": "2026-01-02T00:00:00.000000Z", "expect": {"ids": ["s1"]}},
+        {"op": "search", "q": "disk full", "since": "2026-01-01T00:00:00.000000Z", "tenant_id": "t2", "expect": {"ids": ["s3"]}},
+        {"op": "search", "q": "disk", "since": "2026-01-01T00:00:00.000000Z", "limit": 1, "expect": {"ids": ["s3"]}}
+      ]
+    },
+    {
+      "name": "search ignores case beyond ASCII",
+      "steps": [
+        {"op": "insert", "row": {"id": "u1", "detail": {"note": "ÉCOLE"}}},
+        {"op": "insert", "row": {"id": "u2", "timestamp": "2026-01-02T00:00:00.000000Z", "detail": {"note": "école"}}},
+        {"op": "search", "q": "École", "since": "2026-01-01T00:00:00.000000Z", "expect": {"ids": ["u2", "u1"]}}
+      ]
+    },
+    {
+      "name": "sources count rows per node, service and tenant",
+      "steps": [
+        {"op": "insert", "row": {"id": "c1", "timestamp": "2026-01-01T00:00:00.000000Z", "tenant_id": "t1"}},
+        {"op": "insert", "row": {"id": "c2", "timestamp": "2026-01-03T00:00:00.000000Z", "tenant_id": "t1"}},
+        {"op": "insert", "row": {"id": "c3", "timestamp": "2026-01-02T00:00:00.000000Z", "source_node_id": "node-b", "tenant_id": "t2"}},
+        {"op": "sources", "expect": {"sources": [
+          {"source_node_id": "node-a", "service_id": "svc", "tenant_id": "t1", "rows": 2, "first_seen": "2026-01-01T00:00:00.000000Z", "last_seen": "2026-01-03T00:00:00.000000Z"},
+          {"source_node_id": "node-b", "service_id": "svc", "tenant_id": "t2", "rows": 1, "first_seen": "2026-01-02T00:00:00.000000Z", "last_seen": "2026-01-02T00:00:00.000000Z"}
+        ]}}
+      ]
+    },
+    {
+      "name": "the chain tail is the newest rows by seq, oldest first",
+      "steps": [
+        {"op": "insert", "row": {"id": "t1", "timestamp": "2026-01-03T00:00:00.000000Z"}},
+        {"op": "insert", "row": {"id": "t2", "timestamp": "2026-01-01T00:00:00.000000Z"}},
+        {"op": "insert", "row": {"id": "t3", "timestamp": "2026-01-02T00:00:00.000000Z"}},
+        {"op": "chain_tail", "node": "node-a", "limit": 2, "expect": {"ids": ["t2", "t3"]}},
+        {"op": "chain_tail", "node": "node-a", "limit": 10, "expect": {"ids": ["t1", "t2", "t3"]}}
+      ]
+    },
+    {
+      "name": "shipping lists unshipped rows by seq and marks them",
+      "steps": [
+        {"op": "insert", "row": {"id": "h1"}},
+        {"op": "insert", "row": {"id": "h2"}},
+        {"op": "insert", "row": {"id": "h3"}},
+        {"op": "list_unshipped", "limit": 2, "expect": {"ids": ["h1", "h2"]}},
+        {"op": "mark_shipped", "ids": ["h1", "h2"]},
+        {"op": "list_unshipped", "limit": 10, "expect": {"ids": ["h3"]}},
+        {"op": "verify", "node": "node-a", "expect": {"ok": true, "total": 3, "sealed": 3}}
+      ]
+    },
+    {
+      "name": "purge deletes old rows below the newest it keeps, unshipped ones aside",
+      "steps": [
+        {"op": "insert", "row": {"id": "p1", "timestamp": "2026-01-01T00:00:00.000000Z"}},
+        {"op": "insert", "row": {"id": "p2", "timestamp": "2026-01-02T00:00:00.000000Z"}},
+        {"op": "insert", "row": {"id": "p3", "timestamp": "2026-01-05T00:00:00.000000Z"}},
+        {"op": "mark_shipped", "ids": ["p1"]},
+        {"op": "purge", "before": "2026-01-03T00:00:00.000000Z", "respect_unshipped": true, "expect": {"deleted": 1}},
+        {"op": "query", "filter": {}, "expect": {"ids": ["p3", "p2"]}},
+        {"op": "purge", "before": "2026-01-03T00:00:00.000000Z", "respect_unshipped": false, "expect": {"deleted": 1}},
+        {"op": "query", "filter": {}, "expect": {"ids": ["p3"]}},
+        {"op": "insert", "row": {"id": "p4"}, "expect": {"monotonic_seq": 4, "prev_is": "p3"}}
+      ]
+    },
+    {
+      "name": "redaction empties detail and keeps the chain",
+      "steps": [
+        {"op": "insert", "row": {"id": "d1", "code": "PII_EVENT", "timestamp": "2026-01-01T00:00:00.000000Z", "detail": {"email": "a@example.com"}}},
+        {"op": "insert", "row": {"id": "d2", "code": "PII_EVENT", "timestamp": "2026-01-05T00:00:00.000000Z", "detail": {"email": "b@example.com"}}},
+        {"op": "insert", "row": {"id": "d3", "code": "OTHER", "timestamp": "2026-01-01T00:00:00.000000Z"}},
+        {"op": "redaction_candidates", "before": "2026-01-03T00:00:00.000000Z", "codes": ["PII_EVENT"], "expect": {"ids": ["d1"], "skipped": 0}},
+        {"op": "redact", "ids": ["d1"]},
+        {"op": "detail", "id": "d1", "expect": {"detail": null}},
+        {"op": "detail", "id": "d2", "expect": {"detail": {"email": "b@example.com"}}},
+        {"op": "redaction_candidates", "before": "2026-01-03T00:00:00.000000Z", "codes": ["PII_EVENT"], "expect": {"ids": [], "skipped": 0}},
+        {"op": "verify", "node": "node-a", "expect": {"ok": true, "total": 3, "sealed": 3}}
+      ]
+    }
+  ]
+}
