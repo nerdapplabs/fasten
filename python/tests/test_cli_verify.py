@@ -531,10 +531,11 @@ def test_a_malformed_checkpoints_file_is_an_error(sqlite_dsn, tmp_path):
 
 
 def test_an_unexpected_error_is_unverified_not_a_break(sqlite_dsn, monkeypatch):
-    _, dsn = sqlite_dsn
+    store, dsn = sqlite_dsn
+    _fill(store, _chain([1]))
     def boom(*_args):
         raise MemoryError
-    monkeypatch.setattr(core_ffi, "store_chain_rows", boom)
+    monkeypatch.setattr(core_ffi, "store_verify_node", boom)
     code, r = report("--dsn", dsn)
     assert (code, r["error"]) == (2, "MemoryError")
 
@@ -753,22 +754,26 @@ def test_a_chain_continued_from_a_forged_row_breaks_at_the_checkpoint_below(sqli
     assert report("--dsn", dsn, "--checkpoints", cp_file, "--purged-at", later)[0] == 0
 
 
-def test_every_node_comes_from_one_read(sqlite_dsn, tmp_path, monkeypatch):
-    """A writer between reads cannot mix two states: the table is read once."""
+def test_a_node_emptied_while_verify_runs_is_not_reported_clean(sqlite_dsn, tmp_path, monkeypatch):
+    """Each node is read in its own pages, one node after another: a node
+    whose rows are deleted after the list of nodes was read shows as having
+    nothing sealed, never as clean."""
     store, dsn = sqlite_dsn
     _fill(store, _chain([1, 2]) + _chain([1, 2], node="node-2"))
+    real = core_ffi.store_verify_node
     calls = []
-    real = core_ffi.store_chain_rows
 
-    def once(handle, f):
-        calls.append(f)
-        out = real(handle, f)
+    def then_delete(handle, node, cps, partial, page_rows=0):
+        calls.append(node)
+        out = real(handle, node, cps, partial, page_rows)
         _delete(tmp_path / "audit.db", "source_node_id = 'node-2'")
         return out
 
-    monkeypatch.setattr(core_ffi, "store_chain_rows", once)
+    monkeypatch.setattr(core_ffi, "store_verify_node", then_delete)
     code, r = report("--dsn", dsn)
-    assert (code, calls, [n["rows"] for n in r["nodes"]]) == (0, [None], [2, 2])
+    assert calls == ["node-1", "node-2"]
+    assert (code, [(n["node"], n["rows"], n["unverified"]) for n in r["nodes"]]) == (
+        2, [("node-1", 2, None), ("node-2", 0, "nothing sealed")])
 
 
 def test_rows_keep_their_stored_text_when_split_by_node(sqlite_dsn, tmp_path):

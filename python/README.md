@@ -278,9 +278,10 @@ with it, rows deleted from the start of a chain, or a whole node, look like
 a purge. `--node NAME` checks one node, and `--json` prints the report as
 one JSON object for an evidence pack.
 
-The whole table is read into memory; use `--node` for one node of a large
-table. A SQLite database in WAL mode may get the `-wal` and `-shm` files
-SQLite needs to read it; the database itself is not changed.
+Each node is read from the store a page at a time, so memory stays small
+whatever the table's size; rows written while it runs may be included in
+a node's later pages. A SQLite database in WAL mode may get the `-wal` and
+`-shm` files SQLite needs to read it; the database itself is not changed.
 
 ## Chain checkpoints
 

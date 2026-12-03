@@ -332,28 +332,28 @@ pub struct FastenChainVerifier {
     inner: Option<crate::chain_pages::NodeVerifier>,
 }
 
-/// A verifier for `node` against the checkpoints given (NULL for none).
-/// Returns NULL on error. Free with `fasten_chain_verifier_free`.
+/// A verifier for `node` against the checkpoints given (NULL for none),
+/// written to `out_verifier`, which must be non-NULL. Free it with
+/// `fasten_chain_verifier_free`.
 #[no_mangle]
 pub unsafe extern "C" fn fasten_chain_verifier_new(
     node: *const c_char,
     checkpoints_json: *const c_char,
     partial: c_int,
+    out_verifier: *mut *mut FastenChainVerifier,
     out_err: *mut *mut c_char,
-) -> *mut FastenChainVerifier {
+) -> FastenErrorCode {
     let r = guarded(|| {
+        if out_verifier.is_null() {
+            return Err(Error::NullArg);
+        }
         let node = read_req(node)?;
         let cps = checkpoints(read_opt(checkpoints_json)?)?;
         let inner = crate::chain_pages::NodeVerifier::new(node, &cps, partial != 0);
-        Ok(Box::into_raw(Box::new(FastenChainVerifier { node: node.to_string(), inner: Some(inner) })))
+        *out_verifier = Box::into_raw(Box::new(FastenChainVerifier { node: node.to_string(), inner: Some(inner) }));
+        Ok(())
     });
-    match r {
-        Ok(p) => p,
-        Err((_, msg)) => {
-            set_error(out_err, &msg);
-            std::ptr::null_mut()
-        }
-    }
+    result_to_rc(r, out_err)
 }
 
 /// Feed the next page: a JSON array of the node's rows in `monotonic_seq`

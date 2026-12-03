@@ -153,6 +153,25 @@ def _configure(lib: ctypes.CDLL) -> None:
     lib.fasten_store_chain_rows.argtypes = [
         vp, c_char_p, ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p)]
 
+    lib.fasten_store_chain_nodes.restype  = c_int
+    lib.fasten_store_chain_nodes.argtypes = [vp, ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p)]
+
+    lib.fasten_store_verify_node.restype  = c_int
+    lib.fasten_store_verify_node.argtypes = [
+        vp, c_char_p, c_char_p, c_int, ctypes.c_uint32,
+        ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p)]
+
+    lib.fasten_chain_verifier_new.restype  = c_int
+    lib.fasten_chain_verifier_new.argtypes = [
+        c_char_p, c_char_p, c_int, ctypes.POINTER(vp), ctypes.POINTER(c_char_p)]
+    lib.fasten_chain_verifier_feed.restype  = c_int
+    lib.fasten_chain_verifier_feed.argtypes = [vp, c_char_p, ctypes.POINTER(c_char_p)]
+    lib.fasten_chain_verifier_finish.restype  = c_int
+    lib.fasten_chain_verifier_finish.argtypes = [
+        vp, ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p)]
+    lib.fasten_chain_verifier_free.restype  = None
+    lib.fasten_chain_verifier_free.argtypes = [vp]
+
 
 _lib: Optional[ctypes.CDLL] = None
 
@@ -423,3 +442,49 @@ def store_chain_rows(handle: ctypes.c_void_p, filter_json: Optional[str]) -> str
     lib = get_lib()
     f = filter_json.encode() if filter_json is not None else None
     return _call_out_str(lib.fasten_store_chain_rows, handle, f)
+
+
+def store_chain_nodes(handle: ctypes.c_void_p) -> str:
+    """Every source_node_id with a row, in order, as a JSON array."""
+    return _call_out_str(get_lib().fasten_store_chain_nodes, handle)
+
+
+def store_verify_node(handle: ctypes.c_void_p, node: str, checkpoints_json: Optional[str],
+                      partial: bool, page_rows: int = 0) -> str:
+    """One node's verify result, read from the store a page at a time, as a
+    JSON object (see fasten_store_verify_node in fasten_core.h)."""
+    cps = checkpoints_json.encode() if checkpoints_json is not None else None
+    return _call_out_str(get_lib().fasten_store_verify_node, handle, node.encode(), cps,
+                         int(partial), page_rows)
+
+
+class ChainVerifier:
+    """One node's chain verified as its rows are fed, a page at a time, so
+    core never holds the whole node. Use as a context manager."""
+
+    def __init__(self, node: str, checkpoints_json: Optional[str], partial: bool) -> None:
+        cps = checkpoints_json.encode() if checkpoints_json is not None else None
+        ptr = ctypes.c_void_p(None)
+        self._ptr: Optional[ctypes.c_void_p] = None
+        _call_no_out(get_lib().fasten_chain_verifier_new, node.encode(), cps, int(partial),
+                     ctypes.byref(ptr))
+        self._ptr = ptr
+
+    def feed(self, rows_json: str) -> None:
+        """The next page: the node's rows in seq order, every row of each seq."""
+        _call_no_out(get_lib().fasten_chain_verifier_feed, self._ptr, rows_json.encode())
+
+    def finish(self) -> str:
+        """The node's result as a JSON object."""
+        return _call_out_str(get_lib().fasten_chain_verifier_finish, self._ptr)
+
+    def close(self) -> None:
+        if self._ptr is not None:
+            get_lib().fasten_chain_verifier_free(self._ptr)
+            self._ptr = None
+
+    def __enter__(self) -> "ChainVerifier":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()

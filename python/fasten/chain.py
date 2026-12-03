@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
-from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence, TypeVar
 
 from . import core_ffi
 
@@ -52,7 +52,10 @@ class ChainInputError(ValueError):
     limit. Sending it again cannot succeed."""
 
 
-def _call(fn: Callable[..., str], what: str, *args: Any) -> str:
+_T = TypeVar("_T")
+
+
+def _call(fn: Callable[..., _T], what: str, *args: Any) -> _T:
     """``fn(*args)``, with input core refuses raised as ChainInputError."""
     try:
         return fn(*args)
@@ -97,6 +100,43 @@ class ChainVerifyResult:
     first_break_node: Optional[str] = None
 
 
+# Rows per page when a node is fed to core a page at a time.
+_PAGE_ROWS = 1000
+
+
+def _verify_node(name: Any, rows: "list[AuditRow]", cps_text: Optional[str],
+                 partial: bool) -> dict[str, Any]:
+    """One node's verify result. Fed to core a page at a time, so neither side
+    holds the node as one JSON text; a node with two rows under one id goes
+    in one call instead, since a page holds one copy per id."""
+    ids = [r.id for r in rows]
+    if not isinstance(name, str) or len(set(ids)) != len(ids):
+        text = "[" + ",".join(json.dumps(r.to_dict(), default=str) for r in rows) + "]"
+        result: dict[str, Any] = json.loads(
+            _call(core_ffi.chain_verify, "cannot verify", text, cps_text, partial))
+        return result
+    # Stable, so rows sharing a seq keep their order, as a batch verify sorts.
+    ordered = sorted(rows, key=lambda r: r.monotonic_seq if isinstance(r.monotonic_seq, int) else 0)
+    with _call(core_ffi.ChainVerifier, "cannot verify", name, cps_text, partial) as v:
+        page: list[AuditRow] = []
+        for i, row in enumerate(ordered):
+            page.append(row)
+            nxt = ordered[i + 1] if i + 1 < len(ordered) else None
+            # A page never ends inside a seq.
+            if len(page) >= _PAGE_ROWS and (nxt is None or nxt.monotonic_seq != row.monotonic_seq):
+                _call(_feed, "cannot verify", v, page)
+                page = []
+        if page:
+            _call(_feed, "cannot verify", v, page)
+        result = json.loads(_call(v.finish, "cannot verify"))
+    return result
+
+
+def _feed(v: "core_ffi.ChainVerifier", page: "list[AuditRow]") -> str:
+    v.feed("[" + ",".join(json.dumps(r.to_dict(), default=str) for r in page) + "]")
+    return ""
+
+
 def verify_chain(
     rows: "Sequence[AuditRow]", checkpoints: "Sequence[Checkpoint] | None" = None,
     *, partial: bool = False,
@@ -136,11 +176,10 @@ def verify_chain(
     first: Optional[tuple[int, Optional[str], Optional[str]]] = None
     tied: list[str] = []
     for name in sorted(by_node.keys() | cps_by_node.keys(), key=str):
-        rows_text = "[" + ",".join(json.dumps(r.to_dict(), default=str)
-                                   for r in by_node.get(name, ())) + "]"
+        node_rows = by_node.get(name, [])
         cps = cps_by_node.get(name)
         cps_text = json.dumps([cp.to_dict() for cp in cps]) if cps else None
-        r = json.loads(_call(core_ffi.chain_verify, "cannot verify", rows_text, cps_text, partial))
+        r = _verify_node(name, node_rows, cps_text, partial)
         ok = ok and r["ok"]
         total += r["total_rows"]
         sealed += r["sealed_rows"]

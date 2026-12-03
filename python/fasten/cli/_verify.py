@@ -8,9 +8,8 @@ from __future__ import annotations
 
 import io
 import json
-import re
 import sys
-from typing import Any, Iterator, Optional, TextIO
+from typing import Any, Optional, TextIO
 
 from .. import core_ffi
 
@@ -55,49 +54,6 @@ def target(dsn: str) -> tuple[str, str, str]:
     return "sqlite", path, sqlite_dsn_params(dsn).get("table", "audit_log")
 
 
-def _node_filter(node: str) -> str:
-    return json.dumps({"source_node_id": node})
-
-
-_WS = re.compile(r"\s*")
-
-
-def _rows_by_node(rows_text: str) -> "Iterator[tuple[str, str, list[tuple[int, str, str, str]]]]":
-    """Split core's chain rows, ordered by node and seq, into one JSON array
-    per node, each row's text kept exactly as core wrote it so every number
-    token and string reaches the hash as stored. Yields ``(node, rows,
-    [(seq, hash, prev_hash, timestamp), ...])``, one node at a time."""
-    decoder = json.JSONDecoder()
-    i = _WS.match(rows_text, 0).end()  # type: ignore[union-attr]
-    if rows_text[i:i + 1] != "[":
-        raise ValueError("chain rows are not a JSON array")
-    i = _WS.match(rows_text, i + 1).end()  # type: ignore[union-attr]
-    current: Optional[str] = None
-    spans: list[str] = []
-    links: list[tuple[int, str, str, str]] = []
-    seen: set[str] = set()
-    while rows_text[i:i + 1] != "]":
-        obj, end = decoder.raw_decode(rows_text, i)
-        name = obj["source_node_id"]
-        if name != current:
-            if current is not None:
-                yield current, "[" + ",".join(spans) + "]", links
-            if name in seen:
-                raise ValueError(f"rows for node {name!r} are not together")
-            seen.add(name)
-            current, spans, links = name, [], []
-        spans.append(rows_text[i:end])
-        links.append((int(obj["monotonic_seq"]), obj.get("hash") or "", obj.get("prev_hash") or "",
-                      obj.get("timestamp") or ""))
-        i = _WS.match(rows_text, end).end()  # type: ignore[union-attr]
-        if rows_text[i:i + 1] == ",":
-            i = _WS.match(rows_text, i + 1).end()  # type: ignore[union-attr]
-        elif rows_text[i:i + 1] != "]":
-            raise ValueError("chain rows are not a JSON array")
-    if current is not None:
-        yield current, "[" + ",".join(spans) + "]", links
-
-
 def verify_table(
     dsn: str, node: Optional[str] = None, checkpoints: "Optional[list[Any]]" = None,
     purged_at: Optional[str] = None,
@@ -105,8 +61,10 @@ def verify_table(
     """The verification report for the table ``dsn`` names: one entry per
     node, in node order, and an overall result and exit code.
 
-    The table is read once, so every node is verified from one snapshot, and
-    each node is verified as one whole chain. With ``checkpoints`` (a list,
+    Each node is verified as one whole chain, read from the store a page at
+    a time by fasten-core, so memory holds one page whatever the table's
+    size. Rows written while it runs may be included in a node's later
+    pages. With ``checkpoints`` (a list,
     possibly empty, rather than None) each node is also verified against its
     own: a checkpointed node with no rows is broken, and a node with sealed
     rows but no checkpoint cannot be verified against them.
@@ -150,22 +108,32 @@ def verify_table(
         except ValueError:
             return ""
 
-    def check(name: str, rows: str, links: "list[tuple[int, str, str, str]]") -> None:
-        sealed = sorted((seq, prev, ts) for seq, h, prev, ts in links if h)
-        first_seq = sealed[0][0] if sealed else None
-        genesis = sealed[0][1] in ("", "genesis") if sealed else None
-        # A purge that emptied the node lets its seqs start again at 1: such
-        # a chain starts at genesis with a row written after the purge.
-        restart = bool(genesis and purged_at is not None and canonical(sealed[0][2]) >= purged_at)
+    def check(handle: Any, name: str) -> None:
+        def verify(cps: "list[Any]") -> dict[str, Any]:
+            text = json.dumps([cp.to_dict() for cp in cps]) if cps else None
+            result: dict[str, Any] = json.loads(
+                core_ffi.store_verify_node(handle, name, text, False))
+            return result
+
         cps = by_node.pop(name, [])
         pre = [cp for cp in cps if purged_at is not None and cp.anchored_at < purged_at]
         post = [cp for cp in cps if cp not in pre]
+        # Checkpoints from before the purge are chosen from the node's first
+        # sealed row, so the first read leaves them out.
+        r = verify(post if pre else cps)
+        first = r["first_sealed"]
+        first_seq = first["monotonic_seq"] if first else None
+        genesis = first["prev_hash"] in ("", "genesis") if first else None
+        # A purge that emptied the node lets its seqs start again at 1: such
+        # a chain starts at genesis with a row written after the purge.
+        restart = bool(genesis and purged_at is not None
+                       and canonical(first["timestamp"]) >= purged_at)
         # Below the first row: purged. At or above it: still checked, except
         # on a restarted chain, where it would meet a newer row at its seq.
         dropped = [cp for cp in pre if first_seq is None or cp.monotonic_seq < first_seq]
         above = [cp for cp in pre if cp not in dropped]
         kept = post + ([] if restart else above)
-        if not links and cps and not post:
+        if r["total_rows"] == 0 and cps and not post:
             # Every row purged: reported as such, not left out, since deleting
             # a whole node looks the same.
             purged: dict[str, Any] = {
@@ -177,25 +145,22 @@ def verify_table(
                 purged["checkpoints_before_purge"] = len(cps)
             report["nodes"].append(purged)
             return
-        cps_text = json.dumps([cp.to_dict() for cp in kept]) if kept else None
-        r = json.loads(core_ffi.chain_verify(rows, cps_text, False))
+        if above and not restart:
+            r = verify(kept)
         restarted = False
         if restart and above:
-            above_text = json.dumps([cp.to_dict() for cp in above])
-            again = json.loads(core_ffi.chain_verify(rows, above_text, False))
+            again = verify(above)
             restarted = again["first_break_at"] is not None and r["first_break_at"] is None
         # The checkpoint right below the first row still pins its link: a
         # chain continued from a forged row would not reach it.
         joint = next((cp for cp in dropped
                       if first_seq is not None and cp.monotonic_seq == first_seq - 1), None)
-        if (joint is not None and not restart and sealed[0][1] != joint.hash
+        if (joint is not None and not restart and first["prev_hash"] != joint.hash
                 and (r["first_break_at"] is None or r["first_break_at"] > first_seq)):
             r["first_break_at"] = first_seq
             r["reason"] = (f"node '{name}': the row at seq {first_seq} does not link to the "
                            f"checkpoint at seq {joint.monotonic_seq}")
-        # Core skips an unsealed row below the chain's start; a sealed copy
-        # of the same seq wins over an unsealed one.
-        unsealed = len({seq for seq, h, *_ in links if not h} - {seq for seq, *_ in sealed})
+        unsealed = r["unsealed_below"]
         if r["sealed_rows"] == 0:
             why: Optional[str] = "nothing sealed"
         elif unsealed:
@@ -224,15 +189,13 @@ def verify_table(
 
     handle = core_ffi.store_open_readonly(backend, connstr, table)
     try:
-        only = _node_filter(node) if node is not None else None
-        rows_text = core_ffi.store_chain_rows(handle, only)
+        names = json.loads(core_ffi.store_chain_nodes(handle))
+        if node is not None:
+            names = [n for n in names if n == node]
+        for name in sorted(set(names) | set(by_node)):
+            check(handle, name)
     finally:
         core_ffi.store_close(handle)
-    for name, rows, links in _rows_by_node(rows_text):
-        check(name, rows, links)
-    del rows_text
-    for name in list(by_node):
-        check(name, "[]", [])
     report["nodes"].sort(key=lambda n: n["node"])
 
     nodes = report["nodes"]

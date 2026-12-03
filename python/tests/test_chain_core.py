@@ -127,6 +127,7 @@ def test_other_core_failures_stay_runtime_errors(monkeypatch):
     def backend(*_args):
         raise core_ffi._rc_to_error(1, "backend")
     monkeypatch.setattr(chain.core_ffi, "chain_verify", backend)
+    monkeypatch.setattr(chain.core_ffi.ChainVerifier, "feed", backend)
     with pytest.raises(RuntimeError) as e:
         verify_chain(_chain([1]))
     assert not isinstance(e.value, ValueError) and e.value.rc == 1
