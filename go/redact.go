@@ -30,6 +30,60 @@ func maxDetailBytes() int {
 // truncation marker before the core call, and a core failure (e.g.
 // serde_json's 128-depth limit) gives an unredactable marker. Neither path
 // returns the original map.
+// The fields a sys or api line keeps beside the truncation marker when the
+// whole row is over the size cap (spec persistent-streams §1.3).
+var (
+	sysEnvelope = []string{"timestamp", "level", "event", "service_id", "node_id", "request_id", "logger"}
+	apiEnvelope = []string{"timestamp", "method", "path", "status", "duration_ms", "request_id"}
+)
+
+// envelopeTextMax is how many characters of an envelope text value are kept.
+const envelopeTextMax = 256
+
+// redactKeepingEnvelope is redact(row), the whole row, since a secret can be
+// in the event. A row over the size cap comes back as the truncation
+// marker; its envelope fields are then put back beside it, each redacted on
+// its own, so the line still says when, where and what. Only a scalar
+// value is put back (text cut to envelopeTextMax characters), and an event
+// over the cap on its own becomes "<truncated>".
+func redactKeepingEnvelope(redact func(map[string]any) map[string]any, row map[string]any, envelope []string) map[string]any {
+	out := redact(row)
+	if t, _ := out["_truncated"].(bool); !t {
+		return out
+	}
+	head := make(map[string]any, len(envelope)+len(out))
+	for _, k := range envelope {
+		v, ok := row[k]
+		if !ok {
+			continue
+		}
+		r := redact(map[string]any{k: v})
+		if t, _ := r["_truncated"].(bool); !t {
+			if rv, ok := r[k]; ok {
+				switch x := rv.(type) {
+				case string:
+					if rs := []rune(x); len(rs) > envelopeTextMax {
+						x = string(rs[:envelopeTextMax])
+					}
+					head[k] = x
+					continue
+				case nil, bool, json.Number, float64, float32, int, int8, int16, int32, int64,
+					uint, uint8, uint16, uint32, uint64:
+					head[k] = x
+					continue
+				}
+			}
+		}
+		if k == "event" {
+			head[k] = "<truncated>"
+		}
+	}
+	for k, v := range out {
+		head[k] = v
+	}
+	return head
+}
+
 func (e *Engine) redactDetail(d map[string]any) map[string]any {
 	return e.redact(d, false)
 }

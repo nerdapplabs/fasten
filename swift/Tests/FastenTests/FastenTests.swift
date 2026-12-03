@@ -416,6 +416,10 @@ final class ContextTests: FastenTestCase {
         XCTAssertEqual(lines[1]["event"] as? String, "<truncated>")
         XCTAssertEqual(lines[1]["level"] as? String, "warn")
         XCTAssertEqual(lines[1]["_truncated"] as? Bool, true)
+        // Each field is redacted on its own: the rest of the envelope stays.
+        XCTAssertEqual(lines[1]["request_id"] as? String, "req-big")
+        XCTAssertEqual(lines[1]["service_id"] as? String, "svc")
+        XCTAssertNotNil(lines[1]["timestamp"] as? String)
     }
 
     func testRequestScopeSetsCurrent() {

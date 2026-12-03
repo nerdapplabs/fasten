@@ -355,6 +355,27 @@ export {
 // such as EPIPE is logged rather than crashing the process.
 const _watched = new WeakSet();
 
+// The fields a sys or api line keeps beside the truncation marker when the
+// whole row is over the size cap (spec persistent-streams §1.3).
+const SYS_ENVELOPE = [
+	"timestamp",
+	"level",
+	"event",
+	"service_id",
+	"node_id",
+	"request_id",
+	"logger",
+];
+const API_ENVELOPE = [
+	"timestamp",
+	"method",
+	"path",
+	"status",
+	"duration_ms",
+	"request_id",
+];
+const ENVELOPE_TEXT_MAX = 256;
+
 // A sys or api line the output function could not take is said once per
 // process on stderr, as in Python and Rust; audit lines are logged as
 // audit_stdout_failed.
@@ -1302,26 +1323,8 @@ export class Engine {
 			// Fields that aren't JSON (none, or a function) log as {}.
 			...(JSON.stringify(fields, bigintReplacer) === undefined ? {} : fields),
 		};
-		// The whole line, as Go and Python do: a secret can be in the event.
-		let out = this._redact(line);
-		if (out._truncated) {
-			// Keep the line's envelope beside the marker. The event is
-			// redacted whole, then shortened.
-			const head = this._redact({
-				shape: "sys",
-				level,
-				event: String(event),
-				request_id: line.request_id,
-				service_id: line.service_id,
-				timestamp: line.timestamp,
-			});
-			if (head._truncated) {
-				out = { shape: "sys", level, event: "<truncated>", ...out };
-			} else {
-				head.event = String(head.event).slice(0, 256);
-				out = { ...head, ...out };
-			}
-		}
+		let out = this._redactKeepingEnvelope(line, SYS_ENVELOPE);
+		if (out._truncated) out = { shape: "sys", ...out };
 		const text = `${JSON.stringify(out, bigintReplacer)}\n`;
 		const output = stream === process.stdout ? this.#config.output : null;
 		if (output) {
@@ -1357,11 +1360,44 @@ export class Engine {
 	}
 
 	// A redacted copy of a row from the caller, with its request_id.
-	_streamRow(row) {
+	_streamRow(row, envelope) {
 		if (row === null || typeof row !== "object" || Array.isArray(row)) {
 			throw new TypeError("fasten: a stream row must be an object");
 		}
-		return this._redact(this._stampRequestId({ ...row }));
+		return this._redactKeepingEnvelope(
+			this._stampRequestId({ ...row }),
+			envelope,
+		);
+	}
+
+	// The whole row redacted, as Go and Python do: a secret can be in the
+	// event. A row over the size cap comes back as the truncation marker;
+	// its envelope fields are then put back beside it, each redacted on its
+	// own (spec persistent-streams §1.3). Only a scalar value is put back,
+	// text cut to 256 code points; an event over the cap becomes "<truncated>".
+	_redactKeepingEnvelope(row, envelope) {
+		const out = this._redact(row);
+		if (!out?._truncated) return out;
+		const head = {};
+		for (const k of envelope) {
+			if (row[k] === undefined) continue;
+			const r = this._redact({ [k]: row[k] });
+			if (r && !r._truncated && k in r) {
+				const v = r[k];
+				if (typeof v === "string") {
+					// By code points, as Python and Go cut, so a surrogate pair
+					// is never split.
+					head[k] = Array.from(v).slice(0, ENVELOPE_TEXT_MAX).join("");
+					continue;
+				}
+				if (v === null || ["number", "boolean", "bigint"].includes(typeof v)) {
+					head[k] = v;
+					continue;
+				}
+			}
+			if (k === "event") head[k] = "<truncated>";
+		}
+		return { ...head, ...out };
 	}
 
 	/**
@@ -1371,7 +1407,7 @@ export class Engine {
 	 */
 	pushSyslog(row) {
 		if (!this.#streams) return;
-		this.#streams.sys.push(this._streamRow(row));
+		this.#streams.sys.push(this._streamRow(row, SYS_ENVELOPE));
 	}
 
 	/**
@@ -1382,7 +1418,7 @@ export class Engine {
 	 */
 	writeApi(row) {
 		if (!this.#streams) return;
-		const r = this._streamRow(row);
+		const r = this._streamRow(row, API_ENVELOPE);
 		this.#streams.api.push(r);
 		this._writeStdout(
 			`${JSON.stringify({ shape: "api", ...r }, bigintReplacer)}\n`,
@@ -1393,7 +1429,7 @@ export class Engine {
 	/** writeApi() without the stdout line. */
 	pushApi(row) {
 		if (!this.#streams) return;
-		this.#streams.api.push(this._streamRow(row));
+		this.#streams.api.push(this._streamRow(row, API_ENVELOPE));
 	}
 
 	/** Streams with a store attached: "audit", "api", "sys". */

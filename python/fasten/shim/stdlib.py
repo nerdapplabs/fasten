@@ -87,8 +87,10 @@ class LoggingHandler(logging.Handler):
                     continue
                 row[k] = v
 
-            # Apply redaction to scrub secrets from any extras.
-            row = (self._redactor or _redactor()).redact(row)
+            # Apply redaction to scrub secrets from any extras, keeping the
+            # line's envelope when the row is over the size cap.
+            from ..transport.stdout import SYS_ENVELOPE, redact_keeping_envelope
+            row = redact_keeping_envelope((self._redactor or _redactor()).redact, row, SYS_ENVELOPE)
 
             transport.push_syslog(row)
         except Exception:
