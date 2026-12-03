@@ -537,6 +537,13 @@ impl Outcome {
     }
 }
 
+/// `ts` in the wire form (spec §4.3), or `RowRejected` for a timestamp the
+/// Python and Go stores cannot read back.
+pub(crate) fn wire_ts(id: &str, field: &str, ts: &str) -> Result<String, Error> {
+    crate::replication::canonical_timestamp(ts)
+        .ok_or_else(|| Error::RowRejected(format!("row {id}: {field} is not an RFC 3339 timestamp")))
+}
+
 /// `row` as the columns `insert_sealed` writes, and the text of its detail.
 /// The `Row`'s own `detail` is not written. For the SDK's stores; not a
 /// stable API.
@@ -550,13 +557,8 @@ pub fn sealed_columns(row: &ChainRow, pii_in_detail: bool) -> Result<(Row, Strin
     }
     // Stored in the wire form, so the text compares as the other SDKs
     // write it; one the Python and Go stores cannot read is refused.
-    let canonical = |field: &str, ts: &str| {
-        crate::replication::canonical_timestamp(ts).ok_or_else(|| {
-            Error::RowRejected(format!("row {}: {field} is not an RFC 3339 timestamp", row.id))
-        })
-    };
-    let timestamp = canonical("timestamp", &row.timestamp)?;
-    let shipped_at = row.shipped_at.as_deref().map(|s| canonical("shipped_at", s)).transpose()?;
+    let timestamp = wire_ts(&row.id, "timestamp", &row.timestamp)?;
+    let shipped_at = row.shipped_at.as_deref().map(|s| wire_ts(&row.id, "shipped_at", s)).transpose()?;
     let columns = Row {
         wire_version: row.wire_version.clone(),
         id: row.id.clone(),
