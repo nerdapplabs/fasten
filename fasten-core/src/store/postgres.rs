@@ -318,6 +318,7 @@ impl PostgresStore {
 
         let mut client = connect_client(dsn)?;
         migrate(&mut client, table, bare, schema)?;
+        refuse_short_timestamp(&mut client, table, bare, schema)?;
         let types = column_types(&mut client, bare, schema)?;
         let insert_sql = build_insert_sql(table, &types);
         let stmt = client.prepare(&insert_sql)?;
@@ -1135,6 +1136,40 @@ fn column_info(
     Ok(rows.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect())
 }
 
+/// Refuse a TIMESTAMPTZ `timestamp` that keeps fewer than 6 fractional
+/// digits, directly or through a domain: a sealed time would be stored cut
+/// short, and the row would no longer verify. `format_type` in
+/// [`column_info`] leaves the precision out, so it is read here.
+/// `shipped_at` is not hashed (spec §1.1), so its precision does not matter.
+fn refuse_short_timestamp(
+    client: &mut impl pg::GenericClient,
+    table: &str,
+    bare: &str,
+    schema: Option<&str>,
+) -> Result<(), Error> {
+    let row = client.query_opt(
+        "SELECT CASE WHEN t.typtype = 'd' THEN t.typtypmod ELSE a.atttypmod END, \
+                format_type(CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE a.atttypid END, NULL)::text \
+         FROM (SELECT to_regclass(CASE WHEN $1::text IS NULL THEN quote_ident($2) \
+                                  ELSE quote_ident($1) || '.' || quote_ident($2) END) AS oid) c \
+         JOIN pg_attribute a ON a.attrelid = c.oid \
+         JOIN pg_type t ON t.oid = a.atttypid \
+         WHERE a.attname = 'timestamp' AND NOT a.attisdropped",
+        &[&schema.map(str::to_lowercase), &bare.to_lowercase()],
+    )?;
+    // For TIMESTAMPTZ the typmod is the precision; -1 is the default, 6.
+    if let Some(r) = row {
+        let (typmod, ty): (i32, String) = (r.get(0), r.get(1));
+        if ty == "timestamp with time zone" && (0..6).contains(&typmod) {
+            return Err(Error::Store(format!(
+                "{table}: column timestamp is TIMESTAMPTZ({typmod}), which keeps {typmod} fractional digits; \
+                 a sealed time has 6, so stored rows would not verify"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// [`column_info`] without the privileges.
 fn column_types(
     client: &mut impl pg::GenericClient,
@@ -1930,6 +1965,46 @@ CREATE TABLE IF NOT EXISTS {table} (
 );
 CREATE INDEX IF NOT EXISTS idx_{table}_ts ON {table}(timestamp);
 CREATE INDEX IF NOT EXISTS idx_{table}_unshipped ON {table}(shipped_at) WHERE shipped_at IS NULL;";
+
+    /// A TIMESTAMPTZ `timestamp` keeping fewer than 6 fractional digits
+    /// would store a sealed time cut short, and the row would not verify: the
+    /// store refuses the table at open, through a domain too. `shipped_at` is
+    /// not hashed, and TIMESTAMPTZ(6) keeps every digit.
+    #[test]
+    fn a_timestamptz_timestamp_below_microseconds_is_refused_at_open() {
+        let Some(dsn) = dsn() else { return };
+        let mut c = connect_client(&dsn).unwrap();
+        let cases = [
+            ("fasten_sc_pg_tz3", "TIMESTAMPTZ(3)", "TIMESTAMPTZ", Some(3)),
+            ("fasten_sc_pg_tz0", "TIMESTAMPTZ(0)", "TIMESTAMPTZ", Some(0)),
+            ("fasten_sc_pg_tzd", "fasten_sc_ts3", "TIMESTAMPTZ", Some(3)),
+            ("fasten_sc_pg_tz6", "TIMESTAMPTZ(6)", "TIMESTAMPTZ(3)", None),
+        ];
+        c.batch_execute("DROP DOMAIN IF EXISTS fasten_sc_ts3 CASCADE; CREATE DOMAIN fasten_sc_ts3 AS TIMESTAMPTZ(3);").unwrap();
+        for (table, ts, shipped, refused) in cases {
+            c.batch_execute(&format!("DROP TABLE IF EXISTS {table}")).unwrap();
+            let ddl = GO_PG_DDL
+                .replace("{table}", table)
+                .replace("timestamp      TIMESTAMPTZ NOT NULL", &format!("timestamp      {ts} NOT NULL"))
+                .replace("shipped_at     TIMESTAMPTZ,", &format!("shipped_at     {shipped},"));
+            c.batch_execute(&ddl).unwrap();
+            match (PostgresStore::connect(&dsn, table), refused) {
+                (Err(e), Some(p)) => {
+                    let e = e.to_string();
+                    assert!(e.contains("column timestamp") && e.contains(&format!("{p} fractional digits")), "{table}: {e}");
+                }
+                (Ok(store), None) => {
+                    let mut r = make_row("evt-tz6", "TZ6");
+                    r.timestamp = "2026-05-07T00:00:00.123456Z".into();
+                    store.insert(&r).unwrap();
+                    assert!(crate::chain::verify_chain(&store.chain_rows(&Filter::default()).unwrap()).ok, "{table}");
+                }
+                (got, want) => panic!("{table}: got {:?}, want refused {want:?}", got.err()),
+            }
+            c.batch_execute(&format!("DROP TABLE IF EXISTS {table}")).unwrap();
+        }
+        c.batch_execute("DROP DOMAIN IF EXISTS fasten_sc_ts3").unwrap();
+    }
 
     /// Every write lands in Go's own table, the columns stay TIMESTAMPTZ,
     /// and the chain still verifies, in any session time zone.
