@@ -165,3 +165,43 @@ fn a_failed_reconnect_leaves_out_the_driver_message() {
     drop(store);
     admin.batch_execute(&format!("DROP TABLE IF EXISTS {}; REVOKE CREATE ON SCHEMA public FROM {role}; DROP ROLE IF EXISTS {role}", t.1)).ok();
 }
+
+/// A write whose connection ends at every COMMIT runs once more, and no
+/// more; a connection lost on that second run is not kept, so the next call
+/// starts on a new one and does not spend its second run reconnecting.
+#[test]
+fn a_write_lost_twice_leaves_no_dead_connection() {
+    let Some(dsn) = dsn() else { return };
+    let t = Table::new(&dsn, "fasten_pool_twice");
+    let store = PostgresStore::connect_pooled(&dsn, &t.1, 1).unwrap();
+    let table = &t.1;
+    let mut admin = fasten_core::store::postgres::connect_client(&dsn).unwrap();
+    admin
+        .batch_execute(&format!(
+            "DROP SEQUENCE IF EXISTS {table}_calls; CREATE SEQUENCE {table}_calls;
+             CREATE OR REPLACE FUNCTION {table}_kill() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 IF NEW.id LIKE 'kill-%' THEN
+                     PERFORM nextval('{table}_calls');
+                     PERFORM pg_terminate_backend(pg_backend_pid());
+                 END IF;
+                 RETURN NULL;
+             END $$;
+             CREATE CONSTRAINT TRIGGER {table}_kill AFTER INSERT ON {table}
+                 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION {table}_kill();"
+        ))
+        .unwrap();
+    let calls = |admin: &mut pg::Client| -> i64 {
+        admin
+            .query_one(&format!("SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM {table}_calls") as &str, &[])
+            .unwrap()
+            .get(0)
+    };
+    for (i, want) in [(1, 2), (2, 4), (3, 6)] {
+        assert!(store.insert(&row(&format!("kill-{i}"), "node-k")).is_err());
+        assert_eq!(calls(&mut admin), want, "each write runs twice");
+    }
+    store.insert(&row("ok-1", "node-k")).unwrap();
+    assert_eq!(store.chain_rows(&Filter { source_node_id: Some("node-k".into()), ..Default::default() }).unwrap().len(), 1);
+    admin.batch_execute(&format!("DROP TABLE IF EXISTS {table}; DROP SEQUENCE IF EXISTS {table}_calls; DROP FUNCTION IF EXISTS {table}_kill()")).ok();
+}

@@ -497,7 +497,14 @@ impl PostgresStore {
             return r;
         }
         *slot = None;
-        f(slot.insert(Inner::connect(&self.dsn, &self.insert_sql, self.readonly).map_err(|e| reconnect_failed(&e))?))
+        let inner = slot.insert(Inner::connect(&self.dsn, &self.insert_sql, self.readonly).map_err(|e| reconnect_failed(&e))?);
+        let r = f(inner);
+        // Lost again: the next call starts on a new connection, not on one
+        // the client has yet to find closed.
+        if matches!(&r, Err(Error::Postgres(e)) if connection_lost(e) || inner.client.is_closed()) {
+            *slot = None;
+        }
+        r
     }
 
     /// Run `f` once on the live connection, replacing a connection that
