@@ -34,7 +34,7 @@ public final class FastenStore {
     public init(backend: String, connstr: String, table: String = "audit_log") throws {
         var errPtr: UnsafeMutablePointer<CChar>? = nil
         var h: OpaquePointer? = nil
-        let rc = fasten_store_open(backend, connstr, table, nil, &h, &errPtr)
+        let rc = fasten_store_connect(backend, connstr, table, nil, &h, &errPtr)
         guard rc == FASTEN_OK, let h else {
             let msg = errPtr.map { String(cString: $0) } ?? "unknown error"
             errPtr.map { fasten_store_free_str($0) }

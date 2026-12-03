@@ -290,7 +290,7 @@ pub(crate) unsafe fn open_into<T>(
 /// and set `*out_store` to its handle. `options_json` is NULL or
 /// [`OpenOptions`] as JSON.
 #[no_mangle]
-pub unsafe extern "C" fn fasten_store_open(
+pub unsafe extern "C" fn fasten_store_connect(
     backend: *const c_char,
     connstr: *const c_char,
     table: *const c_char,
@@ -304,7 +304,7 @@ pub unsafe extern "C" fn fasten_store_open(
 /// Open an existing audit table read-only: nothing is created or altered,
 /// and every write is refused. A missing table is an error.
 #[no_mangle]
-pub unsafe extern "C" fn fasten_store_open_readonly(
+pub unsafe extern "C" fn fasten_store_connect_readonly(
     backend: *const c_char,
     connstr: *const c_char,
     table: *const c_char,
@@ -329,7 +329,7 @@ fn refused_for(e: Error, row: &Row) -> Error {
 /// `monotonic_seq` 0 means the store allocates the next seq for the node and
 /// seals the row into the node's hash chain.
 ///
-/// `handle`:    handle returned by `fasten_store_open`; must be non-null.
+/// `handle`:    handle returned by `fasten_store_connect`; must be non-null.
 /// `row_json`:  UTF-8 JSON object matching the fasten wire schema.
 /// `out_err`:   set on error; may be NULL.
 ///
@@ -869,7 +869,7 @@ mod tests {
         unsafe {
             let mut err: *mut c_char = std::ptr::null_mut();
             let mut h: *mut FastenStoreHandle = std::ptr::null_mut();
-            let rc = fasten_store_open(
+            let rc = fasten_store_connect(
                 cs("sqlite").as_ptr(), cs(":memory:").as_ptr(), cs("audit_log").as_ptr(), std::ptr::null(), &mut h, &mut err,
             );
             assert_eq!(rc, FastenErrorCode::Ok);
@@ -917,7 +917,7 @@ mod tests {
         unsafe {
             let mut err: *mut c_char = std::ptr::null_mut();
             let mut h: *mut FastenStoreHandle = std::ptr::null_mut();
-            let rc = fasten_store_open(
+            let rc = fasten_store_connect(
                 cs("sqlite").as_ptr(), cs(":memory:").as_ptr(), cs("audit_log").as_ptr(), std::ptr::null(), &mut h, &mut err,
             );
             assert_eq!(rc, FastenErrorCode::Ok);

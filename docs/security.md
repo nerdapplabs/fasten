@@ -139,7 +139,7 @@ The runtime layout:
 
 **Postgres connections and TLS:** set `sslmode` in the DSN. Where the default is `prefer` (libpq, so Python; pgx; the Rust SDK and fasten-core, so the C++ stores), it uses TLS when the server offers it, without checking the server certificate, and otherwise connects in plaintext; it does not protect against an active attacker on the network.
 
-- Use `sslmode=verify-full` in every SDK: it encrypts and checks the server certificate and host name in Python (psycopg), Go (the `database/sql` driver you pass in, such as lib/pq or pgx), the Rust SDK and the fasten-core store (`fasten_store_open`), which the C++ Postgres store is.
+- Use `sslmode=verify-full` in every SDK: it encrypts and checks the server certificate and host name in Python (psycopg), Go (the `database/sql` driver you pass in, such as lib/pq or pgx), the Rust SDK and the fasten-core store (`fasten_store_connect`), which the C++ Postgres store is.
 - `sslmode=require` differs: libpq (Python) encrypts without checking the certificate, while the Rust SDK and fasten-core (so C++) check the certificate and host name. `verify-ca` checks the certificate but not the host name.
 - A DSN with only `hostaddr` uses TLS as libpq does: the Rust SDK and fasten-core check the certificate against that address.
 

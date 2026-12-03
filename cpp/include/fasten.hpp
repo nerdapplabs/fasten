@@ -84,7 +84,7 @@ extern "C" {
     void fasten_store_close(struct FastenStore* store);
     typedef void (*FastenSysLogFn)(const char* event_json, void* userdata);
     typedef void (*FastenStoredRowFn)(const char* row_json, void* userdata);
-    int32_t fasten_drainer_install(
+    int32_t fasten_drainer_start(
         struct FastenStore* store, const char* config_json,
         FastenSysLogFn sys_log, void* sys_log_userdata,
         FastenStoredRowFn on_stored, void* on_stored_userdata, char** out_err);
@@ -96,7 +96,7 @@ extern "C" {
     int32_t fasten_drainer_stats_json(
         struct FastenStore* store, char** out_json, char** out_err);
     void fasten_drainer_close(struct FastenStore* store);
-    int32_t fasten_store_open(
+    int32_t fasten_store_connect(
         const char* backend, const char* connstr, const char* table,
         const char* options_json, struct FastenStore** out_store, char** out_err);
     int32_t fasten_store_insert_returning(
@@ -986,10 +986,10 @@ class CFastenDrainer {
             if (kv.second > 0) config += std::string(",\"") + kv.first + "\":" + std::to_string(kv.second);
         }
         config += "}";
-        int32_t rc = fasten_drainer_install(
+        int32_t rc = fasten_drainer_start(
             store_, config.c_str(), &CFastenDrainer::sys_log_, this, nullptr, nullptr, &err);
         if (rc != 0) {
-            std::string msg = err ? err : "fasten_drainer_install failed";
+            std::string msg = err ? err : "fasten_drainer_start failed";
             if (err) fasten_store_free_str(err);
             fasten_store_close(store_);
             delete sink_ref_;
@@ -1793,7 +1793,7 @@ public:
         : kind_(kind)
     {
         char* err = nullptr;
-        const int32_t rc = fasten_store_open(backend, connstr.c_str(), table.c_str(),
+        const int32_t rc = fasten_store_connect(backend, connstr.c_str(), table.c_str(),
                                              options_json, &store_, &err);
         if (rc != 0) {
             const std::string msg = std::string("fasten ") + kind_ + ": " + take_(err);

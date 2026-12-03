@@ -14,7 +14,7 @@
  *
  * Ownership rules
  * ---------------
- * 1. A handle fasten_store_open() sets is owned by the caller.
+ * 1. A handle fasten_store_connect() sets is owned by the caller.
  *    Release it with fasten_store_close().
  * 2. Error strings written into *out_err, and JSON output strings written into
  *    *out_rows_json, are heap-allocated by the library.  The caller must free
@@ -41,7 +41,7 @@ extern "C" {
 
 /**
  * Opaque audit-store handle. Do not inspect or allocate directly.
- * Get one from fasten_store_open(); release it with fasten_store_close().
+ * Get one from fasten_store_connect(); release it with fasten_store_close().
  */
 typedef struct FastenStore FastenStore;
 
@@ -96,7 +96,7 @@ typedef enum {
  *          FASTEN_ERR_BACKEND when the database cannot be opened or the
  *          table cannot be created; *out_store is left NULL on failure.
  */
-FastenErrorCode fasten_store_open(
+FastenErrorCode fasten_store_connect(
     const char*   backend,
     const char*   connstr,
     const char*   table,
@@ -121,7 +121,7 @@ void fasten_store_close(FastenStore* store);
  * Duplicate rows (same `id`) are silently ignored; the operation is
  * idempotent.
  *
- * @param store    Non-null handle from fasten_store_open().
+ * @param store    Non-null handle from fasten_store_connect().
  * @param row_json UTF-8 JSON object matching the fasten wire schema.
  *                 Required fields: id, wire_version, origin_id,
  *                 monotonic_seq, timestamp, code, action, severity,
