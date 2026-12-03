@@ -295,6 +295,23 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   whose `pii_in_detail` is a boolean, as in older Go tables, keeps working
   without the `pii` index.
 
+### Changed: Rust's PostgreSQL audit store runs on fasten-core's
+
+- Rust: `PostgresStore` is fasten-core's PostgreSQL store, as `SqliteStore`
+  already was SQLite's, and the SDK no longer depends on the `postgres`
+  crate. It holds up to 4 connections; `PostgresStore::with_pool_size`
+  sets another number.
+- Rust: a new PostgreSQL table enforces one row per node and seq with
+  `uq_<table>_node_seq`, and gets the `unshipped` and `pii` indexes.
+- Rust: a write whose connection ends during COMMIT runs once more on a
+  new connection, reading first what is stored under its id, so a COMMIT
+  that took effect is returned rather than written twice. It used to fail
+  without running again.
+- Rust: `PostgresStore::redact_rows` returns the ids it was given, as
+  `SqliteStore::redact_rows` does; it returned only the rows it matched.
+- Rust: a failed reconnect reads `audit store: cannot connect again
+  (postgres <SQLSTATE>)`, and a failed read `audit store read: ...`.
+
 ### Added: the reader's audit reads in fasten-core
 
 - fasten-core: the reader's audit reads over the C ABI on SQLite and

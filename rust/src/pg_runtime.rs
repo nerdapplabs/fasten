@@ -28,8 +28,6 @@ impl<T: Send + 'static> DropOffRuntime<T> {
     }
 }
 
-/// A store's connection.
-pub(crate) type Conn = DropOffRuntime<pg::Client>;
 
 /// Drops `value` on a new thread. If the OS refuses one, it is leaked
 /// rather than dropped here: dropping it on the runtime thread panics, and
