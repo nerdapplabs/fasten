@@ -140,6 +140,10 @@ fn reads_on_postgres() {
     {
         check("postgres", &open("postgres", &dsn, &table));
     }
+    // A pool size above 0 opens; 0 is refused. SQLite ignores it.
+    assert!(open_code("postgres", &dsn, &table, Some(r#"{"pool_size": 2}"#)).is_ok());
+    assert_eq!(open_code("postgres", &dsn, &table, Some(r#"{"pool_size": 0}"#)).err().unwrap().0, FastenErrorCode::ErrBadJson);
+    assert!(open_code("sqlite", ":memory:", "audit_log", Some(r#"{"pool_size": 2}"#)).is_ok());
     let mut c = fasten_core::store::postgres::connect_client(&dsn).unwrap();
     let _ = c.batch_execute(&format!("DROP TABLE IF EXISTS {table}"));
 }

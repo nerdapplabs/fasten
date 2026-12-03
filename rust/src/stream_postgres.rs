@@ -11,8 +11,8 @@ type Core = fasten_core::store::stream_postgres::PostgresStreamStore;
 /// Postgres stream stores use (spec persistent-streams.md §2), so any SDK
 /// reads and appends to what another wrote.
 ///
-/// The store holds one connection. A connection found closed is opened
-/// again before the next call. A read or purge that loses its connection
+/// The store holds up to four connections, opened as calls overlap. A
+/// connection found closed is opened again before the next call. A read or purge that loses its connection
 /// (by the rule of [`crate::PostgresStore`]: a socket error, a closed
 /// client, or SQLSTATE class 08 or 57 other than 57014) runs once more on a
 /// new one. An INSERT is never run again, since it may have committed: the

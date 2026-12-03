@@ -262,6 +262,41 @@ mod tls_tests {
     }
 }
 
+/// Connections a store opens at most when no size is given: one is opened
+/// at connect, the rest when calls overlap.
+pub const DEFAULT_POOL_SIZE: usize = 4;
+
+/// A store's connections: `size` slots, each connected when first used. A
+/// call takes a free slot, or waits for one; a slot holds `None` until it
+/// connects, and again after its connection is found lost.
+pub(crate) struct Pool<T> {
+    slots: Vec<Mutex<Option<T>>>,
+    next: std::sync::atomic::AtomicUsize,
+}
+
+impl<T> Pool<T> {
+    /// A pool of `size` slots (at least one), the first holding `first`.
+    pub(crate) fn new(size: usize, first: T) -> Self {
+        let mut slots: Vec<Mutex<Option<T>>> = (0..size.max(1)).map(|_| Mutex::new(None)).collect();
+        slots[0] = Mutex::new(Some(first));
+        Self { slots, next: std::sync::atomic::AtomicUsize::new(0) }
+    }
+
+    /// A free slot, or the next one in turn once it is free.
+    pub(crate) fn checkout(&self) -> std::sync::MutexGuard<'_, Option<T>> {
+        let n = self.slots.len();
+        let start = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % n;
+        for i in 0..n {
+            match self.slots[(start + i) % n].try_lock() {
+                Ok(slot) => return slot,
+                Err(std::sync::TryLockError::Poisoned(p)) => return p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+        }
+        self.slots[start].lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// How long a call that must run once waits to learn whether an idle
 /// connection still works.
 const VALID_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -275,7 +310,7 @@ struct TzColumns {
 }
 
 pub struct PostgresStore {
-    inner: Mutex<Inner>,
+    pool: Pool<Inner>,
     table: String,
     bare: String,          // bare name used for index identifiers
     dsn: String,           // retained for reconnect
@@ -312,6 +347,12 @@ impl PostgresStore {
     ///           (`"audit.audit_log"`).  Both parts must match
     ///           `[A-Za-z_][A-Za-z0-9_]*`.
     pub fn connect(dsn: &str, table: &str) -> Result<Self, Error> {
+        Self::connect_pooled(dsn, table, DEFAULT_POOL_SIZE)
+    }
+
+    /// [`PostgresStore::connect`], with at most `pool_size` connections
+    /// (at least one): calls that overlap run on their own connections.
+    pub fn connect_pooled(dsn: &str, table: &str, pool_size: usize) -> Result<Self, Error> {
         validate_table_name(table)?;
 
         let (schema, bare) = split_table(table);
@@ -321,7 +362,7 @@ impl PostgresStore {
         let types = column_types(&mut client, bare, schema)?;
         let insert_sql = build_insert_sql(table, &types);
         let stmt = client.prepare(&insert_sql)?;
-        Ok(Self::new(Inner { client, stmt: Some(stmt) }, table, dsn, insert_sql, false, &types))
+        Ok(Self::new(Inner { client, stmt: Some(stmt) }, table, dsn, insert_sql, false, &types, pool_size))
     }
 
     /// Connect to an existing audit table read-only: nothing is created or
@@ -368,10 +409,18 @@ impl PostgresStore {
         if !missing.is_empty() {
             return Err(Error::Store(format!("{table} is not an audit table: no {}", missing.join(", "))));
         }
-        Ok(Self::new(Inner { client, stmt: None }, table, dsn, insert_sql, true, &types))
+        Ok(Self::new(Inner { client, stmt: None }, table, dsn, insert_sql, true, &types, DEFAULT_POOL_SIZE))
     }
 
-    fn new(inner: Inner, table: &str, dsn: &str, insert_sql: String, readonly: bool, types: &[(String, String)]) -> Self {
+    fn new(
+        inner: Inner,
+        table: &str,
+        dsn: &str,
+        insert_sql: String,
+        readonly: bool,
+        types: &[(String, String)],
+        pool_size: usize,
+    ) -> Self {
         let tz = |col: &str| is_tz(types, col);
         let addable: Vec<_> = ROW_COLUMNS.into_iter().chain(CHAIN_COLUMNS).collect();
         let columns = select_list(
@@ -384,7 +433,7 @@ impl PostgresStore {
         );
         let (_, bare) = split_table(table);
         Self {
-            inner: Mutex::new(inner),
+            pool: Pool::new(pool_size, inner),
             table: table.to_owned(),
             bare: bare.to_owned(),
             dsn: dsn.to_owned(),
@@ -425,17 +474,17 @@ impl PostgresStore {
     where
         F: Fn(&mut Inner) -> Result<R, Error>,
     {
-        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.client.is_closed() {
-            *guard = Inner::connect(&self.dsn, &self.insert_sql, self.readonly)?;
+        let mut slot = self.pool.checkout();
+        let inner = match slot.as_mut() {
+            Some(inner) if !inner.client.is_closed() => inner,
+            _ => slot.insert(Inner::connect(&self.dsn, &self.insert_sql, self.readonly)?),
+        };
+        let r = f(inner);
+        if !matches!(&r, Err(Error::Postgres(e)) if connection_lost(e) || inner.client.is_closed()) {
+            return r;
         }
-        match f(&mut guard) {
-            Err(Error::Postgres(ref e)) if connection_lost(e) || guard.client.is_closed() => {
-                *guard = Inner::connect(&self.dsn, &self.insert_sql, self.readonly)?;
-                f(&mut guard)
-            }
-            other => other,
-        }
+        *slot = None;
+        f(slot.insert(Inner::connect(&self.dsn, &self.insert_sql, self.readonly)?))
     }
 
     /// Run `f` once on the live connection, replacing a connection that
@@ -446,16 +495,23 @@ impl PostgresStore {
     where
         F: FnOnce(&mut Inner) -> Result<R, Error>,
     {
-        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.client.is_closed() || guard.client.is_valid(VALID_TIMEOUT).is_err() {
-            *guard = Inner::connect(&self.dsn, &self.insert_sql, self.readonly)?;
+        let mut slot = self.pool.checkout();
+        let healthy = slot.as_mut().is_some_and(|i| !i.client.is_closed() && i.client.is_valid(VALID_TIMEOUT).is_ok());
+        if !healthy {
+            *slot = None;
+            *slot = Some(Inner::connect(&self.dsn, &self.insert_sql, self.readonly)?);
         }
-        match f(&mut guard) {
-            Err(Error::Postgres(ref e)) if connection_lost(e) || guard.client.is_closed() => Err(Error::Store(format!(
+        let Some(inner) = slot.as_mut() else {
+            return Err(Error::Store(format!("{what}: no connection")));
+        };
+        let r = f(inner);
+        if matches!(&r, Err(Error::Postgres(e)) if connection_lost(e) || inner.client.is_closed()) {
+            *slot = None;
+            return Err(Error::Store(format!(
                 "{what}: the connection was lost while it ran, so its outcome is unknown; run it again"
-            ))),
-            other => other,
+            )));
         }
+        r
     }
 
     /// Write `row`, with `detail` as the text of its detail column or, when

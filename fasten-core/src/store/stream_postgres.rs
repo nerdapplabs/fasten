@@ -1,11 +1,9 @@
 //! Postgres store for the api or sys stream: the same table as the Python,
 //! Go and JS Postgres stream stores (spec persistent-streams.md §2).
 
-use std::sync::Mutex;
-
 use pg::types::ToSql;
 
-use super::postgres::{connect_client, connection_lost};
+use super::postgres::{connect_client, connection_lost, Pool, DEFAULT_POOL_SIZE};
 use super::stream::{
     count_sql, ddl, insert_sql, lifted_values, purge_sql, search_sql, select_sql, StreamFilter, StreamParam,
     StreamPayload, StreamStore, INDEXED_FIELDS,
@@ -15,8 +13,8 @@ use crate::validate::{split_table, validate_table_name};
 
 /// One stream's table in Postgres.
 ///
-/// The store holds one connection. A connection found closed is opened again
-/// before the next call. A read that loses its connection (a socket error, a
+/// The store holds up to its pool size of connections, opened as calls
+/// overlap. A connection found closed is opened again before the next call. A read that loses its connection (a socket error, a
 /// closed client, or SQLSTATE class 08 or 57 other than 57014) runs once more
 /// on a new one. An insert or purge is never run again: it may have
 /// committed, and a second purge would report another count, so it fails.
@@ -24,7 +22,7 @@ pub struct PostgresStreamStore {
     dsn: String,
     table: String,
     insert_sql: String,
-    client: Mutex<Option<pg::Client>>,
+    pool: Pool<pg::Client>,
 }
 
 impl std::fmt::Debug for PostgresStreamStore {
@@ -66,20 +64,26 @@ impl PostgresStreamStore {
     /// `table` is a name or `schema.name`. `sslmode` is handled as for the
     /// audit store.
     pub fn connect(dsn: &str, table: &str) -> Result<Self, Error> {
+        Self::connect_pooled(dsn, table, DEFAULT_POOL_SIZE)
+    }
+
+    /// [`PostgresStreamStore::connect`], with at most `pool_size`
+    /// connections (at least one).
+    pub fn connect_pooled(dsn: &str, table: &str, pool_size: usize) -> Result<Self, Error> {
         validate_table_name(table)?;
         let (schema, bare) = split_table(table);
         let ddl = ddl(table, bare, true)?;
         let insert_sql = insert_sql(table, |n| format!("${n}"))?;
         let mut client = connect_client(dsn)?;
         bootstrap(&mut client, table, schema, &ddl)?;
-        Ok(Self { dsn: dsn.to_string(), table: table.to_string(), insert_sql, client: Mutex::new(Some(client)) })
+        Ok(Self { dsn: dsn.to_string(), table: table.to_string(), insert_sql, pool: Pool::new(pool_size, client) })
     }
 
     /// Run `f` on the connection, opening one first when there is none or it
     /// has closed. With `retry`, a call that loses its connection runs once
     /// more on a new one.
     fn call<T>(&self, retry: bool, f: impl Fn(&mut pg::Client) -> Result<T, pg::Error>) -> Result<T, Error> {
-        let mut guard = self.client.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self.pool.checkout();
         for attempt in 0..2 {
             if guard.as_ref().is_none_or(pg::Client::is_closed) {
                 *guard = None;
@@ -228,7 +232,8 @@ mod tests {
     fn a_lost_connection_does_not_rerun_an_insert() {
         let Some(dsn) = dsn() else { return };
         let table = uniq("lost");
-        let s = PostgresStreamStore::connect(&dsn, &table).unwrap();
+        // One connection, so the next call meets the ended session.
+        let s = PostgresStreamStore::connect_pooled(&dsn, &table, 1).unwrap();
         s.insert(&row(json!({ "request_id": "before" }))).unwrap();
         let mut admin = connect_client(&dsn).unwrap();
         // End the store's session: its last query named the table.
@@ -263,7 +268,8 @@ mod tests {
     fn a_lost_connection_reruns_reads_but_not_a_purge() {
         let Some(dsn) = dsn() else { return };
         let table = uniq("rerun");
-        let s = PostgresStreamStore::connect(&dsn, &table).unwrap();
+        // One connection, so the next call meets the ended session.
+        let s = PostgresStreamStore::connect_pooled(&dsn, &table, 1).unwrap();
         s.insert(&row(json!({ "request_id": "a", "timestamp": "2026-01-01T00:00:00.000000Z" }))).unwrap();
         s.insert(&row(json!({ "request_id": "b" }))).unwrap();
         assert_eq!(kill(&dsn, &table), 1);

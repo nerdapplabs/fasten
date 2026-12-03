@@ -276,6 +276,12 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `retry_max_ms`, `retry_jitter`, `max_attempts`), each above 0 when
   given; an unknown key is an error. `on_stored` receives each row as the
   store sealed it.
+- fasten-core: a PostgreSQL store, audit or log, holds up to 4 connections
+  (`{"pool_size": n}` when opening sets another number), so reads that
+  overlap no longer wait for each other or for a write. Connections open as
+  calls overlap; writes on one node still make one chain.
+- Rust: `PostgresStreamStore` holds up to 4 connections, through
+  fasten-core's store.
 
 ### Added: the reader's audit reads in fasten-core
 

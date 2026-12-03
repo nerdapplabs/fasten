@@ -96,8 +96,11 @@ typedef enum {
  *                 [A-Za-z_][A-Za-z0-9_]*.
  *                 The schema and table are auto-created if absent.
  * @param options_json  NULL, or a JSON object: {"wal": false} turns off
- *                 SQLite's WAL (on by default; PostgreSQL has nothing to
- *                 set). Any other key is FASTEN_ERR_BAD_JSON.
+ *                 SQLite's WAL (on by default); {"pool_size": n} lets a
+ *                 PostgreSQL store hold up to n connections (default 4,
+ *                 n above 0), opened as calls overlap. Each backend ignores
+ *                 the other's option; any other key or a pool_size of 0 is
+ *                 FASTEN_ERR_BAD_JSON.
  * @param out_store  Non-null; set on success to the handle. Close it with
  *                 fasten_store_close().
  * @param out_err  On failure: set to a heap-allocated error string (free with
@@ -1294,9 +1297,9 @@ typedef struct FastenStreamStore FastenStreamStore;
  *                      PostgreSQL; sslmode as for fasten_store_open().
  * @param table         A name, or for PostgreSQL also "schema.name"; the
  *                      schema is created if absent.
- * @param options_json  NULL, or a JSON object: {"wal": false} turns off
- *                      SQLite's WAL (on by default; PostgreSQL ignores it).
- *                      Any other key is FASTEN_ERR_BAD_JSON.
+ * @param options_json  NULL, or a JSON object, as for fasten_store_open():
+ *                      {"wal": false} for SQLite, {"pool_size": n} for
+ *                      PostgreSQL.
  * @param out_store     Non-null; set on success to the handle. Close it
  *                      with fasten_stream_close().
  * @param out_err       Set on failure; may be NULL.
@@ -1305,8 +1308,9 @@ typedef struct FastenStreamStore FastenStreamStore;
  *         refuses, FASTEN_ERR_BAD_BACKEND for an unknown backend,
  *         FASTEN_ERR_BACKEND when the database cannot be opened.
  *
- * A PostgreSQL store holds one connection, opened again when found closed.
- * A read or count that loses its connection runs once more on a new one.
+ * A PostgreSQL store holds up to its pool size of connections, each opened
+ * again when found closed. A read or count that loses its connection runs
+ * once more on a new one.
  * An insert or purge is never run again, since it may have committed, so
  * it fails instead.
  */

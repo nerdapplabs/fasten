@@ -100,9 +100,9 @@ pub unsafe extern "C" fn fasten_stream_open(
             )?) as Box<dyn StreamStore>),
             #[cfg(feature = "postgres")]
             "postgres" => {
-                // WAL is SQLite's alone.
-                let _ = options.wal;
-                Ok(Box::new(crate::store::stream_postgres::PostgresStreamStore::connect(connstr, table)?) as Box<dyn StreamStore>)
+                let size = options.pool_size()?;
+                Ok(Box::new(crate::store::stream_postgres::PostgresStreamStore::connect_pooled(connstr, table, size)?)
+                    as Box<dyn StreamStore>)
             }
             other => Err(Error::UnknownBackend(other.to_owned())),
         }?;

@@ -187,12 +187,28 @@ unsafe fn result_to_rc(
 }
 
 /// Options for opening a store, as JSON: `{"wal": false}` turns off
-/// `SQLite`'s WAL, which is on by default; Postgres has nothing to set. Any
-/// other key is an error.
+/// `SQLite`'s WAL, which is on by default; `{"pool_size": n}` lets a Postgres
+/// store hold up to n connections (default 4). Each backend ignores the
+/// other's option; any other key is an error.
 #[derive(serde::Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct OpenOptions {
+    #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
     pub(crate) wal: Option<bool>,
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    pub(crate) pool_size: Option<u32>,
+}
+
+impl OpenOptions {
+    /// The pool size: the default when not given, refused when 0.
+    #[cfg(feature = "postgres")]
+    pub(crate) fn pool_size(&self) -> Result<usize, Error> {
+        match self.pool_size {
+            None => Ok(crate::store::postgres::DEFAULT_POOL_SIZE),
+            Some(0) => Err(Error::BadRow("open options: pool_size must be above 0".into())),
+            Some(n) => Ok(usize::try_from(n).unwrap_or(usize::MAX)),
+        }
+    }
 }
 
 /// The options in `json`, or the defaults when it is NULL.
@@ -214,12 +230,9 @@ unsafe fn open_handle(
     let backend = read_req(backend)?;
     let connstr = read_req(connstr)?;
     let table = read_req(table)?;
-    // The options are SQLite's alone; built without a backend, every name
-    // is unknown.
-    #[cfg(not(feature = "sqlite"))]
-    let _ = options;
+    // Built without a backend, every name is unknown.
     #[cfg(not(any(feature = "sqlite", feature = "postgres")))]
-    let _ = (connstr, table, readonly);
+    let _ = (connstr, table, options, readonly);
     let store: Arc<dyn Store> = match backend {
         #[cfg(feature = "sqlite")]
         "sqlite" if readonly => Ok(Arc::new(crate::store::sqlite::SqliteStore::open_readonly(connstr, table)?) as Arc<dyn Store>),
@@ -230,7 +243,10 @@ unsafe fn open_handle(
             Ok(Arc::new(crate::store::postgres::PostgresStore::connect_readonly(connstr, table)?) as Arc<dyn Store>)
         }
         #[cfg(feature = "postgres")]
-        "postgres" => Ok(Arc::new(crate::store::postgres::PostgresStore::connect(connstr, table)?) as Arc<dyn Store>),
+        "postgres" => {
+            Ok(Arc::new(crate::store::postgres::PostgresStore::connect_pooled(connstr, table, options.pool_size()?)?)
+                as Arc<dyn Store>)
+        }
         other => Err(Error::UnknownBackend(other.to_owned())),
     }?;
     Ok(Box::into_raw(Box::new(FastenStoreHandle::new(store, false))))

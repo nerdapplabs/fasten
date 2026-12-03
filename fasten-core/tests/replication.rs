@@ -294,7 +294,9 @@ mod postgres {
         /// A store on this table whose connection is named after it.
         fn store(&self) -> PostgresStore {
             let sep = if self.dsn.contains('?') { '&' } else { '?' };
-            PostgresStore::connect(&format!("{}{sep}application_name={}", self.dsn, self.name), &self.name).unwrap()
+            // One connection: these tests end it and count it.
+            PostgresStore::connect_pooled(&format!("{}{sep}application_name={}", self.dsn, self.name), &self.name, 1)
+                .unwrap()
         }
 
         /// End the store's connection, as a server restart would.
@@ -410,7 +412,8 @@ mod postgres {
         // The table is created without the timeout: on a busy runner its DDL
         // can take longer than 300ms, and only the insert below is under test.
         drop(PostgresStore::connect(&dsn, &t.name).unwrap());
-        let store = PostgresStore::connect(&timed, &t.name).unwrap();
+        // One connection, so the same one is checked before and after.
+        let store = PostgresStore::connect_pooled(&timed, &t.name, 1).unwrap();
         // Advisory locks are shared by the whole database, so this test locks a
         // node no other test uses: under its timeout, another test's lock on the
         // same node would fail an insert that should succeed.
