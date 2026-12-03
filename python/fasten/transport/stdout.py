@@ -1,4 +1,5 @@
 """JSON lines on stdout, one per row, with a ``shape`` of sys, api or audit.
+An ``output`` function given to init() receives each line instead.
 
 sys and api rows are also kept in an in-memory ring (or a stream store, if
 configured) for the reader. Audit rows are read from the audit store.
@@ -11,7 +12,7 @@ from __future__ import annotations
 import json
 import sys
 import threading
-from typing import Any
+from typing import Any, Callable, Optional
 
 from ..context import is_sentinel, mint_sentinel
 from ..redact import Redactor
@@ -21,20 +22,26 @@ from ..store.stream import StreamStore
 _warned_stdout = False
 
 
-def _write_stdout(line: str) -> None:
-    """Write one line to stdout. A failed write (a closed pipe, or no stdout
-    under pythonw) must not stop the row being stored (spec 4), so it costs
-    only the line, and stderr says so once per process."""
+def _stdout(line: str) -> None:
+    sys.stdout.write(line + "\n")
+    sys.stdout.flush()
+
+
+def _write_line(output: Callable[[str], None], line: str) -> None:
+    """Hand one line to ``output``. A failed write (a closed pipe, no stdout
+    under pythonw, or an output function that raises) must not stop the row
+    being stored (spec 4), so it costs only the line, and stderr says so once
+    per process."""
     global _warned_stdout
     try:
-        sys.stdout.write(line + "\n")
-        sys.stdout.flush()
+        output(line)
     except Exception as exc:  # noqa: BLE001  any failure: EPIPE, None, closed
         if _warned_stdout:
             return
         _warned_stdout = True
         try:
-            sys.stderr.write(f"fasten: stdout write failed ({type(exc).__name__}); "
+            where = "stdout" if output is _stdout else "output"
+            sys.stderr.write(f"fasten: {where} write failed ({type(exc).__name__}); "
                              "rows are still stored\n")
         except Exception:  # noqa: BLE001  stderr can be gone too
             pass
@@ -57,7 +64,11 @@ class StdoutTransport:
         service_id: str = "",
         boot_request_id: str | None = None,
         redactor: Redactor | None = None,
+        output: Optional[Callable[[str], None]] = None,
     ) -> None:
+        # Each line this transport would print to stdout goes here instead:
+        # the JSON object, without a newline.
+        self._output = output if output is not None else _stdout
         self._syslog = RingBuffer(maxlen=maxlen)
         self._api = RingBuffer(maxlen=maxlen)
         self._api_store = api_store
@@ -132,7 +143,7 @@ class StdoutTransport:
         row = self._redact(row)
         self._syslog.push(row)
         self._persist(self._syslog_store, row, "syslog")
-        _write_stdout(json.dumps({"shape": "sys", **row}, default=str))
+        _write_line(self._output, json.dumps({"shape": "sys", **row}, default=str))
 
     def push_syslog(self, row: dict[str, Any]) -> None:
         """Like write_syslog() but without the stdout line."""
@@ -212,7 +223,7 @@ class StdoutTransport:
         row = self._redact(row)
         self._api.push(row)
         self._persist(self._api_store, row, "api")
-        _write_stdout(json.dumps({"shape": "api", **row}, default=str))
+        _write_line(self._output, json.dumps({"shape": "api", **row}, default=str))
 
     def push_api(self, row: dict[str, Any]) -> None:
         """Like write_api() but without the stdout line."""
@@ -244,7 +255,6 @@ class StdoutTransport:
         return self._api.count(**filters)
 
     def write_audit(self, row: dict[str, Any]) -> None:
-        """Write an audit row to stdout. Storing it is the Engine's job. A failed
-        write raises, so the caller logs which row lost its line."""
-        sys.stdout.write(json.dumps({"shape": "audit", **row}, default=str) + "\n")
-        sys.stdout.flush()
+        """Write an audit row to the output. Storing it is the Engine's job. A
+        failed write raises, so the caller logs which row lost its line."""
+        self._output(json.dumps({"shape": "audit", **row}, default=str))

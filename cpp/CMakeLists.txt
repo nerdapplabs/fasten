@@ -113,6 +113,13 @@ if(FASTEN_BUILD_TESTS)
     endif()
     add_test(NAME redact_env_keys_smoke COMMAND redact_env_keys_smoke)
 
+    add_executable(output_smoke tests/output_smoke.cpp)
+    target_link_libraries(output_smoke PRIVATE fasten)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(output_smoke PRIVATE pthread)
+    endif()
+    add_test(NAME output_smoke COMMAND output_smoke)
+
     add_executable(redact_invalid_utf8_smoke tests/redact_invalid_utf8_smoke.cpp)
     target_link_libraries(redact_invalid_utf8_smoke PRIVATE fasten)
     if(UNIX AND NOT APPLE)
