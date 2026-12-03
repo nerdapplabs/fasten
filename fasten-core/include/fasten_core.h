@@ -1424,13 +1424,12 @@ FastenErrorCode fasten_stream_purge(
  * stored: a different row under its id, an unsealed row where a sealed one
  * is required, a seq out of range, a timestamp that is not RFC 3339, an
  * origin_id that is not the id, a callback store's FASTEN_INSERT_REJECTED,
+ * a row with a seq of its own at a (source_node_id, monotonic_seq) another
+ * row holds, text with a NUL byte on PostgreSQL (out_err names the field),
  * or a database error the row will always meet: on PostgreSQL SQLSTATE
  * class 22 (data), 23 (constraint) or 54 (a size limit), on SQLite a
  * constraint or type mismatch. Do not retry it. A PostgreSQL error's text
  * ends with its SQLSTATE, as "(SQLSTATE 54000)".
- * FASTEN_ERR_BACKEND is not always worth retrying: a (source_node_id,
- * monotonic_seq) clash on a row with its own seq is permanent too but
- * returns it; out_err says which.
  */
 
 #ifdef __cplusplus

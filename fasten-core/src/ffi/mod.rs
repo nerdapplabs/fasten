@@ -304,6 +304,16 @@ pub unsafe extern "C" fn fasten_store_open_readonly(
     open_into(out_store, out_err, || open_handle(backend, connstr, table, &OpenOptions::default(), true))
 }
 
+/// A seq clash on a row with a seq of its own can never clear, so it is a
+/// refused row, as the drainer treats it; on an allocated row (seq 0) a
+/// retry takes the next seq.
+fn refused_for(e: Error, row: &Row) -> Error {
+    match e {
+        Error::SeqClash(msg) if row.monotonic_seq != 0 => Error::RowRejected(format!("seq clash: {msg}")),
+        e => e,
+    }
+}
+
 /// Insert a JSON-encoded audit row.
 ///
 /// `monotonic_seq` 0 means the store allocates the next seq for the node and
@@ -325,7 +335,7 @@ pub unsafe extern "C" fn fasten_store_insert(
         let json_str = read_req(row_json)?;
         let row: Row = serde_json::from_str(json_str)?;
         // `h` keeps close from freeing the handle until this returns.
-        h.store.insert(&row)?;
+        h.store.insert(&row).map_err(|e| refused_for(e, &row))?;
         Ok(())
     });
     result_to_rc(r, out_err)
@@ -353,7 +363,7 @@ pub unsafe extern "C" fn fasten_store_insert_returning(
         }
         let json_str = read_req(row_json)?;
         let row: Row = serde_json::from_str(json_str)?;
-        Ok(serde_json::to_string(&h.store.insert_stored(&row)?)?)
+        Ok(serde_json::to_string(&h.store.insert_stored(&row).map_err(|e| refused_for(e, &row))?)?)
     });
     match r {
         Ok(json) => {
