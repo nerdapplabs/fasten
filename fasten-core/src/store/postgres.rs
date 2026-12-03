@@ -1944,6 +1944,8 @@ CREATE INDEX IF NOT EXISTS idx_{table}_unshipped ON {table}(shipped_at) WHERE sh
         let sep = if dsn.contains('?') { '&' } else { '?' };
         let dsn_tz = format!("{dsn}{sep}options=-c%20TimeZone%3DAsia%2FKolkata");
         let dsn_tz = if dsn.starts_with("postgres") { dsn_tz } else { format!("{dsn} options='-c TimeZone=Asia/Kolkata'") };
+        let zone: String = connect_client(&dsn_tz).unwrap().query_one("SHOW TimeZone", &[]).unwrap().get(0);
+        assert_eq!(zone, "Asia/Kolkata", "the session zone took effect");
         let store = PostgresStore::connect(&dsn_tz, go).unwrap();
 
         // Allocating inserts, one with an offset and a sub-millisecond time.
