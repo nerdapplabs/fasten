@@ -516,7 +516,7 @@ pub fn sqlstate_rejects_row(sqlstate: &str) -> bool {
 
 /// `SQLite`'s constraint and datatype-mismatch errors.
 #[cfg(feature = "sqlite")]
-fn sqlite_rejects_row(e: &rusqlite::Error) -> bool {
+pub(crate) fn sqlite_rejects_row(e: &rusqlite::Error) -> bool {
     matches!(
         e.sqlite_error_code(),
         Some(rusqlite::ErrorCode::ConstraintViolation | rusqlite::ErrorCode::TypeMismatch)

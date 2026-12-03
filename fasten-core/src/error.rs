@@ -210,8 +210,17 @@ impl From<&Error> for FastenErrorCode {
             Error::RowRejected(_)      => FastenErrorCode::ErrRowRejected,
             Error::Seal(_)             => FastenErrorCode::ErrBackend,
             Error::BadRow(_)           => FastenErrorCode::ErrBadJson,
+            // A row the database can never take (a constraint, a data
+            // error, a size limit): refused, not retried, as the drainer
+            // treats it.
+            #[cfg(feature = "sqlite")]
+            Error::Sqlite(e) if crate::drainer::sqlite_rejects_row(e) => FastenErrorCode::ErrRowRejected,
             #[cfg(feature = "sqlite")]
             Error::Sqlite(_)           => FastenErrorCode::ErrBackend,
+            #[cfg(feature = "postgres")]
+            Error::Postgres(pg) if pg.code().is_some_and(|c| crate::drainer::sqlstate_rejects_row(c.code())) => {
+                FastenErrorCode::ErrRowRejected
+            }
             #[cfg(feature = "postgres")]
             Error::Postgres(_)         => FastenErrorCode::ErrBackend,
         }
@@ -252,7 +261,7 @@ mod tests {
 #[cfg(feature = "postgres")]
 fn postgres_text(e: &pg::Error) -> String {
     match e.as_db_error() {
-        Some(db) => format!("{e}: {}", db.message()),
+        Some(db) => format!("{e}: {} (SQLSTATE {})", db.message(), db.code().code()),
         None => e.to_string(),
     }
 }

@@ -289,6 +289,8 @@ mod tests {
         let err = s.insert(&StreamPayload::parse("{\"event\": \"a\\u0000b\"}").unwrap()).unwrap_err().to_string();
         assert!(err.starts_with("postgres: db error: "), "{err}");
         assert!(err.len() > "postgres: db error: ".len(), "{err}");
+        // A NUL is a data error, class 22: the text names its SQLSTATE.
+        assert!(err.contains("(SQLSTATE 22"), "{err}");
     }
 
     #[test]
