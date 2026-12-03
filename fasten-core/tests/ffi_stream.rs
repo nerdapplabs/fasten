@@ -309,6 +309,24 @@ fn close_waits_for_a_running_stream_call() {
     assert_eq!(again.count(None).unwrap(), 1);
 }
 
+/// A row the database will always refuse is FASTEN_ERR_ROW_REJECTED, so a
+/// caller drops it rather than retrying: on PostgreSQL a NUL in a text
+/// column (SQLSTATE 22021). SQLite stores it.
+#[test]
+fn a_row_the_database_always_refuses_is_rejected() {
+    for (backend, connstr) in backends() {
+        let s = open(backend, &connstr, &uniq("syslog"), None).unwrap();
+        let r = s.insert("{\"event\": \"a\\u0000b\"}");
+        if backend == "postgres" {
+            let (code, msg) = r.unwrap_err();
+            assert_eq!(code, FastenErrorCode::ErrRowRejected, "{msg}");
+            assert!(msg.contains("(SQLSTATE 22021)"), "{msg}");
+        } else {
+            r.unwrap();
+        }
+    }
+}
+
 #[test]
 fn search_ignores_case_beyond_ascii() {
     for (backend, connstr) in backends() {

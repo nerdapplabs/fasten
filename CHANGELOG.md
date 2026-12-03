@@ -337,6 +337,12 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `(tls)`), such as `(postgres 53300)` for too many clients, leaving out
   the driver's message, which can name the role. The first connect, when a
   store opens, still says what is wrong.
+- fasten-core: a database error a row will always meet (on PostgreSQL a
+  data error, a constraint or a size limit, SQLSTATE class 22, 23 or 54;
+  on SQLite a constraint or type mismatch) is `FASTEN_ERR_ROW_REJECTED`, so
+  a caller drops the row rather than retrying it; it was
+  `FASTEN_ERR_BACKEND`. A PostgreSQL error's text ends with its SQLSTATE,
+  as `(SQLSTATE 54000)`.
 - fasten-core: a PostgreSQL error from the server now carries its message,
   as `postgres: db error: <message>`, where it read only
   `postgres: db error`.
