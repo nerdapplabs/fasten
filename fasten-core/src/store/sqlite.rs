@@ -391,7 +391,7 @@ impl SqliteStore {
 
     /// Rows read as stored, each with the text of its `detail` column, so
     /// detail numbers are the tokens that were hashed.
-    fn chain_select(&self, sql: &str, params: &[&dyn rusqlite::ToSql]) -> Result<Vec<ChainRow>, Error> {
+    fn chain_select(&self, sql: &str, params: &[&dyn rusqlite::ToSql]) -> Result<Vec<ReplicatedRow>, Error> {
         let guard = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = guard.prepare(sql)?;
         let rows = stmt
@@ -399,7 +399,7 @@ impl SqliteStore {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(stmt);
         drop(guard);
-        rows.iter().map(|(row, detail)| chain_row(row, detail)).collect()
+        rows.iter().map(|(row, detail)| flagged(row, detail)).collect()
     }
 
     /// Write `row`, with `detail` as the text of its detail column or, when
@@ -500,7 +500,7 @@ impl Store for SqliteStore {
     /// Rows matching `q`, newest first (timestamp, then seq), at most
     /// `q.limit` (0 for all) after skipping `q.offset`. Read as stored, so
     /// detail numbers are exact.
-    fn read_rows(&self, q: &AuditQuery) -> Result<Vec<ChainRow>, Error> {
+    fn read_rows(&self, q: &AuditQuery) -> Result<Vec<ReplicatedRow>, Error> {
         let cols = &self.columns;
         // Unary +: without statistics SQLite would pick the node/seq index
         // and sort the node's whole history instead of walking idx_ts.
@@ -534,7 +534,7 @@ impl Store for SqliteStore {
     }
 
     /// Case-insensitive substring search of the `detail` text, newest first.
-    fn search_rows(&self, s: &AuditSearch) -> Result<Vec<ChainRow>, Error> {
+    fn search_rows(&self, s: &AuditSearch) -> Result<Vec<ReplicatedRow>, Error> {
         let cols = &self.columns;
         let mut conds = vec!["COALESCE(timestamp, '') >= ?1".to_string(), "fasten_fold(detail) LIKE ?2 ESCAPE '\\'".to_string()];
         let mut values: Vec<Box<dyn rusqlite::ToSql>> =
@@ -590,7 +590,7 @@ impl Store for SqliteStore {
     /// The node's newest `limit` rows by `monotonic_seq`, oldest first, read
     /// as stored: the doctor's chain sample. Ordering by seq, not time, so a
     /// clock step back does not read as a break.
-    fn chain_tail(&self, source_node_id: &str, limit: u32) -> Result<Vec<ChainRow>, Error> {
+    fn chain_tail(&self, source_node_id: &str, limit: u32) -> Result<Vec<ReplicatedRow>, Error> {
         let cols = &self.columns;
         let sql = format!(
             "SELECT {cols} FROM {} WHERE source_node_id = ?1 ORDER BY monotonic_seq DESC LIMIT ?2",
@@ -738,9 +738,7 @@ impl Store for SqliteStore {
                 .collect::<rusqlite::Result<Vec<_>>>()?,
         };
         drop(guard);
-        rows.iter()
-            .map(|(row, detail)| Ok(ReplicatedRow { row: chain_row(row, detail)?, pii_in_detail: row.pii_in_detail }))
-            .collect()
+        rows.iter().map(|(row, detail)| flagged(row, detail)).collect()
     }
 
     fn ingest_replicated(&self, rows: &[ReplicatedRow], local_node_id: Option<&str>) -> Result<IngestResult, Error> {
@@ -1084,6 +1082,11 @@ fn seq_column(r: &rusqlite::Row, idx: usize, owner: &str) -> rusqlite::Result<u6
 
 
 /// Map a rusqlite `Row` (column order from our SELECT) to a `Row` struct.
+/// A stored row as hashed, with its `pii_in_detail`, which the hash leaves out.
+fn flagged(row: &Row, detail: &str) -> Result<ReplicatedRow, Error> {
+    Ok(ReplicatedRow { row: chain_row(row, detail)?, pii_in_detail: row.pii_in_detail })
+}
+
 fn row_from_sqlite(r: &rusqlite::Row) -> rusqlite::Result<Row> {
     let detail_str: String = r.get(18)?;
     let detail = serde_json::from_str(&detail_str).unwrap_or(serde_json::Value::Null);

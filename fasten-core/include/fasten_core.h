@@ -729,7 +729,8 @@ void fasten_chain_verifier_free(FastenChainVerifier* verifier);
 /*
  * The audit reads the HTTP readers serve: newest first (timestamp, then
  * monotonic_seq), with the reader's filters. Rows come out as in the Chain
- * functions above, with every detail token as stored. A callback store does
+ * functions above, with every detail token as stored, and each with its
+ * pii_in_detail, which the hash leaves out. A callback store does
  * not read and returns FASTEN_ERR_BACKEND. Every output pointer must be
  * non-NULL.
  *

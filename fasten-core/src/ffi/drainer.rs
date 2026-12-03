@@ -90,11 +90,11 @@ impl Store for ArcStoreShim {
     fn chain_tips(&self) -> Result<Vec<crate::checkpoint::ChainTip>, Error> { self.0.chain_tips() }
     fn chain_nodes(&self) -> Result<Vec<String>, Error> { self.0.chain_nodes() }
     fn count(&self, f: &Filter) -> Result<u64, Error> { self.0.count(f) }
-    fn read_rows(&self, q: &crate::store::AuditQuery) -> Result<Vec<crate::chain::ChainRow>, Error> { self.0.read_rows(q) }
+    fn read_rows(&self, q: &crate::store::AuditQuery) -> Result<Vec<crate::replication::ReplicatedRow>, Error> { self.0.read_rows(q) }
     fn count_rows(&self, q: &crate::store::AuditQuery) -> Result<u64, Error> { self.0.count_rows(q) }
-    fn search_rows(&self, s: &crate::store::AuditSearch) -> Result<Vec<crate::chain::ChainRow>, Error> { self.0.search_rows(s) }
+    fn search_rows(&self, s: &crate::store::AuditSearch) -> Result<Vec<crate::replication::ReplicatedRow>, Error> { self.0.search_rows(s) }
     fn sources(&self, since: Option<&str>, until: Option<&str>) -> Result<Vec<crate::store::Source>, Error> { self.0.sources(since, until) }
-    fn chain_tail(&self, node: &str, limit: u32) -> Result<Vec<crate::chain::ChainRow>, Error> { self.0.chain_tail(node, limit) }
+    fn chain_tail(&self, node: &str, limit: u32) -> Result<Vec<crate::replication::ReplicatedRow>, Error> { self.0.chain_tail(node, limit) }
     fn list_unshipped(&self, limit: u32) -> Result<Vec<Row>, Error> { self.0.list_unshipped(limit) }
     fn mark_shipped(&self, ids: &[String]) -> Result<(), Error> { self.0.mark_shipped(ids) }
     fn purge(&self, before: &str, respect: bool) -> Result<u64, Error> { self.0.purge(before, respect) }

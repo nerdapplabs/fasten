@@ -6,7 +6,7 @@ use std::os::raw::c_char;
 use super::chain::{json_out, rows_json};
 use super::util::{read_opt, read_req, set_error};
 use super::{enter, guarded, FastenStoreHandle};
-use crate::chain::ChainRow;
+use crate::replication::ReplicatedRow;
 use crate::error::{Error, FastenErrorCode};
 use crate::store::{AuditQuery, AuditSearch};
 
@@ -28,7 +28,7 @@ pub unsafe extern "C" fn fasten_store_read(
     json_out(out_rows_json, out_err, || {
         let h = enter(handle)?;
         let rows = h.store.read_rows(&query(read_opt(query_json)?)?)?;
-        Ok(rows_json(rows.iter().map(ChainRow::to_value)))
+        Ok(rows_json(rows.iter().map(ReplicatedRow::to_value)))
     })
 }
 
@@ -71,7 +71,7 @@ pub unsafe extern "C" fn fasten_store_search(
         let h = enter(handle)?;
         let s: AuditSearch = serde_json::from_str(read_req(search_json)?)?;
         let rows = h.store.search_rows(&s)?;
-        Ok(rows_json(rows.iter().map(ChainRow::to_value)))
+        Ok(rows_json(rows.iter().map(ReplicatedRow::to_value)))
     })
 }
 
@@ -104,6 +104,6 @@ pub unsafe extern "C" fn fasten_store_chain_tail(
     json_out(out_rows_json, out_err, || {
         let h = enter(handle)?;
         let rows = h.store.chain_tail(read_req(node)?, limit)?;
-        Ok(rows_json(rows.iter().map(ChainRow::to_value)))
+        Ok(rows_json(rows.iter().map(ReplicatedRow::to_value)))
     })
 }

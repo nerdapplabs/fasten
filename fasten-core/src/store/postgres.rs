@@ -673,10 +673,10 @@ impl PostgresStore {
     }
 
     /// Chain rows from a statement over this table's select list.
-    fn chain_read(&self, sql: &str, values: &[Box<dyn ToSql + Sync>]) -> Result<Vec<ChainRow>, Error> {
+    fn chain_read(&self, sql: &str, values: &[Box<dyn ToSql + Sync>]) -> Result<Vec<ReplicatedRow>, Error> {
         let refs: Vec<&(dyn ToSql + Sync)> = values.iter().map(AsRef::as_ref).collect();
         let rows = self.with_reconnect(|inner| Ok(inner.client.query(sql, &refs)?))?;
-        rows.iter().map(chain_row_from_pg).collect()
+        rows.iter().map(flagged_from_pg).collect()
     }
 
     /// The rows matching `filter`, ordered by `order`.
@@ -720,7 +720,7 @@ impl PostgresStore {
 }
 
 impl Store for PostgresStore {
-    fn read_rows(&self, q: &AuditQuery) -> Result<Vec<ChainRow>, Error> {
+    fn read_rows(&self, q: &AuditQuery) -> Result<Vec<ReplicatedRow>, Error> {
         let q = &self.utc_bounds(q);
         let (mut conds, params) = q.conditions("source_node_id", |n| self.ts_param(n), |n| format!("${n}"));
         let mut values: Vec<Box<dyn ToSql + Sync>> = params.into_iter().map(|p| Box::new(p) as Box<dyn ToSql + Sync>).collect();
@@ -749,7 +749,7 @@ impl Store for PostgresStore {
         Ok(n.unsigned_abs())
     }
 
-    fn search_rows(&self, s: &AuditSearch) -> Result<Vec<ChainRow>, Error> {
+    fn search_rows(&self, s: &AuditSearch) -> Result<Vec<ReplicatedRow>, Error> {
         // A TIMESTAMPTZ column is never NULL-coalesced to text.
         let ts = if self.tz.timestamp { "timestamp" } else { "COALESCE(timestamp, '')" };
         // E'\\' is one backslash whatever standard_conforming_strings says.
@@ -807,7 +807,7 @@ impl Store for PostgresStore {
             .collect()
     }
 
-    fn chain_tail(&self, source_node_id: &str, limit: u32) -> Result<Vec<ChainRow>, Error> {
+    fn chain_tail(&self, source_node_id: &str, limit: u32) -> Result<Vec<ReplicatedRow>, Error> {
         let sql = format!(
             "SELECT {} FROM {} WHERE source_node_id = $1 ORDER BY monotonic_seq DESC LIMIT {limit}",
             self.columns, self.table
@@ -964,13 +964,7 @@ impl Store for PostgresStore {
             );
             self.with_reconnect(|inner| Ok(inner.client.query(sql.as_str(), &[&limit])?))?
         };
-        rows.iter()
-            .map(|r| {
-                let row = row_from_pg(r)?;
-                let detail: String = column(r, 18, &format!("row {}", row.id))?;
-                Ok(ReplicatedRow { row: chain_row(&row, &detail)?, pii_in_detail: row.pii_in_detail })
-            })
-            .collect()
+        rows.iter().map(flagged_from_pg).collect()
     }
 
     fn ingest_replicated(&self, rows: &[ReplicatedRow], local_node_id: Option<&str>) -> Result<IngestResult, Error> {
@@ -1604,9 +1598,14 @@ fn row_from_pg(r: &pg::Row) -> Result<Row, Error> {
 
 /// A selected row for verification, its `detail` parsed from the column text.
 fn chain_row_from_pg(r: &pg::Row) -> Result<ChainRow, Error> {
+    Ok(flagged_from_pg(r)?.row)
+}
+
+/// A stored row as hashed, with its `pii_in_detail`, which the hash leaves out.
+fn flagged_from_pg(r: &pg::Row) -> Result<ReplicatedRow, Error> {
     let row = row_from_pg(r)?;
     let detail: String = column(r, 18, &format!("row {}", row.id))?;
-    chain_row(&row, &detail)
+    Ok(ReplicatedRow { row: chain_row(&row, &detail)?, pii_in_detail: row.pii_in_detail })
 }
 
 #[cfg(test)]

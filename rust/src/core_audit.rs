@@ -43,6 +43,11 @@ fn replicated_err(e: fasten_core::Error) -> crate::Error {
     }
 }
 
+// The rows without their pii_in_detail: AuditStore reads return ChainRow.
+fn rows_only(rows: Vec<ReplicatedRow>) -> Vec<ChainRow> {
+    rows.into_iter().map(|r| r.row).collect()
+}
+
 fn read_err(e: fasten_core::Error) -> crate::Error {
     crate::Error::AuditStoreRead(e.to_string())
 }
@@ -128,7 +133,7 @@ impl<S: Store + Sync + 'static, R: Runner> CoreAudit<S, R> {
     }
 
     pub(crate) fn query(&self, q: &crate::AuditQuery) -> Result<Vec<ChainRow>, crate::Error> {
-        self.call(|s| s.read_rows(q)).map_err(read_err)
+        self.call(|s| s.read_rows(q)).map(rows_only).map_err(read_err)
     }
 
     pub(crate) fn count(&self, q: &crate::AuditQuery) -> Result<u64, crate::Error> {
@@ -136,7 +141,7 @@ impl<S: Store + Sync + 'static, R: Runner> CoreAudit<S, R> {
     }
 
     pub(crate) fn search(&self, q: &crate::AuditSearch) -> Result<Vec<ChainRow>, crate::Error> {
-        self.call(|s| s.search_rows(q)).map_err(read_err)
+        self.call(|s| s.search_rows(q)).map(rows_only).map_err(read_err)
     }
 
     pub(crate) fn sources(&self, since: Option<&str>, until: Option<&str>) -> Result<Vec<crate::Source>, crate::Error> {
@@ -144,7 +149,7 @@ impl<S: Store + Sync + 'static, R: Runner> CoreAudit<S, R> {
     }
 
     pub(crate) fn chain_tail(&self, source_node_id: &str, limit: u32) -> Result<Vec<ChainRow>, crate::Error> {
-        self.call(|s| s.chain_tail(source_node_id, limit)).map_err(read_err)
+        self.call(|s| s.chain_tail(source_node_id, limit)).map(rows_only).map_err(read_err)
     }
 }
 
