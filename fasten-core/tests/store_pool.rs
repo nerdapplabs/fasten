@@ -67,6 +67,29 @@ impl Drop for Table {
     }
 }
 
+/// A login role that may create tables. Concurrent GRANTs on one schema
+/// fail with "tuple concurrently updated", so role changes take a lock held
+/// until their transaction commits.
+fn create_role(admin: &mut pg::Client, role: &str, options: &str) {
+    admin
+        .batch_execute(&format!(
+            "BEGIN; SELECT pg_advisory_xact_lock({ROLE_LOCK}); DROP ROLE IF EXISTS {role};
+             CREATE ROLE {role} LOGIN PASSWORD 'pw' {options}; GRANT CREATE ON SCHEMA public TO {role}; COMMIT"
+        ))
+        .unwrap();
+}
+
+fn drop_role(admin: &mut pg::Client, role: &str, table: &str) {
+    admin
+        .batch_execute(&format!(
+            "BEGIN; SELECT pg_advisory_xact_lock({ROLE_LOCK}); DROP TABLE IF EXISTS {table};
+             REVOKE CREATE ON SCHEMA public FROM {role}; DROP ROLE IF EXISTS {role}; COMMIT"
+        ))
+        .ok();
+}
+
+const ROLE_LOCK: i64 = 0x6661_7374;
+
 /// Whether a count finishes while another call holds a connection: the
 /// first call is a paged read, held open inside its page visit until the
 /// count reports back or a second passes.
@@ -141,8 +164,7 @@ fn a_failed_reconnect_leaves_out_the_driver_message() {
     let t = Table::new(&dsn, "fasten_pool_rec");
     let role = format!("fasten_rec_{}", std::process::id());
     let mut admin = fasten_core::store::postgres::connect_client(&dsn).unwrap();
-    admin.batch_execute(&format!("DROP ROLE IF EXISTS {role}")).ok();
-    admin.batch_execute(&format!("CREATE ROLE {role} LOGIN PASSWORD 'pw'; GRANT CREATE ON SCHEMA public TO {role}")).unwrap();
+    create_role(&mut admin, &role, "");
     let sep = if dsn.contains('?') { '&' } else { '?' };
     let as_role = format!("{dsn}{sep}user={role}&password=pw&application_name={role}");
     let store = PostgresStore::connect_pooled(&as_role, &t.1, 1).unwrap();
@@ -164,7 +186,7 @@ fn a_failed_reconnect_leaves_out_the_driver_message() {
     let first = PostgresStore::connect(&as_role, &t.1).err().unwrap().to_string();
     assert!(first.contains("not permitted to log in"), "{first}");
     drop(store);
-    admin.batch_execute(&format!("DROP TABLE IF EXISTS {}; REVOKE CREATE ON SCHEMA public FROM {role}; DROP ROLE IF EXISTS {role}", t.1)).ok();
+    drop_role(&mut admin, &role, &t.1);
 }
 
 /// A write whose connection ends at every COMMIT runs once more, and no
@@ -215,10 +237,7 @@ fn a_refused_new_connection_waits_for_an_existing_one() {
     let t = Table::new(&dsn, "fasten_pool_limit");
     let role = format!("fasten_lim_{}", std::process::id());
     let mut admin = fasten_core::store::postgres::connect_client(&dsn).unwrap();
-    admin.batch_execute(&format!("DROP ROLE IF EXISTS {role}")).ok();
-    admin
-        .batch_execute(&format!("CREATE ROLE {role} LOGIN PASSWORD 'pw' CONNECTION LIMIT 1; GRANT CREATE ON SCHEMA public TO {role}"))
-        .unwrap();
+    create_role(&mut admin, &role, "CONNECTION LIMIT 1");
     let sep = if dsn.contains('?') { '&' } else { '?' };
     let as_role = format!("{dsn}{sep}user={role}&password=pw");
     let store = Arc::new(PostgresStore::connect_pooled(&as_role, &t.1, 2).unwrap());
@@ -246,5 +265,5 @@ fn a_refused_new_connection_waits_for_an_existing_one() {
         .unwrap();
     assert_eq!(counter.join().unwrap().unwrap(), 1);
     drop(store);
-    admin.batch_execute(&format!("DROP TABLE IF EXISTS {}; REVOKE CREATE ON SCHEMA public FROM {role}; DROP ROLE IF EXISTS {role}", t.1)).ok();
+    drop_role(&mut admin, &role, &t.1);
 }

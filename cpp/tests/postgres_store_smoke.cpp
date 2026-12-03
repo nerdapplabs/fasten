@@ -28,7 +28,7 @@ fasten::Row make_row(const std::string& id, const std::string& code) {
     fasten::Row r;
     r.id             = id;
     r.origin_id      = id;
-    r.monotonic_seq  = 1;
+    r.monotonic_seq  = 0;
     r.timestamp      = "2026-05-07T00:00:00.000Z";
     r.code           = code;
     r.action         = "test_action";
@@ -92,7 +92,7 @@ void test_insert_idempotent(const std::string& dsn) {
     fasten::PostgresStore store(dsn, "fasten_cpp_pg_test");
     auto row = make_row("evt-cpp-pg-insert-001", "TEST_INSERT");
     store.insert(row);
-    store.insert(row); // ON CONFLICT (id) DO NOTHING: must not throw
+    store.insert(row); // the same row again is stored once: must not throw
     std::cout << "  test_insert_idempotent: PASS\n";
 }
 
