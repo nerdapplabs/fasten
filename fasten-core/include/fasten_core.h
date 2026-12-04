@@ -1031,11 +1031,41 @@ FastenErrorCode fasten_redact_opts(
  *   FASTEN_ERR_DOMAIN_MISMATCH  Meta.domain disagrees with domain argument
  *   FASTEN_ERR_DUPLICATE_CODE   code was already registered
  *
+ * A batch with any code refused registers none. Codes are checked in sorted
+ * key order, so a batch with several faults always reports the same one.
+ * Severity and retention_class values are not checked. A key given twice in
+ * codes_json keeps its last value.
+ *
  * @return FASTEN_OK on success, error code otherwise (out_err set).
  */
 FastenErrorCode fasten_register_codes(
     const char* domain,
     const char* codes_json,
+    char**      out_err
+);
+
+/**
+ * Check a batch of codes as fasten_register_codes() would, against the
+ * global registry as it stands, without registering them. The registry is
+ * not changed.
+ *
+ * @param domain     As for fasten_register_codes().
+ * @param codes_json As for fasten_register_codes().
+ * @param out_normalized_json  On success: heap-allocated JSON object mapping
+ *                   each code key, sorted, to its Meta as fasten_meta_of()
+ *                   would return it once registered: id filled from the
+ *                   key, defaults filled in, and retention_class "short"
+ *                   when pii_in_detail is true. Free with
+ *                   fasten_store_free_str(). May be NULL.
+ * @param out_err    Set on error; may be NULL.
+ *
+ * @return FASTEN_OK, or the code and message fasten_register_codes() would
+ *         return for the same batch.
+ */
+FastenErrorCode fasten_catalog_validate(
+    const char* domain,
+    const char* codes_json,
+    char**      out_normalized_json,
     char**      out_err
 );
 

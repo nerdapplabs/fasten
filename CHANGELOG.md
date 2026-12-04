@@ -336,6 +336,16 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   patterns they build for up to 16 sets of options, so redacting every
   event with the same options compiles them once.
 
+### Added: fasten-core checks a code catalog without registering it
+
+- fasten-core: `fasten_catalog_validate(domain, codes_json,
+  out_normalized_json, out_err)` returns the verdict and error code
+  `fasten_register_codes` would, and on success the codes as
+  `fasten_meta_of` would return them. The registry is not changed. Rust:
+  `catalog::check_codes` and `CodeRegistry::validate` do the same.
+- fasten-core: `fasten_register_codes` registers a batch whole or not at
+  all, and a batch with several faults always reports the same one.
+
 ### Fixed: fasten-core redaction keeps number tokens and strings as written
 
 - fasten-core: `fasten_redact`, `fasten_redact_full`, `fasten_redact_opts`
