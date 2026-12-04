@@ -45,8 +45,9 @@ let package = Package(
                 .linkedLibrary("rt", .when(platforms: [.linux])),
                 .linkedLibrary("util", .when(platforms: [.linux])),
                 .linkedLibrary("gcc_s", .when(platforms: [.linux])),
+                // rustc's native-static-libs for the Apple targets.
                 .linkedFramework("CoreFoundation", .when(platforms: [.macOS, .iOS])),
-                .linkedFramework("Security", .when(platforms: [.macOS, .iOS])),
+                .linkedLibrary("iconv", .when(platforms: [.macOS, .iOS])),
             ]
         ),
         .testTarget(

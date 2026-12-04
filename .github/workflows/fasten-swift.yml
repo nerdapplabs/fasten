@@ -118,7 +118,11 @@ jobs:
       - name: Test
         run: sh ../scripts/swift-test-watchdog.sh 600
 
+      # SwiftPM names the schemes it generates; the package-wide one ends in
+      # "-Package". The list is printed so the log shows what was there.
       - name: Build for iOS devices and the simulator
         run: |
-          xcodebuild -scheme Fasten -destination 'generic/platform=iOS' build -quiet
-          xcodebuild -scheme Fasten -destination 'generic/platform=iOS Simulator' build -quiet
+          xcodebuild -list
+          scheme=$(xcodebuild -list -json | python3 -c 'import json, sys; s = json.load(sys.stdin)["workspace"]["schemes"]; print(next(x for x in s if x.endswith("-Package")))')
+          xcodebuild -scheme "$scheme" -destination 'generic/platform=iOS' build -quiet
+          xcodebuild -scheme "$scheme" -destination 'generic/platform=iOS Simulator' build -quiet
