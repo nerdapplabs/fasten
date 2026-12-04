@@ -5,6 +5,8 @@
 // the event loop.
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { AuditRowRejectedError } from "../audit_queue.js";
 import {
 	bigintReplacer,
@@ -46,22 +48,37 @@ let _native = null;
 export function nativeTarget() {
 	let target = `${process.platform}-${process.arch}`;
 	if (process.platform === "linux") {
-		// A glibc runtime reports its version; musl does not.
-		const header = /** @type {any} */ (process.report?.getReport())?.header;
+		// A glibc runtime reports its version; musl does not. The report
+		// otherwise resolves each open socket's host name, which can be slow.
+		const report = /** @type {any} */ (process.report);
+		let header;
+		if (report) {
+			const excludeNetwork = report.excludeNetwork;
+			report.excludeNetwork = true;
+			try {
+				header = report.getReport().header;
+			} finally {
+				report.excludeNetwork = excludeNetwork;
+			}
+		}
 		target += header?.glibcVersionRuntime ? "-gnu" : "-musl";
 	}
 	return target;
 }
 
 // The prebuilt addon for this platform. FASTEN_NATIVE_ADDON names another
-// file, which must end in .node.
+// file, which must end in .node; a relative path is from the working
+// directory.
 function native() {
 	if (_native) return _native;
 	let path = process.env.FASTEN_NATIVE_ADDON;
-	if (!path) {
+	if (path) {
+		path = resolve(path);
+	} else {
 		const target = nativeTarget();
-		path = new URL(`../../prebuilds/${target}/fasten.node`, import.meta.url)
-			.pathname;
+		path = fileURLToPath(
+			new URL(`../../prebuilds/${target}/fasten.node`, import.meta.url),
+		);
 		if (!existsSync(path)) {
 			throw new Error(
 				`fasten: no native addon for ${target} (looked for ${path}); set FASTEN_NATIVE_ADDON to its path`,
@@ -83,6 +100,14 @@ async function call(fn, ...args) {
 			? new AuditRowRejectedError(value)
 			: new CoreError(code, value);
 	/** @type {any} */ (err).code = code;
+	throw err;
+}
+
+// fasten-core cannot read the row's JSON, so no retry can store it.
+function rejectBadJson(err) {
+	if (err instanceof CoreError && err.code === ERR_BAD_JSON) {
+		throw new AuditRowRejectedError(err.message);
+	}
 	throw err;
 }
 
@@ -117,6 +142,8 @@ class CoreHandle {
 		/** @type {Promise<bigint> | null} */
 		this._opening = null;
 		this._closed = false;
+		/** @type {Promise<void> | null} */
+		this._closing = null;
 		this._calls = 0;
 		/** @type {(() => void) | null} */
 		this._idle = null;
@@ -126,10 +153,16 @@ class CoreHandle {
 	_open() {
 		if (!this._opening) {
 			const n = native();
-			this._opening = call(
+			const opening = call(
 				this._kind === "store" ? n.storeConnect : n.streamOpen,
 				...this._args,
 			);
+			this._opening = opening;
+			// A failed open is not kept, so the next call tries again: the
+			// database may not have been up yet.
+			opening.catch(() => {
+				if (this._opening === opening) this._opening = null;
+			});
 		}
 		return this._opening;
 	}
@@ -159,8 +192,12 @@ class CoreHandle {
 	}
 
 	/** Close the store once the calls running return. A call after it throws. */
-	async close() {
-		if (this._closed) return;
+	close() {
+		this._closing ??= this._shutdown();
+		return this._closing;
+	}
+
+	async _shutdown() {
 		this._closed = true;
 		if (!this._opening) return;
 		let h;
@@ -235,13 +272,7 @@ export class CoreAuditStore extends CoreHandle {
 	 */
 	async insert(row) {
 		const text = await this._use((h, n) =>
-			call(n.storeInsertReturning, h, rowJson(row)).catch((err) => {
-				// fasten-core cannot read the row's JSON, so no retry can store it.
-				if (err instanceof CoreError && err.code === ERR_BAD_JSON) {
-					throw new AuditRowRejectedError(err.message);
-				}
-				throw err;
-			}),
+			call(n.storeInsertReturning, h, rowJson(row)).catch(rejectBadJson),
 		);
 		return readRow(JSON.parse(text, bigintReviver));
 	}
@@ -251,24 +282,35 @@ export class CoreAuditStore extends CoreHandle {
 	 * one line of JSON text; `detailText`, JSON text, is the detail in place
 	 * of the row's. The detail is stored with each number token and string as
 	 * it was hashed, its keys sorted and no spaces. Storing the same row
-	 * again is a no-op; another hash under a stored id is refused.
+	 * again is a no-op. Throws AuditRowRejectedError for a row or detail it
+	 * cannot read, or another hash under a stored id.
 	 * @param {Record<string, unknown> | string} row
 	 * @param {{ detailText?: string }} [opts]
 	 * @returns {Promise<void>}
 	 */
 	async insertSealed(row, { detailText } = {}) {
-		const obj = typeof row === "string" ? parseJson(row) : row;
+		let obj = row;
+		if (typeof row === "string") {
+			try {
+				obj = parseJson(row);
+			} catch (err) {
+				throw new AuditRowRejectedError(`insertSealed: ${err.message}`);
+			}
+		}
 		let text = typeof row === "string" ? row : json(row);
 		if (detailText !== undefined) {
 			const { detail: _detail, ...rest } = /** @type {any} */ (obj);
 			const head = json(rest);
 			text = `${head.slice(0, -1)}${head.length > 2 ? "," : ""}"detail":${detailText}}`;
 		}
-		const pii = Boolean(
+		const flag =
 			/** @type {any} */ (obj).pii_in_detail ??
-				/** @type {any} */ (obj).piiInDetail,
+			/** @type {any} */ (obj).piiInDetail;
+		// As toChainRow reads it: parseJson gives a JsonNumber, an object.
+		const pii = flag === true || Number(flag) === 1;
+		await this._use((h, n) =>
+			call(n.storeInsertSealed, h, text, pii).catch(rejectBadJson),
 		);
-		await this._use((h, n) => call(n.storeInsertSealed, h, text, pii));
 	}
 
 	/**
@@ -512,6 +554,14 @@ export class CoreStreamStore extends CoreHandle {
 		super("stream", backend, connstr, table, options);
 		/** @type {Promise<unknown>} */
 		this._tail = Promise.resolve();
+		this._draining = false;
+	}
+
+	// Inserts queued before close are stored; one after it rejects.
+	async _shutdown() {
+		this._draining = true;
+		await this._tail;
+		return super._shutdown();
 	}
 
 	/**
@@ -520,6 +570,9 @@ export class CoreStreamStore extends CoreHandle {
 	 * @param {Record<string, unknown>} row
 	 */
 	insert(row) {
+		if (this._draining) {
+			return Promise.reject(new Error("fasten: the store is closed"));
+		}
 		const text = payloadText(row);
 		const run = () => this._use((h, n) => call(n.streamInsert, h, text));
 		// One insert at a time, so rows are stored (and get their seq) in the

@@ -15,6 +15,8 @@
 import { resolve } from "node:path";
 import { CoreAuditStore } from "./core.js";
 
+export { CoreError } from "./core.js";
+
 const _SAFE_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 export class SqliteStore extends CoreAuditStore {

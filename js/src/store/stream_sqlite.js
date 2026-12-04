@@ -9,6 +9,8 @@
 import { resolve } from "node:path";
 import { CoreStreamStore } from "./core.js";
 
+export { CoreError } from "./core.js";
+
 const _SAFE_TABLE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 export class SqliteStreamStore extends CoreStreamStore {

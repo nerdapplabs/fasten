@@ -6,6 +6,8 @@
 import { SAFE_STREAM_TABLE } from "../streams.js";
 import { CoreStreamStore } from "./core.js";
 
+export { CoreError } from "./core.js";
+
 export class PostgresStreamStore extends CoreStreamStore {
 	/**
 	 * @param {string} dsn  A connection URL or key=value string.

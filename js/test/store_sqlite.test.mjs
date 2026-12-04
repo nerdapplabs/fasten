@@ -5,10 +5,10 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { spawn } from 'node:child_process';
+import { join, resolve } from 'node:path';
+import { execFileSync, spawn } from 'node:child_process';
 import { Worker } from 'node:worker_threads';
 import { SqliteStore } from '../src/store/sqlite.js';
 import { SqliteStreamStore } from '../src/store/stream_sqlite.js';
@@ -17,7 +17,7 @@ import {
     checkpointsSince, register as registerCodes, seal, takeCheckpoints, verifyChain,
 } from '../src/index.js';
 import { canonicalJSON, detailCommitment, detailText, parseJson } from '../src/chain.js';
-import { CoreError } from '../src/store/core.js';
+import { CoreError, nativeTarget } from '../src/store/core.js';
 import { sqliteExec } from './_sqlite_tool.mjs';
 
 const DIR = mkdtempSync(join(tmpdir(), 'fasten-sqlite-'));
@@ -904,4 +904,96 @@ test('after a purge the chain still verifies, and so do the checkpoints taken si
     const next = await s.insert(makeRow({ monotonic_seq: 0, source_node_id: 'n-age' }));
     assert.equal(next.monotonic_seq, 6);
     assert.ok(verifyChain(await s.chainRows('n-age')).ok);
+});
+
+// ── The handle: opening, closing, the addon's path ────────────────────────
+
+test('a failed open is tried again by the next call', async () => {
+    const dir = join(DIR, randomUUID());
+    const s = open(join(dir, 'audit.db'));
+    await assert.rejects(s.init(), CoreError);
+    mkdirSync(dir);
+    await s.init();
+    await s.insert(makeRow({ monotonic_seq: 0 }));
+    assert.equal(await s.count(), 1);
+});
+
+test('a second close returns the first close\'s promise', async () => {
+    const s = new SqliteStore(':memory:');
+    await s.init();
+    const first = s.close();
+    assert.equal(s.close(), first);
+    await first;
+});
+
+test('close stores the stream rows queued before it, and refuses an insert after it', async () => {
+    const path = dbPath();
+    const s = new SqliteStreamStore(path, { table: 'syslog' });
+    const inserts = [];
+    for (let i = 0; i < 5; i++) inserts.push(s.insert({ event: `queued-${i}` }));
+    const closing = s.close();
+    await assert.rejects(s.insert({ event: 'late' }), /closed/);
+    await closing;
+    await Promise.all(inserts);
+    const back = new SqliteStreamStore(path, { table: 'syslog' });
+    assert.equal(await back.count(), 5);
+    await back.close();
+});
+
+test('insertSealed reads pii_in_detail 0 and 1 in a string row as false and true', async () => {
+    const path = dbPath();
+    const s = open(path);
+    const raw = readFileSync(new URL('spec/go-sealed-numbers.json', VECTORS), 'utf8').trim().slice(1, -1);
+    assert.ok(raw.includes('"pii_in_detail": false'));
+    const piiOf = (id) => sqliteExec(path, 'SELECT pii_in_detail FROM audit_log WHERE id = ?', id)[0].pii_in_detail;
+    await s.insertSealed(raw.replace('"pii_in_detail": false', '"pii_in_detail": 0'));
+    assert.equal(piiOf('evt-go-numbers'), 0);
+    const other = open();
+    await other.insertSealed(raw.replace('"pii_in_detail": false', '"pii_in_detail": 1'));
+    const [row] = await other.query({ limit: 1 });
+    assert.equal(row.pii_in_detail, true);
+});
+
+test('insertSealed refuses a row or detail fasten-core cannot read as AuditRowRejectedError', async () => {
+    const s = open();
+    const [row] = loadVector('spec/go-sealed-numbers.json');
+    await assert.rejects(s.insertSealed('{"id": "evt-x", '), AuditRowRejectedError);
+    await assert.rejects(s.insertSealed(row, { detailText: '{"a": ' }), AuditRowRejectedError);
+    assert.equal(await s.count(), 0);
+});
+
+// A copy of the package where the addon is found from import.meta.url, run in
+// another process so FASTEN_NATIVE_ADDON and the loaded addon are its own.
+function packageCopy(dir) {
+    const pkg = new URL('../', import.meta.url);
+    const target = nativeTarget();
+    const addon = process.env.FASTEN_NATIVE_ADDON
+        ? resolve(process.env.FASTEN_NATIVE_ADDON)
+        : new URL(`prebuilds/${target}/fasten.node`, pkg);
+    cpSync(new URL('src', pkg), join(dir, 'src'), { recursive: true });
+    copyFileSync(new URL('package.json', pkg), join(dir, 'package.json'));
+    mkdirSync(join(dir, 'prebuilds', target), { recursive: true });
+    copyFileSync(addon, join(dir, 'prebuilds', target, 'fasten.node'));
+    mkdirSync(join(dir, 'lib'));
+    copyFileSync(addon, join(dir, 'lib', 'fasten.node'));
+    return (env = {}) => {
+        const { FASTEN_NATIVE_ADDON: _, ...rest } = process.env;
+        return execFileSync(process.execPath, ['--input-type=module', '-e', `
+            import { SqliteStore } from './src/store/sqlite.js';
+            const s = new SqliteStore(':memory:');
+            await s.init();
+            await s.close();
+            process.stdout.write('opened');
+        `], { cwd: dir, env: { ...rest, ...env }, encoding: 'utf8' });
+    };
+}
+
+test('the prebuilt addon loads from a path with a space and non-ASCII letters', () => {
+    const run = packageCopy(join(DIR, 'with space é'));
+    assert.equal(run(), 'opened');
+});
+
+test('a relative FASTEN_NATIVE_ADDON is from the working directory', () => {
+    const run = packageCopy(join(DIR, 'relative-addon'));
+    assert.equal(run({ FASTEN_NATIVE_ADDON: 'lib/fasten.node' }), 'opened');
 });

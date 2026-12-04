@@ -46,7 +46,6 @@ extern "C" {
     ) -> Code;
     fn fasten_store_mark_shipped(store: *mut c_void, ids: *const c_char, err: Out) -> Code;
     fn fasten_store_purge(store: *mut c_void, before: *const c_char, respect: c_int, deleted: *mut u64, err: Out) -> Code;
-    fn fasten_store_max_monotonic_seq(store: *mut c_void, seq: *mut u64, err: Out) -> Code;
     fn fasten_store_list_redaction_candidates(
         store: *mut c_void,
         before: *const c_char,
@@ -298,12 +297,6 @@ pub fn store_purge(h: BigInt, before: String, respect_unshipped: bool) -> AsyncT
         let b = cs(&before)?;
         count(|n, e| unsafe { fasten_store_purge(h.raw(), b.as_ptr(), c_int::from(respect_unshipped), n, e) })
     })
-}
-
-#[napi]
-pub fn store_max_monotonic_seq(h: BigInt) -> AsyncTask<Job> {
-    let h = Handle::from_js(&h);
-    job(move || count(|n, e| unsafe { fasten_store_max_monotonic_seq(h.raw(), n, e) }))
 }
 
 /// `[candidates JSON, sealed form-"1" rows left out]`.

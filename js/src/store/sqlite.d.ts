@@ -13,6 +13,11 @@ import type {
 	Row,
 } from "../index.js";
 
+/** An error fasten-core returned, with its FastenErrorCode as `code`. */
+export class CoreError extends Error {
+	readonly code: number;
+}
+
 export interface SqliteStoreOptions {
 	/** Table name, a plain SQL identifier. Defaults to "audit_log". */
 	table?: string;
@@ -51,7 +56,8 @@ export class SqliteStore
 	 * Store a row sealed elsewhere as it was sealed. `detailText`, JSON
 	 * text, is the detail in place of the row's. The detail is stored with
 	 * each number token and string as it was hashed, its keys sorted and no
-	 * spaces.
+	 * spaces. Throws AuditRowRejectedError for a row or detail it cannot
+	 * read, or another hash under a stored id.
 	 */
 	insertSealed(
 		row: ChainRowInput,

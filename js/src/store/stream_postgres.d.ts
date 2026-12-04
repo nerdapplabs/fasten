@@ -1,6 +1,8 @@
 // Types for fasten-sdk/store/stream_postgres.
 import type { StreamFilter, StreamRow, StreamStore } from "../index.js";
 
+export { CoreError } from "./sqlite.js";
+
 /**
  * Store for the api or sys stream on PostgreSQL: fasten-core's, through the
  * native addon, on the table Python's and Go's stream stores use.
@@ -17,6 +19,10 @@ export class PostgresStreamStore implements StreamStore {
 	 */
 	constructor(dsn: string, opts: { table: string; poolSize?: number });
 	init(): Promise<void>;
+	/**
+	 * Queue the row; rows are stored one at a time, in the order inserted.
+	 * The promise settles once this row is stored or refused.
+	 */
 	insert(row: StreamRow): Promise<void>;
 	noteWriteFailure(): void;
 	readonly writeFailures: number;
@@ -32,6 +38,9 @@ export class PostgresStreamStore implements StreamStore {
 	}): Promise<StreamRow[]>;
 	/** before is a Date or a timestamp in any offset, canonicalised. */
 	purge(opts: { before: Date | string }): Promise<number>;
-	/** Close the store once the calls running return; a later call rejects. */
+	/**
+	 * Store the rows already queued, then close once the calls running
+	 * return; a later insert or call rejects.
+	 */
 	close(): Promise<void>;
 }

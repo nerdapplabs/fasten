@@ -6,8 +6,13 @@ name: JS native addon
 #
 # OpenSSL is compiled in (native-tls "vendored"), so a binary needs only the
 # C library. glibc binaries are built in the Python wheels' manylinux_2_34
-# images, for the same glibc floor; musl ones on Alpine. Images are pinned
-# by digest, so a re-run of a release builds the same bytes.
+# images, for the same glibc floor; musl ones on Alpine. The Linux images are
+# pinned by digest; the macOS runner images are not, so a re-run of a release
+# may not build the same bytes there.
+#
+# Each binary is loaded by Node and opens a store before it is uploaded or,
+# for glibc, before the workflow ends, so a release never ships one that does
+# not load.
 
 on:
   workflow_call:
@@ -17,7 +22,7 @@ permissions:
   contents: read
 
 jobs:
-  linux:
+  linux-gnu:
     strategy:
       fail-fast: false
       matrix:
@@ -28,39 +33,96 @@ jobs:
           - target: linux-arm64-gnu
             runner: ubuntu-24.04-arm
             image: quay.io/pypa/manylinux_2_34_aarch64@sha256:a742af40e8c0afb854962bde958a40b784408577a2dbdd9998740dac1dd0e9ec
-          - target: linux-x64-musl
-            runner: ubuntu-latest
-            image: rust:1.90-alpine@sha256:b4b54b176a74db7e5c68fdfe6029be39a02ccbcfe72b6e5a3e18e2c61b57ae26
-          - target: linux-arm64-musl
-            runner: ubuntu-24.04-arm
-            image: rust:1.90-alpine@sha256:b4b54b176a74db7e5c68fdfe6029be39a02ccbcfe72b6e5a3e18e2c61b57ae26
     runs-on: ${{ matrix.runner }}
     container:
       image: ${{ matrix.image }}
     steps:
       - name: Install build tools
         run: |
-          if command -v apk >/dev/null; then
-            apk add --no-cache git musl-dev perl make linux-headers
-          else
-            # OpenSSL's build needs these Perl modules.
-            dnf install -y -q perl-core
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-              | sh -s -- -y --profile minimal --default-toolchain none
-            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          fi
+          # OpenSSL's build needs these Perl modules.
+          dnf install -y -q perl-core
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
-      # A Rust cdylib on musl needs the C runtime linked dynamically.
       - name: Build
         working-directory: js/native
-        env:
-          RUSTFLAGS: ${{ endsWith(matrix.target, '-musl') && '-C target-feature=-crt-static' || '' }}
         run: |
           cargo build --release --locked
           mkdir -p "$GITHUB_WORKSPACE/out/${{ matrix.target }}"
           cp target/release/libfasten_js_native.so "$GITHUB_WORKSPACE/out/${{ matrix.target }}/fasten.node"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: js-native-${{ matrix.target }}
+          path: out/
+          if-no-files-found: error
+
+  # On the runner: the manylinux images have no Node.
+  linux-gnu-load:
+    needs: linux-gnu
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x64-gnu
+            runner: ubuntu-latest
+          - target: linux-arm64-gnu
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: js-native-${{ matrix.target }}
+          path: js/prebuilds
+
+      - name: Install Node.js 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+
+      - name: Load the addon and open a store
+        working-directory: js
+        run: |
+          [ -s "prebuilds/${{ matrix.target }}/fasten.node" ] || { echo "::error::prebuilds/${{ matrix.target }}/fasten.node is missing"; exit 1; }
+          node --input-type=module -e "import { SqliteStore } from './src/store/sqlite.js'; const s = new SqliteStore(':memory:'); await s.init(); await s.close();"
+
+  # JavaScript actions cannot run in an Alpine container on an arm64 runner,
+  # so the actions run on the runner and the build in docker run.
+  linux-musl:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x64-musl
+            runner: ubuntu-latest
+          - target: linux-arm64-musl
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      RUST_IMAGE: rust:1.90-alpine@sha256:b4b54b176a74db7e5c68fdfe6029be39a02ccbcfe72b6e5a3e18e2c61b57ae26
+      NODE_IMAGE: node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      # A Rust cdylib on musl needs the C runtime linked dynamically.
+      - name: Build
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE":/w -w /w/js/native \
+            -e RUSTFLAGS='-C target-feature=-crt-static' "$RUST_IMAGE" \
+            sh -c 'apk add --no-cache musl-dev perl make linux-headers && cargo build --release --locked'
+          mkdir -p "out/${{ matrix.target }}" "js/prebuilds/${{ matrix.target }}"
+          cp js/native/target/release/libfasten_js_native.so "out/${{ matrix.target }}/fasten.node"
+          cp js/native/target/release/libfasten_js_native.so "js/prebuilds/${{ matrix.target }}/fasten.node"
+
+      - name: Load the addon and open a store
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE/js":/w -w /w "$NODE_IMAGE" \
+            node --input-type=module -e "import { SqliteStore } from './src/store/sqlite.js'; const s = new SqliteStore(':memory:'); await s.init(); await s.close();"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -101,6 +163,17 @@ jobs:
           cargo build --release --locked
           mkdir -p "$GITHUB_WORKSPACE/out/${{ matrix.target }}"
           cp target/release/libfasten_js_native.dylib "$GITHUB_WORKSPACE/out/${{ matrix.target }}/fasten.node"
+          mkdir -p "$GITHUB_WORKSPACE/js/prebuilds/${{ matrix.target }}"
+          cp target/release/libfasten_js_native.dylib "$GITHUB_WORKSPACE/js/prebuilds/${{ matrix.target }}/fasten.node"
+
+      - name: Install Node.js 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+
+      - name: Load the addon and open a store
+        working-directory: js
+        run: node --input-type=module -e "import { SqliteStore } from './src/store/sqlite.js'; const s = new SqliteStore(':memory:'); await s.init(); await s.close();"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

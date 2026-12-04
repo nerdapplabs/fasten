@@ -13,6 +13,8 @@ import type {
 	Row,
 } from "../index.js";
 
+export { CoreError } from "./sqlite.js";
+
 /**
  * AuditRepository on PostgreSQL: fasten-core's store, through the native
  * addon. Seals rows with seq 0 into their node's hash chain on insert
@@ -47,7 +49,8 @@ export class PostgresStore
 	 * Store a row sealed elsewhere as it was sealed. `detailText`, JSON
 	 * text, is the detail in place of the row's. The detail is stored with
 	 * each number token and string as it was hashed, its keys sorted and no
-	 * spaces.
+	 * spaces. Throws AuditRowRejectedError for a row or detail it cannot
+	 * read, or another hash under a stored id.
 	 */
 	insertSealed(
 		row: Parameters<ChainStore["insertSealed"]>[0],
