@@ -55,7 +55,7 @@ fasten::Row emit_and_store(const std::string& tenant, const std::string& strateg
             {"expr",          "a}b"},
             {"other",         "ok"},
         }));
-    assert(fasten::flush());
+    { bool flushed = fasten::flush(); assert(flushed); (void)flushed; }
     std::lock_guard<std::mutex> lk(mu);
     assert(stored.size() == 1);
     return stored[0];

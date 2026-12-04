@@ -51,7 +51,7 @@ struct Db {
     // fails the test if it does not succeed.
     std::string run(const std::string& sql, bool want_row) {
         int fds[2];
-        assert(pipe(fds) == 0);
+        { int rc = pipe(fds); assert(rc == 0); (void)rc; }
         const pid_t pid = fork();
         if (pid == 0) {
             close(fds[0]);
@@ -155,7 +155,7 @@ void test_redacts_expired_pii_rows() {
         assert(reported);
 
         // Again: nothing left to redact, no new records.
-        assert(fasten::redact_expired(store, clock_type::now() - days(30)).empty());
+        { auto redacted = fasten::redact_expired(store, clock_type::now() - days(30)); assert(redacted.empty()); (void)redacted; }
         assert(db.text("SELECT COUNT(*) FROM audit_log") == "7");
 
         // redact_rows is idempotent and never touches a form-"1" row.

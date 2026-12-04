@@ -117,7 +117,9 @@ class _CoreHandle:
             self, _close_if_owner, f"{self._prefix}close", handle, self._pid)
         # Not at exit: close waits for calls still running, such as one
         # Engine.close gave up on, and the OS frees the handle anyway.
-        self._close.atexit = False
+        # typeshed's weakref.finalize leaves the settable atexit out of
+        # its __slots__.
+        self._close.atexit = False  # type: ignore[misc]
 
     def _forked(self, reopen: bool) -> None:
         """In a forked child, drop the call state copied from the parent and,
