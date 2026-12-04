@@ -353,24 +353,23 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 - Python: `SQLiteStore`, `PostgresStore`, `StreamStore` and
   `PostgresStreamStore` are fasten-core's stores, with the same
-  constructors and calls. The stores no longer need psycopg; the
-  `postgres` extra is now only for the Postgres probe in `fasten doctor`.
+  constructors and calls. The stores do not need psycopg; the
+  `postgres` extra is only for the Postgres probe in `fasten doctor`.
   `PostgresStore` and `PostgresStreamStore` hold up to 4 connections;
   `pool_size=` sets another number.
 - Python: a row the store can never take raises
   `fasten.store.RowRejectedError`, a `ValueError`, and the drainer
   dead-letters it. A different row under a
   stored id, or a row with its own seq at a seq another row on its node
-  holds, is now refused; the first was dropped without an error, the
-  second stored twice.
+  holds, is refused.
 - Python: `max_monotonic_seq()` takes no arguments and covers every node;
   `chain_tail(node, 1)` gives a node's newest row. A store's `close()`
   waits for calls running on other threads, and a call after it raises
   `RuntimeError`.
-- Python: the Postgres stores no longer connect through libpq. They do not
+- Python: the Postgres stores do not use libpq. They do not
   read `PGHOST`, `PGUSER`, `PGPASSWORD` or the other `PG*` variables,
   `.pgpass` or `service=`, and refuse libpq-only parameters such as
-  `sslrootcert`: put everything in the DSN. `sslmode=require` now checks
+  `sslrootcert`: put everything in the DSN. `sslmode=require` checks
   the server certificate and host name, as `verify-full` does.
 - Python: fasten-core carries its own SQLite. Do not open a store's
   database file with the `sqlite3` module in the same process while the
