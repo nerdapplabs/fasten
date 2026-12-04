@@ -210,11 +210,10 @@ pub fn build(input: &str) -> Result<String, Error> {
         return Err(Error::InvalidMetaValue(b.code, "severity", severity, "debug,info,warn,error,critical"));
     }
 
-    // A detail nested past the parser's limit goes to redaction as compact
-    // text, as fasten_redact_opts takes it: over max_bytes it is the
-    // truncation marker, else the unredactable marker when asked for, else
-    // an error.
-    let detail = match Json::parse(detail_text) {
+    // A detail nested past the limit inside its row goes to redaction as
+    // compact text: over max_bytes it is the truncation marker, else the
+    // unredactable marker when asked for, else an error.
+    let detail = match Json::parse_detail(detail_text) {
         Ok(Json::Null) => Some(Json::Object(std::collections::BTreeMap::new())),
         Ok(d @ Json::Object(_)) => Some(d),
         Ok(_) => return Err(Error::BadRow("detail must be a JSON object".into())),
@@ -230,9 +229,9 @@ pub fn build(input: &str) -> Result<String, Error> {
             let members = Json::object_members(detail_text)?;
             let kept: Vec<&str> = members.iter().filter(|(k, _)| passthrough(k)).map(|(_, (member, _))| *member).collect();
             let kept = format!("{{{}}}", kept.join(","));
-            Json::parse(&kept).map_or_else(|_| compact(&kept), |k| plain_json(&k))
+            Json::parse_detail(&kept).map_or_else(|_| compact(&kept), |k| plain_json(&k))
         };
-        let redacted = crate::redact::redact_with(&kept, &b.redact)?;
+        let redacted = crate::redact::redact_detail_with(&kept, &b.redact)?;
         let mut out = match Json::parse(&redacted)? {
             Json::Object(map) => map,
             _ => std::collections::BTreeMap::new(),
@@ -242,7 +241,7 @@ pub fn build(input: &str) -> Result<String, Error> {
         plain_json(&Json::Object(out))
     } else {
         let text = detail.as_ref().map_or_else(|| compact(detail_text), plain_json);
-        crate::redact::redact_with(&text, &b.redact)?
+        crate::redact::redact_detail_with(&text, &b.redact)?
     };
 
     let id = mint_event_id()?;

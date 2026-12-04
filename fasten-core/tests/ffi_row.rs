@@ -135,3 +135,43 @@ fn built_row_seals_and_verifies() {
         assert_eq!((result["ok"].as_bool(), result["sealed_rows"].as_u64()), (Some(true), Some(1)), "{result}");
     }
 }
+
+/// A detail as deep as a row may hold builds as given, stores, seals and
+/// verifies; one level deeper is over deep, the marker or an error, and a
+/// row holding one is refused on insert: every row core builds or stores
+/// parses whole.
+#[test]
+fn built_detail_is_no_deeper_than_a_row_holds() {
+    let deep = |n: usize| format!("{}1{}", r#"{"a":"#.repeat(n), "}".repeat(n));
+    let marker = r#","redact":{"unredactable_marker":true}"#;
+    let (code, row) = call2(fasten_row_build, &build_input(&deep(127), marker));
+    assert_eq!(code, FastenErrorCode::Ok, "{row}");
+    assert_eq!(detail_of(&row), deep(127));
+    let genesis = CString::new("genesis").unwrap();
+    let at_one = CString::new(row.replacen(r#""monotonic_seq":0"#, r#""monotonic_seq":1"#, 1)).unwrap();
+    let mut sealed = null_mut();
+    assert_eq!(unsafe { fasten_chain_seal(genesis.as_ptr(), at_one.as_ptr(), &mut sealed, null_mut()) }, FastenErrorCode::Ok);
+    let rows = CString::new(format!("[{}]", take(sealed))).unwrap();
+    let mut out = null_mut();
+    assert_eq!(unsafe { fasten_chain_verify(rows.as_ptr(), null(), 0, &mut out, null_mut()) }, FastenErrorCode::Ok);
+    let result: serde_json::Value = serde_json::from_str(&take(out)).unwrap();
+    assert_eq!(result["ok"], true, "{result}");
+
+    let (code, over) = call2(fasten_row_build, &build_input(&deep(128), marker));
+    assert_eq!(code, FastenErrorCode::Ok, "{over}");
+    assert_eq!(detail_of(&over), r#"{"_redact_failed":true,"_summary":"<unredactable>"}"#);
+    let (code, msg) = call2(fasten_row_build, &build_input(&deep(128), ""));
+    assert_eq!(code, FastenErrorCode::ErrBadJson, "{msg}");
+
+    let (backend, conn, table) = (CString::new("sqlite").unwrap(), CString::new(":memory:").unwrap(), CString::new("audit_log").unwrap());
+    let mut store = null_mut();
+    assert_eq!(unsafe { fasten_store_connect(backend.as_ptr(), conn.as_ptr(), table.as_ptr(), null(), &mut store, null_mut()) }, FastenErrorCode::Ok);
+    let too_deep = CString::new(row.replacen(&deep(127), &deep(128), 1)).unwrap();
+    let (mut out, mut err) = (null_mut(), null_mut());
+    let code = unsafe { fasten_store_insert_returning(store, too_deep.as_ptr(), &mut out, &mut err) };
+    let msg = take(err);
+    take(out);
+    unsafe { fasten_store_close(store) };
+    assert_eq!(code, FastenErrorCode::ErrBadJson, "{msg}");
+    assert!(msg.contains("nested too deeply"), "{msg}");
+}

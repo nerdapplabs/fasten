@@ -412,10 +412,13 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   defaults, the PII passthrough and its markers, and redaction with the size
   cap, with the detail's number tokens and strings kept as written. Rust:
   `row::build`, and `redact::redact_with` for the `fasten_redact_opts` path.
-- fasten-core: a detail nested deeper than 128 levels gets the truncation
-  marker when over `max_bytes`, else the unredactable marker when
-  `unredactable_marker` is set, as `fasten_redact_opts` gives it, rather
-  than failing the build. For a PII code only the passthrough keys count.
+- fasten-core: a detail nested deeper than 127 levels, more than its row
+  can hold and still seal and verify, gets the truncation marker when over
+  `max_bytes`, else the unredactable marker when `unredactable_marker` is
+  set, rather than failing the build. For a PII code only the passthrough
+  keys count. `fasten_store_insert`, `fasten_store_insert_returning` and
+  `fasten_drainer_enqueue` refuse a row holding such a detail with
+  `FASTEN_ERR_BAD_JSON`.
 - Rust: `emit` builds its rows through fasten-core. A detail nested deeper
   than fasten-core redacts is the unredactable marker, and the emit goes
   through.

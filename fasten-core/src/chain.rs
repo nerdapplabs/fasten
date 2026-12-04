@@ -184,6 +184,18 @@ impl Json {
         Ok(value)
     }
 
+    /// Parse a row's detail as it is parsed inside its row, one level
+    /// down: a detail this takes keeps its row within the nesting limit.
+    pub fn parse_detail(text: &str) -> Result<Json, ChainError> {
+        let mut p = Parser { src: text, pos: 0 };
+        let value = p.value(1)?;
+        p.skip_ws();
+        if p.pos != text.len() {
+            return Err(p.err("trailing characters"));
+        }
+        Ok(value)
+    }
+
     /// Parse a JSON array of values, such as a batch of rows, as [`Json::parse`]
     /// does, with each item nested no deeper than it may be on its own: a row
     /// that seals on its own then verifies in a batch.

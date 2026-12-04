@@ -348,7 +348,7 @@ pub(crate) fn row_and_detail(json: &str) -> Result<(Row, &str), Error> {
     }
     let row: Row = serde_json::from_str(&format!("{{{}}}", fields.join(",")))?;
     let detail = detail.ok_or_else(|| Error::BadRow("missing field `detail`".into()))?;
-    if !crate::chain::Json::parse(detail)?.is_finite() {
+    if !crate::chain::Json::parse_detail(detail)?.is_finite() {
         return Err(Error::BadRow(format!("row {}: detail holds NaN, Infinity or a number out of range", row.id)));
     }
     Ok((row, detail))

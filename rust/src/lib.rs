@@ -1663,12 +1663,12 @@ mod tests {
         register("deep".into(), [("DEEP_EVENT".into(), plain_meta("deep"))]).unwrap();
         let cfg = Config { service_id: "svc-deep".into(), node_id: "n".into(), ..Default::default() };
         let nested = |n: usize| (0..n).fold(serde_json::json!(1), |v, _| serde_json::json!({ "a": v }));
-        for n in [100, 125, 126, 127] {
+        for n in [100, 125, 126] {
             let detail = HashMap::from([("a".to_string(), nested(n))]);
             let row = EmitBuilder::new("DEEP_EVENT", "t").detail(detail.clone()).build_row(&cfg).unwrap_or_else(|e| panic!("{n}: {e}"));
             assert_eq!(row.detail, detail, "{n}");
         }
-        for n in [128, 200, 1000] {
+        for n in [127, 128, 200, 1000] {
             let detail = HashMap::from([("a".to_string(), nested(n))]);
             let row = EmitBuilder::new("DEEP_EVENT", "t").detail(detail).build_row(&cfg).unwrap_or_else(|e| panic!("{n}: {e}"));
             assert_eq!(serde_json::to_value(&row.detail).unwrap(), serde_json::json!({"_redact_failed": true, "_summary": "<unredactable>"}), "{n}");

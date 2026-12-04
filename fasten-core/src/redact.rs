@@ -448,11 +448,14 @@ impl Redactor {
     /// `Error::BadRow` for text that is not JSON, nested deeper than 128, or
     /// holding `NaN`, `Infinity` or a number past the f64 range.
     pub fn redact_json(&self, input: &str) -> Result<String, Error> {
-        let v = Json::parse(input)?;
+        self.redact_parsed(&Json::parse(input)?)
+    }
+
+    fn redact_parsed(&self, v: &Json) -> Result<String, Error> {
         if !v.is_finite() {
             return Err(Error::BadRow("NaN, Infinity or a number out of range".into()));
         }
-        Ok(plain_json(&self.redact_tokens(&v)))
+        Ok(plain_json(&self.redact_tokens(v)))
     }
 }
 
@@ -548,6 +551,20 @@ fn unredactable_marker(object: bool) -> String {
 /// input that cannot be redacted is that marker instead of an error. The
 /// redactor built for a set of options is kept for the next call.
 pub fn redact_with(input: &str, opts: &RedactOptions) -> Result<String, Error> {
+    redact_opts(input, opts, Json::parse)
+}
+
+/// [`redact_with`] for a row's detail, parsed as [`Json::parse_detail`]
+/// parses it.
+pub(crate) fn redact_detail_with(input: &str, opts: &RedactOptions) -> Result<String, Error> {
+    redact_opts(input, opts, Json::parse_detail)
+}
+
+fn redact_opts(
+    input: &str,
+    opts: &RedactOptions,
+    parse: fn(&str) -> Result<Json, crate::chain::ChainError>,
+) -> Result<String, Error> {
     let redactor = custom_redactor(
         opts.extra_keys.clone(),
         &opts.replacement,
@@ -563,7 +580,7 @@ pub fn redact_with(input: &str, opts: &RedactOptions) -> Result<String, Error> {
             return Ok(truncated_marker(size, cap.get(), object));
         }
     }
-    match redactor.redact_json(input) {
+    match parse(input).map_err(Error::from).and_then(|v| redactor.redact_parsed(&v)) {
         Err(_) if opts.unredactable_marker => Ok(unredactable_marker(object)),
         out => out,
     }
