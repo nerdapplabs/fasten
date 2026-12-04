@@ -6,7 +6,9 @@
 import { describe, test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { SqliteStore } from '../src/store/sqlite.js';
 import { PostgresStore } from '../src/store/postgres.js';
 import {
@@ -14,6 +16,7 @@ import {
     markShipped, register as registerCodes, seal, verifyChain,
 } from '../src/index.js';
 import { detailText, parseJson } from '../src/chain.js';
+import { sqliteExec } from './_sqlite_tool.mjs';
 
 const DSN = process.env.FASTEN_TEST_POSTGRES_DSN;
 
@@ -41,16 +44,26 @@ function chain(seqs, { prev = 'genesis', ...kw } = {}) {
 
 const unsealed = (seq, kw) => ({ ...row(seq, kw), hash: '', prev_hash: '' });
 
+// Each backend's store, raw(sql) for SQL under it, and drop() to remove it.
 const BACKENDS = [
-    ['SqliteStore', async () => ({ store: new SqliteStore(':memory:'), drop: async () => {} })],
+    ['SqliteStore', async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'fasten-ingest-'));
+        const path = join(dir, 'audit.db');
+        return {
+            store: new SqliteStore(path),
+            raw: async (sql) => sqliteExec(path, sql),
+            drop: async () => rmSync(dir, { recursive: true, force: true }),
+        };
+    }],
     ['PostgresStore', async () => {
         const table = `ingest_${randomUUID().replace(/-/g, '').slice(0, 10)}`;
         const store = new PostgresStore(DSN, { table });
+        const { default: pg } = await import('pg');
+        const admin = new pg.Pool({ connectionString: DSN });
         return {
             store,
+            raw: async (sql) => (await admin.query(sql)).rows,
             drop: async () => {
-                const { default: pg } = await import('pg');
-                const admin = new pg.Pool({ connectionString: DSN });
                 await admin.query(`DROP TABLE IF EXISTS ${table}`);
                 await admin.end();
             },
@@ -281,10 +294,10 @@ for (const [name, make] of BACKENDS) {
             assert.equal((await u.ingestReplicated(chain([1]), { localNodeId: '' })).inserted, 1);
         });
 
-        test('a row whose seq the batch cannot read throws ChainError naming it', async () => {
+        test('a row whose seq the batch cannot read throws ChainError naming the field', async () => {
             const s = await fresh();
             await assert.rejects(s.ingestReplicated([chain([1])[0], { monotonic_seq: 'x' }]),
-                (err) => err instanceof ChainError && /^rows\[1\]: /.test(err.message));
+                (err) => err instanceof ChainError && /monotonic_seq/.test(err.message));
             await assert.rejects(s.ingestReplicated(['not json']), ChainError);
             assert.deepEqual(await stored(s), []);
         });
@@ -338,9 +351,12 @@ for (const [name, make] of BACKENDS) {
             for (const ts of ['yesterday', '2026-02-30T10:00:00.000000Z', '2026-08-21T10:00:00+24:00', '0001-01-01T00:00:00+01:00', '9999-12-31T23:59:59-01:00']) {
                 await assert.rejects(s.insert({ ...row(0, { id: `evt-own-${ts}` }), timestamp: ts }),
                     (err) => err instanceof AuditRowRejectedError && /timestamp .* is not an RFC 3339 timestamp/.test(err.message), ts);
-                // seal() hashes the text it cannot read as it is, so the row verifies.
+                // seal() hashes the text it cannot read as it is. fasten-core's
+                // verify puts any instant it can parse in the wire form, a UTC
+                // year outside 1 to 9999 too, so only those two rows break.
                 const bad = [first, seal(first.hash, { ...row(2), timestamp: ts })];
-                assert.ok(verifyChain(bad).ok);
+                const outOfRange = ts.startsWith('0001') || ts.startsWith('9999');
+                assert.equal(verifyChain(bad).ok, !outOfRange, ts);
                 await assert.rejects(s.insertSealed(bad[1]), AuditRowRejectedError, ts);
                 const res = await s.ingestReplicated(bad);
                 assert.equal(res.rejectedFromSeq, 2, ts);
@@ -386,27 +402,6 @@ for (const [name, make] of BACKENDS) {
             assert.equal(await s.count(), 0);
         });
 
-        test('an insert error mid-batch stores nothing and leaves no transaction open', async () => {
-            const s = await fresh();
-            const rows = chain([1, 2, 3, 4]);
-            const insertRow = s._insertRow.bind(s);
-            let n = 0;
-            s._insertRow = (...args) => {
-                if (++n === 3) throw Object.assign(new Error('disk full'), { code: 'SQLITE_FULL' });
-                return insertRow(...args);
-            };
-            await assert.rejects(s.ingestReplicated(rows), /disk full/);
-            s._insertRow = insertRow;
-            assert.equal(await s.count(), 0);
-            if (name === 'SqliteStore') {
-                assert.equal(s._db.isTransaction, false);
-            } else {
-                assert.equal(s._pool.idleCount, s._pool.totalCount);
-            }
-            assert.deepEqual(await s.ingestReplicated(rows), { inserted: 4, rejectedFromSeq: null, reason: null });
-            assert.ok(verifyChain(await s.chainRows('node-1')).ok);
-        });
-
         test('local rows given out of order: the batch is cut at the lowest local seq, every time', async () => {
             const s = await fresh();
             const batch = [
@@ -421,82 +416,6 @@ for (const [name, make] of BACKENDS) {
             assert.deepEqual(await stored(s), [[1, 'evt-1', 'u/1']]);
         });
 
-        if (name === 'PostgresStore') test('rows stored meanwhile by another writer three times over: it gives up', async () => {
-            const s = await fresh();
-            await s.ingestReplicated(chain([1], { node: 'node-2' }));
-            const transaction = s._transaction.bind(s);
-            let rounds = 0;
-            s._transaction = (fn) => transaction((client) => {
-                rounds++;
-                return fn({
-                    query: (q, p) => (/SELECT hash FROM \S+ WHERE id = /.test(q) && p?.[0] === 'evt-1'
-                        ? Promise.resolve({ rows: [] }) : client.query(q, p)),
-                });
-            });
-            await assert.rejects(s.ingestReplicated(chain([1, 2])), /rows kept being stored by another writer/);
-            s._transaction = transaction;
-            assert.equal(rounds, 3);
-            assert.deepEqual(await stored(s), [[1, 'evt-1', 'u/1']]);
-        });
-
-        if (name === 'PostgresStore') test('a COMMIT whose answer was lost: the resend is a re-delivery', async () => {
-            const s = await fresh();
-            await s._ensureReady();
-            const rows = chain([1, 2, 3]);
-            const connect = s._pool.connect.bind(s._pool);
-            let commits = 0;
-            s._pool.connect = async () => {
-                const client = await connect();
-                const q = client.query.bind(client);
-                client.query = async (...args) => {
-                    const res = await q(...args);
-                    if (args[0] === 'COMMIT' && ++commits === 1) {
-                        throw Object.assign(new Error('terminating connection'), { code: '57P01', severity: 'FATAL' });
-                    }
-                    return res;
-                };
-                return client;
-            };
-            try {
-                await assert.rejects(s.ingestReplicated(rows), (err) => err.code === '57P01');
-            } finally {
-                s._pool.connect = connect;
-            }
-            assert.equal(await s.count(), 3);
-            assert.deepEqual(await s.ingestReplicated(rows), { inserted: 3, rejectedFromSeq: null, reason: null });
-            assert.equal(await s.count(), 3);
-            assert.ok(verifyChain(await s.chainRows('node-1')).ok);
-        });
-
-        test('a row stored meanwhile is not counted as stored', async () => {
-            const s = await fresh();
-            // evt-1 is stored on node-2; the batch carries evt-1 on node-1, and
-            // the first stored-row lookup for it misses, as when another writer
-            // stores it between the checks and the insert.
-            await s.ingestReplicated(chain([1], { node: 'node-2' }));
-            const rows = chain([1, 2]);
-            let calls = 0;
-            const miss = (q, id) => /SELECT hash FROM \S+ WHERE id = /.test(q) && id === 'evt-1' && ++calls === 1;
-            if (name === 'SqliteStore') {
-                // The write lock rules this out, so it can only be a bug: it throws.
-                const get = s._get.bind(s);
-                s._get = (q, ...args) => (miss(q, args[0]) ? null : get(q, ...args));
-                await assert.rejects(s.ingestReplicated(rows), /evt-1/);
-                s._get = get;
-            } else {
-                // The node locks do not cover ids: the batch is checked again.
-                const transaction = s._transaction.bind(s);
-                s._transaction = (fn) => transaction((client) => fn({
-                    query: (q, p) => (miss(q, p?.[0]) ? Promise.resolve({ rows: [] }) : client.query(q, p)),
-                }));
-                const res = await s.ingestReplicated(rows);
-                s._transaction = transaction;
-                assert.ok(calls >= 2);
-                assert.deepEqual([res.rejectedFromSeq, res.inserted], [1, 0]);
-                assert.equal(res.reason, 'row evt-1: differs from the stored row with that id');
-            }
-            assert.deepEqual(await stored(s), [[1, 'evt-1', 'u/1']]);
-        });
     });
 }
 
@@ -573,9 +492,8 @@ test('the module functions use the default engine', async () => {
 const vector = (path) => parseJson(readFileSync(new URL(`../../${path}`, import.meta.url), 'utf8'));
 
 // The detail column text of each stored row, by id.
-async function rawDetails(s) {
-    const sql = `SELECT id, detail FROM ${s._table}`;
-    const rows = s instanceof SqliteStore ? s._db.prepare(sql).all() : (await s._pool.query(sql)).rows;
+async function rawDetails({ store, raw }) {
+    const rows = await raw(`SELECT id, detail FROM ${store._table}`);
     return new Map(rows.map((r) => [r.id, r.detail]));
 }
 
@@ -595,9 +513,9 @@ for (const [name, make] of BACKENDS) {
             const back = await s.allChainRows();
             assert.ok(verifyChain(back).ok);
             assert.deepEqual(back.map((r) => r.hash).sort(), rows.map((r) => r.hash).sort());
-            // The detail column holds the sender's text, number tokens as sent.
-            const raw = await rawDetails(s);
-            for (const r of rows) assert.equal(raw.get(r.id), detailText(r.detail), r.id);
+            // The detail column holds the sender's detail, number tokens as sent.
+            const raw = await rawDetails(o);
+            for (const r of rows) assert.equal(detailText(parseJson(raw.get(r.id))), detailText(r.detail), r.id);
         }
     });
 }

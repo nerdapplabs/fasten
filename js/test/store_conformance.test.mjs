@@ -1,8 +1,6 @@
 /**
  * spec/store-conformance.json on the JS stores: what every audit store
- * does. fasten-core's stores pass every case; KNOWN_DIFFERENCES lists where
- * the JS stores differ today. Each entry goes when the JS stores are
- * fasten-core's, and the list must then be empty.
+ * does. Every case must pass.
  *
  * The Postgres run needs FASTEN_TEST_POSTGRES_DSN.
  */
@@ -18,17 +16,6 @@ import { verifyChain } from '../src/chain.js';
 import { rejectsRow } from '../src/audit_queue.js';
 
 const SPEC = JSON.parse(readFileSync(new URL('../../spec/store-conformance.json', import.meta.url), 'utf8'));
-
-// `${backend}|${case name}|${step}`: what the JS store does there instead.
-const DIFFERS = [
-    ['reads are newest first, with exact filters and paging', 10,
-        'an empty tenantId is no tenant filter, so rows without a tenant cannot be asked for'],
-    ['search ignores case beyond ASCII', 2,
-        'detail is stored with non-ASCII letters escaped as \\uXXXX, so they never match'],
-];
-// The same on both backends.
-const KNOWN_DIFFERENCES = new Map(['sqlite', 'postgres'].flatMap((b) =>
-    DIFFERS.map(([name, i, why]) => [`${b}|${name}|${i}`, why])));
 
 // The corpus' 0 is no limit, as in fasten-core.
 const NO_LIMIT = 1_000_000;
@@ -130,36 +117,30 @@ async function step(store, s, hashes) {
     }
 }
 
-async function run(backend, open) {
+async function run(open) {
     const failures = [];
-    const noLongerDiffer = [];
     for (const c of SPEC.cases) {
         const store = await open(`conform_${randomUUID().replace(/-/g, '').slice(0, 10)}`);
         const hashes = new Map();
         try {
             for (const [i, s] of c.steps.entries()) {
-                const key = `${backend}|${c.name}|${i}`;
-                let err = null;
                 try {
                     await step(store, s, hashes);
                 } catch (e) {
-                    err = e;
+                    failures.push(`${c.name}: step ${i} (${s.op}): ${e.message}`);
                 }
-                if (err && !KNOWN_DIFFERENCES.has(key)) failures.push(`${c.name}: step ${i} (${s.op}): ${err.message}`);
-                if (!err && KNOWN_DIFFERENCES.has(key)) noLongerDiffer.push(`${c.name}: step ${i}: ${KNOWN_DIFFERENCES.get(key)}`);
             }
         } finally {
             await store.close();
         }
     }
     assert.deepEqual(failures, []);
-    assert.deepEqual(noLongerDiffer, [], 'known differences that no longer differ');
 }
 
 test('the SQLite store conforms', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'fasten-conform-'));
     try {
-        await run('sqlite', async (t) => new SqliteStore(join(dir, `${t}.db`), { table: t }));
+        await run(async (t) => new SqliteStore(join(dir, `${t}.db`), { table: t }));
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }
@@ -168,5 +149,5 @@ test('the SQLite store conforms', async () => {
 const DSN = process.env.FASTEN_TEST_POSTGRES_DSN;
 
 test('the Postgres store conforms', { skip: !DSN && 'set FASTEN_TEST_POSTGRES_DSN' }, async () => {
-    await run('postgres', async (t) => new PostgresStore(DSN, { table: t }));
+    await run(async (t) => new PostgresStore(DSN, { table: t }));
 });

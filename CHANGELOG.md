@@ -395,6 +395,50 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   put everything in the connection string. `sslmode=require` checks the
   server certificate and host name, as `verify-full` does.
 
+### Changed: JS's stores are fasten-core's
+
+- JS: `SqliteStore`, `PostgresStore`, `SqliteStreamStore` and
+  `PostgresStreamStore` are fasten-core's stores, through a native addon
+  the npm package carries for Linux x64 and arm64 (glibc 2.34 or later,
+  and musl) and macOS x64 and arm64. Their calls run on the addon's own
+  threads, off the event loop and libuv's thread pool, so a SQLite write
+  waiting for another's lock or a stalled Postgres holds up neither
+  requests nor `fs`, `dns` or `crypto` work. A store runs as many calls at
+  once as it has connections (one for SQLite) and queues the rest. A
+  worker thread that ends with store calls in flight drops their results.
+  On a glibc older than 2.34 the addon is refused with an error naming the
+  version. The package does not use `node:sqlite` or `pg`.
+- JS: `PostgresStore` and `PostgresStreamStore` take a connection string
+  only; a pg `Pool` is refused with a `TypeError`. They hold up to 4
+  connections; `poolSize` sets another number, up to 64. `SqliteStore`
+  and `SqliteStreamStore` do not take `busyTimeoutMs`: a write waits up
+  to 5 s for another's lock.
+- JS: a different row under a stored id, or a row with its own seq at a
+  seq another row on its node holds, is refused with
+  `AuditRowRejectedError`, and the drainer dead-letters it.
+  `query({ tenantId: "" })` matches only rows stored with an empty tenant;
+  leave `tenantId` out for every tenant. `redactRows` returns the ids it
+  was given. A call after a store's `close()` rejects; one made before it
+  runs. A `limit` below 1 throws `RangeError`, and a stream store's `query`
+  or `search` returns at most 1000 rows.
+- JS: any other failure is a `CoreError` carrying fasten-core's error code
+  as `code`, where the stores threw `AuditSealError` or
+  `AuditOutcomeUnknownError`; the drainer retries it as it did those.
+  `CoreError` is exported from `fasten-sdk` too, since `verifyChain` can
+  throw it.
+- JS: a store opened from `FASTEN_AUDIT_DSN`, `FASTEN_API_DSN` or
+  `FASTEN_SYSLOG_DSN` opens on its first call, so a SQLite path that cannot
+  be opened surfaces there, as a Postgres DSN that cannot connect does,
+  rather than making `init()` throw.
+- JS: the Postgres stores do not read `PGHOST`, `PGUSER`, `PGPASSWORD`
+  or the other `PG*` variables: put everything in the DSN.
+- JS: fasten-core carries its own SQLite. Do not open a store's database
+  file with `node:sqlite` in the same process while the store is open: the
+  two do not see each other's file locks.
+- JS: `verifyChain` verifies in fasten-core, through the same addon, so it
+  needs the addon even with no store open. A checkpoint fasten-core cannot
+  read, such as one with a negative seq, throws `ChainError`.
+
 ### Changed: Python's stores are fasten-core's
 
 - Python: `SQLiteStore`, `PostgresStore`, `StreamStore` and

@@ -31,6 +31,17 @@ case $1 in
     sed "s|from 'fasten'|from '$name'|" "$itest/node/smoke.mjs" > smoke.mjs
     grep -q "from '$name'" smoke.mjs || { echo "::error::smoke.mjs does not import 'fasten'" >&2; exit 1; }
     node smoke.mjs | python3 "$itest/verify.py"
+    # With the addons in the package (the release puts them there), a store
+    # opens on this platform through its prebuilt binary.
+    if [ -d "$root/js/prebuilds" ]; then
+      node --input-type=module -e "
+        const { SqliteStore } = await import('$name/store/sqlite');
+        const s = new SqliteStore(':memory:');
+        await s.init();
+        await s.close();
+        console.log('native addon loaded');
+      "
+    fi
     ;;
   rust)
     field() { sed -n "s/^$2 = \"\(.*\)\"\$/\1/p" "$1/Cargo.toml" | head -n 1; }

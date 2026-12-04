@@ -5,8 +5,8 @@
 //! already holds, and stores the verified prefix exactly as it was sealed,
 //! in one transaction. It stops at the first break and reports it, so the
 //! sender can resync from there. The steps are those of the Python
-//! (`store/repo.py`), Go (`ingest.go`) and JS (`replication.js`) SDKs, and
-//! the result has the same fields.
+//! (`store/repo.py`) and Go (`ingest.go`) SDKs, and the result has the same
+//! fields.
 //!
 //! The stores run the steps on their own transactions through `IngestTx`
 //! and `ingest`, which are for the stores of this crate and the SDK, not a

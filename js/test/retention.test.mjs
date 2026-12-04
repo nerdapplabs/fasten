@@ -44,15 +44,22 @@ test('redactExpired refuses a store without the redaction methods', async () => 
 });
 
 test('listRedactionCandidates canonicalises a string cutoff', async () => {
-    const { PostgresStore } = await import('../src/store/postgres.js');
-    const seen = [];
-    const store = Object.create(PostgresStore.prototype);
-    store._table = 't';
-    store._ensureReady = async () => {};
-    store._pool = { query: async (cfg) => { seen.push(cfg.values[0]); return { rows: [{ count: 0 }] }; } };
-    await store.listRedactionCandidates({ before: '2026-10-01T00:00:00+05:30', codes: ['X'] });
-    assert.equal(seen[0], '2026-09-30T18:30:00.000000Z');
+    const { SqliteStore } = await import('../src/store/sqlite.js');
+    const store = new SqliteStore(':memory:');
+    const row = (id, timestamp) => ({
+        id, origin_id: id, wire_version: '1', monotonic_seq: 0, timestamp, code: 'X', action: 'a',
+        severity: 'info', service_id: 's', source_node_id: 'n', actor: 'u', actor_kind: 'user',
+        target: 't', category: 'c', domain: 'd', method: 'sdk', request_id: 'r',
+        detail: { email: 'a@example.com' }, pii_in_detail: false,
+    });
+    // 18:00Z is before the cutoff, 20:00Z after it, though both sort before
+    // the cutoff's text.
+    await store.insert(row('before', '2026-09-30T18:00:00.000000Z'));
+    await store.insert(row('after', '2026-09-30T20:00:00.000000Z'));
+    const found = await store.listRedactionCandidates({ before: '2026-10-01T00:00:00+05:30', codes: ['X'] });
+    assert.deepEqual(found.candidates.map((c) => c.id), ['before']);
     await assert.rejects(store.listRedactionCandidates({ before: 'not a date', codes: ['X'] }));
+    await store.close();
 });
 
 test('a re-init during a redaction pass does not redact the same row twice', async () => {
@@ -109,19 +116,4 @@ test('a re-init during a redaction pass runs the new config once the pass ends',
     assert.equal(cutoffs.length, 2);
     const ageDays = (Date.now() - cutoffs[1]) / 86_400_000;
     assert.ok(ageDays > 1.9 && ageDays < 2.1, String(ageDays));
-});
-
-test('_ensureReady retries after a failed init', async () => {
-    const { PostgresStore } = await import('../src/store/postgres.js');
-    const store = Object.create(PostgresStore.prototype);
-    store._ready = null;
-    let calls = 0;
-    store.init = async () => {
-        calls++;
-        if (calls === 1) throw new Error('connection refused');
-    };
-    await assert.rejects(store._ensureReady(), /connection refused/);
-    await store._ensureReady();
-    await store._ensureReady();
-    assert.equal(calls, 2);
 });

@@ -13,43 +13,49 @@ import type {
 	Row,
 } from "../index.js";
 
+export { CoreError } from "../index.js";
+
 export interface SqliteStoreOptions {
 	/** Table name, a plain SQL identifier. Defaults to "audit_log". */
 	table?: string;
-	/**
-	 * WAL journal mode. Defaults to true; ignored for ":memory:". Commits
-	 * use SQLite's default synchronous=FULL.
-	 */
+	/** WAL journal mode. Defaults to true; ignored for ":memory:". */
 	wal?: boolean;
-	/** How long to wait for another connection's write lock. Defaults to 5000. */
-	busyTimeoutMs?: number;
 }
 
 /**
- * AuditRepository on SQLite (node:sqlite, built into Node). Seals rows with
- * seq 0 into their node's hash chain on insert (spec §2.1), and behaves as
- * PostgresStore does. node:sqlite is synchronous: each call blocks the
- * event loop until it is done.
+ * AuditRepository on SQLite: fasten-core's store, through the native addon.
+ * Seals rows with seq 0 into their node's hash chain on insert (spec §2.1),
+ * and behaves as PostgresStore does. Calls run off the event loop. Don't
+ * open the file through another SQLite library in the same process, such
+ * as node:sqlite, while the store is open: the two don't see each other's
+ * file locks.
  */
 export class SqliteStore
 	implements AuditRepository, ChainStore, ReplicationStore
 {
 	/**
-	 * Open the database at path (a new file is created owner-only, with
-	 * its WAL and shared-memory files), or ":memory:". The table is created
-	 * by init() or the first call.
+	 * The database at path (a new file is created owner-only, with its WAL
+	 * and shared-memory files; a relative path is resolved now), or
+	 * ":memory:", a database of this store's own. Nothing is opened until
+	 * init() or the first call, which creates the table.
 	 */
 	constructor(path: string, opts?: SqliteStoreOptions);
-	/** Create the table, its indexes and any column it lacks. Idempotent. */
+	/** Open the store and create the table, its indexes and any column it lacks. */
 	init(): Promise<void>;
 	/**
 	 * Insert one row and return it as stored. A row with monotonic_seq 0 is
 	 * sealed; a row whose id is already stored returns the stored row.
-	 * Throws AuditRowRejectedError for a row it refuses, AuditSealError when
-	 * sealing fails for another reason, and AuditOutcomeUnknownError when
-	 * the COMMIT failed and the row could not be read back.
+	 * Throws AuditRowRejectedError for a row it can never take, and
+	 * CoreError, with fasten-core's error code, for any other failure.
 	 */
 	insert(row: Row | Record<string, unknown>): Promise<Row>;
+	/**
+	 * Store a row sealed elsewhere as it was sealed. `detailText`, JSON
+	 * text, is the detail in place of the row's. The detail is stored with
+	 * each number token and string as it was hashed, its keys sorted and no
+	 * spaces. Throws AuditRowRejectedError for a row or detail it cannot
+	 * read, or another hash under a stored id.
+	 */
 	insertSealed(
 		row: ChainRowInput,
 		opts?: { detailText?: string },
@@ -140,6 +146,8 @@ export class SqliteStore
 		candidates: { id: string; monotonicSeq: number }[];
 		skipped: number;
 	}>;
+	/** Returns ids as given. */
 	redactRows(opts: { ids: string[] }): Promise<string[]>;
+	/** Close the store once the calls running return; a later call rejects. */
 	close(): Promise<void>;
 }

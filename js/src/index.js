@@ -35,6 +35,7 @@ import {
 	coreRegisterCodes,
 	coreRegistryClear,
 } from "./core.js";
+import { CoreError } from "./native.js";
 import { auditStoreFromDsn, streamStoreFromDsn } from "./store/dsn.js";
 import { isSentinel, mintSentinel, Stream } from "./streams.js";
 
@@ -333,6 +334,7 @@ export {
 	AuditStoreError,
 	ChainError,
 	Checkpoint,
+	CoreError,
 	CURRENT_CANONICAL_FORM_ID,
 	canonicalJSON,
 	checkpointsSince,
@@ -1658,6 +1660,7 @@ export default {
 	AuditRowRejectedError,
 	AuditSealError,
 	ChainError,
+	CoreError,
 	CURRENT_CANONICAL_FORM_ID,
 	GENESIS,
 	JsonNumber,
