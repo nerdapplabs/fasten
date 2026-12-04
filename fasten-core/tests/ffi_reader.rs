@@ -113,6 +113,12 @@ fn check(label: &str, s: &Store) {
     assert_eq!(s.count(Some(r#"{"until": "2026-01-02T00:00:00.000000Z", "limit": 1}"#)).unwrap(), 2, "{label}");
     let found = call(|out, err| unsafe { fasten_store_search(s.0, cs(r#"{"q": "École", "since": "2026-01-01"}"#).as_ptr(), out, err) }).unwrap();
     assert_eq!(ids(&serde_json::from_str::<Vec<Value>>(&found).unwrap()), ["b1", "a1"], "{label}");
+    // A stored detail is JSON text, which escapes a NUL, so a term with one
+    // matches no row rather than stopping at it.
+    for q in [r#"{"q": "\u0000nomatch"}"#, r#"{"q": "\u0000"}"#, r#"{"q": "ÉCOLE\u0000"}"#] {
+        let found = call(|out, err| unsafe { fasten_store_search(s.0, cs(q).as_ptr(), out, err) }).unwrap();
+        assert_eq!(found, "[]", "{label}: {q}");
+    }
     let sources = call(|out, err| unsafe { fasten_store_sources(s.0, null(), cs("").as_ptr(), out, err) }).unwrap();
     let sources: Vec<Value> = serde_json::from_str(&sources).unwrap();
     assert_eq!(sources[0]["source_node_id"], "node-a", "{label}: {sources:?}");

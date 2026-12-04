@@ -97,6 +97,9 @@ impl StreamStore for SqliteStreamStore {
     }
 
     fn search_payloads(&self, q: &str, since: &str, until: Option<&str>, limit: u32) -> Result<Vec<String>, Error> {
+        if super::term_matches_nothing(q) {
+            return Ok(Vec::new());
+        }
         let (sql, params) = search_sql(&self.table, q, since, until, limit, false);
         self.texts(&sql, &params)
     }

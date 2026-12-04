@@ -25,6 +25,7 @@ extern "C" {
     fn fasten_stream_query(store: *mut FastenStreamStore, filter_json: *const c_char, limit: u32, out_rows_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_stream_count(store: *mut FastenStreamStore, filter_json: *const c_char, out_count: *mut u64, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_stream_search(store: *mut FastenStreamStore, q: *const c_char, since: *const c_char, until: *const c_char, limit: u32, out_rows_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_stream_search_json(store: *mut FastenStreamStore, search_json: *const c_char, out_rows_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_stream_purge(store: *mut FastenStreamStore, before: *const c_char, out_deleted: *mut u64, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_store_free_str(s: *mut c_char);
 }
@@ -108,6 +109,12 @@ impl Store {
         };
         assert_eq!(rc, FastenErrorCode::Ok, "{}", take(err));
         serde_json::from_str(&take(out)).unwrap()
+    }
+
+    fn search_json(&self, search: &str) -> Result<Vec<Value>, (FastenErrorCode, String)> {
+        let (mut out, mut err) = (null_mut(), null_mut());
+        let rc = unsafe { fasten_stream_search_json(self.0, cs(search).as_ptr(), &mut out, &mut err) };
+        if rc == FastenErrorCode::Ok { Ok(serde_json::from_str(&take(out)).unwrap()) } else { Err((rc, take(err))) }
     }
 
     fn purge(&self, before: &str) -> Result<u64, (FastenErrorCode, String)> {
@@ -342,5 +349,48 @@ fn search_ignores_case_beyond_ascii() {
         s.insert(r#"{"note": "école"}"#).unwrap();
         s.insert(r#"{"note": "ecole"}"#).unwrap();
         assert_eq!(s.search("École", "", None).len(), 2, "{backend}");
+    }
+}
+
+#[test]
+fn search_json_takes_the_same_terms() {
+    for (backend, connstr) in backends() {
+        let s = open(backend, &connstr, &uniq("syslog"), None).unwrap();
+        s.insert(r#"{"note": "100% sure", "timestamp": "2026-01-01T00:00:00.000000Z"}"#).unwrap();
+        s.insert(r#"{"note": "école", "timestamp": "2026-01-02T00:00:00.000000Z"}"#).unwrap();
+        s.insert(r#"{"note": "no time"}"#).unwrap();
+        let notes = |rows: Vec<Value>| rows.iter().map(|r| r["note"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(notes(s.search_json(r#"{"q": "ÉCOLE"}"#).unwrap()), ["école"], "{backend}");
+        assert_eq!(notes(s.search_json(r#"{"q": "%"}"#).unwrap()), ["100% sure"], "{backend}");
+        assert_eq!(notes(s.search_json(r#"{"q": "note", "since": "2026-01-02"}"#).unwrap()), ["école"], "{backend}");
+        assert_eq!(notes(s.search_json(r#"{"q": "note", "until": "2026-01-01T12:00:00.000000Z", "limit": 1}"#).unwrap()), ["no time"], "{backend}");
+        assert_eq!(s.search_json(r#"{"q": "note", "limit": 0}"#).unwrap().len(), 3, "{backend}");
+        assert_eq!(s.search_json(r#"{"q": "x", "tenant_id": "t"}"#).unwrap_err().0, FastenErrorCode::ErrBadJson, "{backend}");
+        assert_eq!(s.search_json(r#""note""#).unwrap_err().0, FastenErrorCode::ErrBadJson, "{backend}");
+    }
+}
+
+/// A stored payload is JSON text, which escapes a NUL, so a term with one
+/// matches no row, through the JSON search and through the store itself.
+#[test]
+fn a_nul_in_the_search_term_matches_no_row() {
+    use fasten_core::store::stream::StreamStore;
+    for (backend, connstr) in backends() {
+        let table = uniq("syslog");
+        let s = open(backend, &connstr, &table, None).unwrap();
+        s.insert(r#"{"note": "école", "timestamp": "2026-01-01T00:00:00.000000Z"}"#).unwrap();
+        for q in [r#"{"q": "\u0000nomatch"}"#, r#"{"q": "\u0000"}"#, r#"{"q": "école\u0000"}"#] {
+            assert_eq!(s.search_json(q).unwrap(), Vec::<Value>::new(), "{backend}: {q}");
+        }
+        let store: Box<dyn StreamStore> = match backend {
+            "sqlite" => Box::new(fasten_core::store::stream_sqlite::SqliteStreamStore::open(&connstr, &table, true).unwrap()),
+            #[cfg(feature = "postgres")]
+            "postgres" => Box::new(fasten_core::store::stream_postgres::PostgresStreamStore::connect(&connstr, &table).unwrap()),
+            _ => unreachable!(),
+        };
+        assert_eq!(store.search_payloads("école", "", None, 0).unwrap().len(), 1, "{backend}");
+        for q in ["\0nomatch", "\0", "école\0"] {
+            assert!(store.search_payloads(q, "", None, 0).unwrap().is_empty(), "{backend}: {q:?}");
+        }
     }
 }

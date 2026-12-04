@@ -461,6 +461,11 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   WAL.
 - fasten-core and Rust: search on SQLite, audit and log stores alike,
   ignores case for every letter, as on PostgreSQL: `école` finds `ÉCOLE`.
+- fasten-core and Rust: a search term holding a NUL matches no row, on
+  SQLite and PostgreSQL, audit and log stores alike.
+- fasten-core: `fasten_stream_search_json` takes a log search's terms as a
+  JSON object, so a term can hold a NUL, which the C string
+  `fasten_stream_search` takes cannot.
 - fasten-core: a PostgreSQL store that loses its connection and cannot
   connect again reports `cannot connect again (postgres <SQLSTATE>)` (or
   `(tls)`), such as `(postgres 53300)` for too many clients, leaving out

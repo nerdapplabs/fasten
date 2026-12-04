@@ -783,7 +783,8 @@ FastenErrorCode fasten_store_read_count(
 /**
  * A free-text search of detail (spec persistent-streams.md §9): rows whose
  * detail holds "q", ignoring case over all of Unicode, newest first. "%",
- * "_" and "\" in "q" match literally.
+ * "_" and "\" in "q" match literally. A "q" holding a NUL ("\u0000")
+ * matches no row: a stored detail is JSON text, which escapes one.
  *
  * @param search_json  Non-null JSON object: "q", "since" (rows at or after
  *                     it; "" for all), "until" (inclusive), "limit" (0 for
@@ -1610,6 +1611,8 @@ FastenErrorCode fasten_stream_count(
 /**
  * Rows whose stored JSON holds `q`, ignoring case over all of Unicode,
  * newest first. "%", "_" and "\" in `q` match literally. A linear scan.
+ * `q` ends at its first NUL; pass a term that may hold one through
+ * fasten_stream_search_json().
  *
  * @param since          Non-null; rows with a timestamp at or after it (""
  *                       for all).
@@ -1623,6 +1626,25 @@ FastenErrorCode fasten_stream_search(
     const char*        since,
     const char*        until,
     uint32_t           limit,
+    char**             out_rows_json,
+    char**             out_err
+);
+
+/**
+ * fasten_stream_search() with its terms as a JSON object, which can carry
+ * any term: a "q" holding a NUL ("\u0000") matches no row, since a stored
+ * row is JSON text, which escapes one.
+ *
+ * @param search_json    Non-null JSON object: "q" (absent or "" matches
+ *                       every row), "since" (rows at or after
+ *                       it; absent or "" for all), "until" (inclusive;
+ *                       absent or "" for no bound), "limit" (absent or 0
+ *                       for all). Any other key is FASTEN_ERR_BAD_JSON.
+ * @param out_rows_json  As for fasten_stream_query().
+ */
+FastenErrorCode fasten_stream_search_json(
+    FastenStreamStore* store,
+    const char*        search_json,
     char**             out_rows_json,
     char**             out_err
 );

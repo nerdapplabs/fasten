@@ -559,6 +559,9 @@ impl Store for SqliteStore {
 
     /// Case-insensitive substring search of the `detail` text, newest first.
     fn search_rows(&self, s: &AuditSearch) -> Result<Vec<ReplicatedRow>, Error> {
+        if super::term_matches_nothing(&s.q) {
+            return Ok(Vec::new());
+        }
         let cols = &self.columns;
         let mut conds = vec!["COALESCE(timestamp, '') >= ?1".to_string(), "fasten_fold(detail) LIKE ?2 ESCAPE '\\'".to_string()];
         let mut values: Vec<Box<dyn rusqlite::ToSql>> =

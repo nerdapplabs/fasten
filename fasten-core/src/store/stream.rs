@@ -192,7 +192,7 @@ pub trait StreamStore: Send + Sync {
 
     /// The payload texts of rows within `[since, until]` whose payload holds
     /// `q`, ignoring case, newest first, at most `limit` (0 for all). `%`,
-    /// `_` and `\` in `q` match literally.
+    /// `_` and `\` in `q` match literally; a `q` with a NUL matches no row.
     fn search_payloads(&self, q: &str, since: &str, until: Option<&str>, limit: u32) -> Result<Vec<String>, Error>;
 
     /// Delete rows with a timestamp before `before` and return how many.

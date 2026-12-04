@@ -210,6 +210,37 @@ pub unsafe extern "C" fn fasten_stream_search(
     finish(r, |json| set_error(out_rows_json, &json), out_err)
 }
 
+/// The terms of `fasten_stream_search_json`.
+#[derive(serde::Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct StreamSearch {
+    q: String,
+    since: String,
+    until: Option<String>,
+    limit: u32,
+}
+
+/// `fasten_stream_search` with its terms as a JSON object: `q`, `since`,
+/// `until` and `limit`, each optional. A JSON string can hold a NUL, which a
+/// C string cannot.
+#[no_mangle]
+pub unsafe extern "C" fn fasten_stream_search_json(
+    handle: *mut FastenStreamHandle,
+    search_json: *const c_char,
+    out_rows_json: *mut *mut c_char,
+    out_err: *mut *mut c_char,
+) -> FastenErrorCode {
+    let r = guarded(|| {
+        let h = enter(handle)?;
+        if out_rows_json.is_null() {
+            return Err(Error::NullArg);
+        }
+        let s: StreamSearch = serde_json::from_str(read_req(search_json)?)?;
+        payload_array(&h.store.search_payloads(&s.q, &s.since, s.until.as_deref(), s.limit)?)
+    });
+    finish(r, |json| set_error(out_rows_json, &json), out_err)
+}
+
 /// Delete rows with a timestamp before `before` (an RFC 3339 timestamp or a
 /// date) and set `out_deleted` to how many. Rows without a timestamp are
 /// kept.

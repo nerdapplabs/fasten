@@ -747,6 +747,9 @@ impl Store for PostgresStore {
     }
 
     fn search_rows(&self, s: &AuditSearch) -> Result<Vec<ReplicatedRow>, Error> {
+        if super::term_matches_nothing(&s.q) {
+            return Ok(Vec::new());
+        }
         // A TIMESTAMPTZ column is never NULL-coalesced to text.
         let ts = if self.tz.timestamp { "timestamp" } else { "COALESCE(timestamp, '')" };
         // E'\\' is one backslash whatever standard_conforming_strings says.
