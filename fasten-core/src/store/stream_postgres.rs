@@ -3,7 +3,9 @@
 
 use pg::types::ToSql;
 
-use super::postgres::{connect_client, connection_lost, reconnect_failed, Pool, DEFAULT_POOL_SIZE, VALID_TIMEOUT};
+use super::postgres::{
+    check_pool_size, connect_client, connection_lost, reconnect_failed, Pool, DEFAULT_POOL_SIZE, VALID_TIMEOUT,
+};
 use super::stream::{
     count_sql, ddl, insert_sql, lifted_values, purge_sql, search_sql, select_sql, StreamFilter, StreamParam,
     StreamPayload, StreamStore, INDEXED_FIELDS,
@@ -60,9 +62,11 @@ impl PostgresStreamStore {
     }
 
     /// [`PostgresStreamStore::connect`], with at most `pool_size`
-    /// connections (at least one).
+    /// connections (at least one, at most
+    /// [`MAX_POOL_SIZE`](super::postgres::MAX_POOL_SIZE)).
     pub fn connect_pooled(dsn: &str, table: &str, pool_size: usize) -> Result<Self, Error> {
         validate_table_name(table)?;
+        check_pool_size(pool_size)?;
         let (schema, bare) = split_table(table);
         let ddl = ddl(table, bare, true)?;
         let insert_sql = insert_sql(table, |n| format!("${n}"))?;

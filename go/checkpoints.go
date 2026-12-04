@@ -2,7 +2,6 @@ package fasten
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,7 +9,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"slices"
 	"time"
 )
 
@@ -297,84 +295,4 @@ func parseCheckpoint(line []byte) (Checkpoint, error) {
 		}
 	}
 	return cp, nil
-}
-
-// checkpointBreak checks rows, one copy per id, against checkpoints and
-// returns the lowest-seq break, or nil. Checkpoints are taken by node, then
-// seq, as in Python, so both report the same break. Unless partial, every
-// checkpoint must fall within its node's rows.
-func checkpointBreak(rows []Row, checkpoints []Checkpoint, partial bool) *VerifyResult {
-	if len(checkpoints) == 0 {
-		return nil
-	}
-	newest := map[string]int64{}
-	for _, cp := range checkpoints {
-		if seq, ok := newest[cp.SourceNodeID]; !ok || cp.MonotonicSeq > seq {
-			newest[cp.SourceNodeID] = cp.MonotonicSeq
-		}
-	}
-	index := map[string]*nodeIndex{}
-	for _, row := range rows {
-		if _, ok := newest[row.SourceNodeID]; !ok {
-			continue
-		}
-		n := index[row.SourceNodeID]
-		if n == nil {
-			n = &nodeIndex{bySeq: map[int64][]Row{}, lowest: row.MonotonicSeq, highest: row.MonotonicSeq}
-			index[row.SourceNodeID] = n
-		}
-		n.bySeq[row.MonotonicSeq] = append(n.bySeq[row.MonotonicSeq], row)
-		n.lowest, n.highest = min(n.lowest, row.MonotonicSeq), max(n.highest, row.MonotonicSeq)
-	}
-	sorted := slices.Clone(checkpoints)
-	slices.SortStableFunc(sorted, func(a, b Checkpoint) int {
-		return cmp.Or(cmp.Compare(a.SourceNodeID, b.SourceNodeID), cmp.Compare(a.MonotonicSeq, b.MonotonicSeq))
-	})
-	var first *VerifyResult
-	for _, cp := range sorted {
-		var found *VerifyResult
-		if n := index[cp.SourceNodeID]; n != nil {
-			found = checkpointMismatch(n, cp, partial)
-		} else if !partial && cp.MonotonicSeq == newest[cp.SourceNodeID] {
-			found = &VerifyResult{FirstBreakAt: cp.MonotonicSeq, Reason: fmt.Sprintf(
-				"node '%s': no rows, but checkpointed at seq %d", cp.SourceNodeID, cp.MonotonicSeq)}
-		}
-		if found != nil && (first == nil || found.FirstBreakAt < first.FirstBreakAt) {
-			first = found
-		}
-	}
-	return first
-}
-
-// nodeIndex is one node's rows by seq, with the lowest and highest seq.
-type nodeIndex struct {
-	bySeq           map[int64][]Row
-	lowest, highest int64
-}
-
-// checkpointMismatch checks one node's rows against a checkpoint of that
-// node; nil if they agree. A checkpoint below the oldest row is skipped
-// only in a partial verify.
-func checkpointMismatch(n *nodeIndex, cp Checkpoint, partial bool) *VerifyResult {
-	seq := cp.MonotonicSeq
-	at := n.bySeq[seq]
-	switch {
-	case slices.ContainsFunc(at, func(r Row) bool { return r.Hash == cp.Hash }):
-		return nil
-	case len(at) > 0:
-		id := slices.MinFunc(at, func(a, b Row) int { return cmp.Compare(a.ID, b.ID) }).ID
-		return &VerifyResult{FirstBreakAt: seq, Reason: fmt.Sprintf("row %s: hash differs from checkpoint at seq %d", id, seq)}
-	case seq > n.highest && partial:
-		return nil // the batch ends earlier
-	case seq > n.highest:
-		return &VerifyResult{FirstBreakAt: n.highest + 1, Reason: fmt.Sprintf(
-			"node '%s': chain ends at seq %d before checkpoint at seq %d", cp.SourceNodeID, n.highest, seq)}
-	case seq < n.lowest && partial:
-		return nil // the batch starts later
-	case seq < n.lowest:
-		return &VerifyResult{FirstBreakAt: n.lowest, Reason: fmt.Sprintf(
-			"node '%s': rows start at seq %d, after the checkpoint at seq %d", cp.SourceNodeID, n.lowest, seq)}
-	default:
-		return &VerifyResult{FirstBreakAt: seq, Reason: fmt.Sprintf("node '%s': no row at checkpointed seq %d", cp.SourceNodeID, seq)}
-	}
 }

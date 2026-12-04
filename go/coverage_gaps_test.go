@@ -1,7 +1,6 @@
 package fasten
 
 import (
-	"database/sql"
 	"strings"
 	"testing"
 
@@ -15,8 +14,6 @@ import (
 // same set of bad names, and the stream stores must not default an empty
 // name to "syslog".
 func TestStoreConstructors_RejectBadTableNames(t *testing.T) {
-	db, _ := sql.Open("sqlite", ":memory:")
-	t.Cleanup(func() { db.Close() })
 
 	// Invalid-shape names must be rejected everywhere (the regex is the only
 	// injection barrier). NewSQLiteStore defaults "" to "fasten_audit", so
@@ -25,23 +22,22 @@ func TestStoreConstructors_RejectBadTableNames(t *testing.T) {
 		"1abc", "a-b", "a b", "a;b", "drop table x;",
 	}
 	for _, name := range badShape {
-		if _, err := NewSQLiteStore(db, name); err == nil {
+		if s, err := NewSQLiteStore(":memory:", name); err == nil {
+			s.Close()
 			t.Errorf("NewSQLiteStore(%q): want error, got nil", name)
 		}
-		if _, err := NewStreamStore(db, name); err == nil {
+		if s, err := NewStreamStore(":memory:", name); err == nil {
+			s.Close()
 			t.Errorf("NewStreamStore(%q): want error, got nil", name)
 		}
 	}
 	// The stream stores must also reject an empty name.
-	if _, err := NewStreamStore(db, ""); err == nil {
+	if s, err := NewStreamStore(":memory:", ""); err == nil {
+		s.Close()
 		t.Error("NewStreamStore(\"\"): want error (no default), got nil")
 	}
-	if _, err := NewSQLiteStore(db, "audit_ok"); err != nil {
-		t.Errorf("NewSQLiteStore(audit_ok) unexpectedly failed: %v", err)
-	}
-	if _, err := NewStreamStore(db, "stream_ok"); err != nil {
-		t.Errorf("NewStreamStore(stream_ok) unexpectedly failed: %v", err)
-	}
+	memSQLiteStore(t, "audit_ok")
+	newStreamStore(t, "stream_ok")
 }
 
 // A row with no timestamp has an unknown age, so it is left out of any
@@ -105,12 +101,7 @@ func TestRing_WindowInclusiveOnBothEnds(t *testing.T) {
 // Same boundary check through the store path, so ring and store agree.
 func TestStore_WindowInclusiveOnBothEnds(t *testing.T) {
 	resetGlobals(t)
-	sdb, _ := sql.Open("sqlite", ":memory:")
-	t.Cleanup(func() { sdb.Close() })
-	ss, err := NewStreamStore(sdb, "syslog_boundary")
-	if err != nil {
-		t.Fatalf("NewStreamStore: %v", err)
-	}
+	ss := newStreamStore(t, "syslog_boundary")
 	if err := Init(Config{ServiceID: "svc", NodeID: "node", SyslogStore: ss}); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
@@ -138,9 +129,7 @@ func TestStore_WindowInclusiveOnBothEnds(t *testing.T) {
 // The rejection error mentions "identifier" or "required" so callers can
 // tell the cases apart.
 func TestStoreConstructorErrorsSayWhy(t *testing.T) {
-	db, _ := sql.Open("sqlite", ":memory:")
-	t.Cleanup(func() { db.Close() })
-	_, err := NewStreamStore(db, "")
+	_, err := NewStreamStore(":memory:", "")
 	if err == nil {
 		t.Fatal("empty table name must error")
 	}

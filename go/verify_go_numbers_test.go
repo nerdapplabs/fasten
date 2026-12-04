@@ -9,67 +9,6 @@ import (
 	"time"
 )
 
-// Expected values are CPython's repr() of the same floats.
-func TestPyFloatRepr_MatchesCPython(t *testing.T) {
-	cases := []struct {
-		f    float64
-		want string
-	}{
-		{5e-05, "5e-05"},
-		{1e-07, "1e-07"},
-		{1e-06, "1e-06"},
-		{1e-05, "1e-05"},
-		{0.0001, "0.0001"},
-		{0.001, "0.001"},
-		{0.1, "0.1"},
-		{0.5, "0.5"},
-		{1.5, "1.5"},
-		{12.5, "12.5"},
-		{75.0, "75.0"},
-		{100.0, "100.0"},
-		{123.456, "123.456"},
-		{1000000000000000.0, "1000000000000000.0"},
-		{1234567890123456.0, "1234567890123456.0"},
-		{1e+16, "1e+16"},
-		{1.2345678901234566e+17, "1.2345678901234566e+17"},
-		{1e+20, "1e+20"},
-		{1e+21, "1e+21"},
-		{1.5e+300, "1.5e+300"},
-		{5e-324, "5e-324"},
-		{1.7976931348623157e+308, "1.7976931348623157e+308"},
-		{0.30000000000000004, "0.30000000000000004"},
-		{2.5e-10, "2.5e-10"},
-		{math.Copysign(0, -1), "-0.0"},
-		{-5e-05, "-5e-05"},
-		{-1e+16, "-1e+16"},
-		{-12.5, "-12.5"},
-		{0.0, "0.0"},
-	}
-	for _, c := range cases {
-		if got := pyFloatRepr(c.f); got != c.want {
-			t.Errorf("pyFloatRepr(%v) = %q, want %q", c.f, got, c.want)
-		}
-	}
-}
-
-// Python's json.dumps(json.loads(in)) for each input, strings untouched.
-func TestPyNumbers_RewritesTokensOnly(t *testing.T) {
-	in := `{"a":0.00005,"b":"0.00005","c":-0,"d":[1e-7,7,{"e":1.0E+2}],"f":"x\"0.1","g":-12.50,"h":12345678901234567890}`
-	want := `{"a":5e-05,"b":"0.00005","c":0,"d":[1e-07,7,{"e":100.0}],"f":"x\"0.1","g":-12.5,"h":12345678901234567890}`
-	if got := string(pyNumbers([]byte(in))); got != want {
-		t.Errorf("pyNumbers:\n got %s\nwant %s", got, want)
-	}
-	// Python: json.dumps(json.loads(...)) reads overflow as ±inf, underflow as ±0.0.
-	edge := `{"a":1e400,"b":-1e400,"c":1e-400,"d":-1e-400}`
-	if got, want := string(pyNumbers([]byte(edge))), `{"a":Infinity,"b":-Infinity,"c":0.0,"d":-0.0}`; got != want {
-		t.Errorf("pyNumbers out of range:\n got %s\nwant %s", got, want)
-	}
-	same := `{"qty":3,"price":75.0,"rate":5e-05}`
-	if got := string(pyNumbers([]byte(same))); got != same {
-		t.Errorf("CPython-form tokens changed: %s", got)
-	}
-}
-
 func numbersRow() Row {
 	return Row{
 		WireVersion:  "1",
@@ -111,12 +50,12 @@ func numbersRow() Row {
 // still verifies.
 func TestVerify_AcceptsRowsSealedWithGoNumbers(t *testing.T) {
 	row := numbersRow()
-	row.CanonicalFormID = currentCanonicalFormID
+	row.CanonicalFormID = "2"
 	row.PrevHash = "genesis"
-	row.DetailCommitment = detailCommitmentWith(row.DetailSalt, row.Detail, canonicalJSONGoNumbers)
-	row.Hash = hashFnByForm[currentCanonicalFormID](row, canonicalJSONGoNumbers)
-	if string(canonicalJSON(row.Detail)) == string(canonicalJSONGoNumbers(row.Detail)) {
-		t.Fatal("the row has no number the two renderings disagree on")
+	row.DetailCommitment = oracleCommitment(row.DetailSalt, row.Detail, goNumbersJSON)
+	row.Hash = oracleRowHash(row, goNumbersJSON)
+	if mustSeal("genesis", numbersRow()).DetailCommitment == row.DetailCommitment {
+		t.Fatal("the row has no number Go's old rendering and CPython's disagree on")
 	}
 	if res := VerifyChain([]Row{row}); !res.OK {
 		t.Fatalf("a row sealed with Go's old number rendering no longer verifies: %s", res.Reason)
@@ -127,10 +66,10 @@ func TestVerify_AcceptsRowsSealedWithGoNumbers(t *testing.T) {
 // sealed: a changed number fails under every encoding.
 func TestVerify_ChangedNumberOnARowSealedWithGoNumbersFails(t *testing.T) {
 	row := numbersRow()
-	row.CanonicalFormID = currentCanonicalFormID
+	row.CanonicalFormID = "2"
 	row.PrevHash = "genesis"
-	row.DetailCommitment = detailCommitmentWith(row.DetailSalt, row.Detail, canonicalJSONGoNumbers)
-	row.Hash = hashFnByForm[currentCanonicalFormID](row, canonicalJSONGoNumbers)
+	row.DetailCommitment = oracleCommitment(row.DetailSalt, row.Detail, goNumbersJSON)
+	row.Hash = oracleRowHash(row, goNumbersJSON)
 	changed := map[string]any{}
 	for k, v := range row.Detail {
 		changed[k] = v
@@ -147,7 +86,7 @@ func TestVerify_ChangedNumberOnARowSealedWithGoNumbersFails(t *testing.T) {
 // test_canonical_form_2.py. FASTEN_WRITE_GO_VECTORS=1 rewrites it.
 func TestCrossLanguage_GoSealedNumbersVector(t *testing.T) {
 	const path = "../spec/go-sealed-numbers.json"
-	sealed := Seal("genesis", numbersRow())
+	sealed := mustSeal("genesis", numbersRow())
 	if os.Getenv("FASTEN_WRITE_GO_VECTORS") == "1" {
 		out, err := json.MarshalIndent([]Row{sealed}, "", " ")
 		if err != nil {

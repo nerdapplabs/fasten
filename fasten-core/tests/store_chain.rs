@@ -506,7 +506,11 @@ fn assert_exact_details(store: &dyn Store) {
     assert!(result.ok, "{result:?}");
     assert_eq!(stored, rows);
     assert_eq!(result.sealed_rows, 4);
-    assert!(store.query(&node("node-x")).unwrap().iter().all(|r| r.pii_in_detail));
+    let queried = store.query(&node("node-x")).unwrap();
+    assert!(queried.iter().all(|r| r.pii_in_detail));
+    // A `Row` changes only the part it cannot hold.
+    assert_eq!(queried[2].detail, serde_json::json!({"f": 100.0, "nan": null, "name": "\u{fffd}.txt"}));
+    assert_eq!(store.list_unshipped(0).unwrap().iter().find(|r| r.id == "evt-x2").unwrap().detail, queried[2].detail);
 
     // The same row again is a no-op; another row under its id is refused,
     // and so is a row that is not sealed.

@@ -1,9 +1,9 @@
 package fasten
 
 import (
-	"database/sql"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -17,16 +17,7 @@ import (
 
 func newStreamStore(t *testing.T, table string) *StreamStore {
 	t.Helper()
-	db, err := sql.Open("sqlite", ":memory:")
-	if err != nil {
-		t.Fatalf("sql.Open: %v", err)
-	}
-	t.Cleanup(func() { db.Close() })
-	s, err := NewStreamStore(db, table)
-	if err != nil {
-		t.Fatalf("NewStreamStore: %v", err)
-	}
-	return s
+	return fileStreamStore(t, ":memory:", table)
 }
 
 func TestStreamStore_RoundtripAndFilter(t *testing.T) {
@@ -178,25 +169,11 @@ func TestPersistFailureDegradesCompletenessFlag(t *testing.T) {
 	// that failed to persist is missing. The flag degrades to
 	// "store-degraded" and stays there after the sink recovers.
 	resetGlobals(t)
-	db, err := sql.Open("sqlite", ":memory:")
-	if err != nil {
-		t.Fatalf("sql.Open: %v", err)
-	}
-	apiStore, err := NewStreamStore(db, "api_log")
-	if err != nil {
-		t.Fatalf("NewStreamStore: %v", err)
-	}
+	apiPath := filepath.Join(t.TempDir(), "api.db")
+	apiStore := fileStreamStore(t, apiPath, "api_log")
 	// A real audit store on its own DB, so "audit unaffected" below checks
 	// a store-backed audit stream.
-	auditDB, err := sql.Open("sqlite", ":memory:")
-	if err != nil {
-		t.Fatalf("sql.Open (audit): %v", err)
-	}
-	t.Cleanup(func() { auditDB.Close() })
-	auditStore, err := NewSQLiteStore(auditDB, "audit_degrade_test")
-	if err != nil {
-		t.Fatalf("NewSQLiteStore: %v", err)
-	}
+	auditStore := memSQLiteStore(t, "audit_degrade_test")
 	if err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: auditStore, APIStore: apiStore}); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
@@ -208,13 +185,12 @@ func TestPersistFailureDegradesCompletenessFlag(t *testing.T) {
 	}
 
 	// The sink fails from here on: every Insert errors.
-	db.Close()
+	sqliteExec(t, apiPath, "CREATE TRIGGER fail_all BEFORE INSERT ON api_log BEGIN SELECT RAISE(ABORT, 'sink down'); END")
 	tr.PushAPI(APIRow{"method": "GET", "path": "/lost", "request_id": "r1"}) // must not panic
 
 	if !apiStore.Degraded() || apiStore.WriteFailures() != 1 {
 		t.Fatalf("degraded=%v failures=%d, want true/1", apiStore.Degraded(), apiStore.WriteFailures())
 	}
-	// /api reads now fail (store is closed), so check streamSource directly.
 	// The /correlate response shape is covered elsewhere.
 	if got := Default.streamSource("api"); got != "store-degraded" {
 		t.Fatalf("streamSource(api)=%q, want store-degraded", got)

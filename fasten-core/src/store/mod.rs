@@ -314,6 +314,9 @@ pub trait Store: Send + Sync {
     fn ping(&self) -> Result<(), Error>;
 
     /// Return rows matching `filter`, ordered by `monotonic_seq ASC`.
+    /// In a stored `detail`, an unpaired surrogate reads as U+FFFD and a
+    /// number past `f64` (`NaN`, `1e400`) as null, the rest as stored;
+    /// [`Store::read_rows`] gives the text as stored.
     fn query(&self, filter: &Filter) -> Result<Vec<Row>, Error>;
 
     /// Rows matching `filter` as [`ChainRow`]s for
@@ -402,6 +405,9 @@ pub trait Store: Send + Sync {
 
     /// Return up to `limit` rows whose `shipped_at` is NULL, ordered by
     /// `monotonic_seq ASC`.  `limit == 0` returns all unshipped rows.
+    /// In a stored `detail`, an unpaired surrogate reads as U+FFFD and a
+    /// number past `f64` (`NaN`, `1e400`) as null, the rest as stored;
+    /// [`Store::read_rows`] gives the text as stored.
     fn list_unshipped(&self, limit: u32) -> Result<Vec<Row>, Error>;
 
     /// Unshipped rows exactly as they were sealed, for shipping to another
@@ -516,6 +522,27 @@ fn with_detail(row: &Row, detail: &str) -> Result<Row, Error> {
     let value = serde_json::from_str(detail)
         .map_err(|e| Error::RowRejected(format!("row {}: detail: {e}", row.id)))?;
     Ok(Row { detail: value, ..row.clone() })
+}
+
+/// A stored `detail` text as a `serde_json::Value`. Where the text holds
+/// what a `Value` cannot, only that part changes: an unpaired surrogate
+/// reads as U+FFFD, and a number token past `f64` (`NaN`, `1e400`) as null.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn detail_value(text: &str) -> serde_json::Value {
+    use crate::chain::Json;
+    fn lossy(v: &Json) -> serde_json::Value {
+        match v {
+            Json::Null => serde_json::Value::Null,
+            Json::Bool(b) => serde_json::Value::Bool(*b),
+            Json::Number(t) => serde_json::from_str(t).unwrap_or(serde_json::Value::Null),
+            Json::String(s) => serde_json::Value::String(s.to_string_lossy()),
+            Json::Array(items) => serde_json::Value::Array(items.iter().map(lossy).collect()),
+            Json::Object(map) => {
+                serde_json::Value::Object(map.iter().map(|(k, v)| (k.to_string_lossy(), lossy(v))).collect())
+            }
+        }
+    }
+    serde_json::from_str(text).unwrap_or_else(|_| Json::parse(text).map_or(serde_json::Value::Null, |v| lossy(&v)))
 }
 
 /// The `detail` column text for a detail given as JSON text: each number

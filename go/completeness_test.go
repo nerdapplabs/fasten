@@ -1,7 +1,6 @@
 package fasten
 
 import (
-	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -40,15 +39,7 @@ func getCompleteness(t *testing.T, h http.Handler, path string) (map[string]any,
 
 func TestCompleteness_DefaultStoreVsRing(t *testing.T) {
 	resetGlobals(t)
-	db, err := sql.Open("sqlite", ":memory:")
-	if err != nil {
-		t.Fatalf("sql.Open: %v", err)
-	}
-	t.Cleanup(func() { db.Close() })
-	store, err := NewSQLiteStore(db, "audit_completeness_test")
-	if err != nil {
-		t.Fatalf("NewSQLiteStore: %v", err)
-	}
+	store := memSQLiteStore(t, "audit_completeness_test")
 	if err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: store}); err != nil {
 		t.Fatalf("Init: %v", err)
 	}

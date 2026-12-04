@@ -25,8 +25,8 @@ func TestVerifyChain_WholeNumberFloatVector(t *testing.T) {
 	if err := json.Unmarshal([]byte(pyFloatVectorJSON), &row); err != nil {
 		t.Fatalf("unmarshal python float vector: %v", err)
 	}
-	if got := rowHashPyCompat(row); got != pyFloatVectorHash {
-		t.Fatalf("whole-number-float hash mismatch (Go must render 75.0 not 75):\n  go     = %s\n  python = %s", got, pyFloatVectorHash)
+	if row.Hash != pyFloatVectorHash {
+		t.Fatalf("vector hash = %s, want %s", row.Hash, pyFloatVectorHash)
 	}
 	if res := VerifyChain([]Row{row}); !res.OK {
 		t.Fatalf("Go rejected a Python-sealed whole-number-float row: %+v", res)
@@ -86,15 +86,6 @@ func pyVectorRow() Row {
 	}
 }
 
-// TestRowHash_CrossLanguageVector: Go's row hash of a Python-sealed row must
-// equal the hash Python computed.
-func TestRowHash_CrossLanguageVector(t *testing.T) {
-	got := rowHashPyCompat(pyVectorRow())
-	if got != pyVectorHash {
-		t.Fatalf("cross-language hash mismatch:\n  go     = %s\n  python = %s", got, pyVectorHash)
-	}
-}
-
 // TestVerifyChain_OK_PythonVector proves VerifyChain accepts a single
 // Python-sealed row (genesis prev_hash, correct self-hash).
 func TestVerifyChain_OK_PythonVector(t *testing.T) {
@@ -129,8 +120,8 @@ func TestVerifyChain_Empty(t *testing.T) {
 	}
 }
 
-// TestVerifyChain_PrevHashLink builds a genuine two-row chain with Go's own
-// seal function and confirms a broken prev_hash link is detected.
+// TestVerifyChain_PrevHashLink builds a genuine two-row chain with Seal and
+// confirms a broken prev_hash link is detected.
 func TestVerifyChain_PrevHashLink(t *testing.T) {
 	r1 := pyVectorRow()
 	r2 := Row{
@@ -141,17 +132,15 @@ func TestVerifyChain_PrevHashLink(t *testing.T) {
 		ServiceID: "gateway", SourceNodeID: "node-1",
 		Actor: "system", ActorKind: "service",
 		Category: "order", Domain: "sales", Method: "sdk", RequestID: "req-2",
-		Detail:   map[string]any{},
-		PrevHash: r1.Hash, // correct link
+		Detail: map[string]any{},
 	}
-	r2.Hash = rowHashPyCompat(r2)
+	r2 = mustSeal(r1.Hash, r2)
 
 	if res := VerifyChain([]Row{r1, r2}); !res.OK {
 		t.Fatalf("intact 2-row chain should verify, got: %+v", res)
 	}
 
-	r2.PrevHash = "wronghash"
-	r2.Hash = rowHashPyCompat(r2) // self-hash valid, but link is broken
+	r2 = mustSeal("wronghash", r2) // self-hash valid, but link is broken
 	if res := VerifyChain([]Row{r1, r2}); res.OK || res.FirstBreakAt != 2 {
 		t.Fatalf("broken prev_hash link should break at seq 2, got: %+v", res)
 	}

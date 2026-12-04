@@ -2,16 +2,19 @@
 
 Audit and correlation SDK for Swift apps and services. v1.0.0-beta.
 
-The Swift SDK is pure Swift. It does not use `libfasten_core`, so there is
-no Rust build step. It writes audit rows to SQLite but does not seal them:
-rows have no hash chain, and the SDK logs `audit_chain_unavailable` at
-start.
+`SQLiteStore` is fasten-core's SQLite store (the Rust library in
+[`fasten-core/`](https://github.com/nerdapplabs/fasten/tree/main/fasten-core)),
+linked in as a static library. It seals each audit row into its node's hash
+chain as it stores it, and the sealed row is written to stdout a second
+time. Without a store, or with a store that does not seal, the SDK logs
+`audit_chain_unavailable` at start.
 
 ## Requirements
 
 - Swift 5.10 or later. CI builds and tests with Swift 5.10 on Ubuntu 24.04.
 - macOS 13+ or iOS 16+ on Apple platforms.
-- On Linux, the SQLite headers (`libsqlite3-dev` on Debian/Ubuntu).
+- Rust, to build `libfasten_core.a` (below). No system SQLite: fasten-core
+  carries its own.
 
 ## Install
 
@@ -39,9 +42,34 @@ targets: [
 For a local package, SwiftPM names it after its directory, so the package
 name here is `swift`.
 
+On Linux, build fasten-core's static library, and pass its directory to
+the linker. Keep only the `.a` in that directory, so the linker cannot pick
+the shared library instead:
+
+```bash
+cd fasten && (cd fasten-core && cargo build --release --no-default-features --features sqlite)
+mkdir -p swift/.core && cp fasten-core/target/release/libfasten_core.a swift/.core/
+cd ../myapp && swift build -Xlinker -L"$PWD/../fasten/swift/.core"
+```
+
+On macOS, for macOS and iOS apps, build `swift/CFastenCore.xcframework`
+once (it needs Xcode and rustup); the package links it with no linker
+flags:
+
+```bash
+fasten/swift/scripts/build-xcframework.sh
+```
+
+fasten-core carries its own SQLite. Don't open the store's database file
+through another SQLite library in the same process (the system
+`libsqlite3`, GRDB, SQLite.swift) while the store is open: two SQLite
+libraries in one process don't see each other's file locks, and closing the
+other connection drops the store's, which then fails and can corrupt the
+file. Read it from another process, or close the store first.
+
 ## Quickstart
 
-Verified to build and run as-is on macOS (Swift 6.3) and Linux (Swift 5.10):
+Verified to build and run as-is on Linux (Swift 5.10):
 
 ```swift
 import Fasten
@@ -87,10 +115,15 @@ The same steps CI runs (see
 [`fasten-swift.yml`](../.github/workflows/fasten-swift.yml)):
 
 ```bash
+(cd fasten-core && cargo build --release --locked --no-default-features --features sqlite)
+mkdir -p swift/.core && cp fasten-core/target/release/libfasten_core.a swift/.core/
 cd swift
-swift build
-swift test
+swift build -Xlinker -L"$PWD/.core"
+swift test -Xlinker -L"$PWD/.core"
 ```
+
+The tests run raw SQL on store files with the `sqlite3` command-line tool,
+in another process.
 
 ## Docs and design
 

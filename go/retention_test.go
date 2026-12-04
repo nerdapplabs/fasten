@@ -2,7 +2,6 @@ package fasten
 
 import (
 	"context"
-	"database/sql"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -134,12 +133,7 @@ func TestEngine_RetentionSpawnsCancellableGoroutine(t *testing.T) {
 	registerTestCodes(t)
 	resetGlobals(t)
 
-	sdb, _ := sql.Open("sqlite", ":memory:")
-	t.Cleanup(func() { sdb.Close() })
-	ss, err := NewStreamStore(sdb, "syslog_ret")
-	if err != nil {
-		t.Fatalf("NewStreamStore: %v", err)
-	}
+	ss := newStreamStore(t, "syslog_ret")
 	if err := Init(Config{ServiceID: "svc", NodeID: "node",
 		SyslogStore:     ss,
 		RetentionSyslog: 24 * time.Hour,
@@ -162,9 +156,7 @@ func TestEngine_MalformedRetentionEnvIsInitError(t *testing.T) {
 	registerTestCodes(t)
 	resetGlobals(t)
 	t.Setenv("FASTEN_RETENTION_SYSLOG", "not-a-duration")
-	sdb, _ := sql.Open("sqlite", ":memory:")
-	t.Cleanup(func() { sdb.Close() })
-	ss, _ := NewStreamStore(sdb, "syslog_bad")
+	ss := newStreamStore(t, "syslog_bad")
 	err := Init(Config{ServiceID: "svc", NodeID: "node", SyslogStore: ss})
 	if err == nil {
 		t.Fatal("bad FASTEN_RETENTION_SYSLOG must fail Init loudly, not silently disable")
