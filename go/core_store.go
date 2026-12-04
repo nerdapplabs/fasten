@@ -13,6 +13,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unsafe"
 )
@@ -152,9 +153,15 @@ func rowsFrom(text string) ([]Row, error) {
 	return rows, nil
 }
 
+var errStoreClosed = errors.New("fasten: the store is closed")
+
 // coreAudit is a fasten-core audit store.
 type coreAudit struct {
-	p *C.FastenStore
+	// mu is held shared across each call into C and exclusively by close,
+	// which frees the handle, so a call racing or following close gets
+	// errStoreClosed instead of a freed handle.
+	mu sync.RWMutex
+	p  *C.FastenStore
 }
 
 func openCoreAudit(backend, connstr, table string, opts []StoreOption) (*coreAudit, error) {
@@ -173,7 +180,24 @@ func openCoreAudit(backend, connstr, table string, opts []StoreOption) (*coreAud
 	return &coreAudit{p: p}, nil
 }
 
-func (c *coreAudit) close() { C.fasten_store_close(c.p) }
+func (c *coreAudit) close() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.p != nil {
+		C.fasten_store_close(c.p)
+		c.p = nil
+	}
+}
+
+// acquire returns the handle with c.mu read-locked; the caller unlocks.
+func (c *coreAudit) acquire() (*C.FastenStore, error) {
+	c.mu.RLock()
+	if c.p == nil {
+		c.mu.RUnlock()
+		return nil, errStoreClosed
+	}
+	return c.p, nil
+}
 
 // jsonOut runs call, which sets *out on success, and returns *out.
 func jsonOut(call func(out, cerr **C.char) C.FastenErrorCode) (string, error) {
@@ -202,6 +226,11 @@ func errOut(call func(cerr **C.char) C.FastenErrorCode) error {
 }
 
 func (c *coreAudit) insertReturning(row Row) (Row, error) {
+	p, err := c.acquire()
+	if err != nil {
+		return Row{}, err
+	}
+	defer c.mu.RUnlock()
 	b, err := coreRowJSON(row)
 	if err != nil {
 		return Row{}, err
@@ -210,7 +239,7 @@ func (c *coreAudit) insertReturning(row Row) (Row, error) {
 	defer cs.free()
 	in := cs.of(string(b))
 	text, err := jsonOut(func(out, cerr **C.char) C.FastenErrorCode {
-		return C.fasten_store_insert_returning(c.p, in, out, cerr)
+		return C.fasten_store_insert_returning(p, in, out, cerr)
 	})
 	if err != nil {
 		return Row{}, err
@@ -221,6 +250,11 @@ func (c *coreAudit) insertReturning(row Row) (Row, error) {
 }
 
 func (c *coreAudit) insertReplicated(row Row) error {
+	p, err := c.acquire()
+	if err != nil {
+		return err
+	}
+	defer c.mu.RUnlock()
 	b, err := coreRowJSON(row)
 	if err != nil {
 		return err
@@ -229,11 +263,16 @@ func (c *coreAudit) insertReplicated(row Row) error {
 	defer cs.free()
 	in := cs.of(string(b))
 	return errOut(func(cerr **C.char) C.FastenErrorCode {
-		return C.fasten_store_insert_replicated(c.p, in, cerr)
+		return C.fasten_store_insert_replicated(p, in, cerr)
 	})
 }
 
 func (c *coreAudit) ingestReplicated(rows []Row, localNode string) (IngestResult, error) {
+	p, err := c.acquire()
+	if err != nil {
+		return IngestResult{}, err
+	}
+	defer c.mu.RUnlock()
 	parts := make([]json.RawMessage, 0, len(rows))
 	for _, r := range rows {
 		b, err := coreRowJSON(r)
@@ -250,7 +289,7 @@ func (c *coreAudit) ingestReplicated(rows []Row, localNode string) (IngestResult
 	defer cs.free()
 	in, node := cs.of(string(batch)), cs.orNil(localNode)
 	text, err := jsonOut(func(out, cerr **C.char) C.FastenErrorCode {
-		return C.fasten_store_ingest_replicated(c.p, in, node, out, cerr)
+		return C.fasten_store_ingest_replicated(p, in, node, out, cerr)
 	})
 	if err != nil {
 		return IngestResult{}, err
@@ -285,11 +324,19 @@ func (c *coreAudit) ingestReplicated(rows []Row, localNode string) (IngestResult
 // listUnshipped lists unshipped rows as sealed, each with its PiiInDetail;
 // with serviceID and node, only the rows that identity originated.
 func (c *coreAudit) listUnshipped(limit int, serviceID, node string) ([]Row, error) {
+	p, err := c.acquire()
+	if err != nil {
+		return nil, err
+	}
+	defer c.mu.RUnlock()
+	if limit <= 0 {
+		limit = 100
+	}
 	var cs cstrings
 	defer cs.free()
 	svc, n := cs.orNil(serviceID), cs.orNil(node)
 	text, err := jsonOut(func(out, cerr **C.char) C.FastenErrorCode {
-		return C.fasten_store_list_unshipped_sealed(c.p, C.uint32_t(clampU32(limit)), svc, n, out, cerr)
+		return C.fasten_store_list_unshipped_sealed(p, C.uint32_t(clampU32(limit)), svc, n, out, cerr)
 	})
 	if err != nil {
 		return nil, err
@@ -298,6 +345,11 @@ func (c *coreAudit) listUnshipped(limit int, serviceID, node string) ([]Row, err
 }
 
 func (c *coreAudit) markShipped(ids []string) error {
+	p, err := c.acquire()
+	if err != nil {
+		return err
+	}
+	defer c.mu.RUnlock()
 	if len(ids) == 0 {
 		return nil
 	}
@@ -309,11 +361,16 @@ func (c *coreAudit) markShipped(ids []string) error {
 	defer cs.free()
 	in := cs.of(string(b))
 	return errOut(func(cerr **C.char) C.FastenErrorCode {
-		return C.fasten_store_mark_shipped(c.p, in, cerr)
+		return C.fasten_store_mark_shipped(p, in, cerr)
 	})
 }
 
 func (c *coreAudit) purge(before time.Time, respectUnshipped bool) (int64, error) {
+	p, err := c.acquire()
+	if err != nil {
+		return 0, err
+	}
+	defer c.mu.RUnlock()
 	var cs cstrings
 	defer cs.free()
 	b := cs.of(canonicalTS(before))
@@ -322,11 +379,16 @@ func (c *coreAudit) purge(before time.Time, respectUnshipped bool) (int64, error
 		keep = 1
 	}
 	return countOut(func(n *C.uint64_t, cerr **C.char) C.FastenErrorCode {
-		return C.fasten_store_purge(c.p, b, keep, n, cerr)
+		return C.fasten_store_purge(p, b, keep, n, cerr)
 	})
 }
 
 func (c *coreAudit) redactionCandidates(before time.Time, codes []Code) ([]RedactionCandidate, int, error) {
+	p, err := c.acquire()
+	if err != nil {
+		return nil, 0, err
+	}
+	defer c.mu.RUnlock()
 	b, err := json.Marshal(codes)
 	if err != nil {
 		return nil, 0, err
@@ -336,7 +398,7 @@ func (c *coreAudit) redactionCandidates(before time.Time, codes []Code) ([]Redac
 	bf, in := cs.of(canonicalTS(before)), cs.of(string(b))
 	var skipped C.uint64_t
 	text, err := jsonOut(func(out, cerr **C.char) C.FastenErrorCode {
-		return C.fasten_store_list_redaction_candidates(c.p, bf, in, out, &skipped, cerr)
+		return C.fasten_store_list_redaction_candidates(p, bf, in, out, &skipped, cerr)
 	})
 	if err != nil {
 		return nil, 0, err
@@ -356,6 +418,11 @@ func (c *coreAudit) redactionCandidates(before time.Time, codes []Code) ([]Redac
 }
 
 func (c *coreAudit) redactRows(ids []string) ([]string, error) {
+	p, err := c.acquire()
+	if err != nil {
+		return nil, err
+	}
+	defer c.mu.RUnlock()
 	b, err := json.Marshal(ids)
 	if err != nil {
 		return nil, err
@@ -364,7 +431,7 @@ func (c *coreAudit) redactRows(ids []string) ([]string, error) {
 	defer cs.free()
 	in := cs.of(string(b))
 	_, err = jsonOut(func(out, cerr **C.char) C.FastenErrorCode {
-		return C.fasten_store_redact_rows(c.p, in, out, cerr)
+		return C.fasten_store_redact_rows(p, in, out, cerr)
 	})
 	if err != nil {
 		return nil, err
@@ -407,11 +474,16 @@ func queryJSON(f Filter, paging bool) string {
 }
 
 func (c *coreAudit) read(f Filter) ([]Row, error) {
+	p, err := c.acquire()
+	if err != nil {
+		return nil, err
+	}
+	defer c.mu.RUnlock()
 	var cs cstrings
 	defer cs.free()
 	q := cs.of(queryJSON(f, true))
 	text, err := jsonOut(func(out, cerr **C.char) C.FastenErrorCode {
-		return C.fasten_store_read(c.p, q, out, cerr)
+		return C.fasten_store_read(p, q, out, cerr)
 	})
 	if err != nil {
 		return nil, err
@@ -420,15 +492,28 @@ func (c *coreAudit) read(f Filter) ([]Row, error) {
 }
 
 func (c *coreAudit) readCount(f Filter) (int64, error) {
+	p, err := c.acquire()
+	if err != nil {
+		return 0, err
+	}
+	defer c.mu.RUnlock()
 	var cs cstrings
 	defer cs.free()
 	q := cs.of(queryJSON(f, false))
 	return countOut(func(n *C.uint64_t, cerr **C.char) C.FastenErrorCode {
-		return C.fasten_store_read_count(c.p, q, n, cerr)
+		return C.fasten_store_read_count(p, q, n, cerr)
 	})
 }
 
 func (c *coreAudit) search(q, since, until, tenantID string, limit int) ([]Row, error) {
+	p, err := c.acquire()
+	if err != nil {
+		return nil, err
+	}
+	defer c.mu.RUnlock()
+	if limit <= 0 {
+		return []Row{}, nil
+	}
 	s := map[string]any{"q": q, "since": since, "limit": limit}
 	if until != "" {
 		s["until"] = until
@@ -441,7 +526,7 @@ func (c *coreAudit) search(q, since, until, tenantID string, limit int) ([]Row, 
 	defer cs.free()
 	in := cs.of(string(b))
 	text, err := jsonOut(func(out, cerr **C.char) C.FastenErrorCode {
-		return C.fasten_store_search(c.p, in, out, cerr)
+		return C.fasten_store_search(p, in, out, cerr)
 	})
 	if err != nil {
 		return nil, err
@@ -450,6 +535,11 @@ func (c *coreAudit) search(q, since, until, tenantID string, limit int) ([]Row, 
 }
 
 func (c *coreAudit) sources(since, until time.Time) ([]map[string]any, error) {
+	p, err := c.acquire()
+	if err != nil {
+		return nil, err
+	}
+	defer c.mu.RUnlock()
 	var cs cstrings
 	defer cs.free()
 	var s, u *C.char
@@ -460,7 +550,7 @@ func (c *coreAudit) sources(since, until time.Time) ([]map[string]any, error) {
 		u = cs.of(canonicalTS(until))
 	}
 	text, err := jsonOut(func(out, cerr **C.char) C.FastenErrorCode {
-		return C.fasten_store_sources(c.p, s, u, out, cerr)
+		return C.fasten_store_sources(p, s, u, out, cerr)
 	})
 	if err != nil {
 		return nil, err
@@ -473,11 +563,19 @@ func (c *coreAudit) sources(since, until time.Time) ([]map[string]any, error) {
 }
 
 func (c *coreAudit) chainTail(node string, limit int) ([]Row, error) {
+	p, err := c.acquire()
+	if err != nil {
+		return nil, err
+	}
+	defer c.mu.RUnlock()
+	if limit <= 0 {
+		return []Row{}, nil
+	}
 	var cs cstrings
 	defer cs.free()
 	n := cs.of(node)
 	text, err := jsonOut(func(out, cerr **C.char) C.FastenErrorCode {
-		return C.fasten_store_chain_tail(c.p, n, C.uint32_t(clampU32(limit)), out, cerr)
+		return C.fasten_store_chain_tail(p, n, C.uint32_t(clampU32(limit)), out, cerr)
 	})
 	if err != nil {
 		return nil, err
@@ -486,8 +584,13 @@ func (c *coreAudit) chainTail(node string, limit int) ([]Row, error) {
 }
 
 func (c *coreAudit) chainTips() ([]Row, error) {
+	p, err := c.acquire()
+	if err != nil {
+		return nil, err
+	}
+	defer c.mu.RUnlock()
 	text, err := jsonOut(func(out, cerr **C.char) C.FastenErrorCode {
-		return C.fasten_store_chain_tips(c.p, out, cerr)
+		return C.fasten_store_chain_tips(p, out, cerr)
 	})
 	if err != nil {
 		return nil, err
@@ -496,15 +599,21 @@ func (c *coreAudit) chainTips() ([]Row, error) {
 }
 
 func (c *coreAudit) maxSeq() (int64, error) {
+	p, err := c.acquire()
+	if err != nil {
+		return 0, err
+	}
+	defer c.mu.RUnlock()
 	return countOut(func(n *C.uint64_t, cerr **C.char) C.FastenErrorCode {
-		return C.fasten_store_max_monotonic_seq(c.p, n, cerr)
+		return C.fasten_store_max_monotonic_seq(p, n, cerr)
 	})
 }
 
-// clampU32 is n for a uint32 argument: 0 (no limit) for n <= 0.
+// clampU32 is a limit n > 0 as a uint32, capped. fasten-core reads 0 as no
+// limit, so callers settle n <= 0 before they get here.
 func clampU32(n int) uint32 {
 	if n <= 0 {
-		return 0
+		return 1
 	}
 	if n > int(^uint32(0)) {
 		return ^uint32(0)
@@ -512,9 +621,10 @@ func clampU32(n int) uint32 {
 	return uint32(n)
 }
 
-// coreStream is a fasten-core stream store.
+// coreStream is a fasten-core stream store, locked as coreAudit is.
 type coreStream struct {
-	p *C.FastenStreamStore
+	mu sync.RWMutex
+	p  *C.FastenStreamStore
 }
 
 func openCoreStream(backend, connstr, table string, opts []StoreOption) (*coreStream, error) {
@@ -533,15 +643,37 @@ func openCoreStream(backend, connstr, table string, opts []StoreOption) (*coreSt
 	return &coreStream{p: p}, nil
 }
 
-func (c *coreStream) close() { C.fasten_stream_close(c.p) }
+func (c *coreStream) close() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.p != nil {
+		C.fasten_stream_close(c.p)
+		c.p = nil
+	}
+}
+
+// acquire returns the handle with c.mu read-locked; the caller unlocks.
+func (c *coreStream) acquire() (*C.FastenStreamStore, error) {
+	c.mu.RLock()
+	if c.p == nil {
+		c.mu.RUnlock()
+		return nil, errStoreClosed
+	}
+	return c.p, nil
+}
 
 // insert stores one row, given as its JSON text.
 func (c *coreStream) insert(payload []byte) error {
+	p, err := c.acquire()
+	if err != nil {
+		return err
+	}
+	defer c.mu.RUnlock()
 	var cs cstrings
 	defer cs.free()
 	in := cs.of(string(payload))
 	return errOut(func(cerr **C.char) C.FastenErrorCode {
-		return C.fasten_stream_insert(c.p, in, cerr)
+		return C.fasten_stream_insert(p, in, cerr)
 	})
 }
 
@@ -583,15 +715,20 @@ func payloads(text string) ([]map[string]any, error) {
 }
 
 func (c *coreStream) query(limit int, eq map[string]string, since, until string) ([]map[string]any, error) {
+	p, err := c.acquire()
+	if err != nil {
+		return nil, err
+	}
+	defer c.mu.RUnlock()
 	f, match := streamFilter(eq, since, until)
-	if !match {
+	if !match || limit <= 0 {
 		return []map[string]any{}, nil
 	}
 	var cs cstrings
 	defer cs.free()
 	in := cs.of(f)
 	text, err := jsonOut(func(out, cerr **C.char) C.FastenErrorCode {
-		return C.fasten_stream_query(c.p, in, C.uint32_t(clampU32(limit)), out, cerr)
+		return C.fasten_stream_query(p, in, C.uint32_t(clampU32(limit)), out, cerr)
 	})
 	if err != nil {
 		return nil, err
@@ -600,6 +737,11 @@ func (c *coreStream) query(limit int, eq map[string]string, since, until string)
 }
 
 func (c *coreStream) count(eq map[string]string, since, until string) (int64, error) {
+	p, err := c.acquire()
+	if err != nil {
+		return 0, err
+	}
+	defer c.mu.RUnlock()
 	f, match := streamFilter(eq, since, until)
 	if !match {
 		return 0, nil
@@ -608,16 +750,24 @@ func (c *coreStream) count(eq map[string]string, since, until string) (int64, er
 	defer cs.free()
 	in := cs.of(f)
 	return countOut(func(n *C.uint64_t, cerr **C.char) C.FastenErrorCode {
-		return C.fasten_stream_count(c.p, in, n, cerr)
+		return C.fasten_stream_count(p, in, n, cerr)
 	})
 }
 
 func (c *coreStream) search(q, since, until string, limit int) ([]map[string]any, error) {
+	p, err := c.acquire()
+	if err != nil {
+		return nil, err
+	}
+	defer c.mu.RUnlock()
+	if limit <= 0 {
+		return []map[string]any{}, nil
+	}
 	var cs cstrings
 	defer cs.free()
 	cq, s, u := cs.of(q), cs.of(since), cs.orNil(until)
 	text, err := jsonOut(func(out, cerr **C.char) C.FastenErrorCode {
-		return C.fasten_stream_search(c.p, cq, s, u, C.uint32_t(clampU32(limit)), out, cerr)
+		return C.fasten_stream_search(p, cq, s, u, C.uint32_t(clampU32(limit)), out, cerr)
 	})
 	if err != nil {
 		return nil, err
@@ -626,10 +776,15 @@ func (c *coreStream) search(q, since, until string, limit int) ([]map[string]any
 }
 
 func (c *coreStream) purge(before string) (int64, error) {
+	p, err := c.acquire()
+	if err != nil {
+		return 0, err
+	}
+	defer c.mu.RUnlock()
 	var cs cstrings
 	defer cs.free()
 	b := cs.of(before)
 	return countOut(func(n *C.uint64_t, cerr **C.char) C.FastenErrorCode {
-		return C.fasten_stream_purge(c.p, b, n, cerr)
+		return C.fasten_stream_purge(p, b, n, cerr)
 	})
 }

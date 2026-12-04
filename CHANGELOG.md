@@ -368,7 +368,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `NewPostgresStore(dsn, table, opts...)`, `NewStreamStore(path, table,
   opts...)` and `NewPostgresStreamStore(dsn, table, opts...)`.
   `OpenStreamStore` is unchanged. No `database/sql` driver is needed for
-  them, and each has a `Close`.
+  them, and each has a `Close`; a call after it returns an error.
+- Go: an audit store call checks its context's deadline and cancellation
+  before it starts, not while it runs.
 - Go: `WithoutWAL()` turns off SQLite's WAL; the Postgres stores hold up to
   4 connections, and `WithPoolSize(n)` sets another number.
 - Go: a row the store can never take, such as a different row under a

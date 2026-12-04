@@ -2,7 +2,6 @@ package fasten
 
 import (
 	"context"
-	"database/sql"
 	"io"
 	"log/slog"
 	"os"
@@ -524,44 +523,37 @@ func countSysEvent(t *testing.T, e *Engine, event string) int {
 	return len(rows)
 }
 
-// Without a driver registered as "postgres", a Postgres DSN fails Init
-// before anything opens; with one, the open fails on an unreachable
-// server. Neither error quotes the DSN.
-func TestEnvDSN_PostgresDriverLookup(t *testing.T) {
+// A Postgres DSN needs no database/sql driver: check passes it, and Init
+// gets as far as opening it, which fails on an unreachable server without
+// quoting the DSN.
+func TestEnvDSN_PostgresNeedsNoDriver(t *testing.T) {
 	dsn := "postgres://app:hunter2@127.0.0.1:1/secretdb?sslmode=disable&connect_timeout=2"
-	for _, c := range []struct {
-		name    string
-		drivers []string
-		want    string
-	}{
-		{"no driver", nil, "needs a database/sql driver"},
-		{"driver", []string{"postgres"}, "cannot open the postgres store ("},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			drivers := c.drivers
-			sqlDrivers = func() []string { return drivers }
-			t.Cleanup(func() { sqlDrivers = sql.Drivers })
-			e := envEngine(t)
-			dir := t.TempDir()
-			t.Setenv("FASTEN_AUDIT_DSN", dsn)
-			t.Setenv("FASTEN_API_DSN", dir+"/api.db")
-			err := initRaise(e, Config{})
-			if err == nil {
-				t.Fatal("want an Init error")
-			}
-			msg := err.Error()
-			if !strings.Contains(msg, "FASTEN_AUDIT_DSN") || !strings.Contains(msg, c.want) {
-				t.Fatalf("error %q, want %q", msg, c.want)
-			}
-			for _, leak := range []string{"hunter2", "secretdb", "app", "127.0.0.1"} {
-				if strings.Contains(msg, leak) {
-					t.Fatalf("error quotes %q: %q", leak, msg)
-				}
-			}
-			if entries, _ := os.ReadDir(dir); len(entries) != 0 {
-				t.Fatalf("the failed Init left %v", entries)
-			}
-		})
+	d, err := parseStoreDSN(dsn, "audit_log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.check(); err != nil {
+		t.Fatalf("check: %v", err)
+	}
+	e := envEngine(t)
+	dir := t.TempDir()
+	t.Setenv("FASTEN_AUDIT_DSN", dsn)
+	t.Setenv("FASTEN_API_DSN", dir+"/api.db")
+	err = initRaise(e, Config{})
+	if err == nil {
+		t.Fatal("want an Init error")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "FASTEN_AUDIT_DSN") || !strings.Contains(msg, "cannot open the postgres store (") {
+		t.Fatalf("error %q, want the open to fail", msg)
+	}
+	for _, leak := range []string{"hunter2", "secretdb", "app", "127.0.0.1"} {
+		if strings.Contains(msg, leak) {
+			t.Fatalf("error quotes %q: %q", leak, msg)
+		}
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Fatalf("the failed Init left %v", entries)
 	}
 }
 

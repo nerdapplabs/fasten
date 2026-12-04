@@ -141,8 +141,8 @@ func parseStreamDSN(dsn, defaultTable string) (storeDSN, error) {
 	return d, nil
 }
 
-// Close closes the store, after any call still running. The store must
-// not be used afterwards.
+// Close closes the store, after any call still running. Closing again does
+// nothing, and a call after Close returns an error.
 func (s *streamStore) Close() error {
 	s.c.close()
 	return nil
@@ -169,9 +169,9 @@ func (s *streamStore) WriteFailures() int64 { return s.writeFailures.Load() }
 // stream "store-degraded".
 func (s *streamStore) Degraded() bool { return s.writeFailures.Load() > 0 }
 
-// Query returns up to limit rows newest-first: each key of eq that is an
-// indexed field must equal its value ("" is no filter), within [since,
-// until].
+// Query returns up to limit rows (none for limit <= 0) newest-first: each
+// key of eq that is an indexed field must equal its value ("" is no
+// filter), within [since, until].
 func (s *streamStore) Query(limit int, eq map[string]string, since, until string) ([]map[string]any, error) {
 	return s.c.query(limit, eq, since, until)
 }
@@ -191,7 +191,8 @@ func (s *streamStore) Count() (int, error) { return s.CountMatching(nil, "", "")
 func (s *streamStore) Purge(before string) (int64, error) { return s.c.purge(before) }
 
 // Search returns rows whose stored JSON holds q, ignoring case, within
-// [since, until], newest first. "%", "_" and "\" in q match literally.
+// [since, until], newest first, up to limit (none for limit <= 0). "%", "_"
+// and "\" in q match literally.
 func (s *streamStore) Search(q, since, until string, limit int) ([]map[string]any, error) {
 	return s.c.search(q, since, until, limit)
 }

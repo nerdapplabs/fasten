@@ -26,7 +26,9 @@ var (
 
 // auditStore is an AuditRepository over a fasten-core audit store: every
 // SDK numbers, seals, reads and purges rows the same way. SQLiteStore and
-// PostgresStore are it. Safe for concurrent use.
+// PostgresStore are it. Safe for concurrent use. A call checks its ctx
+// before it starts; once in fasten-core it runs to the end whatever the
+// ctx's deadline or cancellation.
 type auditStore struct {
 	c *coreAudit
 	// writeFailures counts inserts the caller dropped (see NoteWriteFailure).
@@ -79,8 +81,8 @@ func NewPostgresStore(dsn, tableName string, opts ...StoreOption) (*PostgresStor
 	return s, nil
 }
 
-// Close closes the store, after any call still running. The store must
-// not be used afterwards.
+// Close closes the store, after any call still running. Closing again does
+// nothing, and a call after Close returns an error.
 func (s *auditStore) Close() error {
 	s.c.close()
 	return nil
@@ -170,7 +172,8 @@ func (s *auditStore) Count(ctx context.Context) (int, error) {
 }
 
 // Search returns rows whose detail holds q, ignoring case, within [since,
-// until], newest first. "%", "_" and "\" in q match literally.
+// until], newest first, up to limit (none for limit <= 0). "%", "_" and
+// "\" in q match literally.
 func (s *auditStore) Search(ctx context.Context, q, since, until, tenantID string, limit int) ([]Row, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -188,7 +191,8 @@ func (s *auditStore) Sources(ctx context.Context, since, until time.Time) ([]map
 	return s.c.sources(since, until)
 }
 
-// ListUnshipped returns unshipped rows as sealed, oldest first.
+// ListUnshipped returns up to limit (100 for limit <= 0) unshipped rows as
+// sealed, oldest first.
 func (s *auditStore) ListUnshipped(ctx context.Context, limit int) ([]Row, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -197,7 +201,8 @@ func (s *auditStore) ListUnshipped(ctx context.Context, limit int) ([]Row, error
 }
 
 // ListUnshippedOriginated returns the unshipped rows serviceID on
-// sourceNodeID originated, so rows it ingested are not shipped again.
+// sourceNodeID originated, so rows it ingested are not shipped again, up to
+// limit as ListUnshipped.
 func (s *auditStore) ListUnshippedOriginated(ctx context.Context, serviceID, sourceNodeID string, limit int) ([]Row, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -249,8 +254,9 @@ func (s *auditStore) RedactRows(ctx context.Context, ids []string) ([]string, er
 	return s.c.redactRows(ids)
 }
 
-// ChainTail returns the node's newest limit rows by seq, oldest first: a
-// sample of its chain, ordered by seq so a clock step back is not a break.
+// ChainTail returns the node's newest limit rows by seq (none for limit <=
+// 0), oldest first: a sample of its chain, ordered by seq so a clock step
+// back is not a break.
 func (s *auditStore) ChainTail(ctx context.Context, sourceNodeID string, limit int) ([]Row, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err

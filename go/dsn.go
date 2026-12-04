@@ -1,7 +1,6 @@
 package fasten
 
 import (
-	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -38,13 +37,10 @@ var (
 	dsnLikeEnvRe = regexp.MustCompile(`^FASTEN_\w*(DSN|DNS|URL)$`)
 )
 
-// sqlDrivers lists the registered database/sql drivers.
-var sqlDrivers = sql.Drivers
-
 // storeDSN is a parsed store DSN.
 type storeDSN struct {
 	scheme string // "postgres" or "sqlite"
-	conn   string // postgres: the DSN for the driver; sqlite: the file path
+	conn   string // postgres: the DSN as given; sqlite: the file path
 	table  string
 	wal    bool // sqlite only
 }
@@ -183,16 +179,11 @@ func queryUnescape(s string) string {
 }
 
 // check refuses, before any store is opened, a DSN whose table name the
-// store would refuse, whose SQLite directory does not exist, or whose
-// Postgres driver is not registered.
+// store would refuse or whose SQLite directory does not exist.
 func (d storeDSN) check() error {
 	if d.scheme == "postgres" {
 		if !validPgIdentifierRe.MatchString(d.table) {
 			return errors.New("the table name is not a valid SQL identifier")
-		}
-		if !slices.Contains(sqlDrivers(), "postgres") {
-			return errors.New(`a postgres DSN needs a database/sql driver registered as "postgres", ` +
-				`such as github.com/lib/pq, or pgx registered with sql.Register("postgres", stdlib.GetDefaultDriver())`)
 		}
 		return nil
 	}
