@@ -753,6 +753,58 @@ final class SealedLineTests: FastenTestCase {
         XCTAssertEqual(result["ok"] as? Bool, false, "\(result)")
     }
 
+    // The commitment covers detail's number tokens as stored; 1e+16 decoded
+    // and re-encoded as 10000000000000000 no longer matches it.
+    func testSealedLinesKeepTheStoredNumberTokens() throws {
+        let detail: [String: Any] = [
+            "big_float": 1.7e18, "e16": 1e16, "tenth": 0.1, "whole": 75.0,
+            "tiny": 1e-7, "max": Int.max, "neg_zero": -0.0, "large": 123456789012345,
+            "neg": -2.5e-300,
+            "nested": ["list": [1e16, 0.1, 3, ["deep": 1.7e18] as [String: Any]] as [Any],
+                       "obj": ["x": 1e20, "y": -1] as [String: Any]] as [String: Any],
+        ]
+        for strategy in [FailureStrategy.raise, .queue] {
+            let (engine, lines) = engine(store: try SQLiteStore(path: ":memory:"), strategy: strategy)
+            for i in 0..<3 {
+                try engine.emit(code: "USER_CREATED", target: "r\(i)", actor: "a", detail: detail)
+            }
+            XCTAssertTrue(engine.flush(timeout: 5))
+            let sealed = lines.audit.filter { isSealed($0.obj) }.map(\.line)
+            XCTAssertEqual(sealed.count, 3, "\(strategy): \(lines.all)")
+            let result = try CoreChain.verify(lines: sealed)
+            XCTAssertEqual(result["ok"] as? Bool, true, "\(strategy): \(result)\n\(sealed)")
+            XCTAssertEqual(result["sealed_rows"] as? Int, 3, "\(strategy): \(result)")
+            engine.reset()
+        }
+    }
+
+    // A retry after the row was redacted gets the stored row back, detail null.
+    func testARedactedRowReturnedOnRetryKeepsItsNullDetailOnTheLine() throws {
+        let store = try SQLiteStore(path: ":memory:")
+        let row = testRow("evt-redacted", code: "USER_CREATED", detail: ["email": AnyCodable("a@b.c")])
+        let first = try store.insert(row)
+        XCTAssertFalse(first.hash.isEmpty)
+        XCTAssertEqual(try store.redactRows(ids: [row.id]), [row.id])
+        let again = try store.insert(row)
+        XCTAssertEqual(again.hash, first.hash)
+
+        let transport = StdoutTransport()
+        var written: [String] = []
+        transport.write = { written.append($0) }
+        transport.emit(again)
+        XCTAssertEqual(written.count, 1)
+        guard let line = written.first else { return }
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any])
+        XCTAssertTrue(obj["detail"] is NSNull, line)
+        let result = try CoreChain.verify(lines: [line])
+        XCTAssertEqual(result["ok"] as? Bool, true, "\(result)\n\(line)")
+    }
+
+    func testCoreErrorKeepsItsCodeInLastError() {
+        XCTAssertEqual(describeError(CoreError(code: 7, message: "disk full")),
+                       "CoreError(7): disk full")
+    }
+
     func testAStoreThatDoesNotSealWritesOneLine() throws {
         let (engine, lines) = engine(store: MemoryStore(), strategy: .raise)
         try engine.emit(code: "USER_CREATED", target: "r", actor: "a")

@@ -217,6 +217,9 @@ public final class SQLiteStore: AuditStore, @unchecked Sendable {
     static func decodeRow(_ text: String) throws -> AuditRow {
         let s = try JSONDecoder().decode(Stored.self, from: Data(text.utf8))
         let nonEmpty = { (v: String?) in v.flatMap { $0.isEmpty ? nil : $0 } }
+        guard let storedDetail = memberText("detail", in: text) else {
+            throw FastenError("fasten-core returned a row without detail")
+        }
         return AuditRow(
             wireVersion: s.wire_version ?? "1", id: s.id, originID: s.origin_id,
             monotonicSeq: s.monotonic_seq, timestamp: s.timestamp, code: s.code,
@@ -227,6 +230,71 @@ public final class SQLiteStore: AuditStore, @unchecked Sendable {
             detail: s.detail ?? [:], shippedAt: s.shipped_at,
             prevHash: s.prev_hash ?? "", hash: s.hash ?? "",
             canonicalFormID: nonEmpty(s.hash) == nil ? nil : nonEmpty(s.canonical_form_id),
-            detailSalt: nonEmpty(s.detail_salt), detailCommitment: nonEmpty(s.detail_commitment))
+            detailSalt: nonEmpty(s.detail_salt), detailCommitment: nonEmpty(s.detail_commitment),
+            storedDetailJSON: storedDetail)
+    }
+
+    /// The JSON text of member `key` of the object `json`, as written.
+    static func memberText(_ key: String, in json: String) -> String? {
+        let b = Array(json.utf8)
+        let quote = UInt8(ascii: "\""), backslash = UInt8(ascii: "\\")
+        let want = Array("\"\(key)\"".utf8)
+        func isSpace(_ c: UInt8) -> Bool { c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D }
+        func stringEnd(_ start: Int) -> Int {
+            var k = start + 1
+            while k < b.count {
+                if b[k] == backslash { k += 2; continue }
+                if b[k] == quote { return k + 1 }
+                k += 1
+            }
+            return k
+        }
+        var i = 0, depth = 0
+        var start: Int?
+        while i < b.count, start == nil {
+            switch b[i] {
+            case quote:
+                let end = stringEnd(i)
+                if depth == 1, b[i..<end].elementsEqual(want) {
+                    var k = end
+                    while k < b.count, isSpace(b[k]) { k += 1 }
+                    if k < b.count, b[k] == UInt8(ascii: ":") {
+                        k += 1
+                        while k < b.count, isSpace(b[k]) { k += 1 }
+                        start = k
+                    }
+                }
+                i = end
+                continue
+            case UInt8(ascii: "{"), UInt8(ascii: "["): depth += 1
+            case UInt8(ascii: "}"), UInt8(ascii: "]"): depth -= 1
+            default: break
+            }
+            i += 1
+        }
+        guard let start else { return nil }
+        i = start
+        depth = 0
+        scan: while i < b.count {
+            switch b[i] {
+            case quote:
+                i = stringEnd(i)
+                continue
+            case UInt8(ascii: "{"), UInt8(ascii: "["):
+                depth += 1
+            case UInt8(ascii: "}"), UInt8(ascii: "]"):
+                if depth == 0 { break scan }
+                depth -= 1
+            case UInt8(ascii: ","):
+                if depth == 0 { break scan }
+            default:
+                break
+            }
+            i += 1
+        }
+        var end = min(i, b.count)
+        while end > start, isSpace(b[end - 1]) { end -= 1 }
+        guard end > start else { return nil }
+        return String(decoding: b[start..<end], as: UTF8.self)
     }
 }

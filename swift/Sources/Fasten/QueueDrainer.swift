@@ -6,9 +6,11 @@ public enum FailureStrategy { case queue, raise }
 
 private let DEGRADED_AFTER = 5
 
-/// "<Type>: <message>", the error format of the drainer's sys events.
+/// "<Type>: <message>", the error format of the drainer's sys events;
+/// "CoreError(<code>): <message>" for a CoreError, so the code is kept.
 func describeError(_ error: Error) -> String {
-    "\(type(of: error)): \(error.localizedDescription)"
+    if let e = error as? CoreError { return e.description }
+    return "\(type(of: error)): \(error.localizedDescription)"
 }
 
 private func round3(_ x: Double) -> Double { (x * 1000).rounded() / 1000 }

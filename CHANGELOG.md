@@ -334,7 +334,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   a store, or with a store that does not seal (`AuditStore.seals`). In raise
   mode the first line is written before the store is called.
 - Swift: `AuditStore.insert(_:)` returns the row as stored. A custom store
-  must return it, with its seq; a store that seals returns the sealed row.
+  must return it with its seq: `row.withMonotonicSeq(seq)` when the store
+  assigned the seq (`withMonotonicSeq(_:)` is now public). A store that
+  seals returns the sealed row.
   `AuditRow` has `canonicalFormID`, `detailSalt` and `detailCommitment`,
   set on a sealed row.
 - Swift: a row the store refuses (a different row under a stored id, a row
@@ -345,11 +347,12 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `wal`; a writer waits up to 5 s for another's lock. The table name is a
   plain name: a `schema.table` name is refused. `close()` waits for
   running calls, and a call after it throws.
-- Swift: `SQLiteStore.clearLegacySwiftHashes()` is removed. On a table only
-  Swift wrote, with the store closed, run
+- Swift: `SQLiteStore.clearLegacySwiftHashes()` is removed. To make rows an
+  old Swift release sealed redactable, on a table only Swift wrote, run
   `UPDATE audit_log SET hash = '', prev_hash = '' WHERE canonical_form_id = '1' AND hash <> ''`
-  with the `sqlite3` tool to make rows an old Swift release sealed
-  redactable.
+  with the `sqlite3` tool before the first run of this release, with the
+  store closed. Run later, it breaks the node's chain: this release seals
+  its first row onto the last legacy hash, which the statement clears.
 - Swift: fasten-core carries its own SQLite. Do not open the store's
   database file through another SQLite library in the same process while
   the store is open: the two do not see each other's file locks.

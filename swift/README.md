@@ -61,7 +61,7 @@ file. Read it from another process, or close the store first.
 
 ## Quickstart
 
-Verified to build and run as-is on macOS (Swift 6.3) and Linux (Swift 5.10):
+Verified to build and run as-is on Linux (Swift 5.10):
 
 ```swift
 import Fasten

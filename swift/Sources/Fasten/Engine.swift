@@ -320,7 +320,8 @@ final class Engine: @unchecked Sendable {
 /// The engine behind the static Fasten API.
 let _defaultEngine = Engine()
 
-/// Error thrown by fasten itself (unknown code, bad table name, SQLite errors).
+/// Error thrown by fasten itself (unknown code, bad table name, a closed
+/// store). fasten-core failures throw `CoreError` or `RowRejectedError`.
 /// Its localizedDescription is the message; the drainer's last_error is
 /// "FastenError: <message>".
 public struct FastenError: Error, LocalizedError, CustomStringConvertible {

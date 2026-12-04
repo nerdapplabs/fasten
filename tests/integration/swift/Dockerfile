@@ -8,7 +8,9 @@
 FROM rust:1.90-bullseye AS core
 WORKDIR /workspace
 COPY rust-toolchain.toml ./
-COPY fasten-core/ fasten-core/
+COPY fasten-core/Cargo.toml fasten-core/Cargo.lock fasten-core/
+COPY fasten-core/src/ fasten-core/src/
+COPY fasten-core/include/ fasten-core/include/
 RUN cd fasten-core && cargo build --release --locked --no-default-features --features sqlite
 
 FROM swift:5.10.1 AS build
