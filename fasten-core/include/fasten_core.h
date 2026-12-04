@@ -1480,10 +1480,12 @@ void fasten_drainer_close(FastenStore* store);
  * still be stored: a lost report can be a false alarm, but a row not
  * reported lost was stored (spec/drainer-conformance.md section 10).
  *
- * The thread left behind calls no host function again once this returns:
- * no sys_log, no on_stored, and no further insert. A callback store's
- * insert callback and userdata must stay valid until the call in progress
- * returns. A sys_log or on_stored call already running at the deadline is
+ * The thread left behind calls no sys_log or on_stored again once this
+ * returns, and begins no further insert: it checks before each store call,
+ * under the lock this call marks it left behind under, so the one store
+ * call it had begun by then, which may reach a callback store's insert
+ * callback just after this returns, is its last. A callback store's insert
+ * callback and userdata must stay valid until that call returns. A sys_log or on_stored call already running at the deadline is
  * waited for, so the bound holds for a stuck store call, not a stuck
  * sys_log or on_stored callback.
  *

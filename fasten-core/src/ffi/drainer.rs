@@ -397,7 +397,7 @@ pub unsafe extern "C" fn fasten_drainer_close(handle: *mut FastenStoreHandle) {
 /// thread, or one another thread's install is retiring, was still running
 /// at the deadline; `lost_row_ids` the rows reported with
 /// `audit_drain_lost_at_stop`. A thread left in a store call finishes that
-/// call on its own and calls no host function again.
+/// call on its own, begins no other and calls no hook again.
 #[no_mangle]
 pub unsafe extern "C" fn fasten_drainer_close_within(
     handle: *mut FastenStoreHandle,

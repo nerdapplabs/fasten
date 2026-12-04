@@ -182,6 +182,10 @@ struct DrainerInner {
     /// called under the read lock, so once it is set under the write lock
     /// no hook runs or starts.
     detached: RwLock<bool>,
+    /// Run by the drain thread before each store attempt, so a test can
+    /// hold it there.
+    #[cfg(test)]
+    before_attempt: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 /// What [`Drainer::stop_within`] did.
@@ -270,6 +274,8 @@ impl Drainer {
             calls_cv: Condvar::new(),
             in_flight: Mutex::new(None),
             detached: RwLock::new(false),
+            #[cfg(test)]
+            before_attempt: Mutex::new(None),
         });
         let inner2 = inner.clone();
         #[allow(clippy::expect_used)]
@@ -581,6 +587,17 @@ fn drain_rows(inner: &Arc<DrainerInner>) {
         let in_shutdown = inner.stop.load(Ordering::Relaxed);
 
         loop {
+            #[cfg(test)]
+            if let Some(hook) = &*lock_or_recover(&inner.before_attempt) {
+                hook();
+            }
+            // A bounded stop that gave up has reported the row lost, and the
+            // host may have freed its store since. Read under the lock detach
+            // sets it under, so no attempt begins once that stop returns. A
+            // plain stop still gives the row its one attempt at stop.
+            if *inner.detached.read().unwrap_or_else(std::sync::PoisonError::into_inner) {
+                break;
+            }
             // Don't let a panicking Store impl kill the thread.
             let call = panic::catch_unwind(panic::AssertUnwindSafe(|| store_row(inner, &item)));
             let Ok(result) = call else {
@@ -625,12 +642,6 @@ fn drain_rows(inner: &Arc<DrainerInner>) {
                         if rem.is_zero() { break; }
                         if inner.stop.load(Ordering::Relaxed) { break; }
                         thread::sleep(rem.min(Duration::from_millis(50)));
-                    }
-                    // A bounded stop that gave up has reported the row lost,
-                    // and the host may have freed its store since. A plain
-                    // stop still gives the row its one attempt at stop.
-                    if *inner.detached.read().unwrap_or_else(std::sync::PoisonError::into_inner) {
-                        break;
                     }
                 }
             }
@@ -978,6 +989,48 @@ mod stop_tests {
         let start = Instant::now();
         assert!(d.flush(Duration::from_secs(30)));
         assert!(start.elapsed() < Duration::from_secs(5), "flush waited for its timeout");
+    }
+
+    struct CountStore(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Store for CountStore {
+        fn insert(&self, _: &Row) -> Result<(), crate::error::Error> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn ping(&self) -> Result<(), crate::error::Error> { Ok(()) }
+        fn query(&self, _: &Filter) -> Result<Vec<Row>, crate::error::Error> { Ok(vec![]) }
+        fn count(&self, _: &Filter) -> Result<u64, crate::error::Error> { Ok(0) }
+        fn list_unshipped(&self, _: u32) -> Result<Vec<Row>, crate::error::Error> { Ok(vec![]) }
+        fn mark_shipped(&self, _: &[String]) -> Result<(), crate::error::Error> { Ok(()) }
+        fn purge(&self, _: &str, _: bool) -> Result<u64, crate::error::Error> { Ok(0) }
+        fn max_monotonic_seq(&self) -> Result<u64, crate::error::Error> { Ok(0) }
+    }
+
+    /// A drain thread that took a row but had not begun its store call when
+    /// a bounded stop gave up never begins it: the row was reported lost.
+    #[test]
+    fn no_store_call_begins_after_a_bounded_stop_gives_up() {
+        let inserts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let d = Drainer::new(Box::new(CountStore(Arc::clone(&inserts))), DrainerConfig::default());
+        let (at_tx, at_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let go_rx = Mutex::new(go_rx);
+        *lock_or_recover(&d.inner.before_attempt) = Some(Box::new(move || {
+            let _ = at_tx.send(());
+            let _ = lock_or_recover(&go_rx).recv();
+        }));
+        assert!(d.enqueue(Row { id: "r-1".into(), ..Row::default() }));
+        at_rx.recv_timeout(Duration::from_secs(5)).expect("the drain thread took the row");
+        let report = d.stop_within(Duration::ZERO);
+        assert_eq!(report, StopReport { stopped: false, lost_row_ids: vec!["r-1".into()] });
+        drop(go_tx);
+        let t0 = Instant::now();
+        while !d.finished() {
+            assert!(t0.elapsed() < Duration::from_secs(5), "the drain thread did not finish");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(inserts.load(Ordering::SeqCst), 0, "a store call began after stop_within returned");
     }
 
     /// A zero capacity takes the default instead of blocking every enqueue.

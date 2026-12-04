@@ -389,9 +389,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   without calling the host again. Until it does, `fasten_drainer_start` on
   that store returns `FASTEN_ERR_DRAINER_STOPPED`. Rust:
   `Drainer::stop_within`.
-- fasten-core: a row waiting out a retry backoff when
-  `fasten_drainer_close_within` gives up is not tried again, so no insert
-  starts after the close has returned.
+- fasten-core: a row the drain thread has taken but not begun to insert,
+  or is waiting out a retry backoff for, when `fasten_drainer_close_within`
+  gives up is not tried, so the only insert after the close has returned
+  is the one already begun.
 - fasten-core: `fasten_drainer_start` on another thread while
   `fasten_drainer_close_within` is still waiting on a stuck insert returns
   `FASTEN_ERR_DRAINER_STOPPED`, as it does once the close has returned.
