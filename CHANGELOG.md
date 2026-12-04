@@ -401,7 +401,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   marker when over `max_bytes`, else the unredactable marker when
   `unredactable_marker` is set, as `fasten_redact_opts` gives it, rather
   than failing the build. For a PII code only the passthrough keys count.
-- Rust: `emit` builds its rows through fasten-core.
+- Rust: `emit` builds its rows through fasten-core. A detail nested deeper
+  than fasten-core redacts is the unredactable marker, and the emit goes
+  through.
 
 ### Fixed: fasten-core redaction keeps number tokens and strings as written
 

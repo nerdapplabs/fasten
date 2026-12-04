@@ -1216,12 +1216,14 @@ impl EmitBuilder {
                 "extra_keys": cfg.extra_redact_keys.clone().unwrap_or_default(),
                 "replacement": cfg.redact_replacement.clone().unwrap_or_default(),
                 "check_numbers": cfg.redact_numbers == Some(true),
+                // An emit never fails on its detail.
+                "unredactable_marker": true,
             },
             "detail": self.detail,
         });
         let built = fasten_core::row::build(&input.to_string())
             .map_err(|e| Error::InvalidConfig(format!("emit: {e}")))?;
-        serde_json::from_str(&built).map_err(|e| Error::InvalidConfig(format!("emit: {e}")))
+        parse_built_row(&built).map_err(|e| Error::InvalidConfig(format!("emit: {e}")))
     }
 
     /// Write `row` to stdout as an audit line. A row that cannot be
@@ -1264,6 +1266,22 @@ impl EmitBuilder {
         }
     }
 
+}
+
+/// The row fasten-core built, read a detail member at a time: serde's
+/// nesting limit counts from where it starts reading, and a detail as deep
+/// as fasten-core redacts is one level past it inside the row.
+fn parse_built_row(built: &str) -> Result<Row, Box<dyn std::error::Error>> {
+    use fasten_core::chain::Json;
+    let members = Json::object_members(built)?;
+    let mut fields: Vec<&str> = members.iter().filter(|(k, _)| **k != *"detail").map(|(_, (m, _))| *m).collect();
+    fields.push(r#""detail":{}"#);
+    let mut row: Row = serde_json::from_str(&format!("{{{}}}", fields.join(",")))?;
+    let detail = members.get("detail".as_bytes()).map_or("{}", |(_, v)| *v);
+    for (key, (_, value)) in Json::object_members(detail)? {
+        row.detail.insert(key.to_string_lossy(), serde_json::from_str(value)?);
+    }
+    Ok(row)
 }
 
 /// Query filter for reader implementations.
@@ -1634,6 +1652,26 @@ mod tests {
             let v = serde_json::to_value(&row).unwrap();
             assert_eq!(v["prev_hash"], serde_json::json!(""));
             assert_eq!(v["hash"], serde_json::json!(""));
+        }
+    }
+
+    /// A deeply nested detail never fails an emit: up to the depth
+    /// fasten-core redacts it is emitted as given, past it the detail is
+    /// the unredactable marker.
+    #[test]
+    fn deep_detail_is_emitted() {
+        register("deep".into(), [("DEEP_EVENT".into(), plain_meta("deep"))]).unwrap();
+        let cfg = Config { service_id: "svc-deep".into(), node_id: "n".into(), ..Default::default() };
+        let nested = |n: usize| (0..n).fold(serde_json::json!(1), |v, _| serde_json::json!({ "a": v }));
+        for n in [100, 125, 126, 127] {
+            let detail = HashMap::from([("a".to_string(), nested(n))]);
+            let row = EmitBuilder::new("DEEP_EVENT", "t").detail(detail.clone()).build_row(&cfg).unwrap_or_else(|e| panic!("{n}: {e}"));
+            assert_eq!(row.detail, detail, "{n}");
+        }
+        for n in [128, 200, 1000] {
+            let detail = HashMap::from([("a".to_string(), nested(n))]);
+            let row = EmitBuilder::new("DEEP_EVENT", "t").detail(detail).build_row(&cfg).unwrap_or_else(|e| panic!("{n}: {e}"));
+            assert_eq!(serde_json::to_value(&row.detail).unwrap(), serde_json::json!({"_redact_failed": true, "_summary": "<unredactable>"}), "{n}");
         }
     }
 
