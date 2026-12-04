@@ -1,5 +1,6 @@
 //! C ABI: redaction functions.
 
+use std::num::NonZeroU64;
 use std::os::raw::c_char;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -213,6 +214,32 @@ struct RedactOptions {
     replacement:          String,
     extra_value_patterns: Vec<ExtraValuePattern>,
     check_numbers:        bool,
+    max_bytes:            Option<NonZeroU64>,
+    unredactable_marker:  bool,
+}
+
+/// What an input over `max_bytes` becomes, in the SDKs' shape and field
+/// order: the marker object for an object, its summary string for any other
+/// value. It holds nothing of the input but its size.
+fn truncated_marker(size: u64, cap: u64, object: bool) -> String {
+    let summary = format!("<truncated {size} bytes; cap {cap}>");
+    if object {
+        format!(
+            r#"{{"_truncated":true,"_truncated_bytes":{size},"_max_detail_bytes":{cap},"_summary":"{summary}"}}"#
+        )
+    } else {
+        format!("\"{summary}\"")
+    }
+}
+
+/// What an input that cannot be redacted becomes, shaped as
+/// [`truncated_marker`].
+fn unredactable_marker(object: bool) -> String {
+    if object {
+        r#"{"_redact_failed":true,"_summary":"<unredactable>"}"#.to_owned()
+    } else {
+        r#""<unredactable>""#.to_owned()
+    }
 }
 
 fn redact_with_options(input: &str, options_json: Option<&str>) -> Result<String, crate::error::Error> {
@@ -226,17 +253,32 @@ fn redact_with_options(input: &str, options_json: Option<&str>) -> Result<String
         .iter()
         .map(|p| (p.pattern.as_str(), p.replacement.as_str()))
         .collect();
-    Redactor::new(&key_refs, &opts.replacement)
+    let redactor = Redactor::new(&key_refs, &opts.replacement)
         .with_value_patterns(&vp_refs)?
-        .with_check_numbers(opts.check_numbers)
-        .redact_json(input)
+        .with_check_numbers(opts.check_numbers);
+    let object = input.trim_start_matches([' ', '\t', '\n', '\r']).starts_with('{');
+    // The SDKs cap the JSON they send, before redaction, so the size in the
+    // marker is the one each of them reports today.
+    if let Some(cap) = opts.max_bytes {
+        let size = input.len() as u64;
+        if size > cap.get() {
+            return Ok(truncated_marker(size, cap.get(), object));
+        }
+    }
+    match redactor.redact_json(input) {
+        Err(_) if opts.unredactable_marker => Ok(unredactable_marker(object)),
+        out => out,
+    }
 }
 
 /// Redact a JSON value with options given as one JSON object:
 /// `{"extra_keys":[...],"replacement":"...","extra_value_patterns":[...],
-/// "check_numbers":true}`. Every field is optional; the defaults are those
-/// of `fasten_redact`. `check_numbers` turns on the card rule for numbers
-/// with no fractional part.
+/// "check_numbers":true,"max_bytes":65536,"unredactable_marker":true}`.
+/// Every field is optional; the defaults are those of `fasten_redact`.
+/// `check_numbers` turns on the card rule for numbers with no fractional
+/// part. `max_bytes` replaces an input longer than that many bytes with the
+/// truncation marker; `unredactable_marker` replaces an input that cannot be
+/// redacted with the unredactable marker instead of failing.
 ///
 /// `in_json`:      UTF-8 JSON string.
 /// `options_json`: nullable: the options object. NULL = defaults.
@@ -390,6 +432,94 @@ mod tests {
         let (code, out) = redact_opts(r#"{"t":"caf\u00e9","p":"x","password":"y"}"#, None);
         assert_eq!(code, FastenErrorCode::Ok);
         assert_eq!(out, "{\"p\":\"x\",\"password\":\"***\",\"t\":\"caf\u{e9}\"}");
+    }
+
+    fn opts_max(cap: usize) -> String {
+        format!(r#"{{"max_bytes":{cap}}}"#)
+    }
+
+    /// An input up to `max_bytes` is redacted; one byte over is the marker,
+    /// which reports the input's size in bytes.
+    #[test]
+    fn max_bytes_under_at_and_over() {
+        let input = r#"{"password":"x","t":"café"}"#;
+        let n = input.len();
+        let redacted = "{\"password\":\"***\",\"t\":\"caf\u{e9}\"}".to_owned();
+        assert_eq!(redact_opts(input, Some(&opts_max(n + 1))), (FastenErrorCode::Ok, redacted.clone()));
+        assert_eq!(redact_opts(input, Some(&opts_max(n))), (FastenErrorCode::Ok, redacted));
+        let want = format!(
+            r#"{{"_truncated":true,"_truncated_bytes":{n},"_max_detail_bytes":{},"_summary":"<truncated {n} bytes; cap {}>"}}"#,
+            n - 1,
+            n - 1
+        );
+        assert_eq!(redact_opts(input, Some(&opts_max(n - 1))), (FastenErrorCode::Ok, want));
+    }
+
+    /// The size counts UTF-8 bytes of the input as given, and the marker
+    /// replaces input that is not JSON as well, without reading it.
+    #[test]
+    fn max_bytes_counts_input_bytes() {
+        let input = "{\"t\":\"\u{65e5}\u{672c}\"}";
+        assert_eq!(input.len(), 14);
+        let (_, out) = redact_opts(input, Some(&opts_max(13)));
+        assert!(out.starts_with(r#"{"_truncated":true,"_truncated_bytes":14,"_max_detail_bytes":13,"#), "{out}");
+        let (code, out) = redact_opts(" \n{not json", Some(&opts_max(4)));
+        assert_eq!(code, FastenErrorCode::Ok);
+        assert!(out.starts_with(r#"{"_truncated":true,"_truncated_bytes":11,"#), "{out}");
+    }
+
+    /// A value that is not an object becomes the marker's summary string.
+    #[test]
+    fn max_bytes_on_a_non_object_is_the_summary() {
+        assert_eq!(
+            redact_opts(r#"["password","abcdef"]"#, Some(&opts_max(5))),
+            (FastenErrorCode::Ok, r#""<truncated 21 bytes; cap 5>""#.to_owned())
+        );
+        assert_eq!(
+            redact_opts(r#""abcdef""#, Some(&opts_max(3))),
+            (FastenErrorCode::Ok, r#""<truncated 8 bytes; cap 3>""#.to_owned())
+        );
+    }
+
+    #[test]
+    fn max_bytes_must_be_a_positive_integer() {
+        for bad in [r#"{"max_bytes":0}"#, r#"{"max_bytes":-1}"#, r#"{"max_bytes":1.5}"#, r#"{"max_bytes":"10"}"#] {
+            assert_eq!(redact_opts(r#"{"a":1}"#, Some(bad)).0, FastenErrorCode::ErrBadJson, "{bad}");
+        }
+    }
+
+    /// With `unredactable_marker`, input that cannot be redacted is the
+    /// marker; without it, an error. A bad option stays an error.
+    #[test]
+    fn unredactable_marker() {
+        let deep = format!("{}1{}", "{\"a\":".repeat(200), "}".repeat(200));
+        let on = Some(r#"{"unredactable_marker":true}"#);
+        let object = r#"{"_redact_failed":true,"_summary":"<unredactable>"}"#.to_owned();
+        for input in [deep.as_str(), r#"{"n":NaN}"#, r#"{"a":"#] {
+            assert_eq!(redact_opts(input, on), (FastenErrorCode::Ok, object.clone()), "{input}");
+            assert_eq!(redact_opts(input, None).0, FastenErrorCode::ErrBadJson, "{input}");
+        }
+        let array = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        assert_eq!(redact_opts(&array, on), (FastenErrorCode::Ok, r#""<unredactable>""#.to_owned()));
+        assert_eq!(redact_opts(r#"{"a":1}"#, on), (FastenErrorCode::Ok, r#"{"a":1}"#.to_owned()));
+        let bad_pattern = r#"{"unredactable_marker":true,"extra_value_patterns":[{"pattern":"([","replacement":"X"}]}"#;
+        assert_eq!(redact_opts(r#"{"a":1}"#, Some(bad_pattern)).0, FastenErrorCode::ErrBadJson);
+        let both = Some(r#"{"unredactable_marker":true,"max_bytes":3}"#);
+        assert!(redact_opts(r#"{"a":"#, both).1.starts_with(r#"{"_truncated":true,"#));
+    }
+
+    /// The `_buf` variant takes the same options.
+    #[test]
+    fn opts_buf_takes_max_bytes() {
+        let input = CString::new(r#"{"a":"bcdef"}"#).unwrap();
+        let options = CString::new(r#"{"max_bytes":4}"#).unwrap();
+        let mut out = [0u8; 256];
+        let mut err = [0u8; 256];
+        let n = unsafe {
+            fasten_redact_opts_buf(input.as_ptr(), options.as_ptr(), out.as_mut_ptr(), 256, err.as_mut_ptr(), 256)
+        };
+        let text = std::str::from_utf8(&out[..usize::try_from(n).unwrap()]).unwrap();
+        assert_eq!(text, r#"{"_truncated":true,"_truncated_bytes":13,"_max_detail_bytes":4,"_summary":"<truncated 13 bytes; cap 4>"}"#);
     }
 
     /// A bad value pattern from the host is an `ErrBadJson` naming the

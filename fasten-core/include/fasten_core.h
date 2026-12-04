@@ -954,13 +954,39 @@ FastenErrorCode fasten_redact_full(
  *     "extra_keys":           ["my_field"],
  *     "replacement":          "[gone]",
  *     "extra_value_patterns": [{"pattern":"<regex>","replacement":"***X***"}],
- *     "check_numbers":        true
+ *     "check_numbers":        true,
+ *     "max_bytes":            65536,
+ *     "unredactable_marker":  true
  *   }
  *
  * check_numbers (default false) checks numbers with no fractional part
  * (integers and whole-number floats) against the card rule: one whose
- * integer digits match becomes the string "***CC***". An unknown field is
- * an error.
+ * integer digits match becomes the string "***CC***".
+ *
+ * max_bytes (default: no cap; an integer of 1 or more) caps the size of
+ * in_json, counted in UTF-8 bytes as given, before it is redacted. Input
+ * longer than that is not read: out_json is the truncation marker, with
+ * FASTEN_OK. For input whose first non-whitespace character is '{' it is
+ *
+ *   {"_truncated":true,"_truncated_bytes":N,"_max_detail_bytes":CAP,
+ *    "_summary":"<truncated N bytes; cap CAP>"}
+ *
+ * (on one line, fields in that order), where N is the input's size and CAP
+ * is max_bytes; for any other input it is the string
+ * "<truncated N bytes; cap CAP>". Input of exactly max_bytes is redacted.
+ *
+ * unredactable_marker (default false): input that cannot be redacted (not
+ * JSON, nested deeper than 128, or holding NaN, Infinity or a number past
+ * the double range) gives the unredactable marker with FASTEN_OK instead of
+ * FASTEN_ERR_BAD_JSON:
+ *
+ *   {"_redact_failed":true,"_summary":"<unredactable>"}
+ *
+ * for input starting with '{', the string "<unredactable>" otherwise. Bad
+ * options (an unknown field, a pattern that does not compile) are still
+ * errors. Neither marker holds anything of the input but its size.
+ *
+ * An unknown field is an error.
  *
  * @param in_json      NUL-terminated UTF-8 JSON.
  * @param options_json Optional: the options object. NULL = defaults.

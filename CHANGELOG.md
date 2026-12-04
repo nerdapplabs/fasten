@@ -322,6 +322,17 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   removed: use the Python, Go, JS or Swift SDK, which call the store's C
   ABI themselves. The Java binding stays.
 
+### Added: fasten-core caps the size of a value it redacts
+
+- fasten-core: `fasten_redact_opts` takes `max_bytes`: input longer than
+  that many bytes comes back as the truncation marker the SDKs write
+  (`_truncated`, `_truncated_bytes`, `_max_detail_bytes`, `_summary`), or
+  its summary string for a value that is not an object.
+- fasten-core: `fasten_redact_opts` takes `unredactable_marker`: input it
+  cannot redact comes back as `{"_redact_failed":true,"_summary":"<unredactable>"}`
+  (or `"<unredactable>"` for a value that is not an object) instead of an
+  error.
+
 ### Fixed: fasten-core redaction keeps number tokens and strings as written
 
 - fasten-core: `fasten_redact`, `fasten_redact_full`, `fasten_redact_opts`
