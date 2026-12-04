@@ -263,6 +263,18 @@ pub(crate) fn purge_sql(table: &str, before: &str, placeholder: &str) -> Result<
     Ok((format!("DELETE FROM {table} WHERE timestamp < {placeholder}"), super::purge_cutoff(before)?))
 }
 
+/// The stream columns a table lacks, by `has`, in table order.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn missing_columns(has: impl Fn(&str) -> bool) -> Vec<&'static str> {
+    super::schema::STREAM_COLUMNS.iter().map(|c| c.name).filter(|c| !has(c)).collect()
+}
+
+/// The error for a write to a store opened read-only.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn read_only(table: &str) -> Error {
+    Error::Store(format!("{table} was opened read-only"))
+}
+
 /// The row as payload text: compact JSON, non-ASCII left as it is, as the
 /// Python and Go stores write it.
 pub fn payload_text(row: &StreamRow) -> String {

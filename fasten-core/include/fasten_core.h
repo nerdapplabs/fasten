@@ -1557,6 +1557,34 @@ FastenErrorCode fasten_stream_open(
 );
 
 /**
+ * Open an existing stream table read-only, as a health check probing a log
+ * table with read-only credentials needs.
+ *
+ * Nothing is created or altered: no file, schema, table or index. Reads,
+ * counts and searches work; fasten_stream_insert() and
+ * fasten_stream_purge() fail with FASTEN_ERR_BACKEND. A missing file or
+ * table is an error ("table <name> does not exist"), and so is a table
+ * without the stream columns, such as a mistyped name that matches another
+ * table, or, on PostgreSQL, one the role may not read.
+ *
+ * SQLite: locking, hot journals and "file:<path>?immutable=1" are as for
+ * fasten_store_connect_readonly(). PostgreSQL: the session is set to
+ * default_transaction_read_only, and the store refuses writes itself as
+ * well. The table is found along the search_path.
+ *
+ * Arguments, ownership and result as for fasten_stream_open(), without
+ * options: a missing table, or one the role may not read, is
+ * FASTEN_ERR_BACKEND.
+ */
+FastenErrorCode fasten_stream_open_readonly(
+    const char*         backend,
+    const char*         connstr,
+    const char*         table,
+    FastenStreamStore** out_store,
+    char**              out_err
+);
+
+/**
  * Refuse new calls, wait for calls running on other threads, then free the
  * handle. Safe to call with NULL. The handle is invalid afterwards.
  */

@@ -470,6 +470,11 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - fasten-core: `fasten_stream_search_json` takes a log search's terms as a
   JSON object, so a term can hold a NUL, which the C string
   `fasten_stream_search` takes cannot.
+- fasten-core: `fasten_stream_open_readonly` opens an existing log table
+  without creating or altering anything, and refuses inserts and purges, so
+  a health check can probe a log table with read-only credentials. A
+  missing file or table is an error rather than a new empty table, and so
+  is a table without the log columns.
 - fasten-core: a PostgreSQL store that loses its connection and cannot
   connect again reports `cannot connect again (postgres <SQLSTATE>)` (or
   `(tls)`), such as `(postgres 53300)` for too many clients, leaving out

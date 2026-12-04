@@ -48,6 +48,42 @@ fn is_plain_path(path: &str) -> bool {
     !(path.starts_with("file:") || path == ":memory:" || path.is_empty())
 }
 
+/// A read-only connection to the database at `path` and the columns of
+/// `table` in it, for a read-only store. A missing file or table is an
+/// error, as is a hot journal a read-only connection cannot roll back.
+pub(crate) fn open_readonly_table(path: &str, table: &str) -> Result<(Connection, Vec<String>), Error> {
+    // Only a file that is not there is missing; a directory this user may
+    // not search is SQLite's permission error.
+    if is_plain_path(path) {
+        if let Err(e) = std::fs::metadata(path) {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                return Err(Error::Store(format!("{path}: no such database file")));
+            }
+        }
+    }
+    let open = || -> Result<(Connection, Vec<String>), Error> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = opened(Connection::open_with_flags(path, flags))?;
+        register_fold(&conn)?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        let have = SqliteStore::table_columns(&conn, table)?;
+        Ok((conn, have))
+    };
+    let (conn, have) = match open() {
+        Err(Error::Sqlite(rusqlite::Error::SqliteFailure(f, _))) if f.extended_code == SQLITE_READONLY_ROLLBACK => {
+            return Err(Error::Store(format!(
+                "{path}: a crashed writer left a hot journal that a read-only open cannot roll back; \
+                 open the database read-write once to recover it"
+            )));
+        }
+        other => other?,
+    };
+    if have.is_empty() {
+        return Err(Error::Store(format!("table {table} does not exist")));
+    }
+    Ok((conn, have))
+}
+
 /// Registers `fasten_fold(text)`, the text lowercased over all of Unicode,
 /// for case-insensitive search: `SQLite`'s own `lower()` folds only ASCII
 /// letters. Anything but text folds to NULL.
@@ -240,35 +276,7 @@ impl SqliteStore {
     /// open, through any mount: the handle would keep returning old pages.
     pub fn open_readonly(path: &str, table: &str) -> Result<Self, Error> {
         validate_table_name(table)?;
-        // Only a file that is not there is missing; a directory this user may
-        // not search is SQLite's permission error.
-        if is_plain_path(path) {
-            if let Err(e) = std::fs::metadata(path) {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    return Err(Error::Store(format!("{path}: no such database file")));
-                }
-            }
-        }
-        let open = |target: &str| -> Result<(Connection, Vec<String>), Error> {
-            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-            let conn = opened(Connection::open_with_flags(target, flags))?;
-            register_fold(&conn)?;
-            conn.busy_timeout(BUSY_TIMEOUT)?;
-            let have = Self::table_columns(&conn, table)?;
-            Ok((conn, have))
-        };
-        let (conn, have) = match open(path) {
-            Err(Error::Sqlite(rusqlite::Error::SqliteFailure(f, _))) if f.extended_code == SQLITE_READONLY_ROLLBACK => {
-                return Err(Error::Store(format!(
-                    "{path}: a crashed writer left a hot journal that a read-only open cannot roll back; \
-                     open the database read-write once to recover it"
-                )));
-            }
-            other => other?,
-        };
-        if have.is_empty() {
-            return Err(Error::Store(format!("table {table} does not exist")));
-        }
+        let (conn, have) = open_readonly_table(path, table)?;
         let has = |c: &str| have.iter().any(|h| h.eq_ignore_ascii_case(c));
         let addable = added_columns(false);
         let missing = missing_required(&addable, has);

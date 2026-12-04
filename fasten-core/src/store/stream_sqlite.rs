@@ -22,6 +22,7 @@ pub struct SqliteStreamStore {
     conn: Mutex<Connection>,
     table: String,
     insert_sql: String,
+    readonly: bool,
 }
 
 impl std::fmt::Debug for SqliteStreamStore {
@@ -59,7 +60,34 @@ impl SqliteStreamStore {
         for stmt in ddl {
             conn.execute_batch(&stmt)?;
         }
-        Ok(Self { conn: Mutex::new(conn), table: table.to_owned(), insert_sql: insert_sql(table, |n| format!("?{n}"))? })
+        Ok(Self {
+            conn: Mutex::new(conn),
+            table: table.to_owned(),
+            insert_sql: insert_sql(table, |n| format!("?{n}"))?,
+            readonly: false,
+        })
+    }
+
+    /// Open an existing stream table read-only: nothing is created or
+    /// altered, and inserts and purges are refused. A missing file or table
+    /// is an error, and so is a table without the stream columns. Locking,
+    /// hot journals and `file:<path>?immutable=1` are as for
+    /// [`super::sqlite::SqliteStore::open_readonly`].
+    pub fn open_readonly(path: &str, table: &str) -> Result<Self, Error> {
+        if table.contains('.') {
+            return Err(Error::InvalidTableName(table.to_owned()));
+        }
+        let insert_sql = insert_sql(table, |n| format!("?{n}"))?;
+        let (conn, have) = super::sqlite::open_readonly_table(path, table)?;
+        let missing = super::stream::missing_columns(|c| have.iter().any(|h| h.eq_ignore_ascii_case(c)));
+        if !missing.is_empty() {
+            return Err(Error::Store(format!("{table} is not a log table: no {}", missing.join(", "))));
+        }
+        Ok(Self { conn: Mutex::new(conn), table: table.to_owned(), insert_sql, readonly: true })
+    }
+
+    fn writable(&self) -> Result<(), Error> {
+        if self.readonly { Err(super::stream::read_only(&self.table)) } else { Ok(()) }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -77,6 +105,7 @@ impl SqliteStreamStore {
 
 impl StreamStore for SqliteStreamStore {
     fn insert(&self, payload: &StreamPayload) -> Result<(), Error> {
+        self.writable()?;
         let mut values: Vec<Option<StreamParam>> = lifted_values(payload.row());
         values.push(Some(StreamParam::Text(payload.text().to_owned())));
         let refs: Vec<&dyn rusqlite::ToSql> = values.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
@@ -105,6 +134,7 @@ impl StreamStore for SqliteStreamStore {
     }
 
     fn purge(&self, before: &str) -> Result<u64, Error> {
+        self.writable()?;
         let (sql, cutoff) = purge_sql(&self.table, before, "?1")?;
         Ok(self.lock().execute(&sql, [cutoff])? as u64)
     }
