@@ -50,7 +50,7 @@ private final class TestStore: AuditStore, @unchecked Sendable {
         self.downUntil = Date().addingTimeInterval(downFor)
     }
 
-    func insert(_ row: AuditRow) throws {
+    func insert(_ row: AuditRow) throws -> AuditRow {
         lock.withLock { calls += 1 }
         while !lock.withLock({ gateOpen }) { Thread.sleep(forTimeInterval: 0.005) }
         try lock.withLock {
@@ -61,6 +61,7 @@ private final class TestStore: AuditStore, @unchecked Sendable {
             if Date() < downUntil { throw FastenError("store down") }
             rows.append(row)
         }
+        return row
     }
     func ping() throws {}
     func maxMonotonicSeq(sourceNodeID: String?) -> Int { 0 }

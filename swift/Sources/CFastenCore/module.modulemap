@@ -1,0 +1,5 @@
+module CFastenCore [system] {
+    header "../../../fasten-core/include/fasten_core.h"
+    link "fasten_core"
+    export *
+}

@@ -58,6 +58,7 @@ package-lock.json
 
 # Swift
 swift/.build/
+swift/.core/
 swift/Package.resolved
 
 # Website

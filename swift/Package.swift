@@ -1,4 +1,12 @@
 // swift-tools-version: 5.9
+//
+// The stores are fasten-core's, linked in as a static library. Build it, then
+// build against it (from the repo root):
+//      (cd fasten-core && cargo build --release --no-default-features --features sqlite)
+//      mkdir -p swift/.core && cp fasten-core/target/release/libfasten_core.a swift/.core/
+//      cd swift && swift build -Xlinker -L"$PWD/.core"
+//
+// The directory holds only the .a, so the linker cannot pick the shared library.
 import PackageDescription
 
 let package = Package(
@@ -11,27 +19,29 @@ let package = Package(
         .library(name: "Fasten", targets: ["Fasten"]),
     ],
     targets: [
-        // Links the system libsqlite3 on Linux. Apple platforms import the SDK's
-        // SQLite3 module instead.
-        .target(
-            name: "CSQLite3",
-            path: "Sources/CSQLite3",
-            publicHeadersPath: "include",
-            linkerSettings: [.linkedLibrary("sqlite3")]
+        // fasten-core's C header as a Swift module; the caller passes
+        // -L<dir> for libfasten_core.a.
+        .systemLibrary(
+            name: "CFastenCore",
+            path: "Sources/CFastenCore"
         ),
         .target(
             name: "Fasten",
-            dependencies: [
-                .target(name: "CSQLite3", condition: .when(platforms: [.linux])),
-            ],
-            path: "Sources/Fasten"
+            dependencies: ["CFastenCore"],
+            path: "Sources/Fasten",
+            linkerSettings: [
+                // What the Rust static library needs from the C runtime.
+                .linkedLibrary("m", .when(platforms: [.linux])),
+                .linkedLibrary("pthread", .when(platforms: [.linux])),
+                .linkedLibrary("dl", .when(platforms: [.linux])),
+                .linkedLibrary("rt", .when(platforms: [.linux])),
+                .linkedLibrary("util", .when(platforms: [.linux])),
+                .linkedLibrary("gcc_s", .when(platforms: [.linux])),
+            ]
         ),
         .testTarget(
             name: "FastenTests",
-            dependencies: [
-                "Fasten",
-                .target(name: "CSQLite3", condition: .when(platforms: [.linux])),
-            ],
+            dependencies: ["Fasten"],
             path: "Tests/FastenTests"
         ),
     ]

@@ -322,6 +322,38 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   removed: use the Python, Go, JS or Swift SDK, which call the store's C
   ABI themselves. The Java binding stays.
 
+### Changed: Swift's audit store is fasten-core's, and seals rows
+
+- Swift: `SQLiteStore` is fasten-core's SQLite store, linked in as a static
+  library: build `libfasten_core.a` with Rust and pass its directory to the
+  linker (the README shows how). The package no longer links the system
+  `libsqlite3`.
+- Swift: `SQLiteStore` seals each row into its node's hash chain as it
+  stores it, and the sealed row is written to stdout a second time, as in
+  the other SDKs (spec §8). `audit_chain_unavailable` is logged only without
+  a store, or with a store that does not seal (`AuditStore.seals`). In raise
+  mode the first line is written before the store is called.
+- Swift: `AuditStore.insert(_:)` returns the row as stored. A custom store
+  must return it, with its seq; a store that seals returns the sealed row.
+  `AuditRow` has `canonicalFormID`, `detailSalt` and `detailCommitment`,
+  set on a sealed row.
+- Swift: a row the store refuses (a different row under a stored id, a row
+  with its own seq at a taken seq, a timestamp that is not RFC 3339) throws
+  `RowRejectedError`, and the drainer dead-letters it without retrying.
+  Other fasten-core failures throw `CoreError`.
+- Swift: `SQLiteStore(path:table:wal:)` replaces `busyTimeoutMs` with
+  `wal`; a writer waits up to 5 s for another's lock. The table name is a
+  plain name: a `schema.table` name is refused. `close()` waits for
+  running calls, and a call after it throws.
+- Swift: `SQLiteStore.clearLegacySwiftHashes()` is removed. On a table only
+  Swift wrote, with the store closed, run
+  `UPDATE audit_log SET hash = '', prev_hash = '' WHERE canonical_form_id = '1' AND hash <> ''`
+  with the `sqlite3` tool to make rows an old Swift release sealed
+  redactable.
+- Swift: fasten-core carries its own SQLite. Do not open the store's
+  database file through another SQLite library in the same process while
+  the store is open: the two do not see each other's file locks.
+
 ### Changed: C++'s audit stores are fasten-core's
 
 - C++: `SqliteStore` and `PostgresStore` are fasten-core's stores, with the

@@ -1,9 +1,4 @@
 import XCTest
-#if canImport(SQLite3)
-import SQLite3
-#else
-import CSQLite3
-#endif
 @testable import Fasten
 
 // MARK: - Codes + Registry
@@ -146,6 +141,8 @@ final class RedactorTests: FastenTestCase {
 
 // MARK: - SQLite store
 
+private let hex64 = "^[0-9a-f]{64}$"
+
 final class SQLiteStoreTests: FastenTestCase {
     override func setUp() { Fasten._resetForTests() }
 
@@ -155,11 +152,7 @@ final class SQLiteStoreTests: FastenTestCase {
     }
 
     func testInsertAndCount() throws {
-        Fasten.register("user", codes: [
-            "USER_CREATED": Meta(id: "USER_CREATED", domain: "user",
-                                 category: "account", action: "create",
-                                 description: "Test", emitter: "test"),
-        ])
+        Fasten.register("user", codes: userCreated)
         let store = try SQLiteStore(path: ":memory:")
         try Fasten.configure(serviceID: "svc", nodeID: "node",
                               store: store, strategy: .raise)
@@ -170,6 +163,7 @@ final class SQLiteStoreTests: FastenTestCase {
     func testMaxMonotonicSeqIsPerNode() throws {
         let stores: [AuditStore] = [try SQLiteStore(path: ":memory:"), MemoryStore()]
         for store in stores {
+            XCTAssertEqual(store.maxMonotonicSeq(), 0, "\(type(of: store))")
             try store.insert(testRow("evt-a1", node: "node-a"))
             try store.insert(testRow("evt-a2", node: "node-a"))
             try store.insert(testRow("evt-b1", node: "node-b"))
@@ -177,122 +171,179 @@ final class SQLiteStoreTests: FastenTestCase {
             XCTAssertEqual(store.maxMonotonicSeq(sourceNodeID: "node-b"), 1, "\(type(of: store))")
             XCTAssertEqual(store.maxMonotonicSeq(sourceNodeID: "node-c"), 0, "\(type(of: store))")
             XCTAssertEqual(store.maxMonotonicSeq(), 2, "\(type(of: store))")
+            try store.insert(testRow("evt-b2", seq: 7, node: "node-b"))
+            XCTAssertEqual(store.maxMonotonicSeq(sourceNodeID: "node-b"), 7, "\(type(of: store))")
+            XCTAssertEqual(store.maxMonotonicSeq(), 7, "\(type(of: store))")
         }
+    }
+
+    func testSealsAreReported() throws {
+        XCTAssertTrue(try SQLiteStore(path: ":memory:").seals)
+        XCTAssertFalse(MemoryStore().seals)
+    }
+
+    func testInsertReturnsTheSealedRow() throws {
+        let store = try SQLiteStore(path: ":memory:")
+        let first = try store.insert(testRow("evt-1", detail: ["k": AnyCodable("v")]))
+        let second = try store.insert(testRow("evt-2"))
+        XCTAssertEqual(first.monotonicSeq, 1)
+        XCTAssertEqual(second.monotonicSeq, 2)
+        XCTAssertEqual(first.prevHash, "genesis")
+        XCTAssertEqual(second.prevHash, first.hash)
+        for row in [first, second] {
+            XCTAssertNotNil(row.hash.range(of: hex64, options: .regularExpression), row.hash)
+            XCTAssertEqual(row.canonicalFormID, "2")
+            XCTAssertFalse(row.detailSalt?.isEmpty ?? true)
+            XCTAssertFalse(row.detailCommitment?.isEmpty ?? true)
+        }
+        XCTAssertEqual(first.detail["k"]?.value as? String, "v")
+    }
+
+    func testUnsealedRowsCarryNoChainFieldsInJSON() throws {
+        let line = String(decoding: try JSONEncoder().encode(testRow("evt-u")), as: UTF8.self)
+        XCTAssertFalse(line.contains("canonical_form_id"), line)
+        XCTAssertFalse(line.contains("detail_salt"), line)
+        XCTAssertFalse(line.contains("detail_commitment"), line)
     }
 
     func testInsertIdempotent() throws {
         let store = try SQLiteStore(path: ":memory:")
-        let row = AuditRow(wireVersion: "1", id: "evt-idem-001",
-                           originID: "evt-idem-001", monotonicSeq: 1,
-                           timestamp: isoNow(), code: "TEST",
-                           action: "test", severity: "info",
-                           serviceID: "svc", sourceNodeID: "node",
-                           tenantID: nil, actor: "svc", actorKind: "service",
-                           target: "res", category: "test", domain: "test",
-                           method: "sdk", requestID: "req-001", detail: [:],
-                           shippedAt: nil, prevHash: "genesis", hash: "")
-        try store.insert(row)
-        XCTAssertNoThrow(try store.insert(row))  // INSERT OR IGNORE
+        let row = testRow("evt-idem-001", seq: 1)
+        let stored = try store.insert(row)
+        let again = try store.insert(row)
+        XCTAssertEqual(again.id, stored.id)
+        XCTAssertEqual(again.monotonicSeq, 1)
+        XCTAssertEqual(store.maxMonotonicSeq(), 1)
     }
 
-    func testMigrationErrorOtherThanDuplicateColumnThrows() throws {
-        let path = tempPath()
-        _ = try SQLiteStore(path: path)
-        sqlite3_close(otherConnection(path, "ALTER TABLE audit_log DROP COLUMN detail_commitment"))
-        // Holds the write lock, so adding the missing column fails as busy.
-        let other = otherConnection(path, "BEGIN IMMEDIATE")
-        defer { sqlite3_close(other) }
-        XCTAssertThrowsError(try SQLiteStore(path: path, busyTimeoutMs: 0)) { error in
-            XCTAssertTrue("\(error)".contains("locked"), "\(error)")
+    func testRetryOfAStoredRowReturnsItsSeal() throws {
+        let store = try SQLiteStore(path: ":memory:")
+        let row = testRow("evt-retry")
+        let stored = try store.insert(row)
+        let again = try store.insert(row)
+        XCTAssertEqual(again.monotonicSeq, stored.monotonicSeq)
+        XCTAssertEqual(again.hash, stored.hash)
+        XCTAssertEqual(store.maxMonotonicSeq(), 1)
+    }
+
+    func testADifferentRowUnderAStoredIDIsRejected() throws {
+        let store = try SQLiteStore(path: ":memory:")
+        try store.insert(testRow("evt-dup"))
+        XCTAssertThrowsError(try store.insert(testRow("evt-dup", target: "other"))) { error in
+            XCTAssertTrue(error is RowRejectedError, "\(error)")
         }
-        sqlite3_exec(other, "ROLLBACK", nil, nil, nil)
-        XCTAssertNoThrow(try SQLiteStore(path: path, busyTimeoutMs: 0))
-        XCTAssertNoThrow(try SQLiteStore(path: path, busyTimeoutMs: 0))
+    }
+
+    func testOwnSeqAtATakenSeqIsRejected() throws {
+        let store = try SQLiteStore(path: ":memory:")
+        try store.insert(testRow("evt-a"))
+        XCTAssertThrowsError(try store.insert(testRow("evt-b", seq: 1))) { error in
+            XCTAssertTrue(error is RowRejectedError, "\(error)")
+        }
+    }
+
+    func testTimestampThatIsNotRFC3339IsRejected() throws {
+        let store = try SQLiteStore(path: ":memory:")
+        XCTAssertThrowsError(try store.insert(testRow("evt-ts", timestamp: "yesterday"))) { error in
+            XCTAssertTrue(error is RowRejectedError, "\(error)")
+        }
+    }
+
+    func testCallsAfterCloseThrow() throws {
+        let store = try SQLiteStore(path: ":memory:")
+        store.close()
+        XCTAssertThrowsError(try store.insert(testRow("evt-closed")))
+        XCTAssertThrowsError(try store.ping())
+        XCTAssertEqual(store.maxMonotonicSeq(), 0)
+        store.close()
     }
 
     func testInvalidTableNameThrows() {
         XCTAssertThrowsError(try SQLiteStore(path: ":memory:", table: "bad-name!"))
+        // fasten-core's SQLite tables are plain names.
+        XCTAssertThrowsError(try SQLiteStore(path: ":memory:", table: "main.events")) { error in
+            XCTAssertTrue(error is FastenError, "\(error)")
+        }
     }
 
-    private func row(_ id: String) -> AuditRow {
-        AuditRow(wireVersion: "1", id: id, originID: id, monotonicSeq: 1,
-                 timestamp: isoNow(), code: "TEST", action: "test", severity: "info",
-                 serviceID: "svc", sourceNodeID: "node", tenantID: nil, actor: "svc",
-                 actorKind: "service", target: "res", category: "test", domain: "test",
-                 method: "sdk", requestID: "req-001", detail: [:], shippedAt: nil,
-                 prevHash: "genesis", hash: "")
+    func testCustomTableIsUsed() throws {
+        let path = tempDBPath(self)
+        let store = try SQLiteStore(path: path, table: "events")
+        try store.insert(testRow("evt-t"))
+        XCTAssertEqual(try SQLiteCLI.run(path, "SELECT id FROM events"), [["evt-t"]])
     }
 
-    private func tempPath() -> String {
-        let path = NSTemporaryDirectory() + "fasten-\(UUID().uuidString).db"
-        addTeardownBlock { try? FileManager.default.removeItem(atPath: path) }
-        return path
+    func testRollbackJournalModeStoresRows() throws {
+        let path = tempDBPath(self)
+        let store = try SQLiteStore(path: path, wal: false)
+        try store.insert(testRow("evt-j"))
+        XCTAssertEqual(try SQLiteCLI.run(path, "PRAGMA journal_mode"), [["delete"]])
+        XCTAssertEqual(store.maxMonotonicSeq(), 1)
     }
 
-    private func otherConnection(_ path: String, _ sql: String) -> OpaquePointer? {
-        var db: OpaquePointer?
-        sqlite3_open(path, &db)
-        sqlite3_exec(db, sql, nil, nil, nil)
-        return db
+    func testAMissingChainColumnIsAddedWhenTheStoreOpens() throws {
+        let path = tempDBPath(self)
+        try SQLiteStore(path: path).close()
+        try SQLiteCLI.run(path, "ALTER TABLE audit_log DROP COLUMN detail_commitment")
+        let store = try SQLiteStore(path: path)
+        let row = try store.insert(testRow("evt-m"))
+        XCTAssertFalse(row.detailCommitment?.isEmpty ?? true)
+        XCTAssertEqual(try SQLiteCLI.run(path, "SELECT detail_commitment = '\(row.detailCommitment ?? "")' FROM audit_log"),
+                       [["1"]])
     }
 
     func testInsertThrowsWhenTableIsGone() throws {
-        let path = tempPath()
+        let path = tempDBPath(self)
         let store = try SQLiteStore(path: path)
-        sqlite3_close(otherConnection(path, "DROP TABLE audit_log"))
-        XCTAssertThrowsError(try store.insert(row("evt-gone")))
+        try SQLiteCLI.run(path, "DROP TABLE audit_log")
+        XCTAssertThrowsError(try store.insert(testRow("evt-gone"))) { error in
+            XCTAssertTrue(error is CoreError, "\(error)")
+        }
     }
 
+    // fasten-core waits out a lock for 5 s before the insert fails as busy.
     func testInsertThrowsWhenDatabaseIsLocked() throws {
-        let path = tempPath()
-        let store = try SQLiteStore(path: path, busyTimeoutMs: 0)
-        let other = otherConnection(path, "BEGIN EXCLUSIVE")
-        defer { sqlite3_close(other) }
-        XCTAssertThrowsError(try store.insert(row("evt-locked")))
+        let path = tempDBPath(self)
+        let store = try SQLiteStore(path: path)
+        let lock = try SQLiteLockHolder(path)
+        defer { lock.release() }
+        XCTAssertThrowsError(try store.insert(testRow("evt-locked"))) { error in
+            XCTAssertTrue(error is CoreError, "\(error)")
+        }
     }
 
     func testRaiseModeEmitThrowsWhenInsertFails() throws {
-        Fasten.register("user", codes: [
-            "USER_CREATED": Meta(id: "USER_CREATED", domain: "user",
-                                 category: "account", action: "create",
-                                 description: "Test", emitter: "test"),
-        ])
-        let path = tempPath()
+        Fasten.register("user", codes: userCreated)
+        let path = tempDBPath(self)
         let store = try SQLiteStore(path: path)
         try Fasten.configure(serviceID: "svc", nodeID: "node", store: store, strategy: .raise)
-        sqlite3_close(otherConnection(path, "DROP TABLE audit_log"))
+        try SQLiteCLI.run(path, "DROP TABLE audit_log")
         XCTAssertThrowsError(try Fasten.emit("USER_CREATED", target: "res-1", actor: "admin"))
     }
 
     func testQueueModeRetriesWhileTheDatabaseIsLocked() throws {
-        Fasten.register("user", codes: [
-            "USER_CREATED": Meta(id: "USER_CREATED", domain: "user",
-                                 category: "account", action: "create",
-                                 description: "Test", emitter: "test"),
-        ])
-        let path = tempPath()
-        let store = try SQLiteStore(path: path, busyTimeoutMs: 0)
+        Fasten.register("user", codes: userCreated)
+        let path = tempDBPath(self)
+        let store = try SQLiteStore(path: path)
         try Fasten.configure(serviceID: "svc", nodeID: "node", store: store, strategy: .queue)
-        let other = otherConnection(path, "BEGIN EXCLUSIVE")
+        let lock = try SQLiteLockHolder(path)
         try Fasten.emit("USER_CREATED", target: "res-1", actor: "admin")
         XCTAssertFalse(Fasten.flush(timeout: 0.3))
         XCTAssertEqual(store.maxMonotonicSeq(), 0)
-        sqlite3_exec(other, "COMMIT", nil, nil, nil)
-        sqlite3_close(other)
-        XCTAssertTrue(Fasten.flush(timeout: 5))
+        lock.release()
+        XCTAssertTrue(Fasten.flush(timeout: 15))
         XCTAssertEqual(store.maxMonotonicSeq(), 1)
     }
 
     func testDrainerKeepsTheStoreErrorMessage() throws {
-        let path = tempPath()
-        let store = try SQLiteStore(path: path, busyTimeoutMs: 0)
-        let other = otherConnection(path, "BEGIN EXCLUSIVE")
-        defer { sqlite3_close(other) }
+        let path = tempDBPath(self)
+        let store = try SQLiteStore(path: path)
+        try SQLiteCLI.run(path, "DROP TABLE audit_log")
         let drainer = QueueDrainer(store: store, retryInitialMs: 20, retryMaxMs: 20, retryJitter: false)
         defer { drainer.close() }
-        drainer.enqueue(row("evt-locked"))
+        drainer.enqueue(testRow("evt-gone"))
         XCTAssertFalse(drainer.flush(timeout: 0.2))
-        XCTAssertTrue(drainer.statsJSON.contains("SQLite insert failed"), drainer.statsJSON)
+        XCTAssertTrue(drainer.statsJSON.contains("no such table"), drainer.statsJSON)
     }
 }
 
@@ -448,36 +499,26 @@ private func tempDBPath(_ test: XCTestCase) -> String {
 
 private func testRow(_ id: String, seq: Int = 0, code: String = "TEST",
                      timestamp: String = isoNow(), detail: [String: AnyCodable] = [:],
-                     hash: String = "", node: String = "node") -> AuditRow {
+                     hash: String = "", node: String = "node", target: String = "res") -> AuditRow {
     AuditRow(wireVersion: "1", id: id, originID: id, monotonicSeq: seq,
              timestamp: timestamp, code: code, action: "test", severity: "info",
              serviceID: "svc", sourceNodeID: node, tenantID: nil, actor: "svc",
-             actorKind: "service", target: "res", category: "test", domain: "test",
+             actorKind: "service", target: target, category: "test", domain: "test",
              method: "sdk", requestID: "req-001", detail: detail, shippedAt: nil,
              prevHash: hash.isEmpty ? "" : "genesis", hash: hash)
 }
 
-/// Runs a query on a separate connection; one row per result, columns as text.
-private func query(_ path: String, _ sql: String) -> [[String]] {
-    var db: OpaquePointer?
-    sqlite3_open(path, &db)
-    defer { sqlite3_close(db) }
-    var stmt: OpaquePointer?
-    guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
-    defer { sqlite3_finalize(stmt) }
-    var out: [[String]] = []
-    while sqlite3_step(stmt) == SQLITE_ROW {
-        out.append((0..<sqlite3_column_count(stmt)).map {
-            sqlite3_column_text(stmt, $0).map { String(cString: $0) } ?? ""
-        })
-    }
-    return out
+private func query(_ path: String, _ sql: String) throws -> [[String]] {
+    try SQLiteCLI.run(path, sql)
 }
 
 private final class CapturingStore: AuditStore, @unchecked Sendable {
     private let lock = Lock()
     private var captured: [AuditRow] = []
-    func insert(_ row: AuditRow) throws { lock.withLock { captured.append(row) } }
+    func insert(_ row: AuditRow) throws -> AuditRow {
+        lock.withLock { captured.append(row) }
+        return row
+    }
     func ping() throws {}
     func maxMonotonicSeq(sourceNodeID: String?) -> Int { 0 }
     var rows: [AuditRow] { lock.withLock { captured } }
@@ -486,9 +527,9 @@ private final class CapturingStore: AuditStore, @unchecked Sendable {
 // A MemoryStore that refuses to write the AUDIT_ROW_REDACTED record.
 private final class RecordFailingStore: AuditStore, @unchecked Sendable {
     let inner = MemoryStore()
-    func insert(_ row: AuditRow) throws {
+    func insert(_ row: AuditRow) throws -> AuditRow {
         if row.code == Engine.redactionCode { throw FastenError("record write failed") }
-        try inner.insert(row)
+        return try inner.insert(row)
     }
     func ping() throws {}
     func maxMonotonicSeq(sourceNodeID: String?) -> Int { inner.maxMonotonicSeq(sourceNodeID: sourceNodeID) }
@@ -541,7 +582,7 @@ final class ChainTests: FastenTestCase {
             try store.insert(testRow("c", node: "n1"))
             try store.insert(testRow("d", node: "n2"))
         }
-        XCTAssertEqual(query(path, "SELECT id, monotonic_seq FROM audit_log ORDER BY id"),
+        XCTAssertEqual(try query(path, "SELECT id, monotonic_seq FROM audit_log ORDER BY id"),
                        [["a", "1"], ["b", "1"], ["c", "2"], ["d", "2"]])
         XCTAssertEqual(mem.all().map(\.monotonicSeq), [1, 1, 2, 2])
     }
@@ -560,7 +601,7 @@ final class ChainTests: FastenTestCase {
         try store.insert(testRow("a"))
         try store.insert(testRow("b", seq: 9))
         try store.insert(testRow("c"))
-        XCTAssertEqual(query(path, "SELECT id, monotonic_seq FROM audit_log ORDER BY id"),
+        XCTAssertEqual(try query(path, "SELECT id, monotonic_seq FROM audit_log ORDER BY id"),
                        [["a", "1"], ["b", "9"], ["c", "10"]])
     }
 
@@ -585,9 +626,12 @@ final class ChainTests: FastenTestCase {
             }
         }
         XCTAssertTrue(failures.isEmpty, "\(failures)")
-        let seqs = query(path, "SELECT monotonic_seq FROM audit_log ORDER BY monotonic_seq")
+        let seqs = try query(path, "SELECT monotonic_seq FROM audit_log ORDER BY monotonic_seq")
             .map { Int($0[0])! }
         XCTAssertEqual(seqs, Array(1...(2 * perEngine)))
+        let result = try CoreChain.verify(rowsJSON: try CoreChain.chainRows(path: path))
+        XCTAssertEqual(result["ok"] as? Bool, true, "\(result)")
+        XCTAssertEqual(result["sealed_rows"] as? Int, 2 * perEngine, "\(result)")
     }
 
     // ping and maxMonotonicSeq share the drainer's connection, which SQLite
@@ -607,37 +651,164 @@ final class ChainTests: FastenTestCase {
         }
         XCTAssertEqual(store.maxMonotonicSeq(), n)
     }
+}
 
-    func testFailedCommitRollsBack() throws {
-        let path = tempDBPath(self)
-        let store = try SQLiteStore(path: path, busyTimeoutMs: 0)
-        // A reader holding a SHARED lock makes our COMMIT fail with SQLITE_BUSY.
-        var reader: OpaquePointer?
-        sqlite3_open(path, &reader)
-        sqlite3_exec(reader, "BEGIN; SELECT COUNT(*) FROM audit_log;", nil, nil, nil)
-        XCTAssertThrowsError(try store.insert(testRow("lost")))
-        sqlite3_exec(reader, "COMMIT", nil, nil, nil)
-        sqlite3_close(reader)
-        // Left in a transaction, this insert would fail on BEGIN IMMEDIATE.
-        try store.insert(testRow("kept"))
-        XCTAssertEqual(query(path, "SELECT id, monotonic_seq FROM audit_log"), [["kept", "1"]])
+// MARK: - Sealed stdout lines (spec/chain-replication.md 8)
+
+final class SealedLineTests: FastenTestCase {
+    override func setUp() { Fasten._resetForTests() }
+
+    private final class Lines: @unchecked Sendable {
+        private let lock = Lock()
+        private var raw: [String] = []
+        func add(_ line: String) { lock.withLock { raw.append(line) } }
+        var all: [String] { lock.withLock { raw } }
+        var audit: [(line: String, obj: [String: Any])] {
+            all.compactMap { line in
+                guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                      obj["shape"] as? String == "audit" else { return nil }
+                return (line, obj)
+            }
+        }
+        func events(_ name: String) -> [[String: Any]] {
+            all.compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+                .filter { $0["event"] as? String == name }
+        }
     }
 
-    func testFailedRollbackIsReported() throws {
-        let path = tempDBPath(self)
-        let store = try SQLiteStore(path: path, busyTimeoutMs: 0)
-        sqlite3_set_authorizer(store.db, { _, action, arg1, _, _, _ in
-            action == SQLITE_TRANSACTION && arg1.map { String(cString: $0) } == "ROLLBACK"
-                ? SQLITE_DENY : SQLITE_OK
-        }, nil)
-        var reader: OpaquePointer?
-        sqlite3_open(path, &reader)
-        defer { sqlite3_close(reader) }
-        sqlite3_exec(reader, "BEGIN; SELECT COUNT(*) FROM audit_log;", nil, nil, nil)
-        XCTAssertThrowsError(try store.insert(testRow("lost"))) { error in
-            XCTAssertTrue("\(error)".contains("ROLLBACK failed"), "\(error)")
-            XCTAssertTrue("\(error)".contains("not authorized"), "\(error)")
+    private func engine(store: (any AuditStore)?, strategy: FailureStrategy) -> (Engine, Lines) {
+        CodeRegistry.shared.register("user", userCreated)
+        let engine = Engine()
+        let lines = Lines()
+        engine.transport.write = { lines.add($0) }
+        engine.configure(serviceID: "svc", nodeID: "node", store: store, strategy: strategy)
+        return (engine, lines)
+    }
+
+    private func isSealed(_ obj: [String: Any]) -> Bool {
+        !((obj["hash"] as? String) ?? "").isEmpty
+    }
+
+    private func assertTwoLinesPerEmit(_ strategy: FailureStrategy) throws {
+        let store = try SQLiteStore(path: ":memory:")
+        let (engine, lines) = engine(store: store, strategy: strategy)
+        for i in 0..<3 { try engine.emit(code: "USER_CREATED", target: "r\(i)", actor: "a") }
+        XCTAssertTrue(engine.flush(timeout: 5))
+
+        let audit = lines.audit.map(\.obj)
+        XCTAssertEqual(audit.count, 6, "\(lines.all)")
+        let byID = Dictionary(grouping: audit) { $0["id"] as? String ?? "" }
+        XCTAssertEqual(byID.count, 3)
+        var seqs: [Int] = []
+        for (id, pair) in byID {
+            XCTAssertEqual(pair.count, 2, id)
+            guard pair.count == 2 else { continue }
+            let first = pair[0], sealed = pair[1]
+            XCTAssertFalse(isSealed(first), "\(first)")
+            XCTAssertNil(first["canonical_form_id"], "\(first)")
+            XCTAssertEqual(sealed["id"] as? String, id)
+            XCTAssertEqual(sealed["target"] as? String, first["target"] as? String)
+            let seq = sealed["monotonic_seq"] as? Int ?? 0
+            XCTAssertGreaterThanOrEqual(seq, 1, "\(sealed)")
+            seqs.append(seq)
+            XCTAssertNotNil((sealed["hash"] as? String)?.range(of: hex64, options: .regularExpression),
+                            "\(sealed)")
+            XCTAssertEqual(sealed["canonical_form_id"] as? String, "2", "\(sealed)")
+            XCTAssertFalse((sealed["detail_salt"] as? String ?? "").isEmpty, "\(sealed)")
+            XCTAssertFalse((sealed["detail_commitment"] as? String ?? "").isEmpty, "\(sealed)")
         }
+        XCTAssertEqual(seqs.sorted(), [1, 2, 3])
+    }
+
+    func testRaiseModeWritesASealedSecondLine() throws {
+        try assertTwoLinesPerEmit(.raise)
+    }
+
+    func testQueueModeWritesASealedSecondLine() throws {
+        try assertTwoLinesPerEmit(.queue)
+    }
+
+    func testSealedLinesVerifyWithFastenCore() throws {
+        for strategy in [FailureStrategy.raise, .queue] {
+            let (engine, lines) = engine(store: try SQLiteStore(path: ":memory:"), strategy: strategy)
+            for i in 0..<5 { try engine.emit(code: "USER_CREATED", target: "r\(i)", actor: "a") }
+            XCTAssertTrue(engine.flush(timeout: 5))
+            let sealed = lines.audit.filter { isSealed($0.obj) }.map(\.line)
+            XCTAssertEqual(sealed.count, 5, "\(strategy)")
+            let result = try CoreChain.verify(lines: sealed)
+            XCTAssertEqual(result["ok"] as? Bool, true, "\(strategy): \(result)")
+            XCTAssertEqual(result["sealed_rows"] as? Int, 5, "\(strategy): \(result)")
+            engine.reset()
+        }
+    }
+
+    func testATamperedSealedLineFailsVerification() throws {
+        let (engine, lines) = engine(store: try SQLiteStore(path: ":memory:"), strategy: .raise)
+        for i in 0..<3 { try engine.emit(code: "USER_CREATED", target: "r\(i)", actor: "a") }
+        var sealed = lines.audit.filter { isSealed($0.obj) }.map(\.line)
+        XCTAssertEqual(sealed.count, 3)
+        guard sealed.count == 3 else { return }
+        sealed[1] = sealed[1].replacingOccurrences(of: #""target":"r1""#, with: #""target":"rX""#)
+        let result = try CoreChain.verify(lines: sealed)
+        XCTAssertEqual(result["ok"] as? Bool, false, "\(result)")
+    }
+
+    func testAStoreThatDoesNotSealWritesOneLine() throws {
+        let (engine, lines) = engine(store: MemoryStore(), strategy: .raise)
+        try engine.emit(code: "USER_CREATED", target: "r", actor: "a")
+        XCTAssertEqual(lines.audit.count, 1, "\(lines.all)")
+    }
+
+    func testChainUnavailableIsLoggedOnlyWithoutASealingStore() throws {
+        let cases: [(String, (any AuditStore)?, Bool)] = [
+            ("SQLiteStore", try SQLiteStore(path: ":memory:"), false),
+            ("MemoryStore", MemoryStore(), true),
+            ("none", nil, true),
+        ]
+        for (name, store, logged) in cases {
+            for strategy in [FailureStrategy.raise, .queue] {
+                let (engine, lines) = engine(store: store, strategy: strategy)
+                let events = lines.events("audit_chain_unavailable")
+                XCTAssertEqual(events.count, logged ? 1 : 0, "\(name) \(strategy): \(lines.all)")
+                if logged { XCTAssertEqual(events.first?["store"] as? String, name) }
+                engine.reset()
+            }
+        }
+    }
+
+    // spec/drainer-conformance.md 3: a row the store refuses is not retried.
+    func testARejectedRowIsDeadLetteredAfterOneAttempt() throws {
+        let store = try SQLiteStore(path: ":memory:")
+        try store.insert(testRow("evt-dup"))
+        let lock = Lock()
+        var events: [(String, [String: Any])] = []
+        let drainer = QueueDrainer(store: store, retryInitialMs: 1, retryMaxMs: 1,
+                                   retryJitter: false, maxAttempts: 5,
+                                   sysLog: { _, name, fields in lock.withLock { events.append((name, fields)) } })
+        defer { drainer.close() }
+        drainer.enqueue(testRow("evt-dup", target: "other"))
+        XCTAssertTrue(drainer.flush(timeout: 5))
+        let logged = lock.withLock { events }
+        XCTAssertEqual(logged.filter { $0.0 == "audit_drain_failed" }.count, 0, "\(logged)")
+        let dead = logged.filter { $0.0 == "audit_drain_dead_letter" }.map(\.1)
+        XCTAssertEqual(dead.count, 1, "\(logged)")
+        XCTAssertEqual(dead.first?["row_id"] as? String, "evt-dup")
+        XCTAssertEqual(dead.first?["attempt_count"] as? Int, 1)
+        XCTAssertTrue((dead.first?["last_error"] as? String ?? "").contains("RowRejectedError"), "\(dead)")
+    }
+
+    func testDrainerHandsTheStoredRowToOnStored() throws {
+        let lock = Lock()
+        var stored: [AuditRow] = []
+        let drainer = QueueDrainer(store: try SQLiteStore(path: ":memory:"),
+                                   onStored: { row in lock.withLock { stored.append(row) } })
+        defer { drainer.close() }
+        drainer.enqueue(testRow("evt-s"))
+        XCTAssertTrue(drainer.flush(timeout: 5))
+        let rows = lock.withLock { stored }
+        XCTAssertEqual(rows.map(\.id), ["evt-s"])
+        XCTAssertEqual(rows.first?.monotonicSeq, 1)
+        XCTAssertEqual(rows.first?.canonicalFormID, "2")
     }
 }
 
@@ -723,7 +894,7 @@ final class RedactionTests: FastenTestCase {
         let cutoff = Date().addingTimeInterval(-30 * day)
         XCTAssertEqual(try Fasten.redactExpired(before: cutoff), ["pii"])
 
-        let detail = Dictionary(uniqueKeysWithValues: query(
+        let detail = Dictionary(uniqueKeysWithValues: try query(
             path, "SELECT id, detail FROM audit_log WHERE code <> 'AUDIT_ROW_REDACTED'")
             .map { ($0[0], $0[1]) })
         XCTAssertEqual(detail["pii"], "null")
@@ -731,7 +902,7 @@ final class RedactionTests: FastenTestCase {
         XCTAssertEqual(detail["sealed"], #"{"email":"a@example.com"}"#)
         XCTAssertEqual(detail["fresh"], #"{"email":"a@example.com"}"#)
 
-        let records = query(path, "SELECT target, detail FROM audit_log WHERE code = 'AUDIT_ROW_REDACTED'")
+        let records = try query(path, "SELECT target, detail FROM audit_log WHERE code = 'AUDIT_ROW_REDACTED'")
         XCTAssertEqual(records.count, 1)
         XCTAssertEqual(records.first?[0], "pii")
         let record = try JSONSerialization.jsonObject(
@@ -740,7 +911,7 @@ final class RedactionTests: FastenTestCase {
         XCTAssertEqual(record?["redacted_id"] as? String, "pii")
 
         XCTAssertEqual(try Fasten.redactExpired(before: cutoff), [])
-        XCTAssertEqual(query(path, "SELECT COUNT(*) FROM audit_log"), [["5"]])
+        XCTAssertEqual(try query(path, "SELECT COUNT(*) FROM audit_log"), [["5"]])
     }
 
     // Spec 7.1: a sealed form "1" row is refused and the refusal is reported.
@@ -759,7 +930,7 @@ final class RedactionTests: FastenTestCase {
 
         XCTAssertEqual(try engine.redactExpired(before: Date().addingTimeInterval(-30 * day),
                                                 reason: "retention"), [])
-        XCTAssertEqual(query(path, "SELECT detail FROM audit_log WHERE id = 'sealed'"),
+        XCTAssertEqual(try query(path, "SELECT detail FROM audit_log WHERE id = 'sealed'"),
                        [[#"{"email":"a@example.com"}"#]])
         let warn = lines.withLock { captured }.compactMap { line -> [String: Any]? in
             let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]
@@ -780,31 +951,41 @@ final class RedactionTests: FastenTestCase {
                                      timestamp: isoString40DaysAgo(), detail: email, hash: "abc"))
             _ = try store.redactRows(ids: ["sealed"])
         }
-        XCTAssertEqual(query(path, "SELECT detail FROM audit_log WHERE id = 'sealed'"),
+        XCTAssertEqual(try query(path, "SELECT detail FROM audit_log WHERE id = 'sealed'"),
                        [[#"{"email":"a@example.com"}"#]])
         XCTAssertEqual(mem.all().first?.detail["email"]?.value as? String, "a@example.com")
         XCTAssertFalse(mem.isRedacted("sealed"))
     }
 
-    // Under form "2" the hash covers detail_commitment, not detail.
-    func testSealedFormTwoRowIsRedactedAndNotRefused() throws {
+    // Under form "2" the hash covers detail_commitment, not detail, so the
+    // chain still verifies once detail is gone.
+    func testSealedFormTwoRowIsRedactedAndTheChainStillVerifies() throws {
         registerCodes()
         let path = tempDBPath(self)
         let store = try SQLiteStore(path: path)
         let engine = Engine()
         engine.configure(serviceID: "svc", nodeID: "node", store: store, strategy: .raise)
         let logs = captureLogs(engine)
-        try store.insert(testRow("f2", seq: 1, code: "USER_EMAIL_SEEN", timestamp: isoString40DaysAgo(),
-                                 detail: ["email": AnyCodable("a@example.com")], hash: "abc"))
-        _ = query(path, "UPDATE audit_log SET canonical_form_id = '2' WHERE id = 'f2'")
-        XCTAssertEqual(query(path, "SELECT canonical_form_id FROM audit_log WHERE id = 'f2'"), [["2"]])
+        let email: [String: AnyCodable] = ["email": AnyCodable("a@example.com")]
+        let f2 = try store.insert(testRow("f2", code: "USER_EMAIL_SEEN",
+                                          timestamp: isoString40DaysAgo(), detail: email))
+        try store.insert(testRow("after", code: "USER_LOGIN", detail: email))
+        XCTAssertEqual(f2.canonicalFormID, "2")
+        XCTAssertEqual(try query(path, "SELECT canonical_form_id FROM audit_log WHERE id = 'f2'"), [["2"]])
 
         XCTAssertEqual(try engine.redactExpired(before: Date().addingTimeInterval(-30 * day),
                                                 reason: "retention"), ["f2"])
-        XCTAssertEqual(query(path, "SELECT detail, hash FROM audit_log WHERE id = 'f2'"),
-                       [["null", "abc"]])
+        XCTAssertEqual(try query(path, "SELECT detail, hash FROM audit_log WHERE id = 'f2'"),
+                       [["null", f2.hash]])
         XCTAssertTrue(logs().filter { $0["event"] as? String == "pii_redaction_skipped_legacy_form" }
             .isEmpty)
+
+        let result = try CoreChain.verify(rowsJSON: try CoreChain.chainRows(path: path))
+        XCTAssertEqual(result["ok"] as? Bool, true, "\(result)")
+        XCTAssertEqual(result["sealed_rows"] as? Int, 3, "\(result)")
+        let record = try XCTUnwrap(logs().last { $0["code"] as? String == Engine.redactionCode })
+        XCTAssertNotNil((record["hash"] as? String)?.range(of: hex64, options: .regularExpression),
+                        "the redaction record gets a sealed line too: \(record)")
     }
 
     // The record is written before the detail is destroyed (spec 7.2).
@@ -820,31 +1001,13 @@ final class RedactionTests: FastenTestCase {
         XCTAssertEqual(store.inner.all().first?.detail["email"]?.value as? String, "a@example.com")
     }
 
-    func testClearLegacySwiftHashesMakesRowsRedactable() throws {
-        registerCodes()
-        let path = tempDBPath(self)
-        let store = try SQLiteStore(path: path)
-        try Fasten.configure(serviceID: "svc", nodeID: "node", store: store, strategy: .raise)
-        let email: [String: AnyCodable] = ["email": AnyCodable("a@example.com")]
-        try store.insert(testRow("old", seq: 1, code: "USER_EMAIL_SEEN",
-                                 timestamp: isoString40DaysAgo(), detail: email, hash: "abc"))
-        let cutoff = Date().addingTimeInterval(-30 * day)
-        XCTAssertEqual(try Fasten.redactExpired(before: cutoff), [])
-
-        XCTAssertEqual(try store.clearLegacySwiftHashes(), 1)
-        XCTAssertEqual(query(path, "SELECT hash, prev_hash FROM audit_log WHERE id = 'old'"),
-                       [["", ""]])
-        XCTAssertEqual(try Fasten.redactExpired(before: cutoff), ["old"])
-        XCTAssertEqual(query(path, "SELECT detail FROM audit_log WHERE id = 'old'"), [["null"]])
-    }
-
     func testInsertSetsPiiInDetailFromRegistry() throws {
         registerCodes()
         let path = tempDBPath(self)
         let store = try SQLiteStore(path: path)
         try store.insert(testRow("pii", code: "USER_EMAIL_SEEN"))
         try store.insert(testRow("plain", code: "USER_LOGIN"))
-        XCTAssertEqual(query(path, "SELECT id, pii_in_detail FROM audit_log ORDER BY id"),
+        XCTAssertEqual(try query(path, "SELECT id, pii_in_detail FROM audit_log ORDER BY id"),
                        [["pii", "1"], ["plain", "0"]])
     }
 

@@ -28,6 +28,7 @@ final class QueueDrainer: @unchecked Sendable {
     private let retryJitter:    Bool
     private let maxAttempts:    Int
     private let sysLog:         (String, String, [String: Any]) -> Void
+    private let onStored:       (AuditRow) -> Void
 
     private var q:                    [AuditRow] = []
     private var inFlight:             Int    = 0
@@ -58,7 +59,8 @@ final class QueueDrainer: @unchecked Sendable {
         retryMaxMs:     Double = 60_000,
         retryJitter:    Bool   = true,
         maxAttempts:    Int    = 50,
-        sysLog: @escaping (String, String, [String: Any]) -> Void = { _, _, _ in }
+        sysLog: @escaping (String, String, [String: Any]) -> Void = { _, _, _ in },
+        onStored: @escaping (AuditRow) -> Void = { _ in }
     ) {
         self.store          = store
         self.capacity       = capacity
@@ -67,6 +69,7 @@ final class QueueDrainer: @unchecked Sendable {
         self.retryJitter    = retryJitter
         self.maxAttempts    = maxAttempts
         self.sysLog         = sysLog
+        self.onStored       = onStored
         // The thread keeps the drainer alive until _run returns, so an insert
         // still running after a close timeout finds it there.
         Thread { self._run() }.start()
@@ -259,8 +262,12 @@ final class QueueDrainer: @unchecked Sendable {
         while true {
             attempt += 1
             do {
-                try store.insert(row)
+                onStored(try store.insert(row))
                 _onSuccess(row)
+                return
+            } catch let e as RowRejectedError {
+                // The store refused the row itself: no retry can store it (spec §3).
+                _onDeadLetter(row, attempt: attempt, error: describeError(e))
                 return
             } catch {
                 cond.lock()

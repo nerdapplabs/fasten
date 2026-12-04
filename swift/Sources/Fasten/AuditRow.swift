@@ -24,6 +24,10 @@ public struct AuditRow: Codable, Sendable {
     public let shippedAt:      String?
     public let prevHash:       String
     public let hash:           String
+    // Set on a row a store sealed (form "2"); nil, and left off the line, before.
+    public internal(set) var canonicalFormID:  String? = nil
+    public internal(set) var detailSalt:       String? = nil
+    public internal(set) var detailCommitment: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case wireVersion   = "wire_version"
@@ -39,6 +43,9 @@ public struct AuditRow: Codable, Sendable {
         case detail, shippedAt = "shipped_at"
         case prevHash      = "prev_hash"
         case hash
+        case canonicalFormID  = "canonical_form_id"
+        case detailSalt       = "detail_salt"
+        case detailCommitment = "detail_commitment"
     }
 }
 
@@ -58,7 +65,9 @@ extension AuditRow {
                  sourceNodeID: sourceNodeID, tenantID: tenantID, actor: actor,
                  actorKind: actorKind, target: target, category: category,
                  domain: domain, method: method, requestID: requestID,
-                 detail: detail, shippedAt: shippedAt, prevHash: prevHash, hash: hash)
+                 detail: detail, shippedAt: shippedAt, prevHash: prevHash, hash: hash,
+                 canonicalFormID: canonicalFormID, detailSalt: detailSalt,
+                 detailCommitment: detailCommitment)
     }
 }
 
