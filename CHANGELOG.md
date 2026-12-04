@@ -350,12 +350,12 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `PostgresStreamStore` are fasten-core's stores, through a native addon
   the npm package carries for Linux x64 and arm64 (glibc 2.34 or later,
   and musl) and macOS x64 and arm64. Their calls run off the event loop,
-  so a SQLite write waiting for another's lock no longer blocks it. The
-  package no longer uses `node:sqlite` or `pg`.
+  so a SQLite write waiting for another's lock does not block it. The
+  package does not use `node:sqlite` or `pg`.
 - JS: `PostgresStore` and `PostgresStreamStore` take a connection string
   only; a pg `Pool` is refused with a `TypeError`. They hold up to 4
   connections; `poolSize` sets another number, up to 64. `SqliteStore`
-  and `SqliteStreamStore` no longer take `busyTimeoutMs`: a write waits up
+  and `SqliteStreamStore` do not take `busyTimeoutMs`: a write waits up
   to 5 s for another's lock.
 - JS: a different row under a stored id, or a row with its own seq at a
   seq another row on its node holds, is refused with
@@ -363,7 +363,7 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `query({ tenantId: "" })` matches only rows stored with an empty tenant;
   leave `tenantId` out for every tenant. `redactRows` returns the ids it
   was given. A call after a store's `close()` rejects.
-- JS: the Postgres stores no longer read `PGHOST`, `PGUSER`, `PGPASSWORD`
+- JS: the Postgres stores do not read `PGHOST`, `PGUSER`, `PGPASSWORD`
   or the other `PG*` variables: put everything in the DSN.
 - JS: fasten-core carries its own SQLite. Do not open a store's database
   file with `node:sqlite` in the same process while the store is open: the
