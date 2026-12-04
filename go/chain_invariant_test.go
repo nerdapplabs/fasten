@@ -2,7 +2,6 @@ package fasten
 
 import (
 	"context"
-	"database/sql"
 	"testing"
 	"time"
 
@@ -19,20 +18,6 @@ import (
 //   - ListUnshippedOriginated returns only rows this node originated.
 //   - a row sealed by Emit is accepted by VerifyChain (the seal and the
 //     verifier agree on one canonical hash form).
-
-func newMemStore(t *testing.T, table string) (*SQLiteStore, func()) {
-	t.Helper()
-	db, err := sql.Open("sqlite", ":memory:")
-	if err != nil {
-		t.Fatalf("sqlite open: %v", err)
-	}
-	store, err := NewSQLiteStore(db, table)
-	if err != nil {
-		db.Close()
-		t.Fatalf("NewSQLiteStore: %v", err)
-	}
-	return store, func() { db.Close() }
-}
 
 // makeRemoteChain builds a valid n-row tamper chain as if emitted by a remote
 // origin, sealed with the same canonical hash the verifier uses.
@@ -54,7 +39,7 @@ func makeRemoteChain(n int, serviceID, sourceNodeID string) []Row {
 			Detail:   map[string]any{},
 			PrevHash: prev,
 		}
-		r = Seal(r.PrevHash, r)
+		r = mustSeal(r.PrevHash, r)
 		rows = append(rows, r)
 		prev = r.Hash
 	}
@@ -78,8 +63,7 @@ func itoa(i int) string {
 func TestChain_GoEmitSealedRowVerifies(t *testing.T) {
 	registerTestCodes(t)
 	resetGlobals(t)
-	store, cleanup := newMemStore(t, "fasten_audit")
-	t.Cleanup(cleanup)
+	store := memSQLiteStore(t, "fasten_audit")
 	// spec §8.1: without an audit store rows go out unsealed, since sealing
 	// is the store's job (§2.1). So attach one, in raise mode so Emit
 	// returns the sealed row.
@@ -97,29 +81,14 @@ func TestChain_GoEmitSealedRowVerifies(t *testing.T) {
 		t.Fatalf("Emit: %v", err)
 	}
 
-	// Recomputing the hash with the row's own canonical form must reproduce
-	// the sealed Hash.
-	if got := hashFnByForm[r1.CanonicalFormID](r1, canonicalJSON); got != r1.Hash {
-		t.Fatalf("Go-sealed row hash not reproducible by verifier:\n  sealed = %s\n  verify = %s", r1.Hash, got)
-	}
-
 	res := VerifyChain([]Row{r1, r2})
 	if !res.OK {
 		t.Fatalf("Go-Emit-sealed 2-row chain must verify, got: %+v", res)
 	}
 }
 
-// TestChain_EmitFormMatchesPythonVector checks that rowHashPyCompat still
-// matches the frozen Python vector.
-func TestChain_EmitFormMatchesPythonVector(t *testing.T) {
-	if got := rowHashPyCompat(pyVectorRow()); got != pyVectorHash {
-		t.Fatalf("cross-language vector regressed:\n  go     = %s\n  python = %s", got, pyVectorHash)
-	}
-}
-
 func TestChain_RestartSeedsSeqScopedToOwnIdentity(t *testing.T) {
-	store, cleanup := newMemStore(t, "audit_fix1")
-	defer cleanup()
+	store := memSQLiteStore(t, "audit_fix1")
 	ctx := context.Background()
 	const hubSvc, hubNode = "hub-svc", "hub-node"
 	const aSvc, aNode = "node-a-svc", "node-a-node"
@@ -188,15 +157,14 @@ func TestChain_RestartSeedsSeqScopedToOwnIdentity(t *testing.T) {
 		t.Fatalf("expected 2 hub rows, got %d", len(hubRows))
 	}
 	for _, row := range hubRows {
-		if got := hashFnByForm[row.CanonicalFormID](row, canonicalJSON); got != row.Hash {
-			t.Fatalf("hub row seq=%d hash not reproducible: sealed=%s verify=%s", row.MonotonicSeq, row.Hash, got)
+		if res := VerifyChain([]Row{row}); !res.OK {
+			t.Fatalf("hub row seq=%d does not verify: %s", row.MonotonicSeq, res.Reason)
 		}
 	}
 }
 
 func TestChain_ListUnshippedOriginatedExcludesReplicated(t *testing.T) {
-	store, cleanup := newMemStore(t, "audit_fix2")
-	defer cleanup()
+	store := memSQLiteStore(t, "audit_fix2")
 	ctx := context.Background()
 	const hubSvc, hubNode = "hub-svc", "hub-node"
 	const aSvc, aNode = "node-a-svc", "node-a-node"

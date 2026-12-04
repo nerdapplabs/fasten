@@ -1,7 +1,6 @@
 package fasten
 
 import (
-	"database/sql"
 	"strings"
 	"testing"
 
@@ -11,22 +10,11 @@ import (
 // PersistStreams is an explicit allowlist that must exactly match the set of
 // stream stores attached. A mismatch in either direction is an error.
 
-func newStreamTable(t *testing.T, table string) *StreamStore {
-	t.Helper()
-	db, _ := sql.Open("sqlite", ":memory:")
-	t.Cleanup(func() { db.Close() })
-	s, err := NewStreamStore(db, table)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return s
-}
-
 func TestPersistStreams_NilFallsBackToDerivation(t *testing.T) {
 	registerTestCodes(t)
 	resetGlobals(t)
 	if err := Init(Config{ServiceID: "svc", NodeID: "node",
-		SyslogStore: newStreamTable(t, "s_derive"),
+		SyslogStore: newStreamStore(t, "s_derive"),
 	}); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
@@ -39,7 +27,7 @@ func TestPersistStreams_MatchesAttachedStores(t *testing.T) {
 	registerTestCodes(t)
 	resetGlobals(t)
 	if err := Init(Config{ServiceID: "svc", NodeID: "node",
-		SyslogStore:    newStreamTable(t, "s_match"),
+		SyslogStore:    newStreamStore(t, "s_match"),
 		PersistStreams: []string{"sys"},
 	}); err != nil {
 		t.Fatalf("Init should succeed on matching PersistStreams + store: %v", err)
@@ -64,7 +52,7 @@ func TestPersistStreams_StoreAttachedButUnlisted(t *testing.T) {
 	registerTestCodes(t)
 	resetGlobals(t)
 	err := Init(Config{ServiceID: "svc", NodeID: "node",
-		SyslogStore:    newStreamTable(t, "s_unlisted"),
+		SyslogStore:    newStreamStore(t, "s_unlisted"),
 		PersistStreams: []string{},
 	})
 	if err == nil {
@@ -79,7 +67,7 @@ func TestPersistStreams_BothMismatchesReported(t *testing.T) {
 	registerTestCodes(t)
 	resetGlobals(t)
 	err := Init(Config{ServiceID: "svc", NodeID: "node",
-		APIStore:       newStreamTable(t, "api_x"), // attached, not named
+		APIStore:       newStreamStore(t, "api_x"), // attached, not named
 		PersistStreams: []string{"sys"},            // named, no store
 	})
 	if err == nil {
@@ -109,7 +97,7 @@ func TestPersistStreams_ReadsFromEnv(t *testing.T) {
 	resetGlobals(t)
 	t.Setenv("FASTEN_PERSIST_STREAMS", "sys")
 	if err := Init(Config{ServiceID: "svc", NodeID: "node",
-		SyslogStore: newStreamTable(t, "s_env"),
+		SyslogStore: newStreamStore(t, "s_env"),
 	}); err != nil {
 		t.Fatalf("env-driven match should succeed: %v", err)
 	}

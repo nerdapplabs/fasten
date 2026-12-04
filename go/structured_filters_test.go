@@ -1,7 +1,6 @@
 package fasten
 
 import (
-	"database/sql"
 	"testing"
 
 	_ "modernc.org/sqlite"
@@ -46,11 +45,8 @@ func TestStructuredFilters_Ring(t *testing.T) {
 
 func TestStructuredFilters_StoreAgreesWithRing(t *testing.T) {
 	resetGlobals(t)
-	adb, _ := sql.Open("sqlite", ":memory:")
-	sdb, _ := sql.Open("sqlite", ":memory:")
-	t.Cleanup(func() { adb.Close(); sdb.Close() })
-	apiStore, _ := NewStreamStore(adb, "api_log")
-	sysStore, _ := NewStreamStore(sdb, "syslog")
+	apiStore := newStreamStore(t, "api_log")
+	sysStore := newStreamStore(t, "syslog")
 	if err := Init(Config{ServiceID: "svc", NodeID: "node", APIStore: apiStore, SyslogStore: sysStore}); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
@@ -121,9 +117,7 @@ func TestStructuredFilters_RingAndStoreAgree(t *testing.T) {
 
 	// Persisted pass.
 	resetGlobals(t)
-	adb, _ := sql.Open("sqlite", ":memory:")
-	t.Cleanup(func() { adb.Close() })
-	apiStore, _ := NewStreamStore(adb, "api_log")
+	apiStore := newStreamStore(t, "api_log")
 	if err := Init(Config{ServiceID: "svc", NodeID: "node", APIStore: apiStore}); err != nil {
 		t.Fatalf("Init(store): %v", err)
 	}

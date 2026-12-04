@@ -2,7 +2,6 @@ package fasten
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"math"
@@ -64,16 +63,7 @@ func (s *flakyStore) tries() int {
 
 func newFlakyStore(t *testing.T, fail int) *flakyStore {
 	t.Helper()
-	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "audit.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
-	db.SetMaxOpenConns(1) // SQLite allows one writer; extra connections get "database is locked"
-	inner, err := NewSQLiteStore(db, "fasten_audit")
-	if err != nil {
-		t.Fatal(err)
-	}
+	inner := fileSQLiteStore(t, filepath.Join(t.TempDir(), "audit.db"), "fasten_audit")
 	return &flakyStore{SQLiteStore: inner, fail: fail}
 }
 

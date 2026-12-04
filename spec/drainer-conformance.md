@@ -16,7 +16,7 @@ backoff on insert failures, and sys events that report its state.
 - Python, Go and C++ bind to it over FFI (ctypes, cgo, `extern "C"`).
 - Rust implements it natively and is the reference implementation.
 - JS and Swift each run their own in-process drainer loop in the host
-  language, with no Rust dependency, conforming to this spec.
+  language, conforming to this spec, over fasten-core's stores.
 
 This document is the single source of truth for the externally visible
 drainer contract. Where an SDK differs from it, the spec wins.
@@ -106,9 +106,11 @@ rows:
 - a SQLite constraint or datatype-mismatch error: primary result code 19
   (`SQLITE_CONSTRAINT`, with its extended codes) or 20 (`SQLITE_MISMATCH`);
 - the store's own refusal of the row: `AuditRowRejectedError` from the JS
-  stores, `AuditStoreRejected` from a Rust SDK store, `RowRejected` in
-  fasten-core. A store raises it for a row no retry can store, such as a
-  different row under a stored id or a row it cannot seal as given.
+  stores, `AuditStoreRejected` from a Rust SDK store, `InsertRejected`
+  from a C++ store or sink, `RowRejectedError` from a Swift store,
+  `RowRejected` in fasten-core. A store raises it for a row no retry can
+  store, such as a different row under a stored id or a row it cannot seal
+  as given.
 
 Class 42 (syntax error or access rule violation) is retried: it usually
 means the deploy, such as a revoked grant or a table renamed mid-migration,
@@ -118,14 +120,15 @@ Over the shared C ABI, an insert callback signals a rejected row by
 returning a negative code (`FASTEN_INSERT_REJECTED`); any positive code is
 retried as usual. fasten-core's native stores, the Rust SDK's Postgres
 store and store adapter, and the Python, Go and JS drainers apply these
-rules. Where they differ:
+rules, and so do the C++ drainer for a row its store or sink refuses
+(`InsertRejected`, returned to fasten-core as `FASTEN_INSERT_REJECTED`) and
+the Swift drainer for a row its store refuses (`RowRejectedError`). Where
+they differ:
 
 - Python also takes any DB-API `DataError` or `IntegrityError` as a
   rejected row, whatever its SQLSTATE.
 - fasten-core also dead-letters a row with its own `monotonic_seq` when
   another row holds that seq on its node.
-- The C++ and Swift SDKs do not read a SQLSTATE yet, so they retry a
-  rejected row until `max_attempts`.
 
 ---
 

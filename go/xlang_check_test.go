@@ -33,11 +33,6 @@ func TestCrossLanguage_PythonSealedRowsVerifyInGo(t *testing.T) {
 			if err := json.Unmarshal(c.Row, &row); err != nil {
 				t.Fatalf("unmarshal: %v", err)
 			}
-			got := rowHashPyCompat(row)
-			if got != row.Hash {
-				t.Fatalf("cross-language hash mismatch\n  python sealed = %s\n  go recomputed = %s\n  timestamp     = %s",
-					row.Hash, got, row.Timestamp.Format("2006-01-02T15:04:05.000000Z07:00"))
-			}
 			if res := VerifyChain([]Row{row}); !res.OK {
 				t.Fatalf("VerifyChain rejected a Python-sealed row: %s", res.Reason)
 			}

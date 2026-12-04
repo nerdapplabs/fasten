@@ -5,14 +5,20 @@ on:
     branches: [main, dev]
     paths:
       - 'swift/**'
+      - 'fasten-core/**'
       - 'spec/**'
       - '.github/workflows/fasten-swift.yml'
+      - 'scripts/swift-test-watchdog.sh'
+      - 'tests/integration/swift/ios-link-check/**'
       - '.github/actions/setup-swift/**'
   pull_request:
     paths:
       - 'swift/**'
+      - 'fasten-core/**'
       - 'spec/**'
       - '.github/workflows/fasten-swift.yml'
+      - 'scripts/swift-test-watchdog.sh'
+      - 'tests/integration/swift/ios-link-check/**'
       - '.github/actions/setup-swift/**'
   workflow_call:
 
@@ -41,11 +47,97 @@ jobs:
           # Swift 5.x Release Signing Key
           key-fingerprint: "A62AE125BBBFBB96A6E042EC925CC1CCED3D1561"
 
+      # The tests run raw SQL on store files through the sqlite3 CLI, in
+      # another process: a second SQLite library in the test process would
+      # break fasten-core's file locks.
       - name: Install system deps
-        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends libsqlite3-dev
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends sqlite3
+
+      - name: Read toolchain from rust-toolchain.toml
+        id: rust-toolchain-file
+        working-directory: .
+        run: |
+          ch=$(grep -oE 'channel = "[0-9.]+"' rust-toolchain.toml | grep -oE '[0-9.]+')
+          [ -n "$ch" ] || { echo "::error::no channel in rust-toolchain.toml"; exit 1; }
+          echo "channel=$ch" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust (rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ steps.rust-toolchain-file.outputs.channel }}
+
+      # The stores are fasten-core's, linked in statically. The directory
+      # holds only the .a, so the linker cannot pick the shared library.
+      - name: Build libfasten_core.a
+        working-directory: fasten-core
+        run: |
+          cargo build --release --locked --no-default-features --features sqlite
+          mkdir -p ../swift/.core
+          cp target/release/libfasten_core.a ../swift/.core/
+
+      - name: Build
+        run: swift build -Xlinker -L"$PWD/.core"
+
+      # The watchdog's lldb is not an ancestor of the test process, so
+      # Yama's ptrace_scope 1 (the runner's default) refuses its attach.
+      - name: Let the watchdog attach to a hung test
+        run: |
+          f=/proc/sys/kernel/yama/ptrace_scope
+          if [ -r "$f" ] && [ "$(cat "$f")" != 0 ]; then
+            sudo -n sysctl -w kernel.yama.ptrace_scope=0 ||
+              echo "::warning::could not set ptrace_scope to 0; a hung run will print no backtrace"
+          fi
+
+      # A hung run prints every thread of the test process and fails, so the
+      # log shows where it hung instead of a bare timeout.
+      - name: Test
+        run: sh ../scripts/swift-test-watchdog.sh 600 -Xlinker -L"$PWD/.core"
+
+  # Apple platforms link fasten-core through swift/CFastenCore.xcframework,
+  # built here by the script users run. The macOS tests run under the same
+  # watchdog; iOS is built for devices and the simulator (there is no iOS
+  # test run).
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 30
+
+    defaults:
+      run:
+        working-directory: swift
+
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Read toolchain from rust-toolchain.toml
+        id: rust-toolchain-file
+        working-directory: .
+        run: |
+          ch=$(grep -oE 'channel = "[0-9.]+"' rust-toolchain.toml | grep -oE '[0-9.]+')
+          [ -n "$ch" ] || { echo "::error::no channel in rust-toolchain.toml"; exit 1; }
+          echo "channel=$ch" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust (rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ steps.rust-toolchain-file.outputs.channel }}
+
+      - name: Build CFastenCore.xcframework
+        run: sh scripts/build-xcframework.sh
 
       - name: Build
         run: swift build
 
       - name: Test
-        run: swift test
+        run: sh ../scripts/swift-test-watchdog.sh 600
+
+      # Building a dynamic library links it, so every symbol the SDK and
+      # fasten-core's static library need on iOS must resolve. The package
+      # has one scheme; the list is printed so the log shows its name.
+      - name: Link a library against the SDK for iOS devices and the simulator
+        working-directory: tests/integration/swift/ios-link-check
+        run: |
+          xcodebuild -list
+          scheme=$(xcodebuild -list -json | python3 -c 'import json, sys; s = json.load(sys.stdin)["workspace"]["schemes"]; print(next((x for x in ("LinkCheck", "ios-link-check") if x in s), s[0]))')
+          echo "scheme: $scheme"
+          xcodebuild -scheme "$scheme" -destination 'generic/platform=iOS' build -quiet
+          xcodebuild -scheme "$scheme" -destination 'generic/platform=iOS Simulator' build -quiet

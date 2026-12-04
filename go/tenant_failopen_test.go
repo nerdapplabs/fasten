@@ -142,8 +142,7 @@ func TestEngine_StoreAllocatesSequence(t *testing.T) {
 
 	registerTestCodes(t)
 	resetGlobals(t)
-	store, cleanup := newMemStore(t, "alloc_shared")
-	defer cleanup()
+	store := memSQLiteStore(t, "alloc_shared")
 	ctx := context.Background()
 
 	a, b := &Engine{}, &Engine{}

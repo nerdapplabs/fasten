@@ -119,8 +119,8 @@ func TestIngestForALocalRowAtSeqZeroIsAnError(t *testing.T) {
 	row := makeRemoteChain(1, "svc-agg", "agg")[0]
 	row.MonotonicSeq = 0
 	rows := append(makeRemoteChain(2, "svc-1", "node-1"), row)
-	if _, err := s.IngestReplicatedFor(context.Background(), "agg", rows); err == nil {
-		t.Fatal("want an error: RejectedFromSeq 0 would read as no break")
+	if res, err := s.IngestReplicatedFor(context.Background(), "agg", rows); err == nil {
+		t.Fatalf("got %+v; want an error: RejectedFromSeq 0 would read as no break", res)
 	}
 	if n := storedCount(t, s); n != 0 {
 		t.Fatalf("stored %d rows, want 0", n)
