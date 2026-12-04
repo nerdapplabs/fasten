@@ -715,7 +715,10 @@ export function toChainRow(input: ChainRowInput): ChainRow;
  * node's chain, the start of a chain deleted (it looks like a purge), or a
  * whole chain sealed again from genesis.
  *
- * Throws ChainError for a row toChainRow cannot read, naming its index.
+ * Verification runs in fasten-core, through the native addon, which it
+ * loads on first use. Throws ChainError for a row toChainRow cannot read,
+ * naming its index, or a checkpoint fasten-core cannot read, and an Error
+ * when the addon is missing.
  */
 export function verifyChain(
 	rows: Iterable<ChainRowInput>,

@@ -390,8 +390,9 @@ if (!result.ok) {
 
 `ok` covers only what was checked: `sealedRows` rows, and with checkpoints
 `checkpointsChecked` of them that had a row at their seq. It is also true
-when nothing was checked. `verifyChain` throws `ChainError` for a row it
-cannot read. On its own it cannot tell that rows were deleted from the end
+when nothing was checked. `verifyChain` runs in fasten-core, through the
+native addon, so it needs the addon even with no store open. It throws
+`ChainError` for a row it cannot read. On its own it cannot tell that rows were deleted from the end
 of a chain, that the start of a chain was deleted (that looks like a
 purge), or that a whole chain was sealed again; checkpoints catch the
 first and the last.

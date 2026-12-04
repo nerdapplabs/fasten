@@ -368,6 +368,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - JS: fasten-core carries its own SQLite. Do not open a store's database
   file with `node:sqlite` in the same process while the store is open: the
   two do not see each other's file locks.
+- JS: `verifyChain` verifies in fasten-core, through the same addon, so it
+  needs the addon even with no store open. A checkpoint fasten-core cannot
+  read, such as one with a negative seq, throws `ChainError`.
 
 ### Changed: Rust's PostgreSQL audit store runs on fasten-core's
 

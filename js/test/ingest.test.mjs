@@ -351,9 +351,12 @@ for (const [name, make] of BACKENDS) {
             for (const ts of ['yesterday', '2026-02-30T10:00:00.000000Z', '2026-08-21T10:00:00+24:00', '0001-01-01T00:00:00+01:00', '9999-12-31T23:59:59-01:00']) {
                 await assert.rejects(s.insert({ ...row(0, { id: `evt-own-${ts}` }), timestamp: ts }),
                     (err) => err instanceof AuditRowRejectedError && /timestamp .* is not an RFC 3339 timestamp/.test(err.message), ts);
-                // seal() hashes the text it cannot read as it is, so the row verifies.
+                // seal() hashes the text it cannot read as it is. fasten-core's
+                // verify puts any instant it can parse in the wire form, a UTC
+                // year outside 1 to 9999 too, so only those two rows break.
                 const bad = [first, seal(first.hash, { ...row(2), timestamp: ts })];
-                assert.ok(verifyChain(bad).ok);
+                const outOfRange = ts.startsWith('0001') || ts.startsWith('9999');
+                assert.equal(verifyChain(bad).ok, !outOfRange, ts);
                 await assert.rejects(s.insertSealed(bad[1]), AuditRowRejectedError, ts);
                 const res = await s.ingestReplicated(bad);
                 assert.equal(res.rejectedFromSeq, 2, ts);

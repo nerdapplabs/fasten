@@ -1,10 +1,11 @@
 //! The fasten-sdk npm package's native addon: fasten-core's audit and stream
 //! stores, through the same C ABI every other SDK calls, linked in.
 //!
-//! Each call runs on libuv's thread pool, so the event loop never waits on
-//! the database, and resolves to `[code, value]`: 0 and the value, or a
-//! `FastenErrorCode` and the error text, which the JS layer throws with the
-//! code. A handle crosses as a BigInt.
+//! Each store call runs on libuv's thread pool, so the event loop never
+//! waits on the database, and resolves to `[code, value]`: 0 and the value,
+//! or a `FastenErrorCode` and the error text, which the JS layer throws with
+//! the code. A handle crosses as a BigInt. `chainVerify` does no I/O and
+//! returns its `[code, value]` at once, for JS's synchronous `verifyChain`.
 
 #![allow(clippy::missing_safety_doc)]
 
@@ -23,6 +24,7 @@ type Out = *mut *mut c_char;
 
 extern "C" {
     fn fasten_store_free_str(s: *mut c_char);
+    fn fasten_chain_verify(rows: *const c_char, checkpoints: *const c_char, partial: c_int, out: Out, err: Out) -> Code;
 
     fn fasten_store_connect(
         backend: *const c_char,
@@ -128,38 +130,43 @@ impl Task for Job {
     }
 
     fn resolve(&mut self, env: Env, outcome: Outcome) -> napi::Result<JsUnknown> {
-        let mut pair = env.create_array_with_length(2)?;
-        match outcome {
-            Ok(v) => {
-                pair.set_element(0, env.create_int32(0)?)?;
-                let js = match v {
-                    Value::Text(Some(s)) => env.create_string(&s)?.into_unknown(),
-                    Value::Text(None) => env.get_null()?.into_unknown(),
-                    // Counts stay below 2^53, where a double is exact.
-                    #[allow(clippy::cast_precision_loss)]
-                    Value::Count(n) => env.create_double(n as f64)?.into_unknown(),
-                    Value::Unit => env.get_undefined()?.into_unknown(),
-                    Value::Candidates(text, skipped) => {
-                        let mut c = env.create_array_with_length(2)?;
-                        match text {
-                            Some(s) => c.set_element(0, env.create_string(&s)?)?,
-                            None => c.set_element(0, env.get_null()?)?,
-                        }
-                        #[allow(clippy::cast_precision_loss)]
-                        c.set_element(1, env.create_double(skipped as f64)?)?;
-                        c.into_unknown()
-                    }
-                    Value::Handle(p) => env.create_bigint_from_u64(p as u64)?.into_unknown()?,
-                };
-                pair.set_element(1, js)?;
-            }
-            Err((code, msg)) => {
-                pair.set_element(0, env.create_int32(code)?)?;
-                pair.set_element(1, env.create_string(&msg)?)?;
-            }
-        }
-        Ok(pair.into_unknown())
+        pair(env, outcome)
     }
+}
+
+/// `[code, value]` for JS: 0 and the value, or the code and the error text.
+fn pair(env: Env, outcome: Outcome) -> napi::Result<JsUnknown> {
+    let mut pair = env.create_array_with_length(2)?;
+    match outcome {
+        Ok(v) => {
+            pair.set_element(0, env.create_int32(0)?)?;
+            let js = match v {
+                Value::Text(Some(s)) => env.create_string(&s)?.into_unknown(),
+                Value::Text(None) => env.get_null()?.into_unknown(),
+                // Counts stay below 2^53, where a double is exact.
+                #[allow(clippy::cast_precision_loss)]
+                Value::Count(n) => env.create_double(n as f64)?.into_unknown(),
+                Value::Unit => env.get_undefined()?.into_unknown(),
+                Value::Candidates(text, skipped) => {
+                    let mut c = env.create_array_with_length(2)?;
+                    match text {
+                        Some(s) => c.set_element(0, env.create_string(&s)?)?,
+                        None => c.set_element(0, env.get_null()?)?,
+                    }
+                    #[allow(clippy::cast_precision_loss)]
+                    c.set_element(1, env.create_double(skipped as f64)?)?;
+                    c.into_unknown()
+                }
+                Value::Handle(p) => env.create_bigint_from_u64(p as u64)?.into_unknown()?,
+            };
+            pair.set_element(1, js)?;
+        }
+        Err((code, msg)) => {
+            pair.set_element(0, env.create_int32(code)?)?;
+            pair.set_element(1, env.create_string(&msg)?)?;
+        }
+    }
+    Ok(pair.into_unknown())
 }
 
 fn job(f: impl FnOnce() -> Outcome + Send + 'static) -> AsyncTask<Job> {
@@ -226,6 +233,17 @@ fn open(f: Open, backend: &str, connstr: &str, table: &str, options: Option<&str
     let rc = unsafe { f(b.as_ptr(), c.as_ptr(), t.as_ptr(), ptr(&o), &mut h, &mut err) };
     unsafe { finish(rc, err) }?;
     Ok(Value::Handle(h as usize))
+}
+
+// Chain
+
+#[napi]
+pub fn chain_verify(env: Env, rows: String, checkpoints: Option<String>, partial: bool) -> napi::Result<JsUnknown> {
+    let outcome = cs(&rows).and_then(|r| {
+        let c = opt_cs(checkpoints.as_deref())?;
+        text(|o, e| unsafe { fasten_chain_verify(r.as_ptr(), ptr(&c), c_int::from(partial), o, e) })
+    });
+    pair(env, outcome)
 }
 
 // Audit store
