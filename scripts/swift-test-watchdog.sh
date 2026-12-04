@@ -7,9 +7,11 @@
 # of a timeout to retry (swift-corelibs XCTest has lost a run-loop wakeup
 # before; see swift/Tests/FastenTests/FastenTestCase.swift).
 #
-# Linux uses lldb, which ships with the Swift toolchain; the test process is
-# a descendant of this script, so ptrace_scope 1 allows the attach (in a
-# container, run with --cap-add=SYS_PTRACE). macOS uses `sample`.
+# Linux uses lldb, which ships with the Swift toolchain. lldb is not an
+# ancestor of the test process, so Yama's ptrace_scope 1 (Ubuntu's default)
+# refuses the attach: set kernel.yama.ptrace_scope to 0 first, as the
+# fasten-swift workflow does, or run as root with CAP_SYS_PTRACE (in a
+# container, --cap-add=SYS_PTRACE). macOS uses `sample`.
 set -u
 limit=$1
 shift

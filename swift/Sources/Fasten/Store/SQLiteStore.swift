@@ -3,9 +3,11 @@ import CFastenCore
 
 /// The store refused the row itself (a different row under a stored id, a
 /// row with its own seq at a taken seq, a timestamp that is not RFC 3339):
-/// no retry can store it, so the drainer dead-letters it at once.
+/// no retry can store it, so the drainer dead-letters it at once. A custom
+/// `AuditStore` throws it from `insert(_:)` for a row it can never store.
 public struct RowRejectedError: Error, LocalizedError, CustomStringConvertible {
     public let message: String
+    public init(_ message: String) { self.message = message }
     public var description: String { "RowRejectedError: \(message)" }
     public var errorDescription: String? { message }
 }
@@ -175,7 +177,7 @@ public final class SQLiteStore: AuditStore, @unchecked Sendable {
         guard code != 0 else { return }
         let message = err.map { String(cString: $0) } ?? "fasten-core error \(code)"
         fasten_store_free_str(err)
-        if code == FASTEN_ERR_ROW_REJECTED { throw RowRejectedError(message: message) }
+        if code == FASTEN_ERR_ROW_REJECTED { throw RowRejectedError(message) }
         throw CoreError(code: code, message: message)
     }
 

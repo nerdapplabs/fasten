@@ -78,6 +78,16 @@ jobs:
       - name: Build
         run: swift build -Xlinker -L"$PWD/.core"
 
+      # The watchdog's lldb is not an ancestor of the test process, so
+      # Yama's ptrace_scope 1 (the runner's default) refuses its attach.
+      - name: Let the watchdog attach to a hung test
+        run: |
+          f=/proc/sys/kernel/yama/ptrace_scope
+          if [ -r "$f" ] && [ "$(cat "$f")" != 0 ]; then
+            sudo -n sysctl -w kernel.yama.ptrace_scope=0 ||
+              echo "::warning::could not set ptrace_scope to 0; a hung run will print no backtrace"
+          fi
+
       # A hung run prints every thread of the test process and fails, so the
       # log shows where it hung instead of a bare timeout.
       - name: Test

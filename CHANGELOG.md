@@ -344,7 +344,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - Swift: a row the store refuses (a different row under a stored id, a row
   with its own seq at a taken seq, a timestamp that is not RFC 3339) throws
   `RowRejectedError`, and the drainer dead-letters it without retrying.
-  Other fasten-core failures throw `CoreError`.
+  Other fasten-core failures throw `CoreError`. A custom store throws
+  `RowRejectedError("...")` from `insert(_:)` for a row it can never store,
+  and the drainer dead-letters that row the same way.
 - Swift: `SQLiteStore(path:table:wal:)` replaces `busyTimeoutMs` with
   `wal`; a writer waits up to 5 s for another's lock. The table name is a
   plain name: a `schema.table` name is refused. `close()` waits for
@@ -353,7 +355,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   old Swift release sealed redactable, on a table only Swift wrote, run
   `UPDATE audit_log SET hash = '', prev_hash = '' WHERE canonical_form_id = '1' AND hash <> ''`
   with the `sqlite3` tool before the first run of this release, with the
-  store closed; run later, it breaks the node's chain.
+  store closed, replacing `audit_log` with the store's `table:` name; run
+  later, it breaks the node's chain.
 - Swift: fasten-core carries its own SQLite. Do not open the store's
   database file through another SQLite library in the same process while
   the store is open: the two do not see each other's file locks.
