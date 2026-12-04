@@ -13,10 +13,10 @@
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::ptr::{null, null_mut};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use napi::bindgen_prelude::{BigInt, ToNapiValue};
-use napi::{sys, Env, JsUnknown, NapiRaw};
+use napi::{check_status, sys, Env, JsError, JsUnknown, NapiRaw};
 use napi_derive::napi;
 
 mod pool;
@@ -100,18 +100,92 @@ const ERR_NULL_ARG: Code = 4;
 /// `FASTEN_ERR_UNKNOWN`.
 const ERR_UNKNOWN: Code = 99;
 
-/// A handle, sent to the thread pool as an address.
-#[derive(Clone, Copy)]
-struct Handle(usize);
+type Close = unsafe extern "C" fn(*mut c_void);
 
-impl Handle {
-    fn from_js(h: &BigInt) -> Self {
+/// A handle an env opened, closed by the env's cleanup hook if JS never
+/// closes it: a worker that ends without closing its stores would otherwise
+/// keep their connections until the process exits.
+struct Opened {
+    env: usize,
+    close: Close,
+    calls: usize,
+    closing: bool,
+}
+
+fn opened() -> MutexGuard<'static, HashMap<usize, Opened>> {
+    static OPENED: OnceLock<Mutex<HashMap<usize, Opened>>> = OnceLock::new();
+    OPENED.get_or_init(Mutex::default).lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Removes the closing handles of `env` with no call running, for the
+/// caller to close outside the lock.
+fn closable(map: &mut HashMap<usize, Opened>, env: usize) -> Vec<(usize, Close)> {
+    let done: Vec<usize> = map.iter().filter(|(_, o)| o.env == env && o.closing && o.calls == 0).map(|(p, _)| *p).collect();
+    done.into_iter().filter_map(|p| map.remove(&p).map(|o| (p, o.close))).collect()
+}
+
+fn close_all(handles: Vec<(usize, Close)>) {
+    for (p, close) in handles {
+        unsafe { close(p as *mut c_void) };
+    }
+}
+
+/// One call's use of a handle, counted from the JS call until the call
+/// returns on the pool, so a close waits for it and no call runs on a
+/// closed handle: one that is not open crosses as NULL, which fasten-core
+/// refuses.
+struct Lease {
+    p: usize,
+    counted: bool,
+}
+
+impl Lease {
+    fn take(h: &BigInt) -> Self {
         let (_, v, _) = h.get_u64();
-        Self(usize::try_from(v).unwrap_or(0))
+        let p = usize::try_from(v).unwrap_or(0);
+        let counted = opened().get_mut(&p).is_some_and(|o| {
+            if !o.closing {
+                o.calls += 1;
+            }
+            !o.closing
+        });
+        Self { p, counted }
     }
 
-    fn raw(self) -> *mut c_void {
-        self.0 as *mut c_void
+    fn raw(&self) -> *mut c_void {
+        if self.counted {
+            self.p as *mut c_void
+        } else {
+            null_mut()
+        }
+    }
+
+    /// Close the handle once the other calls on it return.
+    fn close(self) {
+        if self.counted {
+            if let Some(o) = opened().get_mut(&self.p) {
+                o.closing = true;
+            }
+        }
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if !self.counted {
+            return;
+        }
+        let done = {
+            let mut map = opened();
+            let Some(o) = map.get_mut(&self.p) else { return };
+            o.calls -= 1;
+            if !(o.closing && o.calls == 0) {
+                return;
+            }
+            let env = o.env;
+            closable(&mut map, env)
+        };
+        close_all(done);
     }
 }
 
@@ -120,7 +194,7 @@ pub enum Value {
     Count(u64),
     Unit,
     Candidates(Option<String>, u64),
-    Handle(usize),
+    Handle(usize, Close),
 }
 
 type Outcome = Result<Value, (Code, String)>;
@@ -131,8 +205,8 @@ pub struct Job(Box<dyn FnOnce() -> Outcome + Send>);
 
 /// Whether an env (the main thread's or a worker's) is still up. Its
 /// cleanup hook clears it before Node frees the env's threadsafe functions,
-/// and resolving a promise through a freed one aborts the process, so a call
-/// that returns after its worker ended drops its result instead.
+/// and calling a freed one aborts the process, so a call that returns after
+/// its worker ended drops its result instead.
 type Alive = Arc<Mutex<bool>>;
 
 fn env_alive(raw: sys::napi_env) -> napi::Result<Alive> {
@@ -147,18 +221,84 @@ fn env_alive(raw: sys::napi_env) -> napi::Result<Alive> {
     let hook = alive.clone();
     let mut env = unsafe { Env::from_raw(raw) };
     env.add_env_cleanup_hook((), move |()| {
-        *hook.lock().unwrap_or_else(PoisonError::into_inner) = false;
+        let mut alive = hook.lock().unwrap_or_else(PoisonError::into_inner);
+        *alive = false;
         envs.lock().unwrap_or_else(PoisonError::into_inner).remove(&key);
+        let done = {
+            let mut map = opened();
+            for o in map.values_mut().filter(|o| o.env == key) {
+                o.closing = true;
+            }
+            closable(&mut map, key)
+        };
+        close_all(done);
+        drop(alive);
     })?;
     map.insert(key, alive.clone());
     Ok(alive)
 }
 
+/// A promise settled from a pool thread through a threadsafe function.
+/// napi-rs's deferred is not used: Node drains a queued call with a NULL
+/// env while the env is torn down, and its callback uses the env anyway.
+struct Settle(sys::napi_threadsafe_function);
+
+unsafe impl Send for Settle {}
+
+impl Settle {
+    unsafe fn new(raw: sys::napi_env) -> napi::Result<(Self, sys::napi_value)> {
+        let (mut deferred, mut promise, mut name, mut tsfn) = (null_mut(), null_mut(), null_mut(), null_mut());
+        check_status!(sys::napi_create_promise(raw, &mut deferred, &mut promise))?;
+        let label = c"fasten";
+        check_status!(sys::napi_create_string_utf8(raw, label.as_ptr(), label.count_bytes(), &mut name))?;
+        check_status!(sys::napi_create_threadsafe_function(
+            raw,
+            null_mut(),
+            null_mut(),
+            name,
+            0,
+            1,
+            null_mut(),
+            None,
+            deferred.cast(),
+            Some(settle_js),
+            &mut tsfn,
+        ))?;
+        Ok((Self(tsfn), promise))
+    }
+
+    fn send(self, outcome: Outcome) {
+        let data = Box::into_raw(Box::new(outcome));
+        unsafe {
+            if sys::napi_call_threadsafe_function(self.0, data.cast(), sys::ThreadsafeFunctionCallMode::blocking) != sys::Status::napi_ok {
+                drop(Box::from_raw(data));
+            }
+            sys::napi_release_threadsafe_function(self.0, sys::ThreadsafeFunctionReleaseMode::release);
+        }
+    }
+}
+
+unsafe extern "C" fn settle_js(env: sys::napi_env, _: sys::napi_value, deferred: *mut c_void, data: *mut c_void) {
+    let outcome = *Box::from_raw(data.cast::<Outcome>());
+    if env.is_null() {
+        return;
+    }
+    let deferred: sys::napi_deferred = deferred.cast();
+    match pair(Env::from_raw(env), outcome) {
+        Ok(v) => {
+            sys::napi_resolve_deferred(env, deferred, v.raw());
+        }
+        Err(e) => {
+            sys::napi_reject_deferred(env, deferred, JsError::from(e).into_value(env));
+        }
+    }
+}
+
 impl ToNapiValue for Job {
     unsafe fn to_napi_value(raw: sys::napi_env, job: Self) -> napi::Result<sys::napi_value> {
         let alive = env_alive(raw)?;
-        let env = Env::from_raw(raw);
-        let (deferred, promise) = env.create_deferred()?;
+        let env_key = raw as usize;
+        let (settle, promise) = Settle::new(raw)?;
         let f = job.0;
         pool::submit(Box::new(move |run| {
             let outcome = if run {
@@ -168,13 +308,21 @@ impl ToNapiValue for Job {
             } else {
                 Err((ERR_UNKNOWN, "cannot start a thread for the call".into()))
             };
-            // Held while resolving, so the cleanup hook waits for it.
+            // Held while settling, so the cleanup hook waits for it.
             let alive = alive.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Ok(Value::Handle(p, close)) = outcome {
+                if !*alive {
+                    drop(alive);
+                    unsafe { close(p as *mut c_void) };
+                    return;
+                }
+                opened().insert(p, Opened { env: env_key, close, calls: 0, closing: false });
+            }
             if *alive {
-                deferred.resolve(move |env| pair(env, outcome));
+                settle.send(outcome);
             }
         }));
-        Ok(promise.raw())
+        Ok(promise)
     }
 }
 
@@ -201,7 +349,7 @@ fn pair(env: Env, outcome: Outcome) -> napi::Result<JsUnknown> {
                     c.set_element(1, env.create_double(skipped as f64)?)?;
                     c.into_unknown()
                 }
-                Value::Handle(p) => env.create_bigint_from_u64(p as u64)?.into_unknown()?,
+                Value::Handle(p, _) => env.create_bigint_from_u64(p as u64)?.into_unknown()?,
             };
             pair.set_element(1, js)?;
         }
@@ -271,12 +419,12 @@ fn unit(f: impl FnOnce(Out) -> Code) -> Outcome {
 
 type Open = unsafe extern "C" fn(*const c_char, *const c_char, *const c_char, *const c_char, *mut *mut c_void, *mut *mut c_char) -> Code;
 
-fn open(f: Open, backend: &str, connstr: &str, table: &str, options: Option<&str>) -> Outcome {
+fn open(f: Open, close: Close, backend: &str, connstr: &str, table: &str, options: Option<&str>) -> Outcome {
     let (b, c, t, o) = (cs(backend)?, cs(connstr)?, cs(table)?, opt_cs(options)?);
     let (mut h, mut err) = (null_mut(), null_mut());
     let rc = unsafe { f(b.as_ptr(), c.as_ptr(), t.as_ptr(), ptr(&o), &mut h, &mut err) };
     unsafe { finish(rc, err) }?;
-    Ok(Value::Handle(h as usize))
+    Ok(Value::Handle(h as usize, close))
 }
 
 // Chain
@@ -294,22 +442,22 @@ pub fn chain_verify(env: Env, rows: String, checkpoints: Option<String>, partial
 
 #[napi]
 pub fn store_connect(backend: String, connstr: String, table: String, options: Option<String>) -> Job {
-    job(move || open(fasten_store_connect, &backend, &connstr, &table, options.as_deref()))
+    job(move || open(fasten_store_connect, fasten_store_close, &backend, &connstr, &table, options.as_deref()))
 }
 
 /// Close once the calls running on other threads return.
 #[napi]
 pub fn store_close(h: BigInt) -> Job {
-    let h = Handle::from_js(&h);
+    let h = Lease::take(&h);
     job(move || {
-        unsafe { fasten_store_close(h.raw()) };
+        h.close();
         Ok(Value::Unit)
     })
 }
 
 #[napi]
 pub fn store_insert_returning(h: BigInt, row: String) -> Job {
-    let h = Handle::from_js(&h);
+    let h = Lease::take(&h);
     job(move || {
         let r = cs(&row)?;
         text(|o, e| unsafe { fasten_store_insert_returning(h.raw(), r.as_ptr(), o, e) })
@@ -318,7 +466,7 @@ pub fn store_insert_returning(h: BigInt, row: String) -> Job {
 
 #[napi]
 pub fn store_insert_sealed(h: BigInt, row: String, pii_in_detail: bool) -> Job {
-    let h = Handle::from_js(&h);
+    let h = Lease::take(&h);
     job(move || {
         let r = cs(&row)?;
         unit(|e| unsafe { fasten_store_insert_sealed(h.raw(), r.as_ptr(), c_int::from(pii_in_detail), e) })
@@ -327,7 +475,7 @@ pub fn store_insert_sealed(h: BigInt, row: String, pii_in_detail: bool) -> Job {
 
 #[napi]
 pub fn store_ingest_replicated(h: BigInt, rows: String, local_node_id: Option<String>) -> Job {
-    let h = Handle::from_js(&h);
+    let h = Lease::take(&h);
     job(move || {
         let (r, n) = (cs(&rows)?, opt_cs(local_node_id.as_deref())?);
         text(|o, e| unsafe { fasten_store_ingest_replicated(h.raw(), r.as_ptr(), ptr(&n), o, e) })
@@ -336,7 +484,7 @@ pub fn store_ingest_replicated(h: BigInt, rows: String, local_node_id: Option<St
 
 #[napi]
 pub fn store_list_unshipped(h: BigInt, limit: u32, service_id: Option<String>, node: Option<String>) -> Job {
-    let h = Handle::from_js(&h);
+    let h = Lease::take(&h);
     job(move || {
         let (s, n) = (opt_cs(service_id.as_deref())?, opt_cs(node.as_deref())?);
         text(|o, e| unsafe { fasten_store_list_unshipped_sealed(h.raw(), limit, ptr(&s), ptr(&n), o, e) })
@@ -345,7 +493,7 @@ pub fn store_list_unshipped(h: BigInt, limit: u32, service_id: Option<String>, n
 
 #[napi]
 pub fn store_mark_shipped(h: BigInt, ids: String) -> Job {
-    let h = Handle::from_js(&h);
+    let h = Lease::take(&h);
     job(move || {
         let i = cs(&ids)?;
         unit(|e| unsafe { fasten_store_mark_shipped(h.raw(), i.as_ptr(), e) })
@@ -354,7 +502,7 @@ pub fn store_mark_shipped(h: BigInt, ids: String) -> Job {
 
 #[napi]
 pub fn store_purge(h: BigInt, before: String, respect_unshipped: bool) -> Job {
-    let h = Handle::from_js(&h);
+    let h = Lease::take(&h);
     job(move || {
         let b = cs(&before)?;
         count(|n, e| unsafe { fasten_store_purge(h.raw(), b.as_ptr(), c_int::from(respect_unshipped), n, e) })
@@ -364,7 +512,7 @@ pub fn store_purge(h: BigInt, before: String, respect_unshipped: bool) -> Job {
 /// `[candidates JSON, sealed form-"1" rows left out]`.
 #[napi]
 pub fn store_redaction_candidates(h: BigInt, before: String, codes: String) -> Job {
-    let h = Handle::from_js(&h);
+    let h = Lease::take(&h);
     job(move || {
         let (b, c) = (cs(&before)?, cs(&codes)?);
         let (mut out, mut skipped, mut err) = (null_mut(), 0u64, null_mut());
@@ -377,7 +525,7 @@ pub fn store_redaction_candidates(h: BigInt, before: String, codes: String) -> J
 
 #[napi]
 pub fn store_redact_rows(h: BigInt, ids: String) -> Job {
-    let h = Handle::from_js(&h);
+    let h = Lease::take(&h);
     job(move || {
         let i = cs(&ids)?;
         text(|o, e| unsafe { fasten_store_redact_rows(h.raw(), i.as_ptr(), o, e) })
@@ -386,7 +534,7 @@ pub fn store_redact_rows(h: BigInt, ids: String) -> Job {
 
 #[napi]
 pub fn store_read(h: BigInt, query: Option<String>) -> Job {
-    let h = Handle::from_js(&h);
+    let h = Lease::take(&h);
     job(move || {
         let q = opt_cs(query.as_deref())?;
         text(|o, e| unsafe { fasten_store_read(h.raw(), ptr(&q), o, e) })
@@ -395,7 +543,7 @@ pub fn store_read(h: BigInt, query: Option<String>) -> Job {
 
 #[napi]
 pub fn store_read_count(h: BigInt, query: Option<String>) -> Job {
-    let h = Handle::from_js(&h);
+    let h = Lease::take(&h);
     job(move || {
         let q = opt_cs(query.as_deref())?;
         count(|n, e| unsafe { fasten_store_read_count(h.raw(), ptr(&q), n, e) })
@@ -404,7 +552,7 @@ pub fn store_read_count(h: BigInt, query: Option<String>) -> Job {
 
 #[napi]
 pub fn store_search(h: BigInt, search: String) -> Job {
-    let h = Handle::from_js(&h);
+    let h = Lease::take(&h);
     job(move || {
         let s = cs(&search)?;
         text(|o, e| unsafe { fasten_store_search(h.raw(), s.as_ptr(), o, e) })
@@ -413,7 +561,7 @@ pub fn store_search(h: BigInt, search: String) -> Job {
 
 #[napi]
 pub fn store_sources(h: BigInt, since: Option<String>, until: Option<String>) -> Job {
-    let h = Handle::from_js(&h);
+    let h = Lease::take(&h);
     job(move || {
         let (s, u) = (opt_cs(since.as_deref())?, opt_cs(until.as_deref())?);
         text(|o, e| unsafe { fasten_store_sources(h.raw(), ptr(&s), ptr(&u), o, e) })
@@ -422,7 +570,7 @@ pub fn store_sources(h: BigInt, since: Option<String>, until: Option<String>) ->
 
 #[napi]
 pub fn store_chain_tail(h: BigInt, node: String, limit: u32) -> Job {
-    let h = Handle::from_js(&h);
+    let h = Lease::take(&h);
     job(move || {
         let n = cs(&node)?;
         text(|o, e| unsafe { fasten_store_chain_tail(h.raw(), n.as_ptr(), limit, o, e) })
@@ -431,13 +579,13 @@ pub fn store_chain_tail(h: BigInt, node: String, limit: u32) -> Job {
 
 #[napi]
 pub fn store_chain_tips(h: BigInt) -> Job {
-    let h = Handle::from_js(&h);
+    let h = Lease::take(&h);
     job(move || text(|o, e| unsafe { fasten_store_chain_tips(h.raw(), o, e) }))
 }
 
 #[napi]
 pub fn store_chain_rows(h: BigInt, filter: Option<String>) -> Job {
-    let h = Handle::from_js(&h);
+    let h = Lease::take(&h);
     job(move || {
         let f = opt_cs(filter.as_deref())?;
         text(|o, e| unsafe { fasten_store_chain_rows(h.raw(), ptr(&f), o, e) })
@@ -448,21 +596,21 @@ pub fn store_chain_rows(h: BigInt, filter: Option<String>) -> Job {
 
 #[napi]
 pub fn stream_open(backend: String, connstr: String, table: String, options: Option<String>) -> Job {
-    job(move || open(fasten_stream_open, &backend, &connstr, &table, options.as_deref()))
+    job(move || open(fasten_stream_open, fasten_stream_close, &backend, &connstr, &table, options.as_deref()))
 }
 
 #[napi]
 pub fn stream_close(h: BigInt) -> Job {
-    let h = Handle::from_js(&h);
+    let h = Lease::take(&h);
     job(move || {
-        unsafe { fasten_stream_close(h.raw()) };
+        h.close();
         Ok(Value::Unit)
     })
 }
 
 #[napi]
 pub fn stream_insert(h: BigInt, row: String) -> Job {
-    let h = Handle::from_js(&h);
+    let h = Lease::take(&h);
     job(move || {
         let r = cs(&row)?;
         unit(|e| unsafe { fasten_stream_insert(h.raw(), r.as_ptr(), e) })
@@ -471,7 +619,7 @@ pub fn stream_insert(h: BigInt, row: String) -> Job {
 
 #[napi]
 pub fn stream_query(h: BigInt, filter: Option<String>, limit: u32) -> Job {
-    let h = Handle::from_js(&h);
+    let h = Lease::take(&h);
     job(move || {
         let f = opt_cs(filter.as_deref())?;
         text(|o, e| unsafe { fasten_stream_query(h.raw(), ptr(&f), limit, o, e) })
@@ -480,7 +628,7 @@ pub fn stream_query(h: BigInt, filter: Option<String>, limit: u32) -> Job {
 
 #[napi]
 pub fn stream_count(h: BigInt, filter: Option<String>) -> Job {
-    let h = Handle::from_js(&h);
+    let h = Lease::take(&h);
     job(move || {
         let f = opt_cs(filter.as_deref())?;
         count(|n, e| unsafe { fasten_stream_count(h.raw(), ptr(&f), n, e) })
@@ -489,7 +637,7 @@ pub fn stream_count(h: BigInt, filter: Option<String>) -> Job {
 
 #[napi]
 pub fn stream_search(h: BigInt, q: String, since: String, until: Option<String>, limit: u32) -> Job {
-    let h = Handle::from_js(&h);
+    let h = Lease::take(&h);
     job(move || {
         let (qq, s, u) = (cs(&q)?, cs(&since)?, opt_cs(until.as_deref())?);
         text(|o, e| unsafe { fasten_stream_search(h.raw(), qq.as_ptr(), s.as_ptr(), ptr(&u), limit, o, e) })
@@ -498,7 +646,7 @@ pub fn stream_search(h: BigInt, q: String, since: String, until: Option<String>,
 
 #[napi]
 pub fn stream_purge(h: BigInt, before: String) -> Job {
-    let h = Handle::from_js(&h);
+    let h = Lease::take(&h);
     job(move || {
         let b = cs(&before)?;
         count(|n, e| unsafe { fasten_stream_purge(h.raw(), b.as_ptr(), n, e) })

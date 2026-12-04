@@ -457,6 +457,47 @@ test('a worker ended with calls in flight leaves the process running', async () 
     assert.deepEqual({ code, signal, out }, { code: 0, signal: null, out: 'survived' });
 });
 
+// Many calls settle while each worker's env is torn down, so some are still
+// queued for its event loop when Node drains them without one.
+const LOOPING_WORKERS = `
+import { Worker } from 'node:worker_threads';
+const [store] = JSON.parse(process.argv[1]);
+for (let round = 0; round < 6; round++) {
+    const workers = Array.from({ length: 8 }, () => new Worker(\`
+        import { workerData, parentPort } from 'node:worker_threads';
+        const { SqliteStore } = await import(workerData.store);
+        let started = 0;
+        for (let k = 0; k < 16; k++) {
+            const s = new SqliteStore(':memory:');
+            (async () => {
+                for (let n = 0; ; n++) {
+                    const id = 'evt-loop-' + k + '-' + n;
+                    await s.insert({ id, origin_id: id, monotonic_seq: 0, timestamp: '2026-08-21T10:00:00.000000Z',
+                        code: 'C', action: 'a', severity: 'info', service_id: 'svc', source_node_id: 'n-loop',
+                        tenant_id: null, actor: 'x', actor_kind: 'user', target: 't', category: 'c',
+                        domain: 'd', method: 'm', request_id: 'r', detail: {} });
+                    if (n === 0 && ++started === 16) parentPort.postMessage('started');
+                }
+            })();
+        }
+    \`, { eval: true, workerData: { store } }));
+    await Promise.all(workers.map((w) => new Promise((r) => w.once('message', r))));
+    await new Promise((r) => setTimeout(r, 100));
+    await Promise.all(workers.map((w) => w.terminate()));
+}
+process.stdout.write('survived');
+`;
+
+test('workers ended while their calls settle leave the process running', async () => {
+    const store = new URL('../src/store/sqlite.js', import.meta.url).href;
+    const child = spawn(process.execPath, ['--no-warnings', '--input-type=module', '-e', LOOPING_WORKERS, JSON.stringify([store])],
+        { stdio: ['ignore', 'pipe', 'inherit'] });
+    let out = '';
+    child.stdout.on('data', (d) => { out += d; });
+    const [code, signal] = await new Promise((resolve) => child.once('exit', (c, sig) => resolve([c, sig])));
+    assert.deepEqual({ code, signal, out }, { code: 0, signal: null, out: 'survived' });
+});
+
 test('the WAL and shared-memory files are owner-only too', { skip: process.platform === 'win32' }, async () => {
     const path = dbPath();
     const s = open(path);

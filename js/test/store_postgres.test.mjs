@@ -1143,6 +1143,56 @@ async function _terminate(admin, app) {
     return r.rowCount;
 }
 
+// The server connections of application `app`.
+async function _connections(admin, app) {
+    const r = await admin.query('SELECT count(*)::int AS n FROM pg_stat_activity WHERE application_name = $1', [app]);
+    return r.rows[0].n;
+}
+
+// Opens a store, inserts a row and ends without closing it, by process.exit,
+// a throw or terminate().
+const _ENDED_WORKER = `
+    import { workerData, parentPort } from 'node:worker_threads';
+    const { PostgresStore } = await import(workerData.store);
+    const s = new PostgresStore(workerData.dsn, { table: workerData.table });
+    const id = 'evt-ended-' + workerData.i;
+    await s.insert({ id, origin_id: id, monotonic_seq: 0, timestamp: '2026-08-21T10:00:00.000000Z',
+        code: 'C', action: 'a', severity: 'info', service_id: 'svc', source_node_id: 'n-ended',
+        tenant_id: null, actor: 'x', actor_kind: 'user', target: 't', category: 'c',
+        domain: 'd', method: 'm', request_id: 'r', detail: {} });
+    if (workerData.end === 'exit') process.exit(0);
+    if (workerData.end === 'throw') throw new Error('ended');
+    parentPort.postMessage('inserted');
+    setInterval(() => {}, 1000);
+`;
+
+test('a worker that ends without closing its store leaves no connections open', { skip }, async () => {
+    const { Worker } = await import('node:worker_threads');
+    await _withTable(async ({ admin, t }) => {
+        const app = `fasten_ended_${randomUUID().slice(0, 8)}`;
+        const store = new URL('../src/store/postgres.js', import.meta.url).href;
+        const ends = ['exit', 'throw', 'terminate'];
+        await Promise.all(Array.from({ length: 6 }, async (_, i) => {
+            const end = ends[i % ends.length];
+            const w = new Worker(_ENDED_WORKER, { eval: true, workerData: { store, dsn: _appDsn(app), table: t, i, end } });
+            w.on('error', () => {});
+            const exited = new Promise((r) => w.once('exit', r));
+            if (end === 'terminate') {
+                await new Promise((r) => w.once('message', r));
+                await w.terminate();
+            }
+            await exited;
+        }));
+        let open = await _connections(admin, app);
+        for (let i = 0; open > 0 && i < 50; i++) {
+            await new Promise((r) => setTimeout(r, 100));
+            open = await _connections(admin, app);
+        }
+        assert.equal(open, 0);
+        assert.equal((await admin.query(`SELECT count(*)::int AS n FROM ${t}`)).rows[0].n, 6);
+    });
+});
+
 test('stores recover after the server drops their connections, running the call again', { skip }, async () => {
     await _withTable(async ({ admin, t }) => {
         const app = `fasten_drop_${randomUUID().slice(0, 8)}`;
