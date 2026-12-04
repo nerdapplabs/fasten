@@ -746,11 +746,15 @@ def test_close_waits_for_its_drainer_when_reinit_swaps_it_out(tmp_path, monkeypa
 
     def reinit_then_flush(timeout):
         reinits.append(_reinit_in_background(FlakyStore(str(tmp_path / "new.db"))))
-        threading.Timer(1.3, gate.set).start()   # after this flush gives up
-        return flush(timeout)
+        # A short flush that gives up leaves close nearly its whole window to
+        # wait for the old drainer, so a slow runner cannot use it up.
+        drained = flush(0.2)
+        assert not drained
+        gate.set()
+        return drained
 
     monkeypatch.setattr(_default, "flush", reinit_then_flush)
-    assert fasten.close(timeout=2.0)
+    assert fasten.close(timeout=6.0)
     assert [r.id for r in _rows(old)] == [row.id]
     reinits[0].join(timeout=5)
 
@@ -892,6 +896,173 @@ def test_forked_child_gets_its_own_drainer(tmp_path):
         pytest.fail("forked child hung emitting")
     assert os.waitstatus_to_exitcode(status) == 0
     assert sorted(r.target for r in _rows(store)) == [f"child-{i}" for i in range(6)]
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_a_forked_child_opens_only_the_stores_it_uses(tmp_path, monkeypatch):
+    # Every store alive at the fork, used or not, was opened again in the
+    # child's fork hook; one that was slow to open held the child up.
+    from fasten import core_ffi
+    opened: list[int] = []
+    real = core_ffi.open_handle
+
+    def counting(*args, **kwargs):
+        opened.append(os.getpid())
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(core_ffi, "open_handle", counting)
+    used = SQLiteStore(str(tmp_path / "used.db"))
+    idle = SQLiteStore(str(tmp_path / "idle.db"))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)  # fork with threads
+        pid = os.fork()
+    if pid == 0:
+        code = 99
+        try:
+            used.count()
+            code = opened.count(os.getpid())
+        finally:
+            os._exit(code)
+    _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 1
+    assert idle.count() == 0
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_a_forked_child_never_closes_the_parents_handle(tmp_path, monkeypatch):
+    # A child dropping a store it never used must not close the copy of the
+    # parent's handle it inherited: on Postgres that ends the parent's
+    # sessions.
+    import gc
+
+    from fasten import core_ffi
+    closed: list[int] = []
+    real = core_ffi.close_handle
+
+    def counting(*args, **kwargs):
+        closed.append(os.getpid())
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(core_ffi, "close_handle", counting)
+    store = SQLiteStore(str(tmp_path / "a.db"))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)  # fork with threads
+        pid = os.fork()
+    if pid == 0:
+        code = 99
+        try:
+            del store
+            gc.collect()
+            code = closed.count(os.getpid())
+        finally:
+            os._exit(code)
+    _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 0
+    assert store.count() == 0
+
+
+# The child leaves through a normal exit, so atexit hooks and finalizers run
+# as in a gunicorn or Celery worker; pytest's own exit cannot run in a child.
+_FORK_EXIT_SCRIPT = """
+import gc, os, sys, time, warnings
+from fasten import core_ffi
+from fasten.store.postgres import PostgresStore
+from fasten.store.sqlite import SQLiteStore
+
+backend, target, action, log = sys.argv[1:5]
+real = core_ffi.close_handle
+
+def logged(*args):
+    with open(log, "a") as f:
+        f.write(f"{os.getpid()}\\n")
+    return real(*args)
+
+core_ffi.close_handle = logged
+store = SQLiteStore(target) if backend == "sqlite" else PostgresStore.from_dsn(target)
+store.count()
+store._enter()  # a call another thread has inside core at the fork
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore", DeprecationWarning)
+    pid = os.fork()
+if pid == 0:
+    if action == "close":
+        store.close()
+    else:
+        del store
+        gc.collect()
+    sys.exit(0)
+store._leave()
+deadline = time.monotonic() + 15
+while True:
+    done, status = os.waitpid(pid, os.WNOHANG)
+    if done:
+        break
+    if time.monotonic() > deadline:
+        os.kill(pid, 9)
+        os.waitpid(pid, 0)
+        print("child hung")
+        sys.exit(1)
+    time.sleep(0.05)
+closed_in_child = open(log).read().split() if os.path.exists(log) else []
+print(os.waitstatus_to_exitcode(status), store.count(), len(closed_in_child))
+"""
+
+
+def _fork_targets(tmp_path):
+    targets = [("sqlite", str(tmp_path / "a.db"))]
+    if os.environ.get("FASTEN_TEST_POSTGRES_DSN"):
+        targets.append(("postgres", os.environ["FASTEN_TEST_POSTGRES_DSN"]
+                        + f"?table=fork_exit_{os.getpid()}"))
+    return targets
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+@pytest.mark.parametrize("action", ["drop", "close"])
+def test_a_forked_child_that_exits_leaves_the_parents_store_alone(tmp_path, action):
+    # A child that drops or closes a store it never used, with a parent call
+    # in flight at the fork, exits at once, closes nothing, and the parent's
+    # store keeps working. close() in the child waited for that call forever.
+    import subprocess
+    for backend, target in _fork_targets(tmp_path):
+        log = tmp_path / f"{backend}-{action}.log"
+        out = subprocess.run(
+            [sys.executable, "-c", _FORK_EXIT_SCRIPT, backend, target, action, str(log)],
+            capture_output=True, text=True, timeout=60)
+        assert out.returncode == 0, (backend, out.stdout, out.stderr)
+        assert out.stdout.split() == ["0", "0", "0"], (backend, out.stdout, out.stderr)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_a_forked_child_whose_reopen_fails_tries_again(tmp_path, monkeypatch):
+    # A failed reopen fails the call and leaves the child unable to use the
+    # parent's handle: the next call opens one of its own.
+    from fasten import core_ffi
+    store = SQLiteStore(str(tmp_path / "a.db"))
+    real = core_ffi.open_handle
+    failures = [1]
+
+    def failing_once(*args, **kwargs):
+        if failures:
+            failures.pop()
+            raise RuntimeError("fasten: cannot open")
+        return real(*args, **kwargs)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)  # fork with threads
+        pid = os.fork()
+    if pid == 0:
+        code = 99
+        try:
+            monkeypatch.setattr(core_ffi, "open_handle", failing_once)
+            try:
+                store.count()
+                code = 1
+            except RuntimeError:
+                code = 0 if store.count() == 0 else 2
+        finally:
+            os._exit(code)
+    _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 0
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")

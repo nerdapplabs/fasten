@@ -165,7 +165,7 @@ def test_empty_tenant_id_filters_to_nothing_not_everything():
     store = SQLiteStore(path=os.path.join(tempfile.mkdtemp(), "audit.db"),
                         table="fasten_audit")
     for tid in ("tenant-a", "tenant-b"):
-        r = _row("svc", 1)
+        r = _row("svc", 1, node=f"node-{tid}")
         store.insert_replicated(seal("genesis", dataclasses.replace(
             r, id=f"evt-{tid}", origin_id=f"evt-{tid}", tenant_id=tid)))
 

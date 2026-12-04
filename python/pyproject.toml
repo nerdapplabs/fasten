@@ -24,7 +24,7 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
-sqlite = []                                   # uses stdlib sqlite3
+sqlite = []                                   # fasten-core bundles SQLite
 postgres = ["psycopg[binary]>=3.3.4"]
 fastapi = ["fastapi>=0.136.1", "starlette>=0.27"]
 mqtt = ["paho-mqtt>=2.1.0"]
