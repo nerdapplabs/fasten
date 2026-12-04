@@ -320,6 +320,13 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   monotonic_seq)` clash as `FASTEN_ERR_ROW_REJECTED`, since it cannot clear
   on retry, instead of `FASTEN_ERR_BACKEND`.
 
+### Removed: fasten-core's Python, Go, Node and Swift bindings
+
+- fasten-core: `fasten-core/bindings/python`, `go`, `node` and `swift` are
+  removed. Each wrapped the store's C ABI, which the Python, Go, JS and Swift
+  SDKs now call themselves: use the SDK. The Node binding no longer ran on
+  current Node. The Java binding stays, as Java has no SDK.
+
 ### Changed: C++'s audit stores are fasten-core's
 
 - C++: `SqliteStore` and `PostgresStore` are fasten-core's stores, with the
