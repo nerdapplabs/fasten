@@ -39,7 +39,7 @@ func makeRemoteChain(n int, serviceID, sourceNodeID string) []Row {
 			Detail:   map[string]any{},
 			PrevHash: prev,
 		}
-		r = Seal(r.PrevHash, r)
+		r = mustSeal(r.PrevHash, r)
 		rows = append(rows, r)
 		prev = r.Hash
 	}
@@ -81,23 +81,9 @@ func TestChain_GoEmitSealedRowVerifies(t *testing.T) {
 		t.Fatalf("Emit: %v", err)
 	}
 
-	// Recomputing the hash with the row's own canonical form must reproduce
-	// the sealed Hash.
-	if got := hashFnByForm[r1.CanonicalFormID](r1, canonicalJSON); got != r1.Hash {
-		t.Fatalf("Go-sealed row hash not reproducible by verifier:\n  sealed = %s\n  verify = %s", r1.Hash, got)
-	}
-
 	res := VerifyChain([]Row{r1, r2})
 	if !res.OK {
 		t.Fatalf("Go-Emit-sealed 2-row chain must verify, got: %+v", res)
-	}
-}
-
-// TestChain_EmitFormMatchesPythonVector checks that rowHashPyCompat still
-// matches the frozen Python vector.
-func TestChain_EmitFormMatchesPythonVector(t *testing.T) {
-	if got := rowHashPyCompat(pyVectorRow()); got != pyVectorHash {
-		t.Fatalf("cross-language vector regressed:\n  go     = %s\n  python = %s", got, pyVectorHash)
 	}
 }
 
@@ -171,8 +157,8 @@ func TestChain_RestartSeedsSeqScopedToOwnIdentity(t *testing.T) {
 		t.Fatalf("expected 2 hub rows, got %d", len(hubRows))
 	}
 	for _, row := range hubRows {
-		if got := hashFnByForm[row.CanonicalFormID](row, canonicalJSON); got != row.Hash {
-			t.Fatalf("hub row seq=%d hash not reproducible: sealed=%s verify=%s", row.MonotonicSeq, row.Hash, got)
+		if res := VerifyChain([]Row{row}); !res.OK {
+			t.Fatalf("hub row seq=%d does not verify: %s", row.MonotonicSeq, res.Reason)
 		}
 	}
 }

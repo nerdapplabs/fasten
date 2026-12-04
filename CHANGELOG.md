@@ -379,6 +379,13 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - Go: a new Postgres table keeps `timestamp` and `shipped_at` as text in
   the canonical form, as every SDK's does; a table Go created with
   `TIMESTAMPTZ` columns keeps working.
+- Go: `Seal`, `VerifyChain` and `VerifyChainWithCheckpoints` are
+  fasten-core's. `Seal` now returns `(Row, error)`: a row it cannot seal,
+  which it used to accept, is an error. That is an empty prev hash, a kept
+  `DetailSalt` that is not 64 lowercase hex digits, a negative
+  `MonotonicSeq`, a timestamp year outside 1 to 9999, or a `Detail` that
+  does not encode as JSON. A row `VerifyChain` cannot read, such as one
+  with a negative `MonotonicSeq`, is a break.
 - Go: `MaxMonotonicSeq` is per node, whatever service wrote the rows, and
   rows from `ChainTips` carry only the node, seq and hash.
 - Go: the Postgres stores no longer read `PGHOST`, `PGUSER`, `PGPASSWORD`

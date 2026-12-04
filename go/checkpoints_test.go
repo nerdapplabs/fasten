@@ -26,7 +26,7 @@ func cpChain(n int, node, target string) []Row {
 	prev := "genesis"
 	for i := 1; i <= n; i++ {
 		r := cpRow(i, node, target)
-		r = Seal(prev, r)
+		r = mustSeal(prev, r)
 		rows = append(rows, r)
 		prev = r.Hash
 	}
@@ -143,7 +143,7 @@ func cpChainFrom(start, n int, node, target string) []Row {
 	rows := make([]Row, 0, n)
 	prev := "genesis"
 	for i := start; i < start+n; i++ {
-		r := Seal(prev, cpRow(i, node, target))
+		r := mustSeal(prev, cpRow(i, node, target))
 		rows = append(rows, r)
 		prev = r.Hash
 	}

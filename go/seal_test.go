@@ -30,18 +30,30 @@ func bareRow(seq int64, id string) Row {
 	}
 }
 
+// mustSeal is Seal for test rows that are valid as built; a refusal is a
+// bug in the test, so it panics rather than threading t through builders.
+func mustSeal(prevHash string, row Row) Row {
+	sealed, err := Seal(prevHash, row)
+	if err != nil {
+		panic(err)
+	}
+	return sealed
+}
+
 // TestSeal_RoundTrip proves a Seal-sealed row verifies under VerifyChain.
 func TestSeal_RoundTrip(t *testing.T) {
-	row := Seal("genesis", bareRow(1, "evt-1"))
+	row, err := Seal("genesis", bareRow(1, "evt-1"))
+	if err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
 	if row.Hash == "" {
 		t.Fatal("Seal must compute a hash")
 	}
 	if row.PrevHash != "genesis" {
 		t.Fatalf("PrevHash = %q, want genesis", row.PrevHash)
 	}
-	if row.CanonicalFormID != currentCanonicalFormID {
-		t.Fatalf("CanonicalFormID = %q, want %q",
-			row.CanonicalFormID, currentCanonicalFormID)
+	if row.CanonicalFormID != "2" {
+		t.Fatalf("CanonicalFormID = %q, want \"2\"", row.CanonicalFormID)
 	}
 	if res := VerifyChain([]Row{row}); !res.OK {
 		t.Fatalf("Seal-sealed row must verify, got: %+v", res)
@@ -50,8 +62,8 @@ func TestSeal_RoundTrip(t *testing.T) {
 
 // TestSeal_TwoRowChain proves a chain sealed entirely with Seal verifies.
 func TestSeal_TwoRowChain(t *testing.T) {
-	r1 := Seal("genesis", bareRow(1, "evt-1"))
-	r2 := Seal(r1.Hash, bareRow(2, "evt-2"))
+	r1 := mustSeal("genesis", bareRow(1, "evt-1"))
+	r2 := mustSeal(r1.Hash, bareRow(2, "evt-2"))
 	if res := VerifyChain([]Row{r1, r2}); !res.OK {
 		t.Fatalf("two-row Seal chain must verify, got: %+v", res)
 	}
@@ -60,7 +72,7 @@ func TestSeal_TwoRowChain(t *testing.T) {
 // TestVerifyChain_UnknownCanonicalFormID proves a row carrying an unknown
 // canonical_form_id is rejected, with the reason naming the offending id.
 func TestVerifyChain_UnknownCanonicalFormID(t *testing.T) {
-	row := Seal("genesis", bareRow(1, "evt-1"))
+	row := mustSeal("genesis", bareRow(1, "evt-1"))
 	// Set an unknown form id without recomputing the hash; the rejection must
 	// be on the unknown id, ahead of any hash recompute.
 	row.CanonicalFormID = "99"
@@ -74,5 +86,44 @@ func TestVerifyChain_UnknownCanonicalFormID(t *testing.T) {
 	if !strings.Contains(res.Reason, `"99"`) ||
 		!strings.Contains(res.Reason, "unknown canonical_form_id") {
 		t.Fatalf("reason must name the unknown id, got: %q", res.Reason)
+	}
+}
+
+// Seal is fasten-core's, which refuses a kept salt that is not the 64
+// lowercase hex digits every SDK draws, and an empty prev hash.
+func TestSeal_ReturnsCoreRefusal(t *testing.T) {
+	badSalt := bareRow(1, "evt-1")
+	badSalt.DetailSalt = "not-a-salt"
+	cases := map[string]struct {
+		prev string
+		row  Row
+	}{
+		"malformed salt":  {"genesis", badSalt},
+		"empty prev hash": {"", bareRow(1, "evt-1")},
+		"negative seq":    {"genesis", bareRow(-1, "evt-1")},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			sealed, err := Seal(c.prev, c.row)
+			if err == nil || !strings.Contains(err.Error(), "fasten.Seal: row evt-1") {
+				t.Fatalf("Seal error = %v, want a refusal naming the row", err)
+			}
+			if sealed.Hash != "" {
+				t.Fatalf("a refused row came back sealed: %s", sealed.Hash)
+			}
+		})
+	}
+}
+
+// A row fasten-core cannot read is a break with core's reason, not a row
+// whose hash is checked.
+func TestVerifyChain_NegativeSeqIsABreak(t *testing.T) {
+	row := bareRow(-1, "evt-neg")
+	row.CanonicalFormID = "1"
+	row.PrevHash = "genesis"
+	row.Hash = oracleRowHash(row, goNumbersJSON)
+	res := VerifyChain([]Row{row})
+	if res.OK || res.FirstBreakAt != -1 || !strings.Contains(res.Reason, "monotonic_seq") {
+		t.Fatalf("got %+v, want a break at seq -1 naming monotonic_seq", res)
 	}
 }

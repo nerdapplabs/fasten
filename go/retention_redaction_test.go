@@ -64,7 +64,6 @@ func agedForm2Row(t *testing.T, store *SQLiteStore, code Code, id string, detail
 		CanonicalFormID: "2",
 		DetailSalt:      salt,
 	}
-	row.DetailCommitment = detailCommitment(salt, detail)
 	sealed, err := store.AllocateAndInsertOriginated(context.Background(), row)
 	if err != nil {
 		t.Fatalf("seal %s: %v", id, err)

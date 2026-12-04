@@ -20,7 +20,7 @@ func ingestStore(t *testing.T) *SQLiteStore {
 func resealFrom(prev string, rows []Row) []Row {
 	out := make([]Row, len(rows))
 	for i, r := range rows {
-		out[i] = Seal(prev, r)
+		out[i] = mustSeal(prev, r)
 		prev = out[i].Hash
 	}
 	return out
@@ -178,7 +178,7 @@ func TestIngestOneIDOnTwoNodesInABatchIsRejected(t *testing.T) {
 	a := makeRemoteChain(1, "svc", "node-a")[0]
 	b := a
 	b.SourceNodeID = "node-b"
-	b = Seal("genesis", b)
+	b = mustSeal("genesis", b)
 	res := ingestOK(t, s, []Row{a, b})
 	if res.RejectedFromSeq != 1 || res.Inserted != 0 || !strings.Contains(res.Reason, "also in this batch") {
 		t.Fatalf("want a rejection at 1, got %+v", res)

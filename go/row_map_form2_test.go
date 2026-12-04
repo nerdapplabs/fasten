@@ -24,7 +24,7 @@ func rowFromMap(t *testing.T, m map[string]any) Row {
 }
 
 func TestRowToMap_Form2RowVerifiesAfterJSON(t *testing.T) {
-	sealed := Seal("genesis", bareRow(1, "evt-1"))
+	sealed := mustSeal("genesis", bareRow(1, "evt-1"))
 	m := rowToMap(sealed)
 	if m["detail_salt"] != sealed.DetailSalt || m["detail_commitment"] != sealed.DetailCommitment {
 		t.Fatalf("rowToMap dropped salt/commitment: %v / %v", m["detail_salt"], m["detail_commitment"])
@@ -77,7 +77,7 @@ func TestEmit_SealedStdoutLineVerifies(t *testing.T) {
 }
 
 func TestRowToMap_RedactedForm2RowVerifiesAfterJSON(t *testing.T) {
-	sealed := Seal("genesis", bareRow(1, "evt-1"))
+	sealed := mustSeal("genesis", bareRow(1, "evt-1"))
 	sealed.Detail = nil
 	sealed.DetailSalt = ""
 	m := rowToMap(sealed)
@@ -116,13 +116,10 @@ func delRow() Row {
 
 // Python's json.dumps(ensure_ascii=True) writes DEL (0x7f) as \u007f. The
 // hashes below come from python/tests/_chain_oracle.py for this row.
-func TestCanonicalJSON_EscapesDELLikePython(t *testing.T) {
+func TestSeal_EscapesDELLikePython(t *testing.T) {
 	row := delRow()
-	if got := string(canonicalJSON(map[string]any{"s": "\x7f"})); got != `{"s":"\u007f"}` {
-		t.Errorf("canonicalJSON = %s, want {\"s\":\"\\u007f\"}", got)
-	}
 
-	sealed := Seal("genesis", row)
+	sealed := mustSeal("genesis", row)
 	const pyCommitment = "9a837ae6d78f634f2731b76037f50cf3dbc1ac5f13bde1f0f26a1745f4853251"
 	const pyForm2Hash = "55404a784f6fe52f181b7e880e4bb25667e7800fc17890bf6c13b67073a00f13"
 	if sealed.DetailCommitment != pyCommitment {
@@ -134,9 +131,10 @@ func TestCanonicalJSON_EscapesDELLikePython(t *testing.T) {
 
 	row.CanonicalFormID = "1"
 	row.PrevHash = "genesis"
-	const pyForm1Hash = "a7816f9fec4ca3c7f56a28493bc522601cda73848304d3e6b3f1c0b1c8312807"
-	if got := rowHashPyCompat(row); got != pyForm1Hash {
-		t.Errorf("form 1 hash = %s, want %s", got, pyForm1Hash)
+	row.DetailSalt = ""
+	row.Hash = "a7816f9fec4ca3c7f56a28493bc522601cda73848304d3e6b3f1c0b1c8312807"
+	if res := VerifyChain([]Row{row}); !res.OK {
+		t.Errorf("Python's form 1 hash does not verify: %s", res.Reason)
 	}
 }
 
@@ -172,7 +170,7 @@ func TestVerifyChain_AcceptsRowsSealedWithRawDEL(t *testing.T) {
 			t.Errorf("form %s row sealed with raw DEL, after JSON: %s", row.CanonicalFormID, res.Reason)
 		}
 	}
-	if res := VerifyChain([]Row{Seal("genesis", delRow())}); !res.OK {
+	if res := VerifyChain([]Row{mustSeal("genesis", delRow())}); !res.OK {
 		t.Errorf("row sealed with DEL escaped: %s", res.Reason)
 	}
 }
@@ -204,17 +202,17 @@ func TestVerifyChain_RawDELFallbackStillCatchesTampering(t *testing.T) {
 	}
 }
 
-func BenchmarkRowBreak(b *testing.B) {
+func BenchmarkVerifyChainOneRow(b *testing.B) {
 	row := delRow()
 	row.Target = "order/42"
 	row.Detail = map[string]any{"note": "ab"}
-	row = Seal("genesis", row)
-	if reason := rowBreak(row); reason != "" {
-		b.Fatal(reason)
+	rows := []Row{mustSeal("genesis", row)}
+	if res := VerifyChain(rows); !res.OK {
+		b.Fatal(res.Reason)
 	}
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		rowBreak(row)
+		VerifyChain(rows)
 	}
 }
 
@@ -224,11 +222,11 @@ func sealWith(row Row, formID string, commitCanon, hashCanon func(any) []byte) R
 	row.CanonicalFormID = formID
 	row.PrevHash = "genesis"
 	if formID == "2" {
-		row.DetailCommitment = detailCommitmentWith(row.DetailSalt, row.Detail, commitCanon)
+		row.DetailCommitment = oracleCommitment(row.DetailSalt, row.Detail, commitCanon)
 	} else {
 		row.DetailSalt = ""
 	}
-	row.Hash = hashFnByForm[formID](row, hashCanon)
+	row.Hash = oracleRowHash(row, hashCanon)
 	return row
 }
 
@@ -236,8 +234,8 @@ func TestVerifyChain_RawDELInDetailOnly(t *testing.T) {
 	row := delRow()
 	row.Target = "order/42"
 	for _, sealed := range []Row{
-		sealWith(row, "2", canonicalJSONRawDEL, canonicalJSON),
-		sealWith(row, "1", nil, canonicalJSONRawDEL),
+		sealWith(row, "2", rawDELJSON, goNumbersJSON),
+		sealWith(row, "1", nil, rawDELJSON),
 	} {
 		if res := VerifyChain([]Row{sealed}); !res.OK {
 			t.Errorf("form %s, DEL raw in detail only: %s", sealed.CanonicalFormID, res.Reason)
@@ -251,8 +249,8 @@ func TestVerifyChain_RawDELInDetailOnly(t *testing.T) {
 
 func TestVerifyChain_RawDELCommitmentAndHashCheckedApart(t *testing.T) {
 	cases := map[string]Row{
-		"commitment raw, hash escaped": sealWith(delRow(), "2", canonicalJSONRawDEL, canonicalJSON),
-		"commitment escaped, hash raw": sealWith(delRow(), "2", canonicalJSON, canonicalJSONRawDEL),
+		"commitment raw, hash escaped": sealWith(delRow(), "2", rawDELJSON, goNumbersJSON),
+		"commitment escaped, hash raw": sealWith(delRow(), "2", goNumbersJSON, rawDELJSON),
 	}
 	for name, row := range cases {
 		t.Run(name, func(t *testing.T) {
