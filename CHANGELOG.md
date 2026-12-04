@@ -313,6 +313,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   the wire form (UTC, six fractional digits) on every table, and refuses
   one that is not RFC 3339 with `FASTEN_ERR_ROW_REJECTED`. Only a
   PostgreSQL `TIMESTAMPTZ` column was checked before.
+- fasten-core: several handles opening one SQLite file at once all open;
+  one could fail with "database is locked" while another switched the file
+  to WAL.
 - fasten-core: `fasten_store_insert_sealed` reports a `(source_node_id,
   monotonic_seq)` clash as `FASTEN_ERR_ROW_REJECTED`, since it cannot clear
   on retry, instead of `FASTEN_ERR_BACKEND`.
