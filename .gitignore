@@ -59,6 +59,7 @@ package-lock.json
 # Swift
 swift/.build/
 swift/.core/
+swift/CFastenCore.xcframework/
 swift/Package.resolved
 
 # Website

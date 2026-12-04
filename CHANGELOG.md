@@ -325,8 +325,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 ### Changed: Swift's audit store is fasten-core's, and seals rows
 
 - Swift: `SQLiteStore` is fasten-core's SQLite store, linked in as a static
-  library: build `libfasten_core.a` with Rust and pass its directory to the
-  linker (the README shows how). The package no longer links the system
+  library. On Linux, build `libfasten_core.a` with Rust and pass its
+  directory to the linker; on macOS, for macOS and iOS, build
+  `swift/CFastenCore.xcframework` with `swift/scripts/build-xcframework.sh`
+  (the README shows both). The package no longer links the system
   `libsqlite3`.
 - Swift: `SQLiteStore` seals each row into its node's hash chain as it
   stores it, and the sealed row is written to stdout a second time, as in

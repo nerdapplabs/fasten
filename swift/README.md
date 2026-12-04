@@ -42,14 +42,22 @@ targets: [
 For a local package, SwiftPM names it after its directory, so the package
 name here is `swift`.
 
-Build fasten-core's static library, and pass its directory to the linker.
-Keep only the `.a` in that directory, so the linker cannot pick the shared
-library instead:
+On Linux, build fasten-core's static library, and pass its directory to
+the linker. Keep only the `.a` in that directory, so the linker cannot pick
+the shared library instead:
 
 ```bash
 cd fasten && (cd fasten-core && cargo build --release --no-default-features --features sqlite)
 mkdir -p swift/.core && cp fasten-core/target/release/libfasten_core.a swift/.core/
 cd ../myapp && swift build -Xlinker -L"$PWD/../fasten/swift/.core"
+```
+
+On macOS, for macOS and iOS apps, build `swift/CFastenCore.xcframework`
+once (it needs Xcode and rustup); the package links it with no linker
+flags:
+
+```bash
+fasten/swift/scripts/build-xcframework.sh
 ```
 
 fasten-core carries its own SQLite. Don't open the store's database file

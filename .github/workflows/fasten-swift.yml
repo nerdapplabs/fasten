@@ -80,3 +80,45 @@ jobs:
       # log shows where it hung instead of a bare timeout.
       - name: Test
         run: sh ../scripts/swift-test-watchdog.sh 600 -Xlinker -L"$PWD/.core"
+
+  # Apple platforms link fasten-core through swift/CFastenCore.xcframework,
+  # built here by the script users run. The macOS tests run under the same
+  # watchdog; iOS is built for devices and the simulator (there is no iOS
+  # test run).
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 30
+
+    defaults:
+      run:
+        working-directory: swift
+
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Read toolchain from rust-toolchain.toml
+        id: rust-toolchain-file
+        working-directory: .
+        run: |
+          ch=$(grep -oE 'channel = "[0-9.]+"' rust-toolchain.toml | grep -oE '[0-9.]+')
+          [ -n "$ch" ] || { echo "::error::no channel in rust-toolchain.toml"; exit 1; }
+          echo "channel=$ch" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust (rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ steps.rust-toolchain-file.outputs.channel }}
+
+      - name: Build CFastenCore.xcframework
+        run: sh scripts/build-xcframework.sh
+
+      - name: Build
+        run: swift build
+
+      - name: Test
+        run: sh ../scripts/swift-test-watchdog.sh 600
+
+      - name: Build for iOS devices and the simulator
+        run: |
+          xcodebuild -scheme Fasten -destination 'generic/platform=iOS' build -quiet
+          xcodebuild -scheme Fasten -destination 'generic/platform=iOS Simulator' build -quiet
