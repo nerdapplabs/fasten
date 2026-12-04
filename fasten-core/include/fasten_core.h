@@ -178,7 +178,8 @@ FastenErrorCode fasten_store_connect_readonly(
  * Stops any drainer, refuses new calls on the handle, and waits for calls
  * still running on other threads before freeing it. Safe to call with
  * NULL. After this call the handle is invalid; do not pass it to any other
- * function.
+ * function. A drain thread fasten_drainer_close_within() left in a store
+ * call is not waited for; it holds the store until that call returns.
  */
 void fasten_store_close(FastenStore* store);
 
@@ -1379,6 +1380,53 @@ FastenErrorCode fasten_drainer_stats_json(
  * the drainer and waits for it.
  */
 void fasten_drainer_close(FastenStore* store);
+
+/**
+ * fasten_drainer_close(), returning within timeout_ms even if the store is
+ * stuck in an insert.
+ *
+ * Each queued row gets one more attempt, as with fasten_drainer_close().
+ * If the drain thread has not finished by the deadline, the rows still
+ * queued and the row in the store call left behind are reported lost (an
+ * audit_drain_lost_at_stop event each, error_type "stop_timeout") and the
+ * thread is left to finish that call on its own. The row in that call may
+ * still be stored: a lost report can be a false alarm, but a row not
+ * reported lost was stored (spec/drainer-conformance.md section 10).
+ *
+ * The thread left behind calls no host function again once this returns:
+ * no sys_log, no on_stored, and no further insert. A callback store's
+ * insert callback and userdata must stay valid until the call in progress
+ * returns. A sys_log or on_stored call already running at the deadline is
+ * waited for, so the bound holds for a stuck store call, not a stuck
+ * sys_log or on_stored callback.
+ *
+ * While that thread is still in its store call, fasten_drainer_start() on
+ * this store fails with FASTEN_ERR_DRAINER_STOPPED; once the call returns
+ * it succeeds. fasten_store_close() does not wait for the thread: it
+ * releases the handle, and the store itself (a SQLite or PostgreSQL
+ * connection) is released when the stuck call returns.
+ *
+ * @param store            Non-null handle.
+ * @param timeout_ms       How long to wait for the drain thread; 0 does not
+ *                         wait. A drainer another thread's install is still
+ *                         retiring is waited for within the same deadline.
+ * @param out_report_json  On success: heap-allocated
+ *                         {"stopped":bool,"lost_row_ids":["...",...]}.
+ *                         stopped is false when a drain thread was still
+ *                         running at the deadline; lost_row_ids are the rows
+ *                         this close reported lost, those whose final
+ *                         attempt failed included. Free with
+ *                         fasten_store_free_str(). May be NULL.
+ * @param out_err          Set on error; may be NULL.
+ *
+ * @return FASTEN_OK, or FASTEN_ERR_NULL_ARG for a NULL or closed handle.
+ */
+FastenErrorCode fasten_drainer_close_within(
+    FastenStore* store,
+    uint64_t     timeout_ms,
+    char**       out_report_json,
+    char**       out_err
+);
 
 /* Stream stores */
 

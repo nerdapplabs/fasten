@@ -359,6 +359,18 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   as in the JS drainer. Stats report `"capacity_semantics": "warn_only"`.
   `"block"`, the default, waits for a slot. Rust: `DrainerConfig::on_full`.
 
+### Added: fasten-core closes its drainer within a deadline
+
+- fasten-core: `fasten_drainer_close_within(store, timeout_ms,
+  out_report_json, out_err)` closes the drainer as `fasten_drainer_close`
+  does but returns by the deadline even when the store is stuck in an
+  insert. The rows still queued and the one in that insert are reported
+  with `audit_drain_lost_at_stop` (`error_type` `stop_timeout`) and in the
+  report's `lost_row_ids`; the thread left behind finishes its insert
+  without calling the host again. Until it does, `fasten_drainer_start` on
+  that store returns `FASTEN_ERR_DRAINER_STOPPED`. Rust:
+  `Drainer::stop_within`.
+
 ### Fixed: fasten-core redaction keeps number tokens and strings as written
 
 - fasten-core: `fasten_redact`, `fasten_redact_full`, `fasten_redact_opts`

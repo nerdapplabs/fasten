@@ -84,6 +84,11 @@ pub enum Error {
     #[error("drainer stopped; row not queued")]
     DrainerStopped,
 
+    /// A drain thread a timed-out close left inside a store call is still
+    /// running on this store, so no new drainer starts.
+    #[error("a drainer closed with fasten_drainer_close_within is still in a store call; start again once it returns")]
+    DrainerStillRunning,
+
     /// The DSN requested TLS (`sslmode=require|verify-*`) but this binary
     /// was built without the `postgres-tls` feature, so we refuse rather
     /// than connect in plaintext.
@@ -207,6 +212,7 @@ impl From<&Error> for FastenErrorCode {
             Error::InvalidMetaValue(..) => FastenErrorCode::ErrBadJson,
             Error::DrainerNotInstalled => FastenErrorCode::ErrNullArg,
             Error::DrainerStopped      => FastenErrorCode::ErrDrainerStopped,
+            Error::DrainerStillRunning => FastenErrorCode::ErrDrainerStopped,
             // A negative rc is the host saying the row itself was refused.
             Error::CallbackFailed(rc) if *rc < 0 => FastenErrorCode::ErrRowRejected,
             Error::CallbackFailed(_)   => FastenErrorCode::ErrBackend,

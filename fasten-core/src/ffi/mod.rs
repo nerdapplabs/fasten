@@ -59,6 +59,9 @@ pub struct FastenStoreHandle {
     retiring: Mutex<Vec<Arc<Drainer>>>,
     // Signalled when a drainer leaves `retiring`.
     retired: Condvar,
+    // Drainers a timed-out close left running in a store call; a new one
+    // does not start until they finish.
+    detached: Mutex<Vec<Arc<Drainer>>>,
     gate: Gate,
     // A host callback store, which holds no rows to read or return.
     callback: bool,
@@ -71,6 +74,7 @@ impl FastenStoreHandle {
             drainer: Mutex::new(None),
             retiring: Mutex::new(Vec::new()),
             retired: Condvar::new(),
+            detached: Mutex::new(Vec::new()),
             gate: Gate::default(),
             callback,
         }

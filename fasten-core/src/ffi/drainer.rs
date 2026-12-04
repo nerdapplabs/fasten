@@ -52,6 +52,20 @@ pub(super) fn wait_retired(h: &FastenStoreHandle) {
     }
 }
 
+/// [`wait_retired`], giving up after `timeout`: whether none is left.
+fn wait_retired_within(h: &FastenStoreHandle, timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut r = retiring(h);
+    while !r.is_empty() {
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        if rem.is_zero() {
+            return false;
+        }
+        r = h.retired.wait_timeout(r, rem).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+    }
+    true
+}
+
 /// Flush (if `flush_for` is set) and stop a drainer `swap` took off the
 /// handle. Until it returns, `fasten_drainer_flush` also waits for it.
 /// Install reports rows the old drainer could not write.
@@ -190,6 +204,13 @@ pub unsafe extern "C" fn fasten_drainer_start(
         let cfg = InstallConfig::parse(read_opt(config_json)?)?;
         if on_stored.is_some() && h.callback {
             return Err(Error::Unsupported("on_stored on a callback store"));
+        }
+        {
+            let mut left = h.detached.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            left.retain(|d| !d.finished());
+            if !left.is_empty() {
+                return Err(Error::DrainerStillRunning);
+            }
         }
         let sys_log = sys_log.map(|f| {
             let host = Host { f, userdata: sys_log_userdata };
@@ -337,6 +358,51 @@ pub unsafe extern "C" fn fasten_drainer_close(handle: *mut FastenStoreHandle) {
         }
         wait_retired(&h);
     }));
+}
+
+/// `fasten_drainer_close`, returning within `timeout_ms` even if the store
+/// is stuck in an insert. `out_report_json` (may be NULL) gets
+/// `{"stopped":bool,"lost_row_ids":[...]}`: `stopped` false when the drain
+/// thread, or one another thread's install is retiring, was still running
+/// at the deadline; `lost_row_ids` the rows reported with
+/// `audit_drain_lost_at_stop`. A thread left in a store call finishes that
+/// call on its own and calls no host function again.
+#[no_mangle]
+pub unsafe extern "C" fn fasten_drainer_close_within(
+    handle: *mut FastenStoreHandle,
+    timeout_ms: u64,
+    out_report_json: *mut *mut c_char,
+    out_err: *mut *mut c_char,
+) -> FastenErrorCode {
+    let r = guarded(|| {
+        let h = enter(handle)?;
+        let started = std::time::Instant::now();
+        let timeout = Duration::from_millis(timeout_ms);
+        let mut report = crate::drainer::StopReport { stopped: true, lost_row_ids: Vec::new() };
+        if let Some(d) = swap(&h, None) {
+            report = d.stop_within(timeout);
+            // Enqueues still running return promptly once stopped.
+            d.wait_calls();
+            if !report.stopped {
+                h.detached.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(Arc::clone(&d));
+            }
+            let mut r = retiring(&h);
+            r.retain(|o| !Arc::ptr_eq(o, &d));
+            h.retired.notify_all();
+        }
+        report.stopped &= wait_retired_within(&h, timeout.saturating_sub(started.elapsed()));
+        Ok(serde_json::to_string(&report)?)
+    });
+    match r {
+        Ok(json) => {
+            set_error(out_report_json, &json);
+            FastenErrorCode::Ok
+        }
+        Err((code, msg)) => {
+            set_error(out_err, &msg);
+            code
+        }
+    }
 }
 
 #[cfg(test)]

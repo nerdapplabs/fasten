@@ -17,7 +17,7 @@ use std::collections::VecDeque;
 use std::io::Write;
 use std::panic;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -143,6 +143,8 @@ struct InternalStats {
     degraded_fired: bool,
     dead_lettered_total: usize,
     lost_at_stop_total: usize,
+    /// Ids of the rows reported lost at stop, in report order.
+    lost_ids: Vec<String>,
     dlq: VecDeque<Queued>,
 }
 
@@ -172,6 +174,27 @@ struct DrainerInner {
     /// FFI calls still using this drainer; see `begin_call`.
     calls: Mutex<usize>,
     calls_cv: Condvar,
+    /// The id of the row the drain thread took off the queue and has not
+    /// finished. Set under the queue lock, so a stop that empties the queue
+    /// under that lock sees every row it does not hold.
+    in_flight: Mutex<Option<String>>,
+    /// Set by a stop that gave up waiting for the drain thread. Hooks are
+    /// called under the read lock, so once it is set under the write lock
+    /// no hook runs or starts.
+    detached: RwLock<bool>,
+}
+
+/// What [`Drainer::stop_within`] did.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct StopReport {
+    /// Whether the drain thread finished by the deadline. When false it was
+    /// left running inside a store call and calls no hook again.
+    pub stopped: bool,
+    /// Rows reported with `audit_drain_lost_at_stop` by this stop: those
+    /// whose final attempt failed and, after a timeout, those still queued
+    /// and the one in the store call left behind, which that call may yet
+    /// store.
+    pub lost_row_ids: Vec<String>,
 }
 
 /// Receives each sys event as one JSON line (`shape`, `level`, `event`,
@@ -245,6 +268,8 @@ impl Drainer {
             on_stored: hooks.on_stored,
             calls: Mutex::new(0),
             calls_cv: Condvar::new(),
+            in_flight: Mutex::new(None),
+            detached: RwLock::new(false),
         });
         let inner2 = inner.clone();
         #[allow(clippy::expect_used)]
@@ -411,16 +436,66 @@ impl Drainer {
     /// and the host may drop that callback once stop returns. If the join
     /// takes longer than `timeout`, an `audit_drain_stop_slow` event says so.
     pub fn stop(&self, timeout: Duration) {
+        self.signal_stop();
+        self.join(Instant::now(), timeout);
+    }
+
+    /// [`Drainer::stop`], returning by `timeout` even if the drain thread is
+    /// stuck in a store call. Then the rows still queued and the one in that
+    /// call are reported lost, the thread is left to finish that call on its
+    /// own, holding what it uses, and it calls no hook again: no sys event,
+    /// no `on_stored`. A hook call already running when the deadline passes
+    /// is waited for.
+    pub fn stop_within(&self, timeout: Duration) -> StopReport {
+        let started = Instant::now();
+        let lost_before = lock_or_recover(&self.inner.stats).lost_ids.len();
+        self.signal_stop();
+        let deadline = started + timeout;
+        let stopped = {
+            let mut st = lock_or_recover(&self.inner.stats);
+            loop {
+                if self.inner.exited.load(Ordering::SeqCst) {
+                    break true;
+                }
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break false;
+                }
+                st = self.inner.flush_cv.wait_timeout(st, rem)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner).0;
+            }
+        };
+        if stopped {
+            self.join(started, timeout);
+        } else {
+            self.detach();
+        }
+        let st = lock_or_recover(&self.inner.stats);
+        let mut lost_row_ids: Vec<String> = Vec::new();
+        for id in &st.lost_ids[lost_before..] {
+            if !lost_row_ids.contains(id) {
+                lost_row_ids.push(id.clone());
+            }
+        }
+        StopReport { stopped, lost_row_ids }
+    }
+
+    /// Whether the drain thread has returned.
+    pub fn finished(&self) -> bool {
+        self.inner.exited.load(Ordering::SeqCst)
+    }
+
+    fn signal_stop(&self) {
         self.inner.stop.store(true, Ordering::SeqCst);
         self.inner.slots.release_all();
-        {
-            // Notify under the queue lock so the drain loop can't miss it
-            // between its stop check and its wait.
-            let _q = lock_or_recover(&self.inner.queue);
-            self.inner.queue_cv.notify_all();
-        }
+        // Notify under the queue lock so the drain loop can't miss it
+        // between its stop check and its wait.
+        let _q = lock_or_recover(&self.inner.queue);
+        self.inner.queue_cv.notify_all();
+    }
+
+    fn join(&self, started: Instant, timeout: Duration) {
         if let Some(h) = lock_or_recover(&self.handle).take() {
-            let started = Instant::now();
             let joined = h.join();
             let depth = lock_or_recover(&self.inner.queue).len();
             if joined.is_err() {
@@ -434,6 +509,29 @@ impl Drainer {
                 }));
             }
         }
+    }
+
+    /// Leave the drain thread to finish its store call alone: report the
+    /// rows it will not get to, stop its hooks, and drop the join handle.
+    fn detach(&self) {
+        let (queued, in_flight) = {
+            let mut q = lock_or_recover(&self.inner.queue);
+            let queued: Vec<Queued> = q.drain(..).collect();
+            (queued, lock_or_recover(&self.inner.in_flight).clone())
+        };
+        *self.inner.detached.write().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        let ids = in_flight.into_iter().chain(queued.into_iter().map(|q| q.row.id));
+        for id in ids {
+            self.inner.emit("error", "audit_drain_lost_at_stop", &serde_json::json!({
+                "error_type": "stop_timeout",
+                "row_id": id,
+            }));
+            let mut st = lock_or_recover(&self.inner.stats);
+            st.lost_at_stop_total += 1;
+            st.lost_ids.push(id);
+        }
+        self.inner.flush_cv.notify_all();
+        drop(lock_or_recover(&self.handle).take());
     }
 }
 
@@ -464,6 +562,7 @@ fn drain_rows(inner: &Arc<DrainerInner>) {
             let mut q = lock_or_recover(&inner.queue);
             loop {
                 if let Some(r) = q.pop_front() {
+                    *lock_or_recover(&inner.in_flight) = Some(r.row.id.clone());
                     break r;
                 }
                 if inner.stop.load(Ordering::Acquire) {
@@ -495,8 +594,11 @@ fn drain_rows(inner: &Arc<DrainerInner>) {
             match result {
                 Ok(stored) => {
                     if let (Some(hook), Some((stored, detail))) = (&inner.on_stored, stored) {
-                        // A panicking host hook must not take the drain thread down.
-                        let _ = panic::catch_unwind(panic::AssertUnwindSafe(|| hook(&stored, &detail)));
+                        let detached = inner.detached.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if !*detached {
+                            // A panicking host hook must not take the drain thread down.
+                            let _ = panic::catch_unwind(panic::AssertUnwindSafe(|| hook(&stored, &detail)));
+                        }
                     }
                     on_success(inner);
                     break;
@@ -527,6 +629,7 @@ fn drain_rows(inner: &Arc<DrainerInner>) {
                 }
             }
         }
+        *lock_or_recover(&inner.in_flight) = None;
     }
 }
 
@@ -721,6 +824,7 @@ fn on_lost_at_stop(inner: &DrainerInner, row: &Row, error_type: &str) {
     }));
     let mut st = lock_or_recover(&inner.stats);
     st.lost_at_stop_total += 1;
+    st.lost_ids.push(row.id.clone());
     inner.slots.release();
     drop(st);
     inner.flush_cv.notify_all();
@@ -757,6 +861,14 @@ fn compute_backoff_val(
 
 impl DrainerInner {
     fn sys_event(&self, level: &str, event: &str, fields: &serde_json::Value) {
+        let detached = self.detached.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*detached {
+            self.emit(level, event, fields);
+        }
+    }
+
+    /// Send a sys event whether or not the drainer is detached.
+    fn emit(&self, level: &str, event: &str, fields: &serde_json::Value) {
         match &self.sys_log {
             // A panicking host sink must not take the drain thread down.
             Some(sink) => {
