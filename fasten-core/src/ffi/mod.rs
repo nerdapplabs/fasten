@@ -318,10 +318,28 @@ pub unsafe extern "C" fn fasten_store_connect_readonly(
 /// refused row, as the drainer treats it; on an allocated row (seq 0) a
 /// retry takes the next seq.
 fn refused_for(e: Error, row: &Row) -> Error {
+    if row.monotonic_seq == 0 { e } else { clash_refused(e) }
+}
+
+/// [`refused_for`] for a row that has its own seq.
+pub(crate) fn clash_refused(e: Error) -> Error {
     match e {
-        Error::SeqClash(msg) if row.monotonic_seq != 0 => Error::RowRejected(format!("seq clash: {msg}")),
+        Error::SeqClash(msg) => Error::RowRejected(format!("seq clash: {msg}")),
         e => e,
     }
+}
+
+/// A wire row and its `detail` as written in `json`. The store seals and
+/// stores that text, since a `Row`'s `serde_json::Value` cannot hold every
+/// detail its writer hashed (an integer past 64 bits, an unpaired
+/// surrogate). The row's own `detail` is left null.
+fn row_and_detail(json: &str) -> Result<(Row, &str), Error> {
+    let members = crate::chain::Json::object_members(json)?;
+    let detail_key = crate::chain::JsonString::from("detail");
+    let rest: Vec<&str> = members.iter().filter(|(k, _)| **k != detail_key).map(|(_, (member, _))| *member).collect();
+    let row: Row = serde_json::from_str(&format!("{{{},\"detail\":null}}", rest.join(",")))?;
+    let detail = members.get("detail".as_bytes()).map_or("{}", |(_, value)| *value);
+    Ok((row, detail))
 }
 
 /// Insert a JSON-encoded audit row.
@@ -342,10 +360,9 @@ pub unsafe extern "C" fn fasten_store_insert(
 ) -> FastenErrorCode {
     let r = guarded(|| {
         let h = enter(handle)?;
-        let json_str = read_req(row_json)?;
-        let row: Row = serde_json::from_str(json_str)?;
+        let (row, detail) = row_and_detail(read_req(row_json)?)?;
         // `h` keeps close from freeing the handle until this returns.
-        h.store.insert(&row).map_err(|e| refused_for(e, &row))?;
+        h.store.insert_text(&row, detail).map_err(|e| refused_for(e, &row))?;
         Ok(())
     });
     result_to_rc(r, out_err)
@@ -371,9 +388,15 @@ pub unsafe extern "C" fn fasten_store_insert_returning(
         if out_row_json.is_null() {
             return Err(Error::NullArg);
         }
-        let json_str = read_req(row_json)?;
-        let row: Row = serde_json::from_str(json_str)?;
-        Ok(serde_json::to_string(&h.store.insert_stored(&row).map_err(|e| refused_for(e, &row))?)?)
+        let (row, detail) = row_and_detail(read_req(row_json)?)?;
+        let (stored, text) = h.store.insert_stored_text(&row, detail).map_err(|e| refused_for(e, &row))?;
+        let serde_json::Value::Object(mut fields) = serde_json::to_value(&stored)? else {
+            unreachable!("a Row serialises to an object")
+        };
+        fields.remove("detail");
+        let head = serde_json::to_string(&fields)?;
+        // The detail as its text, so its number tokens come back as stored.
+        Ok(format!("{},\"detail\":{text}}}", &head[..head.len() - 1]))
     });
     match r {
         Ok(json) => {

@@ -201,6 +201,56 @@ impl Json {
         Ok(items)
     }
 
+    /// The members of the JSON object `text`, each as its text in `text`:
+    /// the whole `"key": value` member, and the value alone. Parsed as
+    /// [`Json::parse`] parses, so a repeated key keeps its last member.
+    /// Text that is not an object is an error.
+    pub fn object_members(text: &str) -> Result<BTreeMap<JsonString, (&str, &str)>, ChainError> {
+        let mut p = Parser { src: text, pos: 0 };
+        p.skip_ws();
+        if p.peek() != Some(b'{') {
+            return Err(p.err("expected a JSON object"));
+        }
+        p.pos += 1;
+        let mut members = BTreeMap::new();
+        p.skip_ws();
+        if p.peek() == Some(b'}') {
+            p.pos += 1;
+        } else {
+            loop {
+                p.skip_ws();
+                if p.peek() != Some(b'"') {
+                    return Err(p.err("expected an object key"));
+                }
+                let start = p.pos;
+                let key = p.string()?;
+                p.skip_ws();
+                if p.peek() != Some(b':') {
+                    return Err(p.err("expected ':'"));
+                }
+                p.pos += 1;
+                p.skip_ws();
+                let value = p.pos;
+                p.value(1)?;
+                members.insert(key, (&text[start..p.pos], &text[value..p.pos]));
+                p.skip_ws();
+                match p.peek() {
+                    Some(b',') => p.pos += 1,
+                    Some(b'}') => {
+                        p.pos += 1;
+                        break;
+                    }
+                    _ => return Err(p.err("expected ',' or '}'")),
+                }
+            }
+        }
+        p.skip_ws();
+        if p.pos != text.len() {
+            return Err(p.err("trailing characters"));
+        }
+        Ok(members)
+    }
+
     /// The value for `key` when this is an object that has it.
     pub fn get(&self, key: &str) -> Option<&Json> {
         match self {
@@ -470,15 +520,19 @@ struct Canon {
     py_numbers: bool,
     /// Write DEL (0x7f) as `\u007f`.
     escape_del: bool,
+    /// Write every character outside ' '..'~' as an escape.
+    ascii: bool,
 }
 
-const PY: Canon = Canon { py_numbers: true, escape_del: true };
+const PY: Canon = Canon { py_numbers: true, escape_del: true, ascii: true };
 // Numbers as stored, as Go hashed them before it matched CPython's rendering.
-const GO_NUMBERS: Canon = Canon { py_numbers: false, escape_del: true };
+const GO_NUMBERS: Canon = Canon { py_numbers: false, escape_del: true, ascii: true };
+// Numbers as stored and text as it is: what a store writes to `detail`.
+const STORED: Canon = Canon { py_numbers: false, escape_del: true, ascii: false };
 // DEL written raw, as Go hashed it before it escaped it, with numbers as stored.
-const GO_RAW_DEL: Canon = Canon { py_numbers: false, escape_del: false };
+const GO_RAW_DEL: Canon = Canon { py_numbers: false, escape_del: false, ascii: true };
 // DEL written raw with CPython's numbers, which Python's verifier accepts.
-const PY_RAW_DEL: Canon = Canon { py_numbers: true, escape_del: false };
+const PY_RAW_DEL: Canon = Canon { py_numbers: true, escape_del: false, ascii: true };
 
 impl Canon {
     fn render(self, v: &Json) -> String {
@@ -537,6 +591,10 @@ impl Canon {
                 0x7f if !self.escape_del => out.push('\u{7f}'),
                 // Writing to a String cannot fail.
                 0x20..=0x7e => out.push(char::from_u32(code).unwrap_or(' ')),
+                // A surrogate here is unpaired and has no char: it stays escaped.
+                0x80.. if !self.ascii && !(0xd800..=0xdfff).contains(&code) => {
+                    out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                }
                 0x10000.. => {
                     let v = code - 0x10000;
                     let _ = write!(out, "\\u{:04x}\\u{:04x}", 0xd800 + (v >> 10), 0xdc00 + (v & 0x3ff));
@@ -548,6 +606,14 @@ impl Canon {
         }
         out.push('"');
     }
+}
+
+/// `v` as a store writes it to the `detail` column: sorted keys, no
+/// whitespace, each number token as it is held and non-ASCII text as it is,
+/// so a search matches it. Control characters, DEL and an unpaired surrogate
+/// are escaped. Parsing the text gives `v` back.
+pub fn stored_json(v: &Json) -> String {
+    STORED.render(v)
 }
 
 /// Canonical JSON of `v`: sorted keys, no whitespace, non-ASCII and DEL

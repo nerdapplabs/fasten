@@ -16,7 +16,7 @@ use crate::{
 
 use super::{
     at_seq_sql, chain_row, chain_tips_sql, check_originated, column_seq, non_empty, purge_cutoff, purge_sql,
-    sealed_at, sealed_columns, seq_taken, tip_sql, where_of, AuditQuery, AuditSearch, Outcome, RedactGate, RedactionCandidates,
+    sealed_at, sealed_columns, seq_taken, tip_sql, where_of, detail_column, wire_row, AuditQuery, AuditSearch, Outcome, RedactGate, RedactionCandidates,
     added_columns, audit_indexes, audit_table_sql, missing_required, select_list, Source, Store, SELECT_COLUMNS,
 };
 
@@ -406,6 +406,8 @@ impl SqliteStore {
     /// `None`, `row.detail` as `serde_json` renders it. A stored id is left
     /// as it is.
     fn put(&self, row: &Row, detail: Option<&str>) -> Result<Outcome, Error> {
+        let row = &wire_row(row)?;
+        let given = detail;
         let cols = &self.columns;
         let rendered;
         let detail = if let Some(text) = detail {
@@ -456,7 +458,7 @@ impl SqliteStore {
                 .query_row(&tip_sql(&self.table, "?1"), rusqlite::params![row.source_node_id], |r| r.get(0))
                 .optional()?;
             let prev_hash = tip.as_deref().unwrap_or(crate::chain::GENESIS);
-            let sealed = sealed_at(row, seq, prev_hash)?;
+            let sealed = sealed_at(row, seq, prev_hash, given)?;
             written(insert_row(&tx, &self.insert_sql, &sealed, seq, detail)?, row)?;
             Outcome::Inserted(sealed)
         };
@@ -605,8 +607,17 @@ impl Store for SqliteStore {
         self.put(row, None).map(|_| ())
     }
 
+    fn insert_text(&self, row: &Row, detail: &str) -> Result<(), Error> {
+        self.put(row, Some(&detail_column(row, detail)?)).map(|_| ())
+    }
+
     fn insert_stored(&self, row: &Row) -> Result<Row, Error> {
-        self.put(row, None)?.stored(row)
+        self.put(row, None)?.stored(&wire_row(row)?)
+    }
+
+    fn insert_stored_text(&self, row: &Row, detail: &str) -> Result<(Row, String), Error> {
+        let detail = detail_column(row, detail)?;
+        self.put(row, Some(&detail))?.stored_text(&wire_row(row)?, &detail)
     }
 
     fn insert_sealed(&self, row: &ChainRow, pii_in_detail: bool) -> Result<(), Error> {

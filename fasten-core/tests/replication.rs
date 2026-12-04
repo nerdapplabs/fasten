@@ -93,7 +93,8 @@ impl Drop for TempDb {
 }
 
 /// Each SDK's sealed rows are stored as they were sealed: they verify with
-/// their hashes, and the detail column holds the sender's text.
+/// their hashes, and the detail column holds the sender's detail, its
+/// number tokens as sent and its text unescaped.
 fn check_vectors(store: &dyn Store, raw: &dyn Fn() -> HashMap<String, String>, clear: &dyn Fn()) {
     for batch in vector_batches() {
         clear();
@@ -106,7 +107,7 @@ fn check_vectors(store: &dyn Store, raw: &dyn Fn() -> HashMap<String, String>, c
         for sent in &batch {
             let stored = back.iter().find(|b| b.id == sent.row.id).unwrap();
             assert_eq!(stored.hash, sent.row.hash);
-            assert_eq!(raw[&sent.row.id], sent.row.detail.to_string(), "{}", sent.row.id);
+            assert_eq!(raw[&sent.row.id], fasten_core::chain::stored_json(&sent.row.detail), "{}", sent.row.id);
             assert_eq!(Json::parse(&raw[&sent.row.id]).unwrap(), sent.row.detail);
         }
         // Delivered again: nothing new, nothing refused.
