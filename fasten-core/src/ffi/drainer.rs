@@ -43,6 +43,41 @@ pub(super) fn swap(h: &FastenStoreHandle, new: Option<Arc<Drainer>>) -> Option<A
     old
 }
 
+/// Drainers a timed-out close left in a store call, less those since
+/// finished.
+fn still_running(h: &FastenStoreHandle) -> bool {
+    let mut left = h.detached.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    left.retain(|d| !d.finished());
+    !left.is_empty()
+}
+
+/// [`swap`] in `new` for start, unless a drainer is still detached. Checked
+/// under the slot lock, under which `close_within` lists the drainer it takes,
+/// so a close racing this start either is seen here or takes `new` off.
+fn install(h: &FastenStoreHandle, new: Arc<Drainer>) -> Result<Option<Arc<Drainer>>, Error> {
+    let mut g = slot(h);
+    if still_running(h) {
+        return Err(Error::DrainerStillRunning);
+    }
+    let old = g.replace(new);
+    if let Some(o) = &old {
+        retiring(h).push(Arc::clone(o));
+    }
+    Ok(old)
+}
+
+/// [`swap`] out the drainer for `close_within`, listing it as detached in the
+/// same critical section; see [`install`].
+fn take_detaching(h: &FastenStoreHandle) -> Option<Arc<Drainer>> {
+    let mut g = slot(h);
+    let old = g.take();
+    if let Some(o) = &old {
+        retiring(h).push(Arc::clone(o));
+        h.detached.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(Arc::clone(o));
+    }
+    old
+}
+
 /// Wait until every drainer taken off the handle has stopped, including
 /// one another thread's install is still retiring.
 pub(super) fn wait_retired(h: &FastenStoreHandle) {
@@ -205,12 +240,8 @@ pub unsafe extern "C" fn fasten_drainer_start(
         if on_stored.is_some() && h.callback {
             return Err(Error::Unsupported("on_stored on a callback store"));
         }
-        {
-            let mut left = h.detached.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            left.retain(|d| !d.finished());
-            if !left.is_empty() {
-                return Err(Error::DrainerStillRunning);
-            }
+        if still_running(&h) {
+            return Err(Error::DrainerStillRunning);
         }
         let sys_log = sys_log.map(|f| {
             let host = Host { f, userdata: sys_log_userdata };
@@ -234,7 +265,7 @@ pub unsafe extern "C" fn fasten_drainer_start(
         // the old one outside the lock.
         let store_box = Box::new(ArcStoreShim(Arc::clone(&h.store)));
         let new = Drainer::with_hooks(store_box, cfg, DrainerHooks { sys_log, on_stored });
-        if let Some(old) = swap(&h, Some(new)) {
+        if let Some(old) = install(&h, new)? {
             retire(&h, &old, Some(Duration::from_secs(5)));
         }
         Ok(())
@@ -379,16 +410,15 @@ pub unsafe extern "C" fn fasten_drainer_close_within(
         let started = std::time::Instant::now();
         let timeout = Duration::from_millis(timeout_ms);
         let mut report = crate::drainer::StopReport { stopped: true, lost_row_ids: Vec::new() };
-        if let Some(d) = swap(&h, None) {
-            let detached = || h.detached.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            // Listed before the wait, so a start on another thread meanwhile
-            // is refused while this thread may yet be left in its insert.
-            detached().push(Arc::clone(&d));
+        // Listed as detached before the wait, so a start on another thread
+        // meanwhile is refused while this thread may yet be left in its
+        // insert.
+        if let Some(d) = take_detaching(&h) {
             report = d.stop_within(timeout);
             // Enqueues still running return promptly once stopped.
             d.wait_calls();
             if report.stopped {
-                detached().retain(|o| !Arc::ptr_eq(o, &d));
+                h.detached.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|o| !Arc::ptr_eq(o, &d));
             }
             let mut r = retiring(&h);
             r.retain(|o| !Arc::ptr_eq(o, &d));

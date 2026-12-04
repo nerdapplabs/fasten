@@ -321,3 +321,39 @@ fn c_abi_close_within_without_a_drainer() {
         fasten_store_close(h);
     }
 }
+
+/// A start racing a close_within that leaves the old thread stuck is
+/// refused, or wins the race and waits for that thread as it retires it:
+/// it never returns with a new drainer beside the stuck one.
+#[test]
+fn c_abi_start_racing_close_within_never_runs_beside_a_stuck_thread() {
+    for round in 0..200 {
+        let host: &'static Host = Box::leak(Box::new(Host { gate: Gate::default(), calls: AtomicUsize::new(0), returned: AtomicBool::new(false) }));
+        let ud = std::ptr::from_ref(host).cast_mut().cast::<c_void>();
+        unsafe {
+            let h = fasten_store_from_callback(Some(insert), ud, null_mut());
+            assert_eq!(start(h), FastenErrorCode::Ok);
+            assert_eq!(fasten_drainer_enqueue(h, row_json("hang").as_ptr(), null_mut()), FastenErrorCode::Ok);
+            host.gate.wait_for_waiter();
+            let addr = h as usize;
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let b = Arc::clone(&barrier);
+            let starter = thread::spawn(move || {
+                b.wait();
+                start(addr as *mut FastenStore)
+            });
+            barrier.wait();
+            assert_eq!(fasten_drainer_close_within(h, 20, null_mut(), null_mut()), FastenErrorCode::Ok);
+            let t0 = Instant::now();
+            while !starter.is_finished() && t0.elapsed() < Duration::from_millis(20) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let early = starter.is_finished();
+            host.gate.open();
+            let rc = starter.join().unwrap();
+            assert!(!(early && rc == FastenErrorCode::Ok), "round {round}: a drainer started beside the stuck thread");
+            assert_eq!(fasten_drainer_close_within(h, 1000, null_mut(), null_mut()), FastenErrorCode::Ok);
+            fasten_store_close(h);
+        }
+    }
+}
