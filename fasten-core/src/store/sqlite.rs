@@ -69,6 +69,28 @@ pub(crate) fn register_fold(conn: &Connection) -> rusqlite::Result<()> {
 
 /// Create a missing database file with mode 0600, so `SQLite` does not create
 /// it with the umask. An existing file keeps its mode. If the file cannot be
+/// How long a connection waits for another's lock.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Switch to WAL. The switch takes an exclusive lock, and `SQLite` answers a
+/// connection that already holds a shared lock with `SQLITE_BUSY` at once
+/// rather than through the busy handler (to avoid deadlock), so a handle
+/// opening the file at the same moment can fail it. Retry for as long as
+/// the busy handler would wait.
+fn enable_wal(conn: &Connection) -> Result<(), Error> {
+    let deadline = std::time::Instant::now() + BUSY_TIMEOUT;
+    loop {
+        match conn.execute_batch("PRAGMA journal_mode=WAL;") {
+            Err(rusqlite::Error::SqliteFailure(f, _))
+                if f.code == rusqlite::ErrorCode::DatabaseBusy && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            r => return Ok(r?),
+        }
+    }
+}
+
 /// created, `Connection::open` reports the error.
 #[cfg(unix)]
 pub(crate) fn create_owner_only(path: &str) {
@@ -181,10 +203,10 @@ impl SqliteStore {
         // Another handle on the same file may hold the write lock while it
         // allocates a seq; wait for it instead of failing with SQLITE_BUSY.
         // rusqlite's default is also 5 s; set here so we don't rely on it.
-        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
 
         if wal && path != ":memory:" {
-            conn.execute_batch("PRAGMA journal_mode=WAL;")?;
+            enable_wal(&conn)?;
         }
 
         let insert_sql = build_insert_sql(table);
@@ -231,7 +253,7 @@ impl SqliteStore {
             let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
             let conn = opened(Connection::open_with_flags(target, flags))?;
             register_fold(&conn)?;
-            conn.busy_timeout(Duration::from_secs(5))?;
+            conn.busy_timeout(BUSY_TIMEOUT)?;
             let have = Self::table_columns(&conn, table)?;
             Ok((conn, have))
         };
@@ -2003,6 +2025,47 @@ mod tests {
     }
 
     #[cfg(unix)]
+    /// Many handles opening one file at once, new or in rollback-journal
+    /// mode, all open: the switch to WAL must wait for the others.
+    #[test]
+    fn concurrent_opens_of_one_file_all_succeed() {
+        for legacy in [false, true] {
+            for round in 0..20 {
+                let db = TempDb::new(&format!("conc_open_{legacy}_{round}"));
+                if legacy {
+                    Connection::open(&db.0)
+                        .unwrap()
+                        .execute_batch(
+                            "CREATE TABLE audit_log (id TEXT PRIMARY KEY, origin_id TEXT NOT NULL,
+                             monotonic_seq INTEGER NOT NULL DEFAULT 0, timestamp TEXT NOT NULL,
+                             code TEXT NOT NULL, action TEXT NOT NULL DEFAULT '',
+                             severity TEXT NOT NULL DEFAULT 'info', service_id TEXT NOT NULL DEFAULT '',
+                             source_node_id TEXT NOT NULL DEFAULT '', tenant_id TEXT,
+                             actor TEXT NOT NULL DEFAULT '', actor_kind TEXT NOT NULL DEFAULT '',
+                             target TEXT NOT NULL DEFAULT '', category TEXT NOT NULL DEFAULT '',
+                             domain TEXT NOT NULL DEFAULT '', method TEXT NOT NULL DEFAULT '',
+                             request_id TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '{}',
+                             shipped_at TEXT)",
+                        )
+                        .unwrap();
+                }
+                let go = std::sync::Barrier::new(16);
+                let failed: Vec<String> = std::thread::scope(|s| {
+                    let handles: Vec<_> = (0..16)
+                        .map(|_| {
+                            s.spawn(|| {
+                                go.wait();
+                                SqliteStore::open(&db.0, "audit_log", true).err().map(|e| e.to_string())
+                            })
+                        })
+                        .collect();
+                    handles.into_iter().filter_map(|h| h.join().unwrap()).collect()
+                });
+                assert!(failed.is_empty(), "legacy={legacy} round {round}: {failed:?}");
+            }
+        }
+    }
+
     #[test]
     fn file_uri_immutable_forms() {
         for (value, creates) in [("TRUE", false), ("7", false), ("0", true), ("off", true)] {
