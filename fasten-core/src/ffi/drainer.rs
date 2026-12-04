@@ -81,6 +81,10 @@ struct ArcStoreShim(Arc<dyn Store>);
 impl Store for ArcStoreShim {
     fn insert(&self, row: &Row) -> Result<(), Error> { self.0.insert(row) }
     fn insert_stored(&self, row: &Row) -> Result<Row, Error> { self.0.insert_stored(row) }
+    fn insert_text(&self, row: &Row, detail: &str) -> Result<(), Error> { self.0.insert_text(row, detail) }
+    fn insert_stored_text(&self, row: &Row, detail: &str) -> Result<(Row, String), Error> {
+        self.0.insert_stored_text(row, detail)
+    }
     fn ping(&self) -> Result<(), Error> { self.0.ping() }
     fn query(&self, f: &Filter) -> Result<Vec<Row>, Error> { self.0.query(f) }
     fn insert_sealed(&self, row: &crate::chain::ChainRow, pii_in_detail: bool) -> Result<(), Error> {
@@ -195,9 +199,9 @@ pub unsafe extern "C" fn fasten_drainer_start(
         });
         let on_stored = on_stored.map(|f| {
             let host = Host { f, userdata: on_stored_userdata };
-            Arc::new(move |row: &Row| {
+            Arc::new(move |row: &Row, detail: &str| {
                 let host = &host;
-                if let Ok(Ok(c)) = serde_json::to_string(row).map(CString::new) {
+                if let Ok(Ok(c)) = super::row_with_detail(row, detail).map(CString::new) {
                     (host.f)(c.as_ptr(), host.userdata);
                 }
             }) as StoredRow
@@ -227,8 +231,7 @@ pub unsafe extern "C" fn fasten_drainer_enqueue(
 ) -> FastenErrorCode {
     let r = guarded(|| {
         let h = enter(handle)?;
-        let json = super::util::read_req(row_json)?;
-        let row: crate::row::Row = serde_json::from_str(json)?;
+        let (row, detail) = super::row_and_detail(super::util::read_req(row_json)?)?;
         // Start the call under the drainer lock, so close can wait for it.
         let (d, _call) = {
             let g = slot(&h);
@@ -236,7 +239,7 @@ pub unsafe extern "C" fn fasten_drainer_enqueue(
             let call = d.begin_call();
             (d, call)
         };
-        if d.enqueue(row) { Ok(()) } else { Err(crate::error::Error::DrainerStopped) }
+        if d.enqueue_text(row, detail.to_owned()) { Ok(()) } else { Err(crate::error::Error::DrainerStopped) }
     });
     result_to_rc(r, out_err)
 }

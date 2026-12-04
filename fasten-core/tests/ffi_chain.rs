@@ -22,6 +22,7 @@ struct FastenStore {
 }
 
 type InsertFn = unsafe extern "C" fn(*const c_char, *mut c_void) -> i32;
+type RowFn = extern "C" fn(*const c_char, *mut c_void);
 
 extern "C" {
     fn fasten_store_connect(backend: *const c_char, connstr: *const c_char, table: *const c_char, options_json: *const c_char, out_store: *mut *mut FastenStore, out_err: *mut *mut c_char) -> FastenErrorCode;
@@ -41,6 +42,10 @@ extern "C" {
     fn fasten_store_chain_tips(store: *mut FastenStore, out_tips_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_store_list_unshipped_sealed(store: *mut FastenStore, limit: u32, service_id: *const c_char, source_node_id: *const c_char, out_rows_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_store_search(store: *mut FastenStore, search_json: *const c_char, out_rows_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_drainer_start(store: *mut FastenStore, config_json: *const c_char, sys_log: Option<RowFn>, sys_log_userdata: *mut c_void, on_stored: Option<RowFn>, on_stored_userdata: *mut c_void, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_drainer_enqueue(store: *mut FastenStore, row_json: *const c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_drainer_flush(store: *mut FastenStore, timeout_ms: u64, out_fully_drained: *mut c_int, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_drainer_close(store: *mut FastenStore);
 }
 
 type Out = Result<String, (FastenErrorCode, String)>;
@@ -458,6 +463,118 @@ fn insert_keeps_the_detail_as_written(h: &Handle) {
     assert_eq!(insert(h, &undated).unwrap_err().0, FastenErrorCode::ErrRowRejected);
     let without = status(|e| unsafe { fasten_store_insert(h.0, cs(&undated).as_ptr(), e) });
     assert_eq!(without.unwrap_err().0, FastenErrorCode::ErrRowRejected);
+
+    // Without the output pointer too: an allocated row, and one its writer
+    // sealed over its own seq.
+    let plain = |row: &str| status(|e| unsafe { fasten_store_insert(h.0, cs(row).as_ptr(), e) });
+    plain(&wire(0, "x-4", "x4", &detail)).unwrap();
+    plain(&sealed_chain("x5", 1, &detail).remove(0)).unwrap();
+    for node in ["x4", "x5"] {
+        let back: Vec<String> =
+            chain_rows(h).into_iter().filter(|r| r.contains(&format!(r#""source_node_id":"{node}""#))).collect();
+        assert_eq!(back.len(), 1, "{node}");
+        assert_tokens(&back[0]);
+        let v = verify(&array(&back), None, false);
+        assert_eq!((v["ok"].clone(), v["sealed_rows"].clone()), (json!(true), json!(1)), "{node}: {v}");
+    }
+}
+
+/// A row `serde` would refuse is bad JSON on every insert path, and on
+/// enqueue, where it is not queued.
+#[test]
+fn inserts_refuse_what_serde_refuses() {
+    let base = wire(0, "z-1", "z", "{}");
+    let rows = [
+        wire(0, "z-1", "z", r#"{"v":NaN}"#),
+        wire(0, "z-1", "z", "[Infinity]"),
+        wire(0, "z-1", "z", "-Infinity"),
+        wire(0, "z-1", "z", r#"{"v":1e400}"#),
+        base.replace(r#","detail":{}"#, ""),
+        base.replace(r#""actor":"u""#, r#""actor":"u","actor":"v""#),
+        base.replace(r#""detail":{}"#, r#""detail":{},"detail":{}"#),
+        "{}".to_owned(),
+    ];
+    let h = open("sqlite", ":memory:", "audit_log");
+    assert_eq!(unsafe { fasten_drainer_start(h.0, null(), None, null_mut(), None, null_mut(), null_mut()) }, FastenErrorCode::Ok);
+    for row in &rows {
+        let paths = [
+            insert(&h, row),
+            status(|e| unsafe { fasten_store_insert(h.0, cs(row).as_ptr(), e) }),
+            status(|e| unsafe { fasten_drainer_enqueue(h.0, cs(row).as_ptr(), e) }),
+        ];
+        for got in paths {
+            assert_eq!(got.unwrap_err().0, FastenErrorCode::ErrBadJson, "{row}");
+        }
+    }
+    let msg = status(|e| unsafe { fasten_store_insert(h.0, cs("{}").as_ptr(), e) }).unwrap_err().1;
+    assert!(msg.contains("missing field `wire_version`"), "{msg}");
+    let mut drained: c_int = 0;
+    assert_eq!(unsafe { fasten_drainer_flush(h.0, 5_000, &mut drained, null_mut()) }, FastenErrorCode::Ok);
+    unsafe { fasten_drainer_close(h.0) };
+    assert!(chain_rows(&h).is_empty());
+}
+
+/// Queue `rows` through a drainer on `h`, with `on_stored` when given, and
+/// wait until they are written.
+fn drain(h: &Handle, rows: &[String], on_stored: Option<RowFn>, userdata: *mut c_void) {
+    let rc = unsafe { fasten_drainer_start(h.0, null(), None, null_mut(), on_stored, userdata, null_mut()) };
+    assert_eq!(rc, FastenErrorCode::Ok);
+    for row in rows {
+        assert_eq!(status(|e| unsafe { fasten_drainer_enqueue(h.0, cs(row).as_ptr(), e) }), Ok(String::new()));
+    }
+    let mut drained: c_int = 0;
+    assert_eq!(unsafe { fasten_drainer_flush(h.0, 10_000, &mut drained, null_mut()) }, FastenErrorCode::Ok);
+    assert_eq!(drained, 1);
+    unsafe { fasten_drainer_close(h.0) };
+}
+
+extern "C" fn record(row: *const c_char, userdata: *mut c_void) {
+    let rows = unsafe { &*userdata.cast::<std::sync::Mutex<Vec<String>>>() };
+    rows.lock().unwrap().push(unsafe { CStr::from_ptr(row) }.to_str().unwrap().to_owned());
+}
+
+/// The rows of `h` hold every awkward token and verify.
+fn assert_kept(h: &Handle, n: usize) {
+    let back = chain_rows(h);
+    assert_eq!(back.len(), n);
+    back.iter().for_each(|r| assert_tokens(r));
+    let v = verify(&array(&back), None, false);
+    assert_eq!((v["ok"].clone(), v["sealed_rows"].clone()), (json!(true), json!(n)), "{v}");
+}
+
+/// Rows queued through the drainer keep every awkward token: in a SQLite
+/// store, in the rows `on_stored` gets, and through a callback store whose
+/// callback stores the row in its own store, as Python's and Go's do.
+#[test]
+fn the_drainer_keeps_the_detail_as_written() {
+    let rows = |node: &str| [wire(0, &format!("{node}-1"), node, AWKWARD_DETAIL), sealed_chain(&format!("{node}o"), 1, AWKWARD_DETAIL).remove(0)];
+
+    let h = open("sqlite", ":memory:", "audit_log");
+    drain(&h, &rows("q"), None, null_mut());
+    assert_kept(&h, 2);
+
+    let h = open("sqlite", ":memory:", "audit_log");
+    let stored = std::sync::Mutex::new(Vec::<String>::new());
+    drain(&h, &rows("s"), Some(record), std::ptr::from_ref(&stored).cast_mut().cast());
+    assert_kept(&h, 2);
+    let stored = stored.into_inner().unwrap();
+    assert_eq!(stored.len(), 2);
+    stored.iter().for_each(|r| assert_tokens(r));
+
+    unsafe extern "C" fn store_into(row: *const c_char, userdata: *mut c_void) -> i32 {
+        let (mut out, mut err): (*mut c_char, *mut c_char) = (null_mut(), null_mut());
+        let rc = unsafe { fasten_store_insert_returning(userdata.cast(), row, &mut out, &mut err) };
+        for p in [out, err] {
+            if !p.is_null() {
+                unsafe { fasten_store_free_str(p) };
+            }
+        }
+        i32::from(rc != FastenErrorCode::Ok)
+    }
+    let target = open("sqlite", ":memory:", "audit_log");
+    let h = Handle(unsafe { fasten_store_from_callback(Some(store_into), target.0.cast(), null_mut()) });
+    drain(&h, &rows("c"), None, null_mut());
+    assert_kept(&target, 2);
 }
 
 /// A row redacted after it was stored comes back from a retry as stored:

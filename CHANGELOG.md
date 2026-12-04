@@ -298,11 +298,13 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ### Fixed: fasten-core stores a row's detail as it was written
 
-- fasten-core: `fasten_store_insert` and `fasten_store_insert_returning`
-  seal and store a row's `detail` as it is written in the row JSON. An
-  integer past 64 bits was stored as a double, and a detail holding an
-  unpaired surrogate was refused. The row `fasten_store_insert_returning`
-  returns carries the detail as stored. Rust: `Store::insert_text` and
+- fasten-core: `fasten_store_insert`, `fasten_store_insert_returning` and
+  the drainer's `fasten_drainer_enqueue` seal and store a row's `detail` as
+  it is written in the row JSON. An integer past 64 bits was stored as a
+  double, and a detail holding an unpaired surrogate was refused. The row
+  `fasten_store_insert_returning` returns, the row an insert callback
+  receives and the row `on_stored` receives keep its number tokens, so
+  Python and Go keep them on the queued path too. Rust: `Store::insert_text` and
   `Store::insert_stored_text` take the detail as JSON text.
 - fasten-core: the `detail` column holds non-ASCII text as it is, however
   the writer escaped it, for rows inserted and rows replicated alike, so

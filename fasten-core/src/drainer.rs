@@ -118,13 +118,21 @@ struct InternalStats {
     degraded_fired: bool,
     dead_lettered_total: usize,
     lost_at_stop_total: usize,
-    dlq: VecDeque<Row>,
+    dlq: VecDeque<Queued>,
+}
+
+/// A queued row, with its detail as JSON text when the caller gave it so,
+/// which the store then writes in place of `row.detail`.
+#[derive(Clone)]
+struct Queued {
+    row: Row,
+    detail: Option<String>,
 }
 
 struct DrainerInner {
     store: Box<dyn Store>,
     cfg: DrainerConfig,
-    queue: Mutex<VecDeque<Row>>,
+    queue: Mutex<VecDeque<Queued>>,
     queue_cv: Condvar,
     flush_cv: Condvar,
     slots: Sem,
@@ -146,8 +154,10 @@ struct DrainerInner {
 pub type SysLog = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Receives each row the drainer stored, as the store holds it: the seq and
-/// chain fields it was given, or for an id already stored, that row.
-pub type StoredRow = Arc<dyn Fn(&Row) + Send + Sync>;
+/// chain fields it was given, or for an id already stored, that row; and
+/// the text of its detail, which the row's own `detail` may not hold
+/// exactly.
+pub type StoredRow = Arc<dyn Fn(&Row, &str) + Send + Sync>;
 
 /// Where the drainer reports: sys events (stderr when `None`), and each
 /// stored row (written through `Store::insert_stored` when set).
@@ -222,6 +232,17 @@ impl Drainer {
     /// Enqueue a row. Blocks when the queue is full (back-pressure).
     /// Returns `false` if the drainer is already stopped (row abandoned).
     pub fn enqueue(&self, row: Row) -> bool {
+        self.push(Queued { row, detail: None })
+    }
+
+    /// [`Drainer::enqueue`], with `detail`, JSON text, stored in place of
+    /// `row.detail` as [`Store::insert_text`] stores it.
+    pub fn enqueue_text(&self, row: Row, detail: String) -> bool {
+        self.push(Queued { row, detail: Some(detail) })
+    }
+
+    fn push(&self, item: Queued) -> bool {
+        let row = &item.row;
         if self.inner.stop.load(Ordering::SeqCst) {
             self.inner.sys_event("error", "audit_drain_abandoned", &serde_json::json!({
                 "reason": "drainer_stopped",
@@ -284,7 +305,7 @@ impl Drainer {
             }));
             return false;
         }
-        q.push_back(row);
+        q.push_back(item);
         self.inner.queue_cv.notify_one();
         true
     }
@@ -412,7 +433,7 @@ fn drain_loop(inner: &Arc<DrainerInner>) {
 
 fn drain_rows(inner: &Arc<DrainerInner>) {
     loop {
-        let row = {
+        let item = {
             let mut q = lock_or_recover(&inner.queue);
             loop {
                 if let Some(r) = q.pop_front() {
@@ -429,28 +450,26 @@ fn drain_rows(inner: &Arc<DrainerInner>) {
             }
         };
 
+        let row = &item.row;
         let mut attempt = 0usize;
         let in_shutdown = inner.stop.load(Ordering::Relaxed);
 
         loop {
             // Don't let a panicking Store impl kill the thread.
-            let call = panic::catch_unwind(panic::AssertUnwindSafe(|| match &inner.on_stored {
-                Some(_) => inner.store.insert_stored(&row).map(Some),
-                None => inner.store.insert(&row).map(|()| None),
-            }));
+            let call = panic::catch_unwind(panic::AssertUnwindSafe(|| store_row(inner, &item)));
             let Ok(result) = call else {
                 if in_shutdown || inner.stop.load(Ordering::Acquire) {
-                    on_lost_at_stop(inner, &row, "panic");
+                    on_lost_at_stop(inner, row, "panic");
                 } else {
-                    on_dead_letter(inner, &row, attempt + 1, "store.insert panicked");
+                    on_dead_letter(inner, &item, attempt + 1, "store.insert panicked");
                 }
                 break;
             };
             match result {
                 Ok(stored) => {
-                    if let (Some(hook), Some(stored)) = (&inner.on_stored, stored) {
+                    if let (Some(hook), Some((stored, detail))) = (&inner.on_stored, stored) {
                         // A panicking host hook must not take the drain thread down.
-                        let _ = panic::catch_unwind(panic::AssertUnwindSafe(|| hook(&stored)));
+                        let _ = panic::catch_unwind(panic::AssertUnwindSafe(|| hook(&stored, &detail)));
                     }
                     on_success(inner);
                     break;
@@ -461,11 +480,11 @@ fn drain_rows(inner: &Arc<DrainerInner>) {
                     // Spec §10: no retry once stopping. Spec §3: no retry for
                     // a row the store rejected.
                     if in_shutdown || inner.stop.load(Ordering::Acquire) {
-                        on_lost_at_stop(inner, &row, &error_type(&e));
+                        on_lost_at_stop(inner, row, &error_type(&e));
                         break;
                     }
-                    if attempt >= inner.cfg.max_attempts || rejected(&e, &row) {
-                        on_dead_letter(inner, &row, attempt, &msg);
+                    if attempt >= inner.cfg.max_attempts || rejected(&e, row) {
+                        on_dead_letter(inner, &item, attempt, &msg);
                         break;
                     }
                     // Sleep the backoff on_failure reported, in short steps so
@@ -481,6 +500,22 @@ fn drain_rows(inner: &Arc<DrainerInner>) {
                 }
             }
         }
+    }
+}
+
+/// Write `item` through the store; with an `on_stored` hook, through
+/// `insert_stored`, returning the row as stored and its detail text.
+fn store_row(inner: &DrainerInner, item: &Queued) -> Result<Option<(Row, String)>, Error> {
+    let store = &inner.store;
+    match (&inner.on_stored, &item.detail) {
+        (Some(_), Some(detail)) => store.insert_stored_text(&item.row, detail).map(Some),
+        (Some(_), None) => {
+            let stored = store.insert_stored(&item.row)?;
+            let detail = serde_json::to_string(&stored.detail)?;
+            Ok(Some((stored, detail)))
+        }
+        (None, Some(detail)) => store.insert_text(&item.row, detail).map(|()| None),
+        (None, None) => store.insert(&item.row).map(|()| None),
     }
 }
 
@@ -629,10 +664,10 @@ fn on_failure(inner: &DrainerInner, msg: &str, attempt: usize) -> Duration {
     backoff
 }
 
-fn on_dead_letter(inner: &DrainerInner, row: &Row, attempts: usize, msg: &str) {
+fn on_dead_letter(inner: &DrainerInner, item: &Queued, attempts: usize, msg: &str) {
     // As in on_success, the event goes out before the row counts as handled.
     inner.sys_event("error", "audit_drain_dead_letter", &serde_json::json!({
-        "row_id": row.id,
+        "row_id": item.row.id,
         "attempt_count": attempts,
         "last_error": msg,
     }));
@@ -641,7 +676,7 @@ fn on_dead_letter(inner: &DrainerInner, row: &Row, attempts: usize, msg: &str) {
     if st.dlq.len() >= DLQ_RING_SIZE {
         st.dlq.pop_front();
     }
-    st.dlq.push_back(row.clone());
+    st.dlq.push_back(item.clone());
     // The next row starts its own retries, and its first failure reports
     // audit_drain_failed again. failure_burst_at is kept until a row is
     // stored, so that success reports audit_drain_recovered.

@@ -208,9 +208,13 @@ void fasten_store_close(FastenStore* store);
  *
  * detail is sealed and stored as it is written in row_json, so each number
  * token and string in it is kept: an integer past 64 bits, 75.0 and an
- * unpaired surrogate included. timestamp, and shipped_at when set, are
- * stored in the wire form (UTC, six fractional digits); one that is not
- * RFC 3339 is FASTEN_ERR_ROW_REJECTED.
+ * unpaired surrogate included. A detail holding NaN, Infinity or a number
+ * out of the double range, a missing detail, and a key given twice are
+ * FASTEN_ERR_BAD_JSON. timestamp, and shipped_at when set, are stored in
+ * the wire form (UTC, six fractional digits); one that is not RFC 3339 is
+ * FASTEN_ERR_ROW_REJECTED. A callback store (fasten_store_from_callback)
+ * passes its callback the row with detail as written in row_json, and
+ * does not check the timestamps.
  *
  * @param store    Non-null handle returned by fasten_store_connect().
  * @param row_json UTF-8 JSON object matching the fasten wire schema.
@@ -1123,7 +1127,9 @@ int32_t fasten_meta_of_buf(
 
 /**
  * Callback invoked by the drainer for each row insert, on the drain thread.
- * `row_json` is valid only for the duration of the call.
+ * `row_json` is valid only for the duration of the call. Its detail is as
+ * written in the row given to fasten_drainer_enqueue or
+ * fasten_store_insert, so storing `row_json` keeps each number token.
  * Return 0 = success; FASTEN_INSERT_REJECTED (or any negative value) = the
  * store rejected this row, so it is dead-lettered without retry; any
  * positive value = error, retried up to max_attempts.
@@ -1163,9 +1169,9 @@ typedef void (*FastenSysLogFn)(const char* event_json, void* userdata);
 
 /**
  * Receives one row the drainer stored, as a NUL-terminated JSON object: the
- * row as the store holds it, with the seq and chain fields it was given, or
- * for an id already stored, that row. The string is valid only during the
- * call.
+ * row as the store holds it, with the seq and chain fields it was given and
+ * its detail as stored, or for an id already stored, that row. The string
+ * is valid only during the call.
  */
 typedef void (*FastenStoredRowFn)(const char* row_json, void* userdata);
 
@@ -1230,6 +1236,8 @@ FastenErrorCode fasten_drainer_start(
  * FASTEN_ERR_NULL_ARG when no drainer is installed, and
  * FASTEN_ERR_DRAINER_STOPPED when the drainer is stopping and the row was
  * not queued; in both cases the caller should store the row itself.
+ * row_json is checked, and its detail later stored, as fasten_store_insert()
+ * does; a row it refuses is FASTEN_ERR_BAD_JSON here and is not queued.
  *
  * @param store    Non-null handle.
  * @param row_json UTF-8 JSON object matching the fasten wire schema.
