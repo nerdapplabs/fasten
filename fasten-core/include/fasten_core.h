@@ -403,8 +403,9 @@ FastenErrorCode fasten_store_max_monotonic_seq(
 
 /**
  * List rows a PII retention horizon would redact: timestamp < before, code
- * in codes, detail not already redacted. Sealed rows (a non-empty hash) are
- * never listed.
+ * in codes, detail not already redacted, and detail outside any hash: an
+ * unsealed row, or a form "2" row, whose hash covers the detail's
+ * commitment. A sealed form "1" row is never listed.
  *
  * @param store          Non-null handle.
  * @param before_iso8601 ISO-8601 UTC cutoff; rows strictly older qualify.
@@ -412,8 +413,8 @@ FastenErrorCode fasten_store_max_monotonic_seq(
  * @param out_json       On success: heap-allocated JSON array of
  *                       {"id": "...", "monotonic_seq": n}, ordered by
  *                       monotonic_seq. Free with fasten_store_free_str().
- * @param out_skipped    On success: number of matching sealed rows left out
- *                       of out_json. May be NULL.
+ * @param out_skipped    On success: number of matching sealed form "1" rows
+ *                       left out of out_json. May be NULL.
  * @param out_err        Set on error; may be NULL.
  *
  * @return  FASTEN_OK on success, error code otherwise (out_err set).
