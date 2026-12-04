@@ -204,7 +204,9 @@ void test_failed_commit_does_not_wedge_the_store() {
         store.insert(first);
 
         int ready[2], done[2];
-        assert(pipe(ready) == 0 && pipe(done) == 0);
+        int rc_ready = pipe(ready);
+        int rc_done = pipe(done);
+        assert(rc_ready == 0 && rc_done == 0);
         const pid_t pid = fork();
         if (pid == 0) {
             sqlite3* reader = nullptr;
@@ -379,7 +381,7 @@ void test_minted_ids_do_not_repeat() {
 void test_forked_child_mints_different_ids() {
     fasten::detail_::mint_id_bytes(10);
     int fds[2];
-    assert(pipe(fds) == 0);
+    { int rc = pipe(fds); assert(rc == 0); (void)rc; }
     const pid_t pid = fork();
     if (pid == 0) {
         const std::string id = fasten::detail_::mint_id_bytes(10);

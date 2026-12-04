@@ -57,6 +57,9 @@ option(FASTEN_BUILD_TESTS "Build smoke tests" OFF)
 if(FASTEN_BUILD_TESTS)
     enable_testing()
 
+    # The smoke tests check with assert(); a Release build's NDEBUG would
+    # compile every check, and any call inside one, away.
+    add_compile_options(-UNDEBUG)
     add_executable(pii_in_detail_smoke tests/pii_in_detail_smoke.cpp)
     target_link_libraries(pii_in_detail_smoke PRIVATE fasten)
     if(UNIX AND NOT APPLE)
