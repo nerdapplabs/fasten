@@ -343,6 +343,55 @@ mod tests {
         assert_ne!(code, FastenErrorCode::Ok);
     }
 
+    /// `fasten_redact_full` with no options; the output text, or panics.
+    fn redact_full_text(input: &str) -> String {
+        let input = CString::new(input).unwrap();
+        let mut out: *mut c_char = ptr::null_mut();
+        let code = unsafe {
+            fasten_redact_full(input.as_ptr(), ptr::null(), ptr::null(), ptr::null(), &mut out, ptr::null_mut())
+        };
+        assert_eq!(code, FastenErrorCode::Ok);
+        let json = unsafe { CStr::from_ptr(out) }.to_str().unwrap().to_owned();
+        unsafe { super::super::fasten_store_free_str(out) };
+        json
+    }
+
+    /// `fasten_redact` and the `_buf` variant; the output text, or panics.
+    fn redact_default_text(input: &str) -> String {
+        let c_input = CString::new(input).unwrap();
+        let mut out: *mut c_char = ptr::null_mut();
+        let code = unsafe { fasten_redact(c_input.as_ptr(), &mut out, ptr::null_mut()) };
+        assert_eq!(code, FastenErrorCode::Ok);
+        let json = unsafe { CStr::from_ptr(out) }.to_str().unwrap().to_owned();
+        unsafe { super::super::fasten_store_free_str(out) };
+        let mut buf = vec![0u8; input.len() * 4 + 64];
+        let mut err = [0u8; 256];
+        let n = unsafe {
+            fasten_redact_buf(c_input.as_ptr(), buf.as_mut_ptr(), buf.len() as u32, err.as_mut_ptr(), 256)
+        };
+        assert_eq!(std::str::from_utf8(&buf[..usize::try_from(n).unwrap()]).unwrap(), json);
+        json
+    }
+
+    /// Every number token and string survives the C ABI as written: an
+    /// integer past 64 bits, 75.0, -0, an unpaired surrogate and non-ASCII.
+    #[test]
+    fn number_tokens_and_strings_survive() {
+        let input = "{\"big\":123456789012345678901234567890,\"f\":75.0,\"s\":\"\\udcff\",\"t\":\"caf\u{e9} \u{65e5}\u{672c}\",\"z\":-0}";
+        assert_eq!(redact_opts(input, None), (FastenErrorCode::Ok, input.to_owned()));
+        assert_eq!(redact_opts(input, Some(r#"{"check_numbers":true}"#)), (FastenErrorCode::Ok, input.to_owned()));
+        assert_eq!(redact_full_text(input), input);
+        assert_eq!(redact_default_text(input), input);
+    }
+
+    /// Escaped non-ASCII comes out as the text itself, as before.
+    #[test]
+    fn escaped_non_ascii_comes_out_unescaped() {
+        let (code, out) = redact_opts(r#"{"t":"caf\u00e9","p":"x","password":"y"}"#, None);
+        assert_eq!(code, FastenErrorCode::Ok);
+        assert_eq!(out, "{\"p\":\"x\",\"password\":\"***\",\"t\":\"caf\u{e9}\"}");
+    }
+
     /// A bad value pattern from the host is an `ErrBadJson` naming the
     /// pattern, not an internal panic; the next good call still works.
     #[test]

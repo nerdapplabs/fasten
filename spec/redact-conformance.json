@@ -1,6 +1,6 @@
 {
   "version": "1",
-  "description": "Cross-language redaction conformance corpus. Every SDK MUST pass every case. The Rust implementation in fasten-core/src/redact.rs is canonical. Input and expected are JSON-serialisable objects. Value-shape tests use the neutral key 'note' so key-pattern redaction does not interfere. NOTE: The Stripe live-key case (sk_live_[A-Za-z0-9]{24,}) is intentionally absent — JSON cannot use string concatenation so the literal would trigger GitHub push protection. Each SDK covers it via a runtime-constructed test in its own test suite. A case with \"check_numbers\": true runs with the option that checks numbers with no fractional part against the card rule; without it the option is off, the default.",
+  "description": "Cross-language redaction conformance corpus. Every SDK MUST pass every case. The Rust implementation in fasten-core/src/redact.rs is canonical. Input and expected are JSON-serialisable objects. Value-shape tests use the neutral key 'note' so key-pattern redaction does not interfere. NOTE: The Stripe live-key case (sk_live_[A-Za-z0-9]{24,}) is intentionally absent: JSON cannot use string concatenation so the literal would trigger GitHub push protection. Each SDK covers it via a runtime-constructed test in its own test suite. A case with \"check_numbers\": true runs with the option that checks numbers with no fractional part against the card rule; without it the option is off, the default.",
   "replacement": "***",
   "cases": [
     {
@@ -995,6 +995,19 @@
       "group": "safe",
       "input":    {"order_id": 4175167669791},
       "expected": {"order_id": 4175167669791}
+    },
+    {
+      "name": "safe_numbers_kept_as_written",
+      "group": "safe",
+      "input":    {"big": 123456789012345678901234567890, "f": 75.0},
+      "expected": {"big": 123456789012345678901234567890, "f": 75.0}
+    },
+    {
+      "name": "safe_numbers_kept_as_written_check_numbers",
+      "group": "safe",
+      "check_numbers": true,
+      "input":    {"big": 123456789012345678901234567890, "f": 75.0},
+      "expected": {"big": 123456789012345678901234567890, "f": 75.0}
     }
   ]
 }

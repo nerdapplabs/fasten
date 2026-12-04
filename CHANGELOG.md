@@ -322,6 +322,15 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   removed: use the Python, Go, JS or Swift SDK, which call the store's C
   ABI themselves. The Java binding stays.
 
+### Fixed: fasten-core redaction keeps number tokens and strings as written
+
+- fasten-core: `fasten_redact`, `fasten_redact_full`, `fasten_redact_opts`
+  and their `_buf` variants write every number and string they do not
+  redact as it is in the input: an integer past 64 bits keeps its digits,
+  `75.0` stays `75.0`, `-0` and `1E+2` are kept, and an unpaired surrogate
+  such as `"\udcff"` is kept instead of failing the call. Keys stay sorted
+  and non-ASCII text stays unescaped.
+
 ### Changed: fasten-core's Java binding is named fasten-core
 
 - Java binding (`fasten-core/bindings/java`): the artifact is

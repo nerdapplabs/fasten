@@ -277,6 +277,17 @@ impl Json {
             _ => None,
         }
     }
+
+    /// Whether every number in the value is one `serde` reads: not `NaN`,
+    /// `Infinity` or past the f64 range.
+    pub fn is_finite(&self) -> bool {
+        match self {
+            Json::Number(tok) => tok.parse::<f64>().is_ok_and(f64::is_finite),
+            Json::Array(items) => items.iter().all(Json::is_finite),
+            Json::Object(map) => map.values().all(Json::is_finite),
+            Json::Null | Json::Bool(_) | Json::String(_) => true,
+        }
+    }
 }
 
 /// Numbers take the text `serde_json` writes for them, which is also what the
@@ -536,6 +547,9 @@ const STORED: Canon = Canon { py_numbers: false, escape_del: true, ascii: false 
 const GO_RAW_DEL: Canon = Canon { py_numbers: false, escape_del: false, ascii: true };
 // DEL written raw with CPython's numbers, which Python's verifier accepts.
 const PY_RAW_DEL: Canon = Canon { py_numbers: true, escape_del: false, ascii: true };
+// Numbers as stored and text as it is with DEL raw: what serde_json writes
+// for a string, so redacted text reads as it did through serde_json.
+const PLAIN: Canon = Canon { py_numbers: false, escape_del: false, ascii: false };
 
 impl Canon {
     fn render(self, v: &Json) -> String {
@@ -618,6 +632,14 @@ impl Canon {
 /// are escaped. Parsing the text gives `v` back.
 pub fn stored_json(v: &Json) -> String {
     STORED.render(v)
+}
+
+/// `v` as redaction writes it: sorted keys, no whitespace, each number
+/// token as it is held and text as it is. Only `"`, `\`, control
+/// characters and an unpaired surrogate are escaped, as `serde_json` escapes
+/// a string. Parsing the text gives `v` back.
+pub fn plain_json(v: &Json) -> String {
+    PLAIN.render(v)
 }
 
 /// Canonical JSON of `v`: sorted keys, no whitespace, non-ASCII and DEL

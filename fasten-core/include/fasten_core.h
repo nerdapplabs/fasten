@@ -894,6 +894,16 @@ const char* fasten_store_version(void);
  * Stripe live key, OpenAI key, Slack token, URL credentials, Authorization
  * value, credit-card (Luhn-validated).
  *
+ * The output has its object keys sorted by code point and no whitespace.
+ * Every number token and string not redacted is written as it is in
+ * in_json: an integer past 64 bits, 75.0, -0, 1E+2 and an unpaired
+ * surrogate escape such as "\udcff" are kept. Strings are written with
+ * non-ASCII text as it is; only '"', '\', control characters and an
+ * unpaired surrogate are escaped. NaN, Infinity, a number past the double
+ * range and nesting deeper than 128 are FASTEN_ERR_BAD_JSON; a key given
+ * twice keeps its last value. The same holds for every redaction function
+ * below.
+ *
  * @param in_json   NUL-terminated UTF-8 JSON (object, array, or scalar).
  * @param out_json  On success: set to heap-allocated redacted JSON.
  *                  Free with fasten_store_free_str(). May be NULL.

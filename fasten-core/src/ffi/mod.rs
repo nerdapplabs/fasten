@@ -348,20 +348,10 @@ pub(crate) fn row_and_detail(json: &str) -> Result<(Row, &str), Error> {
     }
     let row: Row = serde_json::from_str(&format!("{{{}}}", fields.join(",")))?;
     let detail = detail.ok_or_else(|| Error::BadRow("missing field `detail`".into()))?;
-    if !finite(&crate::chain::Json::parse(detail)?) {
+    if !crate::chain::Json::parse(detail)?.is_finite() {
         return Err(Error::BadRow(format!("row {}: detail holds NaN, Infinity or a number out of range", row.id)));
     }
     Ok((row, detail))
-}
-
-fn finite(v: &crate::chain::Json) -> bool {
-    use crate::chain::Json;
-    match v {
-        Json::Number(tok) => tok.parse::<f64>().is_ok_and(f64::is_finite),
-        Json::Array(items) => items.iter().all(finite),
-        Json::Object(map) => map.values().all(finite),
-        Json::Null | Json::Bool(_) | Json::String(_) => true,
-    }
 }
 
 /// `row` as wire JSON with `detail`, JSON text, as its detail in place of
