@@ -210,15 +210,29 @@ pub fn build(input: &str) -> Result<String, Error> {
         return Err(Error::InvalidMetaValue(b.code, "severity", severity, "debug,info,warn,error,critical"));
     }
 
-    let detail = match Json::parse(detail_text)? {
-        Json::Null => Json::Object(std::collections::BTreeMap::new()),
-        d @ Json::Object(_) => d,
-        _ => return Err(Error::BadRow("detail must be a JSON object".into())),
+    // A detail nested past the parser's limit goes to redaction as compact
+    // text, as fasten_redact_opts takes it: over max_bytes it is the
+    // truncation marker, else the unredactable marker when asked for, else
+    // an error.
+    let detail = match Json::parse(detail_text) {
+        Ok(Json::Null) => Some(Json::Object(std::collections::BTreeMap::new())),
+        Ok(d @ Json::Object(_)) => Some(d),
+        Ok(_) => return Err(Error::BadRow("detail must be a JSON object".into())),
+        Err(_) if detail_text.starts_with('{') => None,
+        Err(e) => return Err(e.into()),
     };
     let detail_text = if b.meta.pii_in_detail {
-        let Json::Object(mut kept) = detail else { unreachable!("detail is an object") };
-        kept.retain(|k, _| k.as_str().is_some_and(|k| b.meta.detail_passthrough_keys.iter().any(|p| p == k)));
-        let redacted = crate::redact::redact_with(&plain_json(&Json::Object(kept)), &b.redact)?;
+        let passthrough = |k: &crate::chain::JsonString| k.as_str().is_some_and(|k| b.meta.detail_passthrough_keys.iter().any(|p| p == k));
+        let kept = if let Some(Json::Object(mut kept)) = detail {
+            kept.retain(|k, _| passthrough(k));
+            plain_json(&Json::Object(kept))
+        } else {
+            let members = Json::object_members(detail_text)?;
+            let kept: Vec<&str> = members.iter().filter(|(k, _)| passthrough(k)).map(|(_, (member, _))| *member).collect();
+            let kept = format!("{{{}}}", kept.join(","));
+            Json::parse(&kept).map_or_else(|_| compact(&kept), |k| plain_json(&k))
+        };
+        let redacted = crate::redact::redact_with(&kept, &b.redact)?;
         let mut out = match Json::parse(&redacted)? {
             Json::Object(map) => map,
             _ => std::collections::BTreeMap::new(),
@@ -227,7 +241,8 @@ pub fn build(input: &str) -> Result<String, Error> {
         out.insert("_pii_in_detail".into(), Json::Bool(true));
         plain_json(&Json::Object(out))
     } else {
-        crate::redact::redact_with(&plain_json(&detail), &b.redact)?
+        let text = detail.as_ref().map_or_else(|| compact(detail_text), plain_json);
+        crate::redact::redact_with(&text, &b.redact)?
     };
 
     let id = mint_event_id()?;
@@ -265,6 +280,24 @@ pub fn build(input: &str) -> Result<String, Error> {
         extra: std::collections::HashMap::new(),
     };
     crate::ffi::row_with_detail(&row, &detail_text)
+}
+
+/// Well-formed JSON `text` without the whitespace between its tokens.
+fn compact(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let (mut in_string, mut escaped) = (false, false);
+    for c in text.chars() {
+        if in_string {
+            in_string = escaped || c != '"';
+            escaped = !escaped && c == '\\';
+        } else if matches!(c, ' ' | '\t' | '\n' | '\r') {
+            continue;
+        } else {
+            in_string = c == '"';
+        }
+        out.push(c);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -397,6 +430,27 @@ mod tests {
         let (row, detail) = built(&input(true, r#"{"plan":"pro","email":"a@b.c","_redacted":"mine","token":"t"}"#, r#","redact":{"replacement":"[gone]"}"#));
         assert_eq!(row["pii_in_detail"], true);
         assert_eq!(detail, r#"{"_pii_in_detail":true,"_redacted":"***","plan":"pro"}"#);
+    }
+
+    /// A detail nested past the parser's limit is redacted as
+    /// fasten_redact_opts treats it: the truncation marker over max_bytes,
+    /// the unredactable marker when asked for, an error otherwise. A PII
+    /// detail drops it with the other keys it does not pass through.
+    #[test]
+    fn detail_nested_past_the_parser_limit() {
+        let deep = |n: usize| format!("{}1{}", r#"{ "a" : "#.repeat(n), "}".repeat(n));
+        let d = deep(200);
+        let (_, detail) = built(&input(false, &d, r#","redact":{"unredactable_marker":true}"#));
+        assert_eq!(detail, r#"{"_redact_failed":true,"_summary":"<unredactable>"}"#);
+        let (_, detail) = built(&input(false, &d, r#","redact":{"max_bytes":100,"unredactable_marker":true}"#));
+        assert_eq!(detail, r#"{"_truncated":true,"_truncated_bytes":1201,"_max_detail_bytes":100,"_summary":"<truncated 1201 bytes; cap 100>"}"#);
+        assert!(matches!(build(&input(false, &d, "")), Err(Error::BadRow(_))));
+        let (_, detail) = built(&input(true, &format!(r#"{{"plan":"pro","x":{d}}}"#), ""));
+        assert_eq!(detail, r#"{"_pii_in_detail":true,"_redacted":"***","plan":"pro"}"#);
+        let (_, detail) = built(&input(true, &format!(r#"{{"plan":{d}}}"#), r#","redact":{"unredactable_marker":true}"#));
+        assert_eq!(detail, r#"{"_pii_in_detail":true,"_redact_failed":true,"_redacted":"***","_summary":"<unredactable>"}"#);
+        assert!(build(&input(false, r#"{"a":[1,}"#, "")).is_err());
+        assert!(build(&input(false, r#"{"a":1"#, "")).is_err());
     }
 
     #[test]

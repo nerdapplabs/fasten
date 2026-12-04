@@ -204,7 +204,9 @@ impl Json {
     /// The members of the JSON object `text`, each as its text in `text`:
     /// the whole `"key": value` member, and the value alone. Parsed as
     /// [`Json::parse`] parses, except that a repeated key is an error, as
-    /// `serde` refuses one in a row. Text that is not an object is an error.
+    /// `serde` refuses one in a row, and a value is checked to be well formed
+    /// at any depth, so one nested past [`Json::parse`]'s limit is left for
+    /// its reader to refuse or not. Text that is not an object is an error.
     pub fn object_members(text: &str) -> Result<BTreeMap<JsonString, (&str, &str)>, ChainError> {
         let mut p = Parser { src: text, pos: 0 };
         p.skip_ws();
@@ -231,7 +233,7 @@ impl Json {
                 p.pos += 1;
                 p.skip_ws();
                 let value = p.pos;
-                p.value(1)?;
+                p.skip()?;
                 if members.insert(key, (&text[start..p.pos], &text[value..p.pos])).is_some() {
                     p.pos = start;
                     return Err(p.err("duplicate object key"));
@@ -348,6 +350,69 @@ impl Parser<'_> {
             Some(_) => Err(self.err("unexpected character")),
             None => Err(self.err("unexpected end")),
         }
+    }
+
+    /// Step over one value, checking it is well formed, without building it
+    /// and without a depth limit: the open containers are kept on a heap
+    /// stack, not the call stack.
+    fn skip(&mut self) -> Result<(), ChainError> {
+        let mut open: Vec<u8> = Vec::new();
+        loop {
+            self.skip_ws();
+            match self.peek() {
+                Some(c @ (b'{' | b'[')) => {
+                    let close = if c == b'{' { b'}' } else { b']' };
+                    self.pos += 1;
+                    self.skip_ws();
+                    if self.peek() == Some(close) {
+                        self.pos += 1;
+                    } else {
+                        open.push(close);
+                        if close == b'}' {
+                            self.key()?;
+                        }
+                        continue;
+                    }
+                }
+                _ => {
+                    self.value(0)?;
+                }
+            }
+            loop {
+                let Some(&close) = open.last() else { return Ok(()) };
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => {
+                        self.pos += 1;
+                        if close == b'}' {
+                            self.key()?;
+                        }
+                        break;
+                    }
+                    Some(c) if c == close => {
+                        self.pos += 1;
+                        open.pop();
+                    }
+                    _ if close == b'}' => return Err(self.err("expected ',' or '}'")),
+                    _ => return Err(self.err("expected ',' or ']'")),
+                }
+            }
+        }
+    }
+
+    /// An object key and its `:`.
+    fn key(&mut self) -> Result<(), ChainError> {
+        self.skip_ws();
+        if self.peek() != Some(b'"') {
+            return Err(self.err("expected an object key"));
+        }
+        self.string()?;
+        self.skip_ws();
+        if self.peek() != Some(b':') {
+            return Err(self.err("expected ':'"));
+        }
+        self.pos += 1;
+        Ok(())
     }
 
     fn literal(&mut self, word: &str, value: Json) -> Result<Json, ChainError> {

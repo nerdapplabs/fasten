@@ -946,7 +946,11 @@ FastenErrorCode fasten_mint_id(
  * redacted whole. Redaction is fasten_redact_opts() with "redact": an
  * oversize detail is the truncation marker (with the two PII markers added
  * for a PII code), sized as the compact JSON of the detail (the kept keys
- * for a PII code).
+ * for a PII code). A detail nested deeper than 128 levels is no error in
+ * itself: over max_bytes it is the truncation marker, else with
+ * "unredactable_marker" the unredactable marker, else FASTEN_ERR_BAD_JSON,
+ * as fasten_redact_opts() treats it; for a PII code only the kept keys
+ * count.
  *
  * @return FASTEN_OK; FASTEN_ERR_BAD_JSON for input that is not that object
  *   (a field of the wrong type, a string with an unpaired surrogate outside
