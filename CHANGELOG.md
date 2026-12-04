@@ -277,7 +277,7 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   given; an unknown key is an error. `on_stored` receives each row as the
   store sealed it.
 - fasten-core: a PostgreSQL store, audit or log, holds up to 4 connections
-  (`{"pool_size": n}` when opening sets another number), so overlapping
+  (`{"pool_size": n}` when opening sets another, 1 to 64), so overlapping
   reads do not wait for each other or for a write. Connections open as
   calls overlap; when the server refuses another, the call waits for one
   the store already has. Writes on one node still make one chain.
@@ -290,9 +290,15 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `spec/store-schema.json`, and generated into fasten-core. A new audit
   table also gets
   `idx_<table>_unshipped` (rows not yet shipped) and `idx_<table>_pii`
-  (rows with personal data), as the Python, Go and JS tables have, and
-  opening an existing table adds whichever it lacks. A PostgreSQL table
-  whose `pii_in_detail` is a boolean keeps working
+  (rows with personal data), as the Python, Go and JS tables have.
+  Opening an existing SQLite table adds whichever it lacks. Opening an
+  existing PostgreSQL table adds them only when it adds a missing column
+  or another index too, so a table that lacks only these two opens
+  without DDL; its owner creates them with
+  `CREATE INDEX idx_<table>_unshipped ON <table>(shipped_at) WHERE shipped_at IS NULL`
+  and
+  `CREATE INDEX idx_<table>_pii ON <table>(pii_in_detail) WHERE pii_in_detail = 1`.
+  A PostgreSQL table whose `pii_in_detail` is a boolean keeps working
   without the `pii` index.
 
 ### Fixed: fasten-core stores a row's detail as written
@@ -304,6 +310,11 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   returns, an insert callback receives and `on_stored` receives. Rust:
   `Store::insert_text` and `Store::insert_stored_text` take the detail as
   JSON text.
+- fasten-core: `fasten_store_query` and `fasten_store_list_unshipped`
+  return such a detail with only what their row JSON cannot hold changed:
+  an unpaired surrogate reads as U+FFFD and a number past a double
+  (`NaN`, `1e400`) as null; the rest of the detail is kept.
+  `fasten_store_read` and `fasten_store_chain_rows` return it as stored.
 - fasten-core: the `detail` column holds non-ASCII text as it is, however
   the writer escaped it, for rows inserted and replicated alike, so search
   finds it.
@@ -361,11 +372,12 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   database file through another SQLite library in the same process while
   the store is open: the two do not see each other's file locks.
 
-### Changed: C++'s audit stores are fasten-core's
+### Changed: C++'s audit stores are fasten-core's (breaking for C++ callers)
 
 - C++: `SqliteStore` and `PostgresStore` are fasten-core's stores, with the
   same constructors and calls: link `-lfasten_core -pthread` only, without
-  sqlite3 or libpq.
+  sqlite3 or libpq. The PostgreSQL connection string no longer goes through
+  libpq; see below for what that drops.
 - C++: rows are sealed into each node's hash chain as they are stored, so
   `fasten verify` checks a C++ table. They are sealed under form "2", so
   redaction keeps them verifiable.
@@ -388,7 +400,7 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - Rust: `PostgresStore` is fasten-core's PostgreSQL store, as `SqliteStore`
   is SQLite's; the SDK does not depend on the `postgres` crate. It holds up
   to 4 connections; `PostgresStore::with_pool_size`
-  sets another number.
+  sets another number, at most 64.
 - Rust: a new PostgreSQL table enforces one row per node and seq with
   `uq_<table>_node_seq`, and gets the `unshipped` and `pii` indexes.
 - Rust: a write whose connection ends during COMMIT runs once more on a

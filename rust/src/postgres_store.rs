@@ -116,6 +116,17 @@ mod tests {
         assert!(!err.contains("s3cret"), "{err}");
     }
 
+    /// A pool size above the cap fails before connecting, not on allocating
+    /// a slot per unit.
+    #[test]
+    fn pool_size_above_the_cap_is_refused() {
+        let err = super::PostgresStore::with_pool_size("postgres://nobody@127.0.0.1:1/none", "audit_logs", usize::MAX)
+            .err()
+            .expect("must fail")
+            .to_string();
+        assert!(err.contains("pool size"), "{err}");
+    }
+
     use super::*;
     use fasten_core::chain::{ChainRow, GENESIS};
     use std::collections::HashMap;
