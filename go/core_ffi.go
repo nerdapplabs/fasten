@@ -76,9 +76,10 @@ func coreRedactJSONFull(inJSON, extraKeysJSON, replacement string) (string, erro
 }
 
 // coreRedactJSONOpts is coreRedactJSONFull with numbers with no fractional
-// part checked against the card rule too.
-func coreRedactJSONOpts(inJSON, extraKeysJSON, replacement string) (string, error) {
-	opts := map[string]any{"check_numbers": true, "replacement": replacement}
+// part checked against the card rule when numbers is set, and inJSON taken
+// as a row's detail, nested no deeper than a row holds, when detail is set.
+func coreRedactJSONOpts(inJSON, extraKeysJSON, replacement string, numbers, detail bool) (string, error) {
+	opts := map[string]any{"check_numbers": numbers, "detail": detail, "replacement": replacement}
 	if extraKeysJSON != "" {
 		opts["extra_keys"] = json.RawMessage(extraKeysJSON)
 	}

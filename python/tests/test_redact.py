@@ -472,7 +472,7 @@ def test_redaction_failure_is_logged_once_per_error_type(caplog):
     type is logged so a bug there is seen. The value is not in the log."""
     r = Redactor(replacement="<x>")
 
-    def broken(_s):
+    def broken(_s, detail=False):
         raise KeyError("hunter2")
     r._fast_redact_json = broken
     assert r.redact({"note": "a"})["_redact_failed"] is True

@@ -556,12 +556,28 @@ pub(crate) fn detail_value(text: &str) -> serde_json::Value {
 
 /// The `detail` column text for a detail given as JSON text: each number
 /// token and string as written, keys sorted, non-ASCII text unescaped
-/// whatever escapes the writer used, so search matches it.
+/// whatever escapes the writer used, so search matches it. A detail is
+/// parsed as [`crate::chain::Json::parse_detail`] parses it, so a row
+/// stored is one `chain_rows` reads back.
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) fn detail_column(row: &Row, detail: &str) -> Result<String, Error> {
-    crate::chain::Json::parse(detail)
+    crate::chain::Json::parse_detail(detail)
         .map(|v| crate::chain::stored_json(&v))
-        .map_err(|e| Error::RowRejected(format!("row {}: detail: {e}", row.id)))
+        .map_err(|e| detail_rejected(row, &e))
+}
+
+/// The `detail` column text for `row.detail`, as `serde_json` renders it,
+/// refused as [`detail_column`] refuses it.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn rendered_detail(row: &Row) -> Result<String, Error> {
+    let text = serde_json::to_string(&row.detail)?;
+    crate::chain::Json::parse_detail(&text).map_err(|e| detail_rejected(row, &e))?;
+    Ok(text)
+}
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+fn detail_rejected(row: &Row, e: &crate::chain::ChainError) -> Error {
+    Error::RowRejected(format!("row {}: detail: {e}", row.id))
 }
 
 /// `row` with its timestamp, and `shipped_at` when set, in the wire form
@@ -735,7 +751,10 @@ pub fn sealed_columns(row: &ChainRow, pii_in_detail: bool) -> Result<(Row, Strin
         detail_commitment: row.detail_commitment.clone(),
         ..Default::default()
     };
-    Ok((columns, crate::chain::stored_json(&row.detail)))
+    let detail = crate::chain::stored_json(&row.detail);
+    crate::chain::Json::parse_detail(&detail)
+        .map_err(|e| Error::RowRejected(format!("row {}: detail: {e}", row.id)))?;
+    Ok((columns, detail))
 }
 
 /// Selects the hash of a node's sealed row with the highest seq, which its

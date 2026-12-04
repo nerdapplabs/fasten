@@ -779,12 +779,12 @@ class Engine:
             # The markers last, so a passthrough key with a marker's name
             # can't replace it.
             detail = {
-                **self._redactor.redact(kept),
+                **self._redactor.redact(kept, detail=True),
                 "_redacted": "***",
                 "_pii_in_detail": True,
             }
         else:
-            detail = self._redactor.redact(detail)
+            detail = self._redactor.redact(detail, detail=True)
 
         # Build the row with a placeholder seq; the store seals it at insert
         # (see below).

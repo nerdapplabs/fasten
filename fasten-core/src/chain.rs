@@ -972,12 +972,13 @@ impl ChainRow {
 
     /// Build from a row as a store read it and the text of its `detail`
     /// column. Every field but `detail` comes from `row`; `detail` is parsed
-    /// from `detail_text`, so its number tokens and strings are the ones
-    /// that were hashed. This is how the stores build the rows `chain_rows`
+    /// from `detail_text` as [`Json::parse_detail`] parses it, so its number
+    /// tokens and strings are the ones that were hashed and the row reads
+    /// back whole. This is how the stores build the rows `chain_rows`
     /// returns.
     pub fn from_row(row: &Row, detail_text: &str) -> Result<Self, ChainError> {
         let mut out = Self::from(row);
-        out.detail = Json::parse(detail_text)?;
+        out.detail = Json::parse_detail(detail_text)?;
         Ok(out)
     }
 

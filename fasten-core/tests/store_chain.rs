@@ -608,6 +608,54 @@ fn sqlite_foreign_origin_is_refused_and_takes_no_seq() {
 
 /// An insert that fails inside the transaction takes no seq: the next row
 /// gets it and the chain has no gap.
+fn nested(n: usize) -> serde_json::Value {
+    (0..n).fold(serde_json::json!(1), |v, _| serde_json::json!({ "a": v }))
+}
+
+/// A detail as deep as a row's detail may be stores, reads back and
+/// verifies; one level deeper is refused by every insert, and one written
+/// to the table by hand is refused by `chain_rows`: a stored row is one the
+/// chain reads and a row reader parses whole. `put_detail(id, text)` writes
+/// a row's detail column.
+fn assert_detail_depth_limit(store: &dyn Store, put_detail: &dyn Fn(&str, &str)) {
+    let n = "node-deep";
+    let mut kept = row("evt-deep-127", n);
+    kept.detail = nested(127);
+    store.insert(&kept).unwrap();
+    let (rows, result) = verify(store, n);
+    assert!(result.ok, "{result:?}");
+    assert_eq!(rows.len(), 1);
+
+    let mut deep = row("evt-deep-128", n);
+    deep.detail = nested(128);
+    let text = serde_json::to_string(&deep.detail).unwrap();
+    let mut sealed = ChainRow::from(&deep);
+    sealed.monotonic_seq = 2;
+    let sealed = seal(&rows[0].hash, &sealed).unwrap();
+    for (what, r) in [
+        ("insert", store.insert(&deep)),
+        ("insert_stored", store.insert_stored(&deep).map(drop)),
+        ("insert_text", store.insert_text(&deep, &text)),
+        ("insert_stored_text", store.insert_stored_text(&deep, &text).map(drop)),
+        ("insert_sealed", store.insert_sealed(&sealed, false)),
+    ] {
+        assert!(matches!(&r, Err(Error::RowRejected(m)) if m.contains("nested too deeply")), "{what}: {r:?}");
+    }
+    assert_eq!(store.chain_rows(&node(n)).unwrap().len(), 1);
+
+    put_detail("evt-deep-127", &text);
+    let err = store.chain_rows(&node(n)).unwrap_err();
+    assert!(err.to_string().contains("nested too deeply"), "{err}");
+}
+
+#[test]
+fn sqlite_detail_is_no_deeper_than_a_row_holds() {
+    let db = TempDb::new("deep");
+    assert_detail_depth_limit(&db.open(), &|id, text| {
+        db.sql(&format!("UPDATE audit_log SET detail = '{text}' WHERE id = '{id}'"));
+    });
+}
+
 #[test]
 fn sqlite_failed_sealing_insert_takes_no_seq() {
     let db = TempDb::new("abort");
@@ -846,6 +894,16 @@ CREATE INDEX IF NOT EXISTS idx_{table}_node_seq ON {table}(source_node_id, monot
         let mut c = connect_client(dsn).unwrap();
         c.batch_execute(&format!("DROP TABLE IF EXISTS {table}")).unwrap();
         PostgresStore::connect(dsn, table).unwrap()
+    }
+
+    #[test]
+    fn detail_is_no_deeper_than_a_row_holds() {
+        let Some(dsn) = dsn() else { return };
+        let table = "fasten_chain_pg_deep";
+        assert_detail_depth_limit(&fresh(&dsn, table), &|id, text| {
+            let mut c = connect_client(&dsn).unwrap();
+            c.execute(&format!("UPDATE {table} SET detail = $1 WHERE id = $2"), &[&text, &id]).unwrap();
+        });
     }
 
     #[test]

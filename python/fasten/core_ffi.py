@@ -309,19 +309,22 @@ def redact_json_full(
     replacement: Optional[str] = None,
     extra_value_patterns: Optional[list[tuple[str, str]]] = None,
     check_numbers: bool = False,
+    detail: bool = False,
 ) -> str:
     """Redact with custom key patterns, replacement, and value-shape patterns.
     ``check_numbers`` checks numbers with no fractional part against the
-    card rule."""
+    card rule. ``detail`` takes the input as a row's detail, nested no
+    deeper than a row holds."""
     lib    = get_lib()
-    if check_numbers:
+    if check_numbers or detail:
         opts = {
             "extra_keys": extra_keys or [],
             "replacement": replacement or "",
             "extra_value_patterns": [
                 {"pattern": p, "replacement": r} for (p, r) in (extra_value_patterns or [])
             ],
-            "check_numbers": True,
+            "check_numbers": check_numbers,
+            "detail": detail,
         }
         return _call_out_str(lib.fasten_redact_opts, in_json.encode(), json.dumps(opts).encode())
     ek_j   = json.dumps(extra_keys).encode() if extra_keys else None

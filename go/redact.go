@@ -90,12 +90,13 @@ func (e *Engine) redactDetail(d map[string]any) map[string]any {
 
 // redactAuditDetail is redactDetail for an audit row's detail. Numbers come
 // back as json.Number, so the row is sealed and stored with the digits the
-// caller passed: a float64 would round an integer above 2^53.
+// caller passed: a float64 would round an integer above 2^53. A detail
+// nested deeper than its row holds gives the unredactable marker.
 func (e *Engine) redactAuditDetail(d map[string]any) map[string]any {
 	return e.redact(d, true)
 }
 
-func (e *Engine) redact(d map[string]any, exactNumbers bool) map[string]any {
+func (e *Engine) redact(d map[string]any, audit bool) map[string]any {
 	if d == nil {
 		return nil
 	}
@@ -114,8 +115,8 @@ func (e *Engine) redact(d map[string]any, exactNumbers bool) map[string]any {
 	e.redactMu.RUnlock()
 
 	var out string
-	if numbers {
-		out, err = coreRedactJSONOpts(string(b), extra, repl)
+	if numbers || audit {
+		out, err = coreRedactJSONOpts(string(b), extra, repl, numbers, audit)
 	} else if extra != "" || repl != "" {
 		out, err = coreRedactJSONFull(string(b), extra, repl)
 	} else {
@@ -125,7 +126,7 @@ func (e *Engine) redact(d map[string]any, exactNumbers bool) map[string]any {
 		return unredactableMarker()
 	}
 	var result map[string]any
-	if exactNumbers {
+	if audit {
 		result, err = decodeDetail([]byte(out))
 	} else {
 		err = json.Unmarshal([]byte(out), &result)

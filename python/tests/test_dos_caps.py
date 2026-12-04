@@ -2,8 +2,8 @@
 
   1) Per-row byte cap (FASTEN_MAX_DETAIL_BYTES, default 64 KiB). Oversize
      payloads are replaced with a `_truncated: true` marker.
-  2) A dict nested 129+ deep does not crash emit(); it is stored as
-     `<unredactable>`.
+  2) A detail nested deeper than its row holds does not crash emit(); it is
+     stored as `<unredactable>`.
   3) `q=` max_length on /sys, /api, /search: 422 above 1024 chars.
 """
 from __future__ import annotations
@@ -75,6 +75,35 @@ def test_emit_survives_deep_nesting_and_stores_marker():
     )
     # emit does not raise, and the row carries the marker instead of the payload.
     assert row.detail.get("_redact_failed") is True
+
+
+def test_detail_redaction_stops_where_its_row_does():
+    r = Redactor()
+    # _nested(126) is 127 objects, as deep as a row's detail may be.
+    assert r.redact(_nested(126), detail=True) == _nested(126)
+    assert r.redact(_nested(127), detail=True)["_redact_failed"] is True
+    assert r.redact(_nested(127)) == _nested(127)
+    native = {1: _nested(125)}
+    assert r.redact(native, detail=True) == native
+    assert r.redact({1: _nested(126)}, detail=True)["_redact_failed"] is True
+
+
+@pytest.mark.parametrize("strategy", ["raise", "queue"])
+def test_emit_stores_a_detail_at_the_row_limit(strategy):
+    from fasten.store.sqlite import SQLiteStore
+    store = SQLiteStore(":memory:")
+    fasten.init(
+        service_id="svc", node_id="n",
+        audit_store=store,
+        audit_store_failure_strategy=strategy,
+    )
+    kept = fasten.emit(code="USER_CREATED", target="u-1", actor="op", detail=_nested(126))
+    marked = fasten.emit(code="USER_CREATED", target="u-2", actor="op", detail=_nested(127))
+    assert kept.detail == _nested(126)
+    assert marked.detail.get("_redact_failed") is True
+    assert fasten.flush(timeout=5.0)
+    stored = {r.target: r.detail for r in store.query()}
+    assert stored == {"u-1": _nested(126), "u-2": marked.detail}
 
 
 def test_an_oversize_sys_line_keeps_its_envelope(capsys):
