@@ -377,6 +377,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - fasten-core: a row waiting out a retry backoff when
   `fasten_drainer_close_within` gives up is not tried again, so no insert
   starts after the close has returned.
+- fasten-core: `fasten_drainer_start` on another thread while
+  `fasten_drainer_close_within` is still waiting on a stuck insert returns
+  `FASTEN_ERR_DRAINER_STOPPED`, as it does once the close has returned.
 
 ### Added: fasten-core mints event ids and sentinel request ids
 

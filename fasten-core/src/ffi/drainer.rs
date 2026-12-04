@@ -380,11 +380,15 @@ pub unsafe extern "C" fn fasten_drainer_close_within(
         let timeout = Duration::from_millis(timeout_ms);
         let mut report = crate::drainer::StopReport { stopped: true, lost_row_ids: Vec::new() };
         if let Some(d) = swap(&h, None) {
+            let detached = || h.detached.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Listed before the wait, so a start on another thread meanwhile
+            // is refused while this thread may yet be left in its insert.
+            detached().push(Arc::clone(&d));
             report = d.stop_within(timeout);
             // Enqueues still running return promptly once stopped.
             d.wait_calls();
-            if !report.stopped {
-                h.detached.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(Arc::clone(&d));
+            if report.stopped {
+                detached().retain(|o| !Arc::ptr_eq(o, &d));
             }
             let mut r = retiring(&h);
             r.retain(|o| !Arc::ptr_eq(o, &d));

@@ -1483,8 +1483,8 @@ void fasten_drainer_close(FastenStore* store);
  * sys_log or on_stored callback.
  *
  * While that thread is still in its store call, fasten_drainer_start() on
- * this store fails with FASTEN_ERR_DRAINER_STOPPED; once the call returns
- * it succeeds. fasten_store_close() does not wait for the thread: it
+ * this store fails with FASTEN_ERR_DRAINER_STOPPED, from another thread
+ * while this call is still waiting too; once the call returns it succeeds. fasten_store_close() does not wait for the thread: it
  * releases the handle, and the store itself (a SQLite or PostgreSQL
  * connection) is released when the stuck call returns.
  *

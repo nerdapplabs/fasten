@@ -278,6 +278,35 @@ fn c_abi_close_within_a_stuck_callback() {
     }
 }
 
+/// A start on another thread while close_within is still waiting on a
+/// stuck insert is refused, as it is once close_within has returned.
+#[test]
+fn c_abi_start_during_close_within_is_refused() {
+    let host: &'static Host = Box::leak(Box::new(Host { gate: Gate::default(), calls: AtomicUsize::new(0), returned: AtomicBool::new(false) }));
+    let ud = std::ptr::from_ref(host).cast_mut().cast::<c_void>();
+    unsafe {
+        let h = fasten_store_from_callback(Some(insert), ud, null_mut());
+        assert_eq!(start(h), FastenErrorCode::Ok);
+        assert_eq!(fasten_drainer_enqueue(h, row_json("hang").as_ptr(), null_mut()), FastenErrorCode::Ok);
+        host.gate.wait_for_waiter();
+        let addr = h as usize;
+        let closer = thread::spawn(move || fasten_drainer_close_within(addr as *mut FastenStore, 500, null_mut(), null_mut()));
+        thread::sleep(Duration::from_millis(100));
+        assert!(!closer.is_finished());
+        assert_eq!(start(h), FastenErrorCode::ErrDrainerStopped, "started while the old thread is stuck");
+        assert_eq!(closer.join().unwrap(), FastenErrorCode::Ok);
+        assert_eq!(start(h), FastenErrorCode::ErrDrainerStopped);
+        host.gate.open();
+        let t0 = Instant::now();
+        while start(h) != FastenErrorCode::Ok {
+            assert!(t0.elapsed() < Duration::from_secs(5), "start still refused");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(fasten_drainer_close_within(h, 1000, null_mut(), null_mut()), FastenErrorCode::Ok);
+        fasten_store_close(h);
+    }
+}
+
 /// Closing with no drainer installed reports nothing lost.
 #[test]
 fn c_abi_close_within_without_a_drainer() {
