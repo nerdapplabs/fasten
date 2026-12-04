@@ -9,6 +9,7 @@ on:
       - 'spec/**'
       - '.github/workflows/fasten-swift.yml'
       - 'scripts/swift-test-watchdog.sh'
+      - 'tests/integration/swift/ios-link-check/**'
       - '.github/actions/setup-swift/**'
   pull_request:
     paths:
@@ -17,6 +18,7 @@ on:
       - 'spec/**'
       - '.github/workflows/fasten-swift.yml'
       - 'scripts/swift-test-watchdog.sh'
+      - 'tests/integration/swift/ios-link-check/**'
       - '.github/actions/setup-swift/**'
   workflow_call:
 
@@ -118,11 +120,14 @@ jobs:
       - name: Test
         run: sh ../scripts/swift-test-watchdog.sh 600
 
-      # SwiftPM names the schemes it generates; the package-wide one ends in
-      # "-Package". The list is printed so the log shows what was there.
-      - name: Build for iOS devices and the simulator
+      # Building a dynamic library links it, so every symbol the SDK and
+      # fasten-core's static library need on iOS must resolve. The package
+      # has one scheme; the list is printed so the log shows its name.
+      - name: Link a library against the SDK for iOS devices and the simulator
+        working-directory: tests/integration/swift/ios-link-check
         run: |
           xcodebuild -list
-          scheme=$(xcodebuild -list -json | python3 -c 'import json, sys; s = json.load(sys.stdin)["workspace"]["schemes"]; print(next(x for x in s if x.endswith("-Package")))')
+          scheme=$(xcodebuild -list -json | python3 -c 'import json, sys; s = json.load(sys.stdin)["workspace"]["schemes"]; print(next((x for x in ("LinkCheck", "ios-link-check") if x in s), s[0]))')
+          echo "scheme: $scheme"
           xcodebuild -scheme "$scheme" -destination 'generic/platform=iOS' build -quiet
           xcodebuild -scheme "$scheme" -destination 'generic/platform=iOS Simulator' build -quiet
