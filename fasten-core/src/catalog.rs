@@ -48,17 +48,6 @@ fn default_retention() -> String {
     "medium".to_owned()
 }
 
-/// Check a batch of codes for `domain` and normalize them, as
-/// [`CodeRegistry::register`] does before it stores them, without a
-/// registry:
-///
-/// - key must match `UPPER_SNAKE_CASE` (`^[A-Z][A-Z0-9_]*$`)
-/// - an empty `Meta.id` is filled from the key; a set one must match it
-/// - `Meta.domain` must match `domain`
-/// - `pii_in_detail=true` forces `retention_class="short"`
-///
-/// Keys are checked in sorted order, so a batch with several faults always
-/// names the same one.
 /// Values `Meta.severity` may take (spec/row-schema.json).
 pub const SEVERITIES: &[&str] = &["debug", "info", "warn", "error", "critical"];
 /// Values `Meta.retention_class` may take.
@@ -113,6 +102,19 @@ pub fn parse_codes(json: &str) -> Result<Vec<(String, Meta)>, Error> {
     }
 }
 
+/// Check a batch of codes for `domain` and normalize them, as
+/// [`CodeRegistry::register`] does before it stores them, without a
+/// registry:
+///
+/// - key must match `UPPER_SNAKE_CASE` (`^[A-Z][A-Z0-9_]*$`)
+/// - an empty `Meta.id` is filled from the key; a set one must match it
+/// - `Meta.domain` must match `domain`
+/// - `Meta.severity` must be one of [`SEVERITIES`], and
+///   `Meta.retention_class` one of [`RETENTION_CLASSES`]
+/// - `pii_in_detail=true` forces `retention_class="short"`
+///
+/// Keys are checked in sorted order, so a batch with several faults always
+/// names the same one.
 pub fn check_codes(
     domain: &str,
     codes: impl IntoIterator<Item = (String, Meta)>,
