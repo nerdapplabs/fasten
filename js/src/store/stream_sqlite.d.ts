@@ -2,25 +2,21 @@
 import type { StreamFilter, StreamRow, StreamStore } from "../index.js";
 
 /**
- * Store for the api or sys stream on node:sqlite, on the table Python's and
- * Go's SQLite stream stores use. node:sqlite is synchronous: each call
- * blocks the event loop until it is done. The methods return promises, as
- * PostgresStreamStore's do.
+ * Store for the api or sys stream on SQLite: fasten-core's, through the
+ * native addon, on the table Python's and Go's SQLite stream stores use.
+ * Calls run off the event loop. As for SqliteStore, don't open the file
+ * through another SQLite library in the same process.
  */
 export class SqliteStreamStore implements StreamStore {
 	/**
-	 * Opens the file; the table is created by init() or the first call.
-	 * @param path Database file (created 0600) or ":memory:".
+	 * Nothing is opened until init() or the first call, which creates the
+	 * table.
+	 * @param path Database file (created 0600; a relative path is resolved
+	 *   now) or ":memory:".
 	 * @param opts.table Required: "api_log", "syslog".
-	 * @param opts.wal WAL with synchronous=NORMAL, so a commit does not
-	 *   fsync. Defaults to true.
-	 * @param opts.busyTimeoutMs How long a write waits for another
-	 *   connection's write lock. Defaults to 5000.
+	 * @param opts.wal WAL journal mode. Defaults to true.
 	 */
-	constructor(
-		path: string,
-		opts: { table: string; wal?: boolean; busyTimeoutMs?: number },
-	);
+	constructor(path: string, opts: { table: string; wal?: boolean });
 	init(): Promise<void>;
 	/** The row is written when the call returns; the promise is settled. */
 	insert(row: StreamRow): Promise<void>;
@@ -38,5 +34,6 @@ export class SqliteStreamStore implements StreamStore {
 	}): Promise<StreamRow[]>;
 	/** before is a Date or a timestamp in any offset, canonicalised. */
 	purge(opts: { before: Date | string }): Promise<number>;
+	/** Close the store once the calls running return; a later call rejects. */
 	close(): Promise<void>;
 }

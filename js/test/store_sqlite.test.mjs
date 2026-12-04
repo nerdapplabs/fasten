@@ -1,6 +1,6 @@
 /**
- * Tests for SqliteStore, on Node's built-in node:sqlite. They need nothing
- * else and always run.
+ * Tests for SqliteStore. They need nothing else and always run. Raw SQL on
+ * a store's file goes through sqliteExec, in another process.
  */
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -8,15 +8,17 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { spawn } from 'node:child_process';
 import { Worker } from 'node:worker_threads';
 import { SqliteStore } from '../src/store/sqlite.js';
 import { SqliteStreamStore } from '../src/store/stream_sqlite.js';
 import {
-    AuditOutcomeUnknownError, AuditRowRejectedError, ChainError, Engine,
+    AuditRowRejectedError, Engine,
     checkpointsSince, register as registerCodes, seal, takeCheckpoints, verifyChain,
 } from '../src/index.js';
 import { canonicalJSON, detailCommitment, detailText, parseJson } from '../src/chain.js';
+import { CoreError } from '../src/store/core.js';
+import { sqliteExec } from './_sqlite_tool.mjs';
 
 const DIR = mkdtempSync(join(tmpdir(), 'fasten-sqlite-'));
 after(() => rmSync(DIR, { recursive: true, force: true }));
@@ -64,7 +66,6 @@ const _daysAgo = (n) => new Date(Date.now() - n * 86_400_000).toISOString().repl
 const CANONICAL = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/;
 const seqsOf = async (s, node) =>
     (await s.query({ sourceNodeId: node, limit: 1000 })).map((r) => r.monotonic_seq).sort((a, b) => a - b);
-const sql = (path) => new DatabaseSync(path);
 
 // Runs fn with fasten's own stdout and stderr lines dropped.
 async function quiet(fn) {
@@ -105,7 +106,7 @@ test('insert, query, count and the filters', async () => {
 
 test('a new database file is created owner-only', { skip: process.platform === 'win32' }, async () => {
     const path = dbPath();
-    open(path);
+    await open(path).init();
     assert.equal(statSync(path).mode & 0o777, 0o600);
 });
 
@@ -114,12 +115,13 @@ test('the table name must be a plain identifier', () => {
     assert.throws(() => new SqliteStore(':memory:', { table: 'main.audit' }), /not a valid SQL identifier/);
 });
 
-test('WAL and the busy timeout are on', async () => {
+test('WAL is on, and off with wal: false', async () => {
     const path = dbPath();
-    const s = open(path);
-    await s.init();
-    assert.equal(s._db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
-    assert.equal(s._db.prepare('PRAGMA busy_timeout').get().timeout, 5000);
+    await open(path).init();
+    assert.equal(sqliteExec(path, 'PRAGMA journal_mode')[0].journal_mode, 'wal');
+    const off = dbPath();
+    await open(off, { wal: false }).init();
+    assert.equal(sqliteExec(off, 'PRAGMA journal_mode')[0].journal_mode, 'delete');
 });
 
 test('round-trip detail and pii_in_detail; query rows are snake_case like Row', async () => {
@@ -189,7 +191,7 @@ test('purge respects unshipped rows and deletes only a seq prefix of each node',
 
 // ── Sealing (spec §2.1) ────────────────────────────────────────────────────
 
-test('a row with seq 0 is sealed, and the detail column holds the hashed text', async () => {
+test('a row with seq 0 is sealed, and the detail column holds the committed detail', async () => {
     const path = dbPath();
     const s = open(path);
     const detail = {
@@ -201,10 +203,9 @@ test('a row with seq 0 is sealed, and the detail column holds the hashed text', 
     const second = await s.insert(makeRow({ monotonic_seq: 0, source_node_id: 'n-seal' }));
     assert.deepEqual([first.monotonic_seq, first.prev_hash, second.prev_hash, first.canonical_form_id],
         [1, 'genesis', first.hash, '2']);
-    assert.equal(first.detail, detail);
-    const raw = sql(path).prepare('SELECT detail, detail_commitment FROM audit_log WHERE id = ?').get(first.id);
-    assert.equal(raw.detail, canonicalJSON(detail));
-    assert.equal(raw.detail,
+    assert.deepEqual(first.detail, detail);
+    const [raw] = sqliteExec(path, 'SELECT detail, detail_commitment FROM audit_log WHERE id = ?', first.id);
+    assert.equal(canonicalJSON(parseJson(raw.detail)),
         '{"del":"a\\u007fb","exact":123456789012345678901234567890,"half":75.5,'
         + '"nested":{"list":[1,2.5,{"x":0.0001}],"none":null,"ok":true},"safe":9007199254740991,'
         + '"text":"caf\\u00e9 \\u2713 \\u65e5\\u672c","tiny":1e-07,"whole":75}');
@@ -283,43 +284,26 @@ test('four threads writing one node at once give one unbroken chain', async () =
     assert.equal(res.sealedRows, 4 * N);
 });
 
-test('an insert waits for another connection\'s write lock', async () => {
-    const path = dbPath();
-    const s = open(path, { busyTimeoutMs: 200 });
-    await s.init();
-    const other = sql(path);
-    other.exec('BEGIN IMMEDIATE');
-    try {
-        await assert.rejects(s.insert(makeRow({ monotonic_seq: 0, source_node_id: 'n-lock' })), /locked/);
-    } finally {
-        other.exec('ROLLBACK');
-        other.close();
-    }
-    const row = await s.insert(makeRow({ monotonic_seq: 0, source_node_id: 'n-lock' }));
-    assert.equal(row.monotonic_seq, 1);
-    assert.equal(s._db.isTransaction, false);
-});
-
-// A thread that takes the write lock on `path`, says so, and lets go
-// after `ms`.
+// A process that takes the write lock on `path`, says so, and lets go
+// after `ms`. A thread would not do: SQLite's file locks are per process.
 const LOCKER = `
-import { workerData, parentPort } from 'node:worker_threads';
 import { DatabaseSync } from 'node:sqlite';
-const db = new DatabaseSync(workerData.path);
+const [path, ms] = JSON.parse(process.argv[1]);
+const db = new DatabaseSync(path);
 db.exec('BEGIN IMMEDIATE');
-parentPort.postMessage('held');
-setTimeout(() => { db.exec('ROLLBACK'); db.close(); parentPort.postMessage('released'); }, workerData.ms);
+process.stdout.write('held');
+setTimeout(() => { db.exec('ROLLBACK'); db.close(); }, ms);
 `;
 
 async function holdLock(path, ms) {
-    const wk = new Worker(LOCKER, { eval: true, workerData: { path, ms } });
+    const child = spawn(process.execPath, ['--no-warnings', '--input-type=module', '-e', LOCKER, JSON.stringify([path, ms])],
+        { stdio: ['ignore', 'pipe', 'inherit'] });
     const released = new Promise((resolve, reject) => {
-        wk.on('message', (m) => { if (m === 'released') resolve(); });
-        wk.once('error', reject);
+        child.once('exit', (code) => (code === 0 ? resolve() : reject(new Error(`locker exited ${code}`))));
     });
     await new Promise((resolve, reject) => {
-        wk.once('message', resolve);
-        wk.once('error', reject);
+        child.stdout.once('data', resolve);
+        child.once('error', reject);
     });
     // Wrapped: an async function returning a promise would wait for it.
     return { released };
@@ -342,7 +326,6 @@ test('SqliteStreamStore waits for the write lock as SqliteStore does', async () 
     const path = dbPath();
     const s = new SqliteStreamStore(path, { table: 'syslog' });
     await s.init();
-    assert.equal(s._db.prepare('PRAGMA busy_timeout').get().timeout, 5000);
     const { released } = await holdLock(path, 150);
     const t0 = Date.now();
     await s.insert({ event: 'waited' });
@@ -350,34 +333,7 @@ test('SqliteStreamStore waits for the write lock as SqliteStore does', async () 
     await released;
     assert.ok(waited >= 100, `waited ${waited} ms`);
     assert.equal(await s.count(), 1);
-    const short = new SqliteStreamStore(path, { table: 'syslog', busyTimeoutMs: 20 });
-    const { released: again } = await holdLock(path, 300);
-    await assert.rejects(short.insert({ event: 'gave up' }), /locked/);
-    await again;
-    await short.close();
     await s.close();
-});
-
-test('a failed ROLLBACK does not hide the error that caused it', async () => {
-    const s = open();
-    await s.init();
-    const exec = s._db.exec.bind(s._db);
-    s._db.exec = (q) => {
-        if (q === 'ROLLBACK') {
-            exec(q);
-            throw new Error('rollback failed');
-        }
-        return exec(q);
-    };
-    const insertRow = s._insertRow.bind(s);
-    s._insertRow = () => { throw new Error('the first error'); };
-    try {
-        await assert.rejects(s.insert(makeRow({ monotonic_seq: 0, source_node_id: 'n-rb' })), /the first error/);
-    } finally {
-        s._db.exec = exec;
-        s._insertRow = insertRow;
-    }
-    assert.equal(s._db.isTransaction, false);
 });
 
 test('the WAL and shared-memory files are owner-only too', { skip: process.platform === 'win32' }, async () => {
@@ -415,12 +371,8 @@ test('a relative path stays the file it named after process.chdir', async () => 
     await s.close();
     await st.close();
     assert.deepEqual(readdirSync(b), []);
-    const db = sql(join(a, 'rel.db'));
-    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM audit_log').get().n, 1);
-    db.close();
-    const db2 = sql(join(a, 'rel-streams.db'));
-    assert.equal(db2.prepare('SELECT COUNT(*) AS n FROM syslog').get().n, 1);
-    db2.close();
+    assert.equal(sqliteExec(join(a, 'rel.db'), 'SELECT COUNT(*) AS n FROM audit_log')[0].n, 1);
+    assert.equal(sqliteExec(join(a, 'rel-streams.db'), 'SELECT COUNT(*) AS n FROM syslog')[0].n, 1);
 });
 
 // Threads that ingest a batch (JSON lines, so detail tokens stay as sent)
@@ -537,7 +489,8 @@ test('a seq-0 row gets a new salt even when it carries one', async () => {
 });
 
 test('a row the store cannot seal is rejected, and a string detail must be a JSON object', async () => {
-    const s = open();
+    const path = dbPath();
+    const s = open(path);
     const lone = `doc/${'\u{1f600}'.slice(0, 1)}`;
     for (const bad of [{ target: lone }, { actor: 42 }]) {
         await assert.rejects(s.insert(makeRow({ monotonic_seq: 0, ...bad })), AuditRowRejectedError);
@@ -547,8 +500,8 @@ test('a row the store cannot seal is rejected, and a string detail must be a JSO
         detail: '{"qty": 3, "price": 75.0, "tiny": 1e-7, "big": 123456789012345678901234567890}',
     });
     const stored = await s.insert(row);
-    const raw = s._db.prepare('SELECT detail FROM audit_log WHERE id = ?').get(row.id).detail;
-    assert.equal(raw, '{"big":123456789012345678901234567890,"price":75.0,"qty":3,"tiny":1e-07}');
+    const [{ detail: raw }] = sqliteExec(path, 'SELECT detail FROM audit_log WHERE id = ?', row.id);
+    assert.equal(canonicalJSON(parseJson(raw)), '{"big":123456789012345678901234567890,"price":75.0,"qty":3,"tiny":1e-07}');
     assert.ok(verifyChain(await s.chainRows('n-text')).ok);
     assert.equal((await s.insert(row)).hash, stored.hash);
     for (const bad of ['[1]', 'null', '"x"', '7', 'not json', '{"a":']) {
@@ -561,12 +514,10 @@ test('a row the store cannot seal is rejected, and a string detail must be a JSO
 test('a row with its own seq is refused when another row holds that seq', async () => {
     const path = dbPath();
     // Python's table: its (node, seq) index is not unique.
-    const db = sql(path);
-    db.exec(PY_DDL('audit_log'));
-    db.close();
+    sqliteExec(path, PY_DDL('audit_log'));
     const s = open(path);
     const first = await s.insert(makeRow({ monotonic_seq: 0, source_node_id: 'n-own' }));
-    const held = (err) => err instanceof AuditRowRejectedError && /seq 1 on node "n-own" is held by row /.test(err.message);
+    const held = (err) => err instanceof AuditRowRejectedError && /seq 1 on node "n-own" is stored as row /.test(err.message);
     await assert.rejects(s.insert(makeRow({ monotonic_seq: 1, source_node_id: 'n-own' })), held);
     await assert.rejects(s.insertSealed({ ...first, id: 'evt-other', origin_id: 'evt-other' }), held);
     const own = makeRow({ monotonic_seq: 7, source_node_id: 'n-own' });
@@ -586,56 +537,25 @@ test('a seq-0 row after an unsealed row with its own seq takes the next seq and 
     assert.deepEqual([res.ok, res.firstBreakAt], [false, 500]);
 });
 
-test('after a failed COMMIT the row is read back once', async () => {
-    const s = open();
-    await s.init();
-    const exec = s._db.exec.bind(s._db);
-    let mode = null;
-    s._db.exec = (q) => {
-        if (q !== 'COMMIT' || !mode) return exec(q);
-        const landed = mode === 'landed';
-        mode = null;
-        if (landed) exec(q);
-        throw new Error('disk I/O error');
-    };
-    mode = 'landed';
-    const row = await s.insert(makeRow({ monotonic_seq: 0, source_node_id: 'n-commit', target: 'landed' }));
-    assert.equal(row.monotonic_seq, 1);
-    mode = 'lost';
-    await assert.rejects(s.insert(makeRow({ monotonic_seq: 0, source_node_id: 'n-commit', target: 'lost' })),
-        (err) => /disk I\/O error/.test(err.message) && !(err instanceof AuditOutcomeUnknownError));
-    mode = 'lost';
-    const held = s._held.bind(s);
-    let calls = 0;
-    s._held = (id) => { if (++calls === 2) throw new Error('read failed'); return held(id); };
-    await assert.rejects(s.insert(makeRow({ monotonic_seq: 0, source_node_id: 'n-commit', target: 'unknown' })),
-        AuditOutcomeUnknownError);
-    s._held = held;
-    s._db.exec = exec;
-    assert.deepEqual((await s.chainRows('n-commit')).map((r) => r.target), ['landed']);
-    assert.equal(s._db.isTransaction, false);
-});
-
 test('a row changed in SQL breaks the chain at its seq, and an unreadable row is named', async () => {
     const path = dbPath();
     const s = open(path);
     for (let i = 0; i < 4; i++) await s.insert(makeRow({ monotonic_seq: 0, source_node_id: 'n-tamper', detail: { i } }));
     assert.ok(verifyChain(await s.chainRows('n-tamper')).ok);
-    const db = sql(path);
     const at = (seq) => `source_node_id = 'n-tamper' AND monotonic_seq = ${seq}`;
-    db.exec(`UPDATE audit_log SET target = 'elsewhere' WHERE ${at(3)}`);
+    sqliteExec(path, `UPDATE audit_log SET target = 'elsewhere' WHERE ${at(3)}`);
     let res = verifyChain(await s.chainRows('n-tamper'));
     assert.deepEqual([res.firstBreakAt, /hash mismatch/.test(res.reason)], [3, true]);
-    db.exec(`UPDATE audit_log SET detail = '{"i":99}' WHERE ${at(2)}`);
+    sqliteExec(path, `UPDATE audit_log SET detail = '{"i":99}' WHERE ${at(2)}`);
     res = verifyChain(await s.chainRows('n-tamper'));
     assert.deepEqual([res.firstBreakAt, /detail does not match its commitment/.test(res.reason)], [2, true]);
-    const { id } = db.prepare(`UPDATE audit_log SET detail = 'not json' WHERE ${at(1)} RETURNING id`).get();
-    db.close();
-    await assert.rejects(s.chainRows('n-tamper'), (err) => err instanceof ChainError && err.message.includes(`SqliteStore: row ${id}: `));
+    const [{ id }] = sqliteExec(path, `UPDATE audit_log SET detail = 'not json' WHERE ${at(1)} RETURNING id`);
+    await assert.rejects(s.chainRows('n-tamper'), (err) => err instanceof CoreError && err.message.includes(`row ${id}: `));
 });
 
 test('an unpaired surrogate, a __proto__ key and big integers go through emit, SQLite and verifyChain', async () => {
-    const s = open();
+    const path = dbPath();
+    const s = open(path);
     const e = new Engine();
     const detail = JSON.parse('{"__proto__": {"x": 1}, "name": "\\udcff.txt"}');
     Object.assign(detail, { over: 2n ** 53n + 1n, neg: -(2n ** 64n), list: [2n ** 60n], half: 0.1 + 0.2 });
@@ -646,8 +566,8 @@ test('an unpaired surrogate, a __proto__ key and big integers go through emit, S
     } finally {
         await e.resetForTests();
     }
-    const raw = s._db.prepare('SELECT detail FROM audit_log WHERE id = ?').get(row.id).detail;
-    assert.equal(raw, '{"__proto__":{"x":1},"half":0.30000000000000004,"list":[1152921504606846976],'
+    const [{ detail: raw }] = sqliteExec(path, 'SELECT detail FROM audit_log WHERE id = ?', row.id);
+    assert.equal(canonicalJSON(parseJson(raw)), '{"__proto__":{"x":1},"half":0.30000000000000004,"list":[1152921504606846976],'
         + '"name":"\\udcff.txt","neg":-18446744073709551616,"over":9007199254740993}');
     const [back] = await s.chainRows('n-e2e');
     assert.equal(back.detail.name, '\udcff.txt');
@@ -655,7 +575,8 @@ test('an unpaired surrogate, a __proto__ key and big integers go through emit, S
 });
 
 test('redaction keeps the chain valid, and redactExpired records each row', async () => {
-    const s = open();
+    const path = dbPath();
+    const s = open(path);
     const e = new Engine();
     e.init({ serviceId: 'svc', nodeId: 'n-redact', auditStore: s, auditStoreFailureStrategy: 'raise' });
     try {
@@ -667,11 +588,11 @@ test('redaction keeps the chain valid, and redactExpired records each row', asyn
         // A form-"1" row sealed by another SDK: its detail is hashed, so it stays.
         const sealed = makeRow({ monotonic_seq: 99, source_node_id: 'n-redact', code: 'TSQ_PII', timestamp: old });
         await s.insert(sealed);
-        s._db.prepare(`UPDATE audit_log SET hash = '${'c'.repeat(64)}', prev_hash = 'genesis' WHERE id = ?`).run(sealed.id);
+        sqliteExec(path, `UPDATE audit_log SET hash = '${'c'.repeat(64)}', prev_hash = 'genesis' WHERE id = ?`, sealed.id);
         const cutoff = new Date(Date.now() - 30 * 86_400_000);
         assert.deepEqual(await s.listRedactionCandidates({ before: cutoff, codes: ['TSQ_PII'] }).then((c) => c.skipped), 1);
         assert.deepEqual(await quiet(() => e.redactExpired({ before: cutoff })), [pii.id]);
-        const byId = (id) => s._db.prepare('SELECT detail, detail_salt, hash FROM audit_log WHERE id = ?').get(id);
+        const byId = (id) => sqliteExec(path, 'SELECT detail, detail_salt, hash FROM audit_log WHERE id = ?', id)[0];
         assert.deepEqual([byId(pii.id).detail, byId(pii.id).detail_salt], ['null', '']);
         const mine = (await s.chainRows('n-redact')).filter((r) => r.monotonic_seq <= 4);
         const res = verifyChain(mine);
@@ -681,21 +602,22 @@ test('redaction keeps the chain valid, and redactExpired records each row', asyn
         assert.notEqual(byId(sealed.id).detail, 'null');
         assert.equal(await s.count({ code: 'AUDIT_ROW_REDACTED' }), 1);
         assert.deepEqual(await quiet(() => e.redactExpired({ before: cutoff })), []);
-        assert.deepEqual(await s.redactRows({ ids: [pii.id, sealed.id] }), [pii.id]);
+        assert.deepEqual(await s.redactRows({ ids: [pii.id, sealed.id] }), [pii.id, sealed.id]);
     } finally {
         await e.resetForTests();
     }
 });
 
 test('chain tips give checkpoints that the stored chain verifies against', async () => {
-    const s = open();
+    const path = dbPath();
+    const s = open(path);
     for (const node of ['n-a', 'n-b', 'n-b']) await s.insert(makeRow({ monotonic_seq: 0, source_node_id: node }));
     await s.insert(makeRow({ monotonic_seq: 9, source_node_id: 'n-c' }));
     const tips = await s.chainTips();
     assert.deepEqual(tips.map((x) => [x.source_node_id, x.monotonic_seq]), [['n-a', 1], ['n-b', 2]]);
     const checkpoints = await takeCheckpoints(s);
     assert.ok(verifyChain(await s.allChainRows(), { checkpoints }).ok);
-    s._db.exec(`DELETE FROM audit_log WHERE source_node_id = 'n-b' AND monotonic_seq = 2`);
+    sqliteExec(path, `DELETE FROM audit_log WHERE source_node_id = 'n-b' AND monotonic_seq = 2`);
     const res = verifyChain(await s.allChainRows(), { checkpoints });
     assert.equal(res.reason, "node 'n-b': chain ends at seq 1 before checkpoint at seq 2");
     assert.ok(verifyChain(await s.chainRows('n-b'), { checkpoints, partial: true }).ok);
@@ -719,20 +641,22 @@ test('two engines on one node get seqs 1..N in one chain', async () => {
 });
 
 test('insertSealed stores a row from elsewhere with its number tokens', async () => {
-    const s = open();
+    const path = dbPath();
+    const s = open(path);
     const [row] = loadVector('spec/go-sealed-numbers.json');
     await s.insertSealed(row);
     await s.insertSealed(row);
     const back = await s.chainRows(row.source_node_id);
     assert.equal(back.length, 1);
     assert.ok(verifyChain(back).ok);
-    assert.equal(s._db.prepare('SELECT detail FROM audit_log WHERE id = ?').get(row.id).detail, detailText(row.detail));
+    const detailOf = (id) => sqliteExec(path, 'SELECT detail FROM audit_log WHERE id = ?', id)[0].detail;
+    assert.equal(detailText(parseJson(detailOf(row.id))), detailText(row.detail));
     await assert.rejects(s.insertSealed({ ...row, hash: 'f'.repeat(64) }), AuditRowRejectedError);
     await assert.rejects(s.insertSealed({ ...row, id: 'evt-unsealed', hash: '' }), AuditRowRejectedError);
     const [py] = loadVector('go/xlang_form2.json').map((c) => c.row);
     const text = '{"sku": "WIDGET", "qty": 3}';
     await s.insertReplicated({ ...py, source_node_id: 'n-py' }, { detailText: text });
-    assert.equal(s._db.prepare('SELECT detail FROM audit_log WHERE id = ?').get(py.id).detail, text);
+    assert.equal(detailOf(py.id), '{"qty":3,"sku":"WIDGET"}');
 });
 
 // ── Tables the Python and Go stores created ────────────────────────────────
@@ -788,69 +712,61 @@ const ALL_COLUMNS = ['id', 'wire_version', 'origin_id', 'monotonic_seq', 'timest
     'domain', 'method', 'request_id', 'detail', 'shipped_at', 'canonical_form_id', 'prev_hash', 'hash',
     'detail_salt', 'detail_commitment', 'pii_in_detail'];
 
-const indexes = (db, t) => db.prepare(`SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ?`).all(t);
 // The table's indexes on (source_node_id, monotonic_seq), constraints included.
-const nodeSeqIndexes = (db, t) => db.prepare(`SELECT l.name, l."unique" AS "unique" FROM pragma_index_list(?) AS l
+const nodeSeqIndexes = (path, t) => sqliteExec(path, `SELECT l.name, l."unique" AS "unique" FROM pragma_index_list(?) AS l
     WHERE (SELECT group_concat(name, ',') FROM (SELECT name FROM pragma_index_info(l.name) ORDER BY seqno))
-        = 'source_node_id,monotonic_seq'`).all(t);
+        = 'source_node_id,monotonic_seq'`, t);
+const columnsOf = (path, t) => sqliteExec(path, 'SELECT name FROM pragma_table_info(?)', t).map((r) => r.name);
 
 const UNIQUE = new Set(['Go', 'Rust']);
 for (const [name, ddl] of [['Python', PY_DDL], ['Go', GO_DDL], ['Rust', RUST_DDL], ['older Python', OLD_PY_DDL]]) {
     test(`writes into a table the ${name} store created`, async () => {
         const path = dbPath();
-        const db = sql(path);
-        db.exec(ddl('audit'));
+        sqliteExec(path, ddl('audit'));
         // An unchained row at seq 0, twice: such a table may repeat a seq.
         if (!UNIQUE.has(name)) {
             for (const id of ['evt-u1', 'evt-u2']) {
-                db.prepare(`INSERT INTO audit (id, origin_id, monotonic_seq, timestamp, code, action, severity, service_id, source_node_id, actor, actor_kind, target, category, domain, method, request_id, detail) VALUES (?, ?, 0, '2026-01-01T00:00:00.000000Z', 'C', 'a', 'info', 's', 'node-old', 'x', 'user', 't', 'c', 'd', 'm', 'r', '{}')`).run(id, id);
+                sqliteExec(path, `INSERT INTO audit (id, origin_id, monotonic_seq, timestamp, code, action, severity, service_id, source_node_id, actor, actor_kind, target, category, domain, method, request_id, detail) VALUES (?, ?, 0, '2026-01-01T00:00:00.000000Z', 'C', 'a', 'info', 's', 'node-old', 'x', 'user', 't', 'c', 'd', 'm', 'r', '{}')`, id, id);
             }
         }
         const s = open(path, { table: 'audit' });
         const first = await s.insert(makeRow({ monotonic_seq: 0, source_node_id: 'node-shared', pii_in_detail: true }));
         await s.insert(makeRow({ monotonic_seq: 0, source_node_id: 'node-shared' }));
         assert.deepEqual(await seqsOf(s, 'node-shared'), [1, 2]);
-        const raw = db.prepare('SELECT prev_hash, hash, canonical_form_id, detail_salt FROM audit WHERE id = ?').get(first.id);
+        const [raw] = sqliteExec(path, 'SELECT prev_hash, hash, canonical_form_id, detail_salt FROM audit WHERE id = ?', first.id);
         assert.deepEqual([raw.prev_hash, raw.canonical_form_id, raw.detail_salt], ['genesis', '2', first.detail_salt]);
         assert.ok(verifyChain(await s.chainRows('node-shared')).ok);
-        const cols = db.prepare('SELECT name FROM pragma_table_info(?)').all('audit').map((r) => r.name);
+        const cols = columnsOf(path, 'audit');
         for (const c of ALL_COLUMNS) assert.ok(cols.includes(c), `${name} table lacks ${c}`);
         // The (node, seq) index is the table's own, or a plain one: the old
         // rows repeat seq 0.
-        const nodeSeq = nodeSeqIndexes(db, 'audit');
+        const nodeSeq = nodeSeqIndexes(path, 'audit');
         assert.equal(nodeSeq.length, 1);
         assert.equal(nodeSeq[0].unique, UNIQUE.has(name) ? 1 : 0);
         await s.markShipped([first.id]);
         const [got] = await s.query({ requestId: first.request_id });
         assert.deepEqual([CANONICAL.test(got.shipped_at), got.pii_in_detail], [true, true]);
-        db.close();
     });
 }
 
-test('a table the JS store creates has the Go store\'s unique (node, seq) index and no NULL salts', async () => {
+test('a table the store creates has spec/store-schema.json\'s columns, a unique (node, seq) index and no NULL salts', async () => {
     const path = dbPath();
     const s = open(path);
     const sealed = await s.insert(makeRow({ monotonic_seq: 0 }));
     const unsealed = makeRow({ source_node_id: 'own-seq' });
     await s.insert(unsealed);
-    const db = sql(path);
-    assert.deepEqual(db.prepare('SELECT name FROM pragma_table_info(?)').all('audit_log').map((r) => r.name), [
-        'id', 'origin_id', 'monotonic_seq', 'timestamp', 'code', 'action', 'severity', 'service_id',
-        'source_node_id', 'tenant_id', 'actor', 'actor_kind', 'target', 'category', 'domain', 'method',
-        'request_id', 'detail', 'shipped_at', 'canonical_form_id', 'detail_salt', 'detail_commitment',
-        'prev_hash', 'hash', 'pii_in_detail', 'wire_version']);
-    const uq = indexes(db, 'audit_log').find((i) => i.name === 'uq_audit_log_node_seq');
-    assert.match(uq.sql, /UNIQUE INDEX/);
-    assert.deepEqual({ ...db.prepare('SELECT detail_salt, detail_commitment FROM audit_log WHERE id = ?').get(unsealed.id) },
-        { detail_salt: '', detail_commitment: '' });
+    const schema = JSON.parse(readFileSync(new URL('spec/store-schema.json', VECTORS), 'utf8'));
+    assert.deepEqual(columnsOf(path, 'audit_log'), schema.audit.columns.map((c) => c.name));
+    assert.deepEqual(nodeSeqIndexes(path, 'audit_log').map((i) => i.unique), [1]);
+    assert.deepEqual(sqliteExec(path, 'SELECT detail_salt, detail_commitment FROM audit_log WHERE id = ?', unsealed.id),
+        [{ detail_salt: '', detail_commitment: '' }]);
     assert.match(sealed.detail_salt, /^[0-9a-f]{64}$/);
     // A second row at a seq fails in SQL too, whoever writes it.
-    assert.throws(() => db.prepare(`INSERT INTO audit_log (id, origin_id, monotonic_seq, timestamp, code, action, severity, service_id, source_node_id, actor, actor_kind, target, category, domain, method, request_id, detail) SELECT 'evt-dup', 'evt-dup', monotonic_seq, timestamp, code, action, severity, service_id, source_node_id, actor, actor_kind, target, category, domain, method, request_id, detail FROM audit_log WHERE id = ?`).run(sealed.id), /UNIQUE/);
-    db.close();
+    assert.throws(() => sqliteExec(path, `INSERT INTO audit_log (id, origin_id, monotonic_seq, timestamp, code, action, severity, service_id, source_node_id, actor, actor_kind, target, category, domain, method, request_id, detail) SELECT 'evt-dup', 'evt-dup', monotonic_seq, timestamp, code, action, severity, service_id, source_node_id, actor, actor_kind, target, category, domain, method, request_id, detail FROM audit_log WHERE id = ?`, sealed.id), /UNIQUE/);
 });
 
 // Inserts a sealed row by plain SQL, the way another SDK's store writes it.
-function sqlInsert(db, t, row, detail) {
+function sqlInsert(path, t, row, detail) {
     const cols = ['id', 'origin_id', 'monotonic_seq', 'timestamp', 'code', 'action', 'severity',
         'service_id', 'source_node_id', 'tenant_id', 'actor', 'actor_kind', 'target', 'category',
         'domain', 'method', 'request_id', 'detail', 'prev_hash', 'hash', 'canonical_form_id',
@@ -860,7 +776,7 @@ function sqlInsert(db, t, row, detail) {
         if (c === 'monotonic_seq') return Number(row[c]);
         return row[c] ?? (c === 'detail_salt' || c === 'detail_commitment' ? '' : null);
     });
-    db.prepare(`INSERT INTO ${t} (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`).run(...vals);
+    sqliteExec(path, `INSERT INTO ${t} (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`, ...vals);
 }
 
 for (const [name, ddl, path, pick, render] of [
@@ -872,12 +788,10 @@ for (const [name, ddl, path, pick, render] of [
 ]) {
     test(`appends to a ${name}-sealed chain inserted by SQL`, async () => {
         const file = dbPath();
-        const db = sql(file);
-        db.exec(ddl('audit'));
+        sqliteExec(file, ddl('audit'));
         const rows = pick(loadVector(path));
         assert.ok(rows.length >= 2);
-        for (const r of rows) sqlInsert(db, 'audit', r, render(r.detail));
-        db.close();
+        for (const r of rows) sqlInsert(file, 'audit', r, render(r.detail));
         const s = open(file, { table: 'audit' });
         const node = rows[0].source_node_id;
         const next = await s.insert(makeRow({ monotonic_seq: 0, source_node_id: node, detail: { after: 1.25 } }));
@@ -948,11 +862,9 @@ test('query pages on with afterSeq; count ignores it', async () => {
 
 test('chainTail reads the detail text as stored, so a Python-sealed tail verifies', async () => {
     const file = dbPath();
-    const db = sql(file);
-    db.exec(PY_DDL('audit'));
+    sqliteExec(file, PY_DDL('audit'));
     const rows = loadVector('spec/checkpoint-vectors.json').cases[0].rows.filter((r) => r.source_node_id === 'node-1');
-    for (const r of rows) sqlInsert(db, 'audit', r, detailText(r.detail).replaceAll(',"', ', "').replaceAll('":', '": '));
-    db.close();
+    for (const r of rows) sqlInsert(file, 'audit', r, detailText(r.detail).replaceAll(',"', ', "').replaceAll('":', '": '));
     const s = open(file, { table: 'audit' });
     await s.insert(makeRow({ monotonic_seq: 0, source_node_id: 'node-1', detail: { price: JSON.rawJSON('75.0') } }));
     const tail = await s.chainTail('node-1', 2);

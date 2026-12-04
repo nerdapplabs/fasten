@@ -1,0 +1,109 @@
+name: JS native addon
+
+# Builds the fasten-sdk npm package's native addon (js/native) for each
+# platform the package ships, as prebuilds/<platform>/fasten.node, one
+# artifact per platform. The release puts them all in the one npm tarball.
+#
+# OpenSSL is compiled in (native-tls "vendored"), so a binary needs only the
+# C library. glibc binaries are built in the Python wheels' manylinux_2_34
+# images, for the same glibc floor; musl ones on Alpine. Images are pinned
+# by digest, so a re-run of a release builds the same bytes.
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x64-gnu
+            runner: ubuntu-latest
+            image: quay.io/pypa/manylinux_2_34_x86_64@sha256:b9bb1e7780cebc4a8375c032428411ee1a78c4cd0b8edd1313983166dd3d6cf1
+          - target: linux-arm64-gnu
+            runner: ubuntu-24.04-arm
+            image: quay.io/pypa/manylinux_2_34_aarch64@sha256:a742af40e8c0afb854962bde958a40b784408577a2dbdd9998740dac1dd0e9ec
+          - target: linux-x64-musl
+            runner: ubuntu-latest
+            image: rust:1.90-alpine@sha256:b4b54b176a74db7e5c68fdfe6029be39a02ccbcfe72b6e5a3e18e2c61b57ae26
+          - target: linux-arm64-musl
+            runner: ubuntu-24.04-arm
+            image: rust:1.90-alpine@sha256:b4b54b176a74db7e5c68fdfe6029be39a02ccbcfe72b6e5a3e18e2c61b57ae26
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: ${{ matrix.image }}
+    steps:
+      - name: Install build tools
+        run: |
+          if command -v apk >/dev/null; then
+            apk add --no-cache git musl-dev perl make linux-headers
+          else
+            # OpenSSL's build needs these Perl modules.
+            dnf install -y -q perl-core
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      # A Rust cdylib on musl needs the C runtime linked dynamically.
+      - name: Build
+        working-directory: js/native
+        env:
+          RUSTFLAGS: ${{ endsWith(matrix.target, '-musl') && '-C target-feature=-crt-static' || '' }}
+        run: |
+          cargo build --release --locked
+          mkdir -p "$GITHUB_WORKSPACE/out/${{ matrix.target }}"
+          cp target/release/libfasten_js_native.so "$GITHUB_WORKSPACE/out/${{ matrix.target }}/fasten.node"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: js-native-${{ matrix.target }}
+          path: out/
+          if-no-files-found: error
+
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            runner: macos-15
+          - target: darwin-x64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Read toolchain from rust-toolchain.toml
+        id: rust-toolchain-file
+        run: |
+          ch=$(grep -oE 'channel = "[0-9.]+"' rust-toolchain.toml | grep -oE '[0-9.]+')
+          [ -n "$ch" ] || { echo "::error::no channel in rust-toolchain.toml"; exit 1; }
+          echo "channel=$ch" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust (rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ steps.rust-toolchain-file.outputs.channel }}
+
+      - name: Build
+        working-directory: js/native
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          cargo build --release --locked
+          mkdir -p "$GITHUB_WORKSPACE/out/${{ matrix.target }}"
+          cp target/release/libfasten_js_native.dylib "$GITHUB_WORKSPACE/out/${{ matrix.target }}/fasten.node"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: js-native-${{ matrix.target }}
+          path: out/
+          if-no-files-found: error

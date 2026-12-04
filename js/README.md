@@ -15,6 +15,18 @@ npm install fasten-sdk
 
 Requires Node 24 or later (uses `AsyncLocalStorage`, `node:test`, ESM).
 
+The stores are fasten-core's (the Rust library in
+[`fasten-core/`](https://github.com/nerdapplabs/fasten/tree/main/fasten-core)),
+through a native addon. The npm package carries a prebuilt addon for Linux
+x64 and arm64 (glibc 2.34 or later, and musl) and macOS x64 and arm64. From
+a source checkout, build it first (needs Rust):
+
+```bash
+cd js && npm run build:native
+```
+
+`FASTEN_NATIVE_ADDON` names another addon file to load.
+
 ## Quickstart
 
 Verified to run as-is on Node 24+:
@@ -112,27 +124,25 @@ record the error type, such as `DatabaseError`, as the other SDKs do.
 
 **Dropped connections.** `PostgresStore` and `PostgresStreamStore` recover
 when the database drops their connections (a restart, a failover,
-`pg_terminate_backend`): a call that meets a dead connection runs again on
-a new one, as the Python stores reconnect and retry, and the pool drops
-dead idle connections without ending the process. A write that still fails
-is retried by the drainer in queue mode; in raise mode that `emit()`
-rejects with `AuditStoreError` and the next one works. A COMMIT whose
-answer was lost is not run again: the row is read back, as before. The
-chain stays whole either way, since a retried row takes no new seq. A
+`pg_terminate_backend`): a call that meets a dead connection reconnects
+once and runs again, as the other SDKs' stores do. A write that still
+fails is retried by the drainer in queue mode; in raise mode that `emit()`
+rejects with `AuditStoreError` and the next one works. After a COMMIT
+whose answer was lost, the second run returns the row the first may have
+stored rather than storing it again, so a retried row takes no new seq. A
 stream store's INSERT is not run again after a lost connection, since it
 may have committed: the write fails and is counted as a failed write
-(below), so a lost connection cannot store a stream row twice. Reads, and
-the DELETE of a purge, are run again. A dead idle connection the pool drops
-is logged at debug level as `pg_idle_connection_lost`, by error type.
+(below), so a lost connection cannot store a stream row twice. Nor is a
+purge's DELETE, whose count a second run would change. Reads are run
+again.
 
 **Chain.** `emit()` returns the row with `monotonic_seq: 0`.
 `PostgresStore` and `SqliteStore` seal it into its node's hash chain in
 the insert transaction, under the same per-node lock as the Python, Go and
-Rust stores (SQLite: `BEGIN IMMEDIATE`): the node's next seq, `prev_hash` from the node's latest sealed row,
+Rust stores: the node's next seq, `prev_hash` from the node's latest sealed row,
 a detail salt and commitment, and the hash (canonical form "2",
 [spec §1.4](../spec/chain-replication.md)). Python, Go, Rust and JS writers
-can share a node in one table: `PostgresStore` and `SqliteStore` write into a
-table the Python or Go store created, and add the columns it lacks.
+can share a node in one table, since every SDK's store is fasten-core's.
 
 What `insert()` returns decides the rest. When it returns (or resolves to)
 a row with the same `id` as the row given, raise-mode `emit()` returns that
@@ -217,14 +227,13 @@ cap. 0 means the default, 100, as in the other SDKs.
 
 ## SQLite store
 
-`SqliteStore` keeps the audit rows in a SQLite file, on Node's built-in
-`node:sqlite`, with no dependency to install:
+`SqliteStore` keeps the audit rows in a SQLite file:
 
 ```js
 import fasten from 'fasten-sdk';
 import { SqliteStore } from 'fasten-sdk/store/sqlite';
 
-const auditStore = new SqliteStore('./audit.db');   // or { table, wal, busyTimeoutMs }
+const auditStore = new SqliteStore('./audit.db');   // or { table, wal }
 fasten.init({ serviceId: 'auth-service', nodeId: 'host-01', auditStore });
 ```
 
@@ -237,32 +246,24 @@ different row under a stored id or at a taken seq, and has `insertSealed`,
 serves it as it serves `PostgresStore`. `search` lowercases `q` and
 matches it against SQLite's `lower(detail)`, which folds only ASCII
 letters, as the Python and Go SQLite stores do; Postgres's `ILIKE` folds
-all letters. A
-seq is taken in a `BEGIN IMMEDIATE` transaction, so several processes and
-threads can write one file and still get one chain per node. A new file is
-created owner-only (0600), and so are its WAL and shared-memory files. It
-uses WAL mode with SQLite's default `synchronous` (FULL, a commit is
-fsynced; `SqliteStreamStore` uses `synchronous=NORMAL`), and a writer waits
-up to 5 s (`busyTimeoutMs`) for another's write lock. A relative path is
-resolved when the store is constructed, so a later `process.chdir` does not
-move it.
+all letters. Several processes and threads can write one file and still
+get one chain per node: a writer waits up to 5 s for another's write lock.
+A new file is created owner-only (0600), and so are its WAL and
+shared-memory files. A relative path is resolved when the store is
+constructed, so a later `process.chdir` does not move it.
 
-The table works with the Python, Go and Rust SQLite stores, so they can
-share one file. `SqliteStore` adds the columns a table another SDK created
-lacks. On a table it creates, the `(source_node_id, monotonic_seq)` index is
-unique, as in the Go and Rust stores; on an existing table without such an
-index it adds a plain one, since older rows may repeat a seq.
+The table is fasten-core's, which every SDK's SQLite store uses, so they
+can share one file.
 
-`node:sqlite` is synchronous. Each call runs to the end before it returns
-and blocks the event loop meanwhile, including while it waits for another
-connection's write lock. That includes the long ones: `allChainRows`
-reads the whole table, `purge` and the stream stores' retention delete in
-one statement, and `ingestReplicated` verifies and stores a whole batch.
-The methods return promises only so the stores have the Postgres stores'
-interface. Where such a wait would hold up requests, use the Postgres
-stores. `node:sqlite` is a release candidate (stability 1.2) from Node
-24.15.0 and experimental before it, where loading it prints a warning; the
-SDK loads it only when a SQLite store is first constructed.
+The calls run off the event loop, on libuv's thread pool, so a wait for a
+write lock does not hold up requests.
+
+fasten-core carries its own SQLite. Don't open a store's file with
+`node:sqlite` (or another SQLite library) in the same process while the
+store is open: two SQLite libraries in one process don't see each other's
+locks, and closing the other connection drops the store's, which then
+fails with "disk I/O error" and can corrupt the file. Read it from another
+process, or through the store.
 
 ## Stores from the environment
 
@@ -281,7 +282,7 @@ before connecting, keeping the other parameters in order; `?wal=false`
 turns WAL off on SQLite. A store passed to `init()` wins over the
 environment. Any other scheme (`mysql://`, `postgresql+psycopg://`,
 `file:`), compared in lower case, and libpq's keyword form (`host=db
-dbname=app`, which node-postgres cannot read) are errors, not files, for
+dbname=app`) are errors, not files, for
 every one of the three variables: `init()` throws, naming the scheme but no
 other part of the DSN, and creates nothing.
 
@@ -473,14 +474,11 @@ app.use(apiLogger({ skip: ['/healthz'] }));   // Express; see below for node:htt
   `path`, `status` columns, and the whole row as JSON in `payload`), so any
   SDK reads what another wrote. `table` is required, so api rows cannot land
   in the syslog table. `SqliteStreamStore` from `fasten-sdk/store/stream_sqlite`
-  is the same on `node:sqlite` (synchronous, WAL, file created 0600).
-- `PostgresStreamStore` and `PostgresStore` take a pg `Pool` in place of
-  the DSN, so they can share one; `close()` leaves a pool it was given open.
-  Neither connects until `init()` or its first call, which creates the
-  table. `SqliteStreamStore` opens its file when constructed and creates
-  the table on `init()` or its first call; its methods return promises, as
-  `PostgresStreamStore`'s do, and `busyTimeoutMs` (default 5000) sets how
-  long a write waits for another connection's write lock.
+  is the same on SQLite (WAL, file created 0600).
+- `PostgresStreamStore` and `PostgresStore` take a connection string (a pg
+  `Pool` is refused) and `poolSize` (at most 64). No store opens its
+  database until `init()` or its first call, which creates the table;
+  `close()` waits for calls still running.
 - `persistStreams` (or `FASTEN_PERSIST_STREAMS`) is optional. When set,
   `init()` throws unless it names exactly the streams with a store: a named
   stream without one, or a store not named, is an error.

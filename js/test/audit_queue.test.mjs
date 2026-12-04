@@ -9,6 +9,10 @@ import {
 import { DatabaseSync } from 'node:sqlite';
 import { uninstallDrainer, activeDrainer, rejectsRow } from '../src/audit_queue.js';
 import { SqliteStore } from '../src/store/sqlite.js';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { sqliteExec } from './_sqlite_tool.mjs';
 
 // Stub stores
 
@@ -202,9 +206,11 @@ test('rejectsRow reads node:sqlite\'s extended result code', () => {
 });
 
 test('a row a SqliteStore constraint refuses is dead-lettered at once', async () => {
-    const store = new SqliteStore(':memory:');
+    const dir = mkdtempSync(join(tmpdir(), 'fasten-aq-'));
+    const path = join(dir, 'audit.db');
+    const store = new SqliteStore(path);
     await store.init();
-    store._db.exec(`CREATE TRIGGER refuse_bad BEFORE INSERT ON audit_log
+    sqliteExec(path, `CREATE TRIGGER refuse_bad BEFORE INSERT ON audit_log
         WHEN NEW.target = 'bad' BEGIN SELECT RAISE(ABORT, 'refused'); END`);
     let attempts = 0;
     const insert = store.insert.bind(store);
@@ -220,6 +226,7 @@ test('a row a SqliteStore constraint refuses is dead-lettered at once', async ()
     assert.equal(queueStats().dead_lettered_total, 1);
     assert.deepEqual((await store.query({})).map((r) => r.target), ['good']);
     await store.close();
+    rmSync(dir, { recursive: true, force: true });
 });
 
 // Sys self-report

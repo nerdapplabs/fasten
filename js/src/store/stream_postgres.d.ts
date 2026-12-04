@@ -2,29 +2,21 @@
 import type { StreamFilter, StreamRow, StreamStore } from "../index.js";
 
 /**
- * Store for the api or sys stream on PostgreSQL (node-postgres, a peer
- * dependency), on the table Python's and Go's stream stores use.
+ * Store for the api or sys stream on PostgreSQL: fasten-core's, through the
+ * native addon, on the table Python's and Go's stream stores use.
  */
 export class PostgresStreamStore implements StreamStore {
 	/**
-	 * Nothing connects until init() or the first call.
-	 * @param connection A postgres:// connection URL, or a pg Pool, for
-	 *   example one shared with PostgresStore (close() leaves a pool it was
-	 *   given open). A pool given gets an "error" listener, so an idle
-	 *   client lost does not end the process; the app's own listeners stay.
+	 * Nothing connects until init() or the first call. Throws TypeError for
+	 * anything but a string, such as a pg Pool.
+	 * @param dsn A connection URL or key=value string.
 	 * @param opts.table Required, optionally schema-qualified: "api_log",
 	 *   "syslog".
+	 * @param opts.poolSize Most connections held. Defaults to fasten-core's,
+	 *   4.
 	 */
-	constructor(
-		connection: string | { query: (...args: unknown[]) => unknown },
-		opts: { table: string },
-	);
+	constructor(dsn: string, opts: { table: string; poolSize?: number });
 	init(): Promise<void>;
-	/**
-	 * Inserts run in the order they were called. An insert that meets a
-	 * lost connection fails rather than running again, so a row is never
-	 * stored twice.
-	 */
 	insert(row: StreamRow): Promise<void>;
 	noteWriteFailure(): void;
 	readonly writeFailures: number;
@@ -40,5 +32,6 @@ export class PostgresStreamStore implements StreamStore {
 	}): Promise<StreamRow[]>;
 	/** before is a Date or a timestamp in any offset, canonicalised. */
 	purge(opts: { before: Date | string }): Promise<number>;
+	/** Close the store once the calls running return; a later call rejects. */
 	close(): Promise<void>;
 }

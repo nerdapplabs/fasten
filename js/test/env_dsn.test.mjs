@@ -9,13 +9,13 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { Engine, register, verifyChain } from '../src/index.js';
 import { PostgresStore } from '../src/store/postgres.js';
 import { SqliteStore } from '../src/store/sqlite.js';
 import { PostgresStreamStore } from '../src/store/stream_postgres.js';
 import { SqliteStreamStore } from '../src/store/stream_sqlite.js';
 import { captureLines } from './reader_fixtures.mjs';
+import { sqliteExec } from './_sqlite_tool.mjs';
 
 const PG = process.env.FASTEN_TEST_POSTGRES_DSN;
 const VARS = ['FASTEN_AUDIT_DSN', 'FASTEN_API_DSN', 'FASTEN_SYSLOG_DSN'];
@@ -63,9 +63,7 @@ describe('FASTEN_AUDIT_DSN', () => {
             row = await e.emit({ code: 'ENVDSN_EVENT', target: 't' });
         });
         assert.equal(row.monotonic_seq, 1);
-        const db = new DatabaseSync(path);
-        const stored = db.prepare('SELECT id, hash FROM audit_log').all();
-        db.close();
+        const stored = sqliteExec(path, 'SELECT id, hash FROM audit_log');
         assert.deepEqual(stored.map((r) => [r.id, r.hash]), [[row.id, row.hash]]);
         assert.ok(verifyChain(await e.auditStore().chainRows('node-env')).ok);
     });
@@ -76,10 +74,12 @@ describe('FASTEN_AUDIT_DSN', () => {
         process.chdir(dir);
         try {
             setEnv({ FASTEN_AUDIT_DSN: 'sqlite:///rel.db' });
-            await init();
+            await (await init()).auditStore().init();
             assert.ok(existsSync(join(dir, 'rel.db')));
             setEnv({ FASTEN_AUDIT_DSN: join(dir, 'bare.db') });
-            assert.ok((await init()).auditStore() instanceof SqliteStore);
+            const bare = (await init()).auditStore();
+            assert.ok(bare instanceof SqliteStore);
+            await bare.init();
             assert.ok(existsSync(join(dir, 'bare.db')));
         } finally {
             process.chdir(cwd);
@@ -91,10 +91,8 @@ describe('FASTEN_AUDIT_DSN', () => {
         setEnv({ FASTEN_AUDIT_DSN: `sqlite:///${path}?table=my_audit&wal=false` });
         const e = await init();
         await captureLines(() => e.emit({ code: 'ENVDSN_EVENT', target: 't' }));
-        const db = new DatabaseSync(path);
-        assert.equal(db.prepare('SELECT COUNT(*) AS n FROM my_audit').get().n, 1);
-        assert.equal(db.prepare('PRAGMA journal_mode').get().journal_mode, 'delete');
-        db.close();
+        assert.equal(sqliteExec(path, 'SELECT COUNT(*) AS n FROM my_audit')[0].n, 1);
+        assert.equal(sqliteExec(path, 'PRAGMA journal_mode')[0].journal_mode, 'delete');
     });
 
     test('a store passed in wins over the environment', async () => {
@@ -121,7 +119,7 @@ describe('FASTEN_AUDIT_DSN', () => {
             const s = (await init()).auditStore();
             assert.ok(s instanceof PostgresStore);
             assert.equal(s._table, 'aud_x');
-            assert.equal(s._connectionString, `${scheme}://u:p@db.invalid:5432/x?sslmode=disable`);
+            assert.equal(s._args[1], `${scheme}://u:p@db.invalid:5432/x?sslmode=disable`);
         }
     });
 
@@ -162,6 +160,7 @@ describe('FASTEN_API_DSN and FASTEN_SYSLOG_DSN', () => {
             e.log.info('env_event', {});
             e.writeApi({ method: 'GET', path: '/x', status: 200 });
         });
+        await e.flush();
         assert.equal(await streams.sys.store.countMatching({ event: 'env_event' }), 1);
         assert.equal(await streams.api.store.countMatching({ path: '/x' }), 1);
     });
@@ -178,7 +177,7 @@ describe('FASTEN_API_DSN and FASTEN_SYSLOG_DSN', () => {
         const s = (await init())._readerState().streams.api.store;
         assert.ok(s instanceof PostgresStreamStore);
         assert.equal(s._table, 'my_api');
-        assert.equal(s._connectionString, 'postgresql://u:p@db.invalid/x');
+        assert.equal(s._args[1], 'postgresql://u:p@db.invalid/x');
     });
 
     test('stream stores passed in win over the environment', async () => {
@@ -264,7 +263,10 @@ describe('an audit DSN with an unknown scheme is an error, as a stream DSN is', 
             for (const name of VARS) {
                 for (const dsn of ['user@host/db', ' postgres://u:pw@h/db']) {
                     setEnv({ [name]: dsn });
-                    await assert.rejects(init(), (err) =>
+                    const e = await init();
+                    const store = name === 'FASTEN_AUDIT_DSN' ? e.auditStore()
+                        : e._readerState().streams[name === 'FASTEN_API_DSN' ? 'api' : 'sys'].store;
+                    await assert.rejects(store.init(), (err) =>
                         !err.message.includes(dsn.trim()) && !err.message.includes('pw@h')
                         && !err.message.includes('user@host') && !('path' in err), `${name}=${dsn}`);
                 }
@@ -286,10 +288,12 @@ describe('DSN parameters', () => {
         setEnv({ FASTEN_AUDIT_DSN: 'postgres://u:p@db.invalid/x?sslmode=require&table=aud_f&application_name=a%20b&connect_timeout=5#frag' });
         const s = (await init()).auditStore();
         assert.equal(s._table, 'aud_f');
-        assert.equal(s._connectionString, 'postgres://u:p@db.invalid/x?sslmode=require&application_name=a+b&connect_timeout=5#frag');
+        assert.equal(s._args[1], 'postgres://u:p@db.invalid/x?sslmode=require&application_name=a+b&connect_timeout=5#frag');
         const path = join(DIR, `${randomUUID()}.db`);
         setEnv({ FASTEN_AUDIT_DSN: `sqlite:///${path}?table=frag_t#x` });
-        assert.equal((await init()).auditStore()._table, 'frag_t');
+        const frag = (await init()).auditStore();
+        assert.equal(frag._table, 'frag_t');
+        await frag.init();
         assert.ok(existsSync(path));
     });
 
@@ -355,15 +359,13 @@ describe('stores opened from the environment', () => {
         assert.equal(closed, true);
         const audit = e.auditStore();
         const sys = e._readerState().streams.sys.store;
-        assert.equal(audit._db.isOpen, false);
-        assert.equal(sys._db.isOpen, false);
-        const db = new DatabaseSync(path);
-        assert.equal(db.prepare('SELECT COUNT(*) AS n FROM audit_log').get().n, 1);
-        assert.equal(db.prepare("SELECT COUNT(*) AS n FROM syslog WHERE event = 'before_close'").get().n, 1);
-        db.close();
+        await assert.rejects(audit.count(), /the store is closed/);
+        await assert.rejects(sys.count(), /the store is closed/);
+        assert.equal(sqliteExec(path, 'SELECT COUNT(*) AS n FROM audit_log')[0].n, 1);
+        assert.equal(sqliteExec(path, "SELECT COUNT(*) AS n FROM syslog WHERE event = 'before_close'")[0].n, 1);
         await captureLines(() => e.init({ serviceId: 'svc', nodeId: 'n' }));
         assert.notEqual(e.auditStore(), audit);
-        assert.equal(e.auditStore()._db.isOpen, true);
+        assert.equal(await e.auditStore().count(), 1);
     });
 
     test('a re-init with another DSN closes the store it no longer uses', async () => {
@@ -379,8 +381,8 @@ describe('stores opened from the environment', () => {
             await e.flush();
             await new Promise((r) => setImmediate(r));
         });
-        assert.equal(first._db.isOpen, false);
-        assert.equal(e._readerState().streams.sys.store._db.isOpen, true);
+        await assert.rejects(first.count(), /the store is closed/);
+        assert.equal(typeof await e._readerState().streams.sys.store.count(), 'number');
         setEnv({});
         await captureLines(async () => {
             e.init({ serviceId: 'svc', nodeId: 'n', syslogStore: null });

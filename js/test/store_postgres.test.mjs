@@ -14,12 +14,12 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { PostgresStore } from '../src/store/postgres.js';
 import {
-    AuditOutcomeUnknownError, AuditRowRejectedError, AuditStoreError, ChainError, Engine,
+    AuditRowRejectedError, AuditStoreError, Engine,
     checkpointsSince, register as registerCodes, seal, takeCheckpoints, verifyChain,
 } from '../src/index.js';
 import { PostgresStreamStore } from '../src/store/stream_postgres.js';
-import { connectionLost } from '../src/store/pg_conn.js';
 import { canonicalJSON, detailCommitment, detailText, parseJson } from '../src/chain.js';
+import { CoreError } from '../src/store/core.js';
 
 const DSN = process.env.FASTEN_TEST_POSTGRES_DSN;
 const skip = !DSN;
@@ -77,8 +77,6 @@ function _daysAgo(n) {
 
 after(async () => {
     if (skip || !store) return;
-    // Drop the shared table then close the pool.
-    // Use a fresh pool because store._pool may be ended by close().
     const { default: pg } = await import('pg');
     const { Pool } = pg;
     const cleanup = new Pool({ connectionString: DSN });
@@ -369,9 +367,8 @@ for (const [name, ddl] of [['Python', PY_DDL], ['Go', GO_DDL]]) {
 }
 
 // The Go store scans detail_salt / detail_commitment into strings, so a
-// table the JS store creates must have no NULLs in those two; its columns
-// are in the order of the Python and Rust stores' tables.
-test('a table the JS store creates can be read by Python and Go', { skip }, async () => {
+// table the store creates must have no NULLs in those two.
+test('a table the store creates has spec/store-schema.json\'s columns and can be read by Python and Go', { skip }, async () => {
     const { default: pg } = await import('pg');
     const admin = new pg.Pool({ connectionString: DSN });
     try {
@@ -382,13 +379,8 @@ test('a table the JS store creates can be read by Python and Go', { skip }, asyn
         const cols = await admin.query(
             `SELECT column_name FROM information_schema.columns
              WHERE table_name = $1 ORDER BY ordinal_position`, [TABLE]);
-        assert.deepEqual(cols.rows.map(r => r.column_name), [
-            'id', 'origin_id', 'monotonic_seq', 'timestamp', 'code', 'action',
-            'severity', 'service_id', 'source_node_id', 'tenant_id', 'actor',
-            'actor_kind', 'target', 'category', 'domain', 'method', 'request_id',
-            'detail', 'shipped_at', 'prev_hash', 'hash', 'canonical_form_id',
-            'detail_salt', 'detail_commitment', 'pii_in_detail', 'wire_version',
-        ]);
+        const schema = (await loadVector('spec/store-schema.json')).audit;
+        assert.deepEqual(cols.rows.map(r => r.column_name), schema.columns.map((c) => c.name));
         const raw = await admin.query(
             `SELECT detail_salt, detail_commitment FROM ${TABLE} WHERE id = $1`, [row.id]);
         assert.deepEqual(raw.rows[0], {
@@ -428,17 +420,16 @@ test('TIMESTAMPTZ keeps its microseconds and reads back in UTC', { skip }, async
     }
 });
 
-test('the seq allocation has an index on (source_node_id, monotonic_seq)', { skip }, async () => {
+test('the seq allocation has a unique index on (source_node_id, monotonic_seq)', { skip }, async () => {
     await store.insert(makeRow({ monotonic_seq: 0 }));
     const { default: pg } = await import('pg');
     const admin = new pg.Pool({ connectionString: DSN });
     try {
         const res = await admin.query(
             'SELECT indexdef FROM pg_indexes WHERE tablename = $1 AND indexname = $2',
-            [TABLE, `idx_${TABLE}_node_seq`]);
+            [TABLE, `uq_${TABLE}_node_seq`]);
         assert.equal(res.rows.length, 1);
-        assert.match(res.rows[0].indexdef, /\(source_node_id, monotonic_seq\)/);
-        assert.doesNotMatch(res.rows[0].indexdef, /UNIQUE/);
+        assert.match(res.rows[0].indexdef, /^CREATE UNIQUE INDEX .*\(source_node_id, monotonic_seq\)/);
     } finally {
         await admin.end();
     }
@@ -536,7 +527,7 @@ test('redactExpired clears old PII rows and records each one (#90)', { skip }, a
             // Idempotent: nothing left to redact, no second record.
             assert.deepEqual(await e.redactExpired({ before: cutoff }), []);
             assert.equal(await s.count({ code: 'AUDIT_ROW_REDACTED' }), 1);
-            assert.deepEqual(await s.redactRows({ ids: [pii.id, sealed.id] }), [pii.id]);
+            assert.deepEqual(await s.redactRows({ ids: [pii.id, sealed.id] }), [pii.id, sealed.id]);
         } finally {
             e.resetForTests();
         }
@@ -584,7 +575,7 @@ const loadVector = async (path) => {
     return parseJson(await readFile(new URL(path, VECTORS), 'utf8'));
 };
 
-test('a row with seq 0 is sealed, and the detail column holds the hashed text', { skip }, async () => {
+test('a row with seq 0 is sealed, and the detail column holds the committed detail', { skip }, async () => {
     await _withTable(async ({ admin, t, mk }) => {
         const s = mk();
         const detail = {
@@ -598,11 +589,10 @@ test('a row with seq 0 is sealed, and the detail column holds the hashed text', 
         assert.equal(first.prev_hash, 'genesis');
         assert.equal(second.prev_hash, first.hash);
         assert.equal(first.canonical_form_id, '2');
-        assert.equal(first.detail, detail);
+        assert.deepEqual(first.detail, detail);
 
         const raw = (await admin.query(`SELECT detail, detail_commitment FROM ${t} WHERE id = $1`, [first.id])).rows[0];
-        assert.equal(raw.detail, canonicalJSON(detail));
-        assert.equal(raw.detail,
+        assert.equal(canonicalJSON(parseJson(raw.detail)),
             '{"del":"a\\u007fb","exact":123456789012345678901234567890,"half":75.5,'
             + '"nested":{"list":[1,2.5,{"x":0.0001}],"none":null,"ok":true},"safe":9007199254740991,'
             + '"text":"caf\\u00e9 \\u2713 \\u65e5\\u672c","tiny":1e-07,"whole":75}');
@@ -745,15 +735,15 @@ test('insertSealed stores a row from elsewhere with its number tokens', { skip }
         assert.equal(back.length, 1);
         assert.ok(verifyChain(back).ok);
         const raw = (await admin.query(`SELECT detail FROM ${t} WHERE id = $1`, [row.id])).rows[0].detail;
-        assert.equal(raw, detailText(row.detail));
+        assert.equal(detailText(parseJson(raw)), detailText(row.detail));
         await assert.rejects(s.insertSealed({ ...row, hash: 'f'.repeat(64) }), AuditRowRejectedError);
         await assert.rejects(s.insertSealed({ ...row, id: 'evt-unsealed', hash: '' }), AuditRowRejectedError);
 
-        // With detailText, the column holds that text byte for byte.
+        // With detailText, the column holds that detail as hashed: its tokens, sorted keys.
         const [py] = (await loadVector('go/xlang_form2.json')).map((c) => c.row);
         const text = '{"sku": "WIDGET", "qty": 3}';
         await s.insertSealed({ ...py, source_node_id: 'n-py' }, { detailText: text });
-        assert.equal((await admin.query(`SELECT detail FROM ${t} WHERE id = $1`, [py.id])).rows[0].detail, text);
+        assert.equal((await admin.query(`SELECT detail FROM ${t} WHERE id = $1`, [py.id])).rows[0].detail, '{"qty":3,"sku":"WIDGET"}');
     });
 });
 
@@ -846,37 +836,6 @@ async function _captured(fn) {
     return { out: out.filter((l) => l.includes('"shape":"audit"')), err };
 }
 
-// Wraps the clients the store's pool hands out: on(sql, run) returns a
-// promise to answer a query in place of run(), or undefined to let it
-// through. `released` collects what each checkout was released with.
-async function _hook(s, on) {
-    await s._ensureReady();
-    const pool = s._pool;
-    const connect = pool.connect.bind(pool);
-    const released = [];
-    const wrap = (c) => {
-        if (!c._fastenHooked) {
-            c._fastenHooked = true;
-            const query = c.query.bind(c);
-            c.query = (sql, ...rest) => on(sql, () => query(sql, ...rest)) ?? query(sql, ...rest);
-        }
-        const release = c.release;
-        c.release = (e) => {
-            released.push(e);
-            return release.call(c, e);
-        };
-        return c;
-    };
-    // pool.query() calls connect with a callback.
-    pool.connect = (cb) => {
-        const p = connect().then(wrap);
-        if (!cb) return p;
-        p.then((c) => cb(undefined, c, c.release), (e) => cb(e));
-        return undefined;
-    };
-    return { released };
-}
-
 const LONE = `doc/${'\u{1f600}'.slice(0, 1)}`;
 
 test('a row the store cannot seal is dead-lettered at once, and the next row is stored', { skip }, async () => {
@@ -914,7 +873,7 @@ test('a string detail is read as JSON text and must be an object', { skip }, asy
         });
         const stored = await s.insert(row);
         const raw = (await admin.query(`SELECT detail FROM ${t} WHERE id = $1`, [row.id])).rows[0].detail;
-        assert.equal(raw, '{"big":123456789012345678901234567890,"price":75.0,"qty":3,"tiny":1e-07}');
+        assert.equal(canonicalJSON(parseJson(raw)), '{"big":123456789012345678901234567890,"price":75.0,"qty":3,"tiny":1e-07}');
         assert.ok(verifyChain(await s.chainRows('n-text')).ok);
         const [back] = await s.query({ requestId: row.request_id });
         assert.deepEqual(back.detail, { big: 123456789012345678901234567890n, price: 75, qty: 3, tiny: 1e-7 });
@@ -961,78 +920,13 @@ test('a seq-0 row gets a new salt even when it carries one', { skip }, async () 
     });
 });
 
-test('after a failed COMMIT the row is read back once', { skip }, async () => {
-    await _withTable(async ({ mk }) => {
-        const s = mk();
-        let mode = null;
-        const hook = await _hook(s, (sql, run) => {
-            if (sql !== 'COMMIT' || !mode) return undefined;
-            const landed = mode === 'landed';
-            mode = null;
-            const lost = new Error('Connection terminated unexpectedly');
-            return landed ? run().then(() => { throw lost; }) : Promise.reject(lost);
-        });
-        const e = new Engine();
-        const { out } = await _captured(async () => {
-            e.init({ serviceId: 'svc', nodeId: 'n-commit', auditStore: s, auditStoreFailureStrategy: 'raise' });
-            // Stored, though COMMIT reported an error: emit() gets the row.
-            mode = 'landed';
-            const row = await e.emit({ code: 'T124_EVENT', target: 'landed' });
-            assert.deepEqual([row.monotonic_seq, /^[0-9a-f]{64}$/.test(row.hash)], [1, true]);
-            // Not stored: the COMMIT's error.
-            mode = 'lost';
-            await assert.rejects(e.emit({ code: 'T124_EVENT', target: 'lost' }),
-                (err) => err instanceof AuditStoreError && /Connection terminated/.test(err.message)
-                    && !(err.cause instanceof AuditOutcomeUnknownError));
-            // The read fails too: the outcome is unknown.
-            mode = 'lost';
-            const query = s._pool.query;
-            s._pool.query = async () => { throw new Error('read failed'); };
-            try {
-                await assert.rejects(e.emit({ code: 'T124_EVENT', target: 'unknown' }),
-                    (err) => err.cause instanceof AuditOutcomeUnknownError && /is unknown/.test(err.message));
-            } finally {
-                s._pool.query = query;
-            }
-            await e.resetForTests();
-        });
-        // Each client whose COMMIT failed was discarded.
-        assert.equal(hook.released.filter(Boolean).length, 3);
-        assert.deepEqual((await s.chainRows('n-commit')).map((r) => r.target), ['landed']);
-        // The stored row's sealed line was written; the others have only their first line.
-        assert.equal(out.length, 4);
-        assert.deepEqual(out.map((l) => parseJson(l)).filter((r) => r.hash).map((r) => r.target), ['landed']);
-    });
-});
-
-test('a client whose ROLLBACK fails is discarded', { skip }, async () => {
-    await _withTable(async ({ admin, t, mk }) => {
-        const s = mk();
-        await s._ensureReady();
-        await admin.query(`ALTER TABLE ${t} ADD CONSTRAINT no_marker CHECK (target <> 'reject-me')`);
-        const hook = await _hook(s, (sql) => (sql === 'ROLLBACK' ? Promise.reject(new Error('rollback failed')) : undefined));
-        await assert.rejects(s.insert(makeRow({ monotonic_seq: 0, target: 'reject-me' })), { code: '23514' });
-        assert.equal(hook.released.length, 1);
-        assert.match(hook.released[0]?.message ?? '', /rollback failed/);
-    });
-});
-
-test('insertSealed throws when the row was neither inserted nor found', { skip }, async () => {
-    await _withTable(async ({ mk }) => {
-        const s = mk();
-        const [row] = await loadVector('spec/go-sealed-numbers.json');
-        s._insertRow = async () => 0;
-        await assert.rejects(s.insertSealed(row), /not inserted and not stored/);
-    });
-});
-
 test('a row with its own seq is refused when another row holds that seq', { skip }, async () => {
     await _withTable(async ({ admin, t, mk }) => {
         // Python's table: its (node, seq) index is not unique.
         await admin.query(PY_DDL(t));
         const s = mk();
         const first = await s.insert(makeRow({ monotonic_seq: 0, source_node_id: 'n-own' }));
-        const held = (err) => err instanceof AuditRowRejectedError && /seq 1 on node "n-own" is held by row /.test(err.message);
+        const held = (err) => err instanceof AuditRowRejectedError && /seq 1 on node "n-own" is stored as row /.test(err.message);
         await assert.rejects(s.insert(makeRow({ monotonic_seq: 1, source_node_id: 'n-own' })), held);
         await assert.rejects(s.insertSealed({ ...first, id: 'evt-other', origin_id: 'evt-other' }), held);
         // The same row again is still a no-op.
@@ -1082,7 +976,7 @@ test('an insert that fails after sealing takes no seq and writes no sealed line'
             e.init({ serviceId: 'svc', nodeId: 'n-check', auditStore: s, auditStoreFailureStrategy: 'raise' });
             ok1 = await e.emit({ code: 'T124_EVENT', target: 'ok-1' });
             await assert.rejects(e.emit({ code: 'T124_EVENT', target: 'reject-me' }),
-                (err) => err instanceof AuditStoreError && err.cause?.code === '23514');
+                (err) => err instanceof AuditStoreError && /no_marker/.test(err.message));
             ok2 = await e.emit({ code: 'T124_EVENT', target: 'ok-2' });
             await e.resetForTests();
         });
@@ -1103,23 +997,27 @@ test('four stores waiting on the node lock at once write one unbroken chain', { 
         const PER = 10;
         // Hold the node lock until every store has inserts waiting on it, so
         // the writers really overlap instead of taking turns by chance.
+        // The watcher connects first: the waiting store calls hold libuv's
+        // threads, which a new connection's host lookup needs.
         const holder = await admin.connect();
+        const watcher = await admin.connect();
         let pending;
         try {
             await holder.query('BEGIN');
             await holder.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', ['n-four']);
             pending = Promise.all(stores.map((x, w) => Promise.all(Array.from({ length: PER }, (_, i) =>
                 x.insert(makeRow({ monotonic_seq: 0, source_node_id: 'n-four', target: `w${w}-${i}` }))))));
-            const waiting = async () => (await admin.query(
+            const waiting = async () => (await watcher.query(
                 "SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND NOT granted")).rows[0].n;
             const deadline = Date.now() + 10_000;
             while ((await waiting()) < stores.length) {
                 assert.ok(Date.now() < deadline, 'the stores never queued on the node lock together');
                 await new Promise((r) => setTimeout(r, 20));
             }
-            await holder.query('COMMIT');
         } finally {
+            await holder.query('COMMIT');
             holder.release();
+            watcher.release();
         }
         await pending;
         const rows = await stores[0].chainRows('n-four');
@@ -1162,7 +1060,7 @@ test('a row changed in SQL breaks the chain at its seq, and an unreadable row is
         assert.equal(res.firstBreakAt, 2);
         assert.match(res.reason, /detail does not match its commitment/);
         const { rows: [{ id }] } = await admin.query(`UPDATE ${t} SET detail = 'not json' WHERE ${at(1)} RETURNING id`);
-        await assert.rejects(s.chainRows('n-tamper'), (err) => err instanceof ChainError && err.message.includes(`row ${id}: `));
+        await assert.rejects(s.chainRows('n-tamper'), (err) => err instanceof CoreError && err.message.includes(`row ${id}: `));
     });
 });
 
@@ -1182,7 +1080,7 @@ test('a __proto__ key, an unpaired surrogate and big integers go through emit, P
         const want = '{"__proto__":{"x":1},"list":[1152921504606846976],"name":"\\udcff.txt",'
             + '"neg":-18446744073709551616,"over":9007199254740993,"password":"***"}';
         const raw = (await admin.query(`SELECT detail FROM ${t} WHERE id = $1`, [row.id])).rows[0].detail;
-        assert.equal(raw, want);
+        assert.equal(canonicalJSON(parseJson(raw)), want);
         const res = verifyChain(await s.chainRows('n-e2e'));
         assert.ok(res.ok, res.reason);
         assert.equal(res.sealedRows, 1);
@@ -1247,117 +1145,53 @@ async function _terminate(admin, app) {
     return r.rowCount;
 }
 
-// A pool for application `app` that counts the lost-connection errors its
-// queries meet, so a test sees that a call was run again.
-async function _countingPool(app, hits) {
-    const { default: pg } = await import('pg');
-    const pool = new pg.Pool({ connectionString: _appDsn(app) });
-    pool.on('error', () => {});
-    const count = (p) => p.catch((err) => {
-        if (connectionLost(err)) hits.n++;
-        throw err;
-    });
-    // Every query, pool.query's included, runs on a client from the pool.
-    pool.on('connect', (client) => {
-        const q = client.query.bind(client);
-        client.query = (...args) => {
-            const cb = args.at(-1);
-            if (typeof cb === 'function') {
-                args[args.length - 1] = (err, res) => {
-                    if (err && connectionLost(err)) hits.n++;
-                    cb(err, res);
-                };
-            }
-            const r = q(...args);
-            return typeof r?.then === 'function' ? count(r) : r;
-        };
-    });
-    return pool;
-}
-
 test('stores recover after the server drops their connections, running the call again', { skip }, async () => {
     await _withTable(async ({ admin, t }) => {
         const app = `fasten_drop_${randomUUID().slice(0, 8)}`;
-        const hits = { n: 0 };
-        const pool = await _countingPool(app, hits);
-        const s = new PostgresStore(pool, { table: t });
-        const api = new PostgresStreamStore(pool, { table: `${t}_api` });
+        const s = new PostgresStore(_appDsn(app), { table: t });
+        const api = new PostgresStreamStore(_appDsn(app), { table: `${t}_api` });
         let inserted = 0;
+        let dropped = 0;
         try {
             await api.init();
-            // Until the calls have met dropped connections a few times: each
-            // must still succeed.
-            for (let i = 0; i < 20 && hits.n < 3; i++) {
+            // Each call follows a drop of every connection the stores hold,
+            // and must still succeed.
+            for (let i = 0; i < 3; i++) {
                 await s.query({ limit: 1 });
-                await _terminate(admin, app);
+                dropped += await _terminate(admin, app);
                 await s.insert(makeRow({ monotonic_seq: 0, source_node_id: 'n-drop' }));
                 inserted++;
-                await _terminate(admin, app);
+                dropped += await _terminate(admin, app);
                 assert.equal(typeof (await s.count()), 'number');
-                await _terminate(admin, app);
+                dropped += await _terminate(admin, app);
                 assert.equal(typeof (await api.countMatching({ requestId: 'r' })), 'number');
             }
-            assert.ok(hits.n >= 1, 'no call met a dropped connection');
+            assert.ok(dropped >= 3, 'no connection was dropped');
             const rows = await s.chainRows('n-drop');
             assert.deepEqual(rows.map((r) => r.monotonic_seq), Array.from({ length: inserted }, (_, i) => i + 1));
             assert.ok(verifyChain(rows).ok);
         } finally {
             await s.close();
             await api.close();
-            await pool.end();
             await admin.query(`DROP TABLE IF EXISTS ${t}_api`);
         }
     });
 });
 
-test('PostgresStore takes a pool it shares with PostgresStreamStore, and leaves it open', { skip }, async () => {
-    await _withTable(async ({ admin, t }) => {
-        const { default: pg } = await import('pg');
-        const pool = new pg.Pool({ connectionString: DSN });
-        const s = new PostgresStore(pool, { table: t });
-        const api = new PostgresStreamStore(pool, { table: `${t}_api` });
-        try {
-            const row = await s.insert(makeRow({ monotonic_seq: 0, source_node_id: 'n-pool' }));
-            await api.insert({ method: 'GET', path: '/p' });
-            assert.equal(row.monotonic_seq, 1);
-            assert.equal(await api.count(), 1);
-            await s.close();
-            await api.close();
-            assert.equal((await pool.query('SELECT 1 AS one')).rows[0].one, 1);
-        } finally {
-            await pool.end();
-            await admin.query(`DROP TABLE IF EXISTS ${t}_api`);
-        }
-    });
-});
-
-test('a pool passed in keeps its own type parsers; the store reads TIMESTAMPTZ as text', { skip }, async () => {
+test('the stores take a connection string, not a pg Pool', { skip }, async () => {
     const { default: pg } = await import('pg');
-    const admin = new pg.Pool({ connectionString: DSN });
     const pool = new pg.Pool({ connectionString: DSN });
-    const t = `t_go_pool_${randomUUID().replace(/-/g, '').slice(0, 8)}`;
-    const s = new PostgresStore(pool, { table: t });
     try {
-        await admin.query(GO_DDL(t));
-        const ts = '2026-08-21T10:00:00.123456Z';
-        const row = makeRow({ timestamp: ts });
-        await s.insert(row);
-        const [got] = await s.query({ requestId: row.request_id });
-        assert.equal(got.timestamp, ts);
-        const own = await pool.query(`SELECT timestamp FROM ${t} WHERE id = $1`, [row.id]);
-        assert.ok(own.rows[0].timestamp instanceof Date);
+        assert.throws(() => new PostgresStore(pool), TypeError);
+        assert.throws(() => new PostgresStreamStore(pool, { table: 'api_log' }), TypeError);
     } finally {
         await pool.end();
-        await admin.query(`DROP TABLE IF EXISTS ${t}`);
-        await admin.end();
     }
 });
 
-test('a failed read leaves the connection idle, not in error', { skip }, async () => {
+test('after failed reads the store\'s connections still work', { skip }, async () => {
     await _withTable(async ({ admin, t }) => {
-        const { default: pg } = await import('pg');
-        const pool = new pg.Pool({ connectionString: DSN, max: 2 });
-        const s = new PostgresStore(pool, { table: t });
+        const s = new PostgresStore(DSN, { table: t, poolSize: 2 });
         try {
             await s.insert(makeRow({ monotonic_seq: 0, source_node_id: 'n-fail' }));
             await admin.query(`DROP TABLE ${t}`);
@@ -1366,22 +1200,15 @@ test('a failed read leaves the connection idle, not in error', { skip }, async (
                 () => s.query({ limit: 1 }), () => s.count(), () => s.chainTail('n-fail', 5),
                 () => s.ingestReplicated([sealed]),
             ]) {
-                await assert.rejects(read(), (err) => err.code === '42P01');
+                await assert.rejects(read(), CoreError);
             }
-            assert.equal(pool.waitingCount, 0);
-            assert.equal(pool.idleCount, pool.totalCount);
-            // Every client is outside a transaction: now() is the statement's
-            // start only there.
-            const clients = await Promise.all(Array.from({ length: pool.totalCount }, () => pool.connect()));
-            for (const c of clients) {
-                const r = await c.query('SELECT now() = statement_timestamp() AS idle');
-                assert.equal(r.rows[0].idle, true);
-                c.release();
-            }
-            await s.init();
-            assert.equal(await s.count(), 0);
+            const again = new PostgresStore(DSN, { table: t });
+            await again.init();
+            await again.close();
+            // A connection left inside a failed transaction would refuse these.
+            for (let i = 0; i < 4; i++) assert.equal(await s.count(), 0);
         } finally {
-            await pool.end();
+            await s.close();
         }
     });
 });
@@ -1480,38 +1307,3 @@ test('emit in queue mode survives backends terminated over and over, and loses n
     });
 });
 
-test('a pool passed in gets an idle-client error listener, next to the app\'s own', { skip }, async () => {
-    await _withTable(async ({ admin, t }) => {
-        const { default: pg } = await import('pg');
-        for (const appListens of [false, true]) {
-            const app = `fasten_pool_${randomUUID().slice(0, 8)}`;
-            const pool = new pg.Pool({ connectionString: _appDsn(app) });
-            const appSeen = [];
-            if (appListens) pool.on('error', (err) => appSeen.push(err));
-            const s = new PostgresStore(pool, { table: t });
-            const api = new PostgresStreamStore(pool, { table: `${t}_api` });
-            try {
-                // One listener of the stores' however many stores share the pool.
-                assert.equal(pool.listenerCount('error'), appListens ? 2 : 1);
-                await s.insert(makeRow({ monotonic_seq: 0, source_node_id: 'n-pool' }));
-                await api.insert({ method: 'GET', path: '/p' });
-                assert.ok(pool.idleCount > 0);
-                const seen = await _uncaught(async () => {
-                    assert.ok(await _terminate(admin, app) > 0);
-                    for (let i = 0; i < 100 && pool.totalCount > 0; i++) {
-                        await new Promise((r) => setTimeout(r, 20));
-                    }
-                });
-                assert.deepEqual(seen, []);
-                assert.equal(pool.totalCount, 0);
-                if (appListens) assert.ok(appSeen.length > 0);
-                assert.equal(await api.count(), 1);
-            } finally {
-                await s.close();
-                await api.close();
-                await pool.end();
-                await admin.query(`DROP TABLE IF EXISTS ${t}_api`);
-            }
-        }
-    });
-});

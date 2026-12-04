@@ -11,7 +11,6 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { Engine, register, withRequestID } from '../src/index.js';
 import { reader } from '../src/reader.js';
 import { PostgresStore } from '../src/store/postgres.js';
@@ -19,6 +18,7 @@ import { SqliteStore } from '../src/store/sqlite.js';
 import { PostgresStreamStore } from '../src/store/stream_postgres.js';
 import { SqliteStreamStore } from '../src/store/stream_sqlite.js';
 import { captureLines, serve } from './reader_fixtures.mjs';
+import { sqliteExec } from './_sqlite_tool.mjs';
 
 const DSN = process.env.FASTEN_TEST_POSTGRES_DSN;
 const skip = !DSN;
@@ -88,69 +88,14 @@ describe('PostgresStreamStore', { skip }, () => {
         await s.close();
     });
 
-    test('an INSERT whose answer was lost is not run again, so the row is stored once', async () => {
-        const { default: pg } = await import('pg');
-        const own = new pg.Pool({ connectionString: DSN });
-        const query = own.query.bind(own);
-        let inserts = 0;
-        // The first INSERT commits, then its connection is reported lost.
-        own.query = async (...args) => {
-            const res = await query(...args);
-            if (/^INSERT/.test(String(args[0])) && ++inserts === 1) {
-                throw Object.assign(new Error('terminating connection due to administrator command'),
-                    { code: '57P01', severity: 'FATAL' });
-            }
-            return res;
-        };
-        const s = new PostgresStreamStore(own, { table: table('api_once') });
-        try {
-            await assert.rejects(s.insert({ method: 'GET', path: '/once' }), (err) => err.code === '57P01');
-            assert.equal(inserts, 1);
-            assert.equal(await s.count(), 1);
-            await s.insert({ method: 'GET', path: '/next' });
-            assert.equal(await s.count(), 2);
-        } finally {
-            await own.end();
-        }
-    });
-
-    test('through the engine, that failed write marks the stream degraded', async () => {
-        const { default: pg } = await import('pg');
-        const own = new pg.Pool({ connectionString: DSN });
-        const query = own.query.bind(own);
-        let inserts = 0;
-        own.query = async (...args) => {
-            const res = await query(...args);
-            if (/^INSERT/.test(String(args[0])) && ++inserts === 1) {
-                throw Object.assign(new Error('terminating connection'), { code: '57P01', severity: 'FATAL' });
-            }
-            return res;
-        };
-        const s = new PostgresStreamStore(own, { table: table('api_once_e') });
-        const e = new Engine();
-        try {
-            const { err } = await captureLines(async () => {
-                e.init({ serviceId: 'svc', nodeId: 'n', apiStore: s });
-                e.pushApi({ method: 'GET', path: '/x' });
-                await e.flush();
-            });
-            assert.ok(err.includes('fasten: api persist failed: Error\n'), JSON.stringify(err));
-            assert.equal(e._readerState().streams.api.source(), 'store-degraded');
-            assert.equal(await s.count(), 1);
-        } finally {
-            await e.resetForTests();
-            await own.end();
-        }
-    });
-
-    test('a schema-qualified table and a pool of the caller', async () => {
+    test('a schema-qualified table, written by overlapping inserts', async () => {
         const t = `s_${suffix}.syslog`;
-        const s = new PostgresStreamStore(pool, { table: t });
-        await Promise.all(Array.from({ length: 30 }, (_, i) => s.insert({ event: `e${i}`, level: 'info' })));
-        assert.deepEqual((await s.query({ limit: 30 })).map((r) => r.event).reverse(),
-            Array.from({ length: 30 }, (_, i) => `e${i}`));
+        await pool.query(`CREATE SCHEMA IF NOT EXISTS s_${suffix}`);
+        const s = new PostgresStreamStore(DSN, { table: t, poolSize: 3 });
+        const want = Array.from({ length: 30 }, (_, i) => `e${i}`);
+        await Promise.all(want.map((event) => s.insert({ event, level: 'info' })));
+        assert.deepEqual((await s.query({ limit: 30 })).map((r) => r.event).sort(), want.sort());
         await s.close();
-        assert.equal((await pool.query('SELECT 1 AS one')).rows[0].one, 1);
     });
 });
 
@@ -422,7 +367,15 @@ readerSuite('Postgres', {
             const t = table('syslog_gone');
             const store = new PostgresStreamStore(DSN, { table: t });
             await store.init();
-            return { store, drop: () => pool.query(`DROP TABLE ${t}`), restore: () => store.init() };
+            return {
+                store,
+                drop: () => pool.query(`DROP TABLE ${t}`),
+                restore: async () => {
+                    const again = new PostgresStreamStore(DSN, { table: t });
+                    await again.init();
+                    await again.close();
+                },
+            };
         },
     }),
 });
@@ -433,22 +386,20 @@ after(() => rmSync(DIR, { recursive: true, force: true }));
 readerSuite('SQLite', {
     backend: async () => {
         const path = join(DIR, 'reader.db');
-        const raw = new DatabaseSync(path);
         return {
             kind: 'SqliteStore',
-            close: () => raw.close(),
             audit: new SqliteStore(path),
             api: new SqliteStreamStore(path, { table: 'api_log' }),
             sys: new SqliteStreamStore(path, { table: 'syslog' }),
             setActor(id, actor) {
-                raw.prepare('UPDATE audit_log SET actor = ? WHERE id = ?').run(actor, id);
+                sqliteExec(path, 'UPDATE audit_log SET actor = ? WHERE id = ?', actor, id);
             },
             async goneStream() {
                 const store = new SqliteStreamStore(path, { table: 'syslog_gone' });
                 await store.init();
                 return {
                     store,
-                    drop: () => raw.exec('DROP TABLE syslog_gone'),
+                    drop: () => sqliteExec(path, 'DROP TABLE syslog_gone'),
                     restore: async () => {
                         const again = new SqliteStreamStore(path, { table: 'syslog_gone' });
                         await again.init();
