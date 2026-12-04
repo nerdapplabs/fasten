@@ -86,8 +86,10 @@ password, URL-encoded, rather than in `PGPASSWORD` or `~/.pgpass`; and the
 parameters of a `service=` entry, written out. `sslrootcert` is refused:
 add a private CA to the system's trusted roots. `sslmode=require` checks the
 server certificate and host name: for a self-signed server, trust its
-certificate the same way, or use `sslmode=prefer`, which encrypts without
-checking.
+certificate the same way. `sslmode=prefer` skips the check but connects
+unencrypted when the server offers no TLS, so anyone on the path can strip
+it; only `require` or `verify-full`, with the server's certificate
+trusted, guarantees encryption.
 
 To send the lines somewhere else, such as a file or a log shipper, pass a
 function that takes each line: one JSON object, without a newline. It runs

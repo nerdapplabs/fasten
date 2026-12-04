@@ -379,8 +379,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `sslrootcert` is refused: add a private CA to the system's trusted
   roots. `sslmode=require` checks the server certificate and host
   name, as `verify-full` does: for a self-signed server, trust its
-  certificate the same way, or use `sslmode=prefer`, which encrypts
-  without checking.
+  certificate the same way. `sslmode=prefer` skips the check but
+  connects unencrypted when the server offers no TLS; only `require`,
+  with the server's certificate trusted, guarantees encryption.
 - Python: `fasten doctor` probes a Postgres `FASTEN_AUDIT_DSN` through
   fasten-core's read-only open, so it fails on a DSN `fasten.init`
   fails on.
