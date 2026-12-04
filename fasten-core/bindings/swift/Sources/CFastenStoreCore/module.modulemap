@@ -1,5 +1,0 @@
-module CFastenStoreCore [system] {
-    umbrella header "fasten_store_core.h"
-    link "fasten_core"
-    export *
-}

@@ -15,8 +15,8 @@ spec/store-schema.json into fasten-core/src/store/schema.rs.
 
 Python's C ABI error codes are generated from FastenErrorCode in
 fasten-core/src/error.rs, which is their source. --check compares the copies
-written by hand (the C header, and the codes the JS, C++ and Swift binding
-copies name) with that enum.
+written by hand (the C header, and the codes the JS and C++ copies name)
+with that enum.
 
 The output matches what the formatters leave (gofmt for Go, Biome for JS), so
 a formatted file passes --check.
@@ -708,14 +708,10 @@ def _cpp_name(n: str) -> str:
 
 
 _HEADER = ROOT / "fasten-core" / "include" / "fasten_core.h"
-_SWIFT_BINDING_H = (ROOT / "fasten-core" / "bindings" / "swift" / "Sources" /
-                    "CFastenStoreCore" / "fasten_store_core.h")
 # The loose pattern for a whole-file copy; in a delimited block every
 # non-blank line must be an entry.
 ERROR_CODE_COPIES = [
     ("C header", _HEADER, None, None, (_C_ENUM, _C_DEFINE), _C_LOOSE, _c_name, True),
-    ("Swift binding header", _SWIFT_BINDING_H, None, None, (_C_ENUM, _C_DEFINE), _C_LOOSE,
-     _c_name, False),
     ("js core", ROOT / "js" / "src" / "core.js", "const ERR = {", "};", (_JS_KEY,), None,
      _js_name, False),
     ("js index", ROOT / "js" / "src" / "index.js",

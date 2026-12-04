@@ -11,7 +11,6 @@ on:
       - 'spec/**'
       # fasten-core/tests/chain.rs reads this Python-sealed vector.
       - 'go/xlang_form2.json'
-      - '.github/actions/setup-swift/**'
   pull_request:
     paths:
       - 'rust/**'
@@ -20,7 +19,6 @@ on:
       - '.github/workflows/fasten-rust.yml'
       - 'spec/**'
       - 'go/xlang_form2.json'
-      - '.github/actions/setup-swift/**'
   workflow_call:
 
 permissions:
@@ -119,57 +117,3 @@ jobs:
           files: rust/coverage.lcov
           flags: rust
           fail_ci_if_error: false
-
-  swift-binding:
-    # The Swift binding in fasten-core/bindings/swift links libfasten_core.
-    # .github/actions/setup-swift installs the Ubuntu 24.04 build of Swift.
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_USER: fasten
-          POSTGRES_PASSWORD: fasten
-          POSTGRES_DB: fasten_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U fasten -d fasten_test"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-
-      - name: Read toolchain from rust-toolchain.toml
-        id: rust-toolchain-file
-        run: |
-          ch=$(grep -oE 'channel = "[0-9.]+"' rust-toolchain.toml | grep -oE '[0-9.]+')
-          [ -n "$ch" ] || { echo "::error::no channel in rust-toolchain.toml"; exit 1; }
-          echo "channel=$ch" >> "$GITHUB_OUTPUT"
-
-      - name: Install Rust (rust-toolchain.toml)
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: ${{ steps.rust-toolchain-file.outputs.channel }}
-
-      - name: Build fasten-core
-        working-directory: fasten-core
-        run: cargo build --release --locked --features all
-
-      - name: Set up Swift 5.10.1
-        uses: ./.github/actions/setup-swift
-        with:
-          version: "5.10.1"
-          # Swift 5.x Release Signing Key
-          key-fingerprint: "A62AE125BBBFBB96A6E042EC925CC1CCED3D1561"
-
-      - name: Test
-        working-directory: fasten-core/bindings/swift
-        env:
-          LD_LIBRARY_PATH: ${{ github.workspace }}/fasten-core/target/release
-          FASTEN_TEST_POSTGRES_DSN: postgres://fasten:fasten@localhost:5432/fasten_test?sslmode=disable
-        run: swift test -Xlinker -L../../target/release
