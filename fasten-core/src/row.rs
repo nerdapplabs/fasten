@@ -1,4 +1,8 @@
+use std::fmt::Write as _;
+
 use serde::{Deserialize, Serialize};
+
+use crate::error::Error;
 
 /// Wire-format audit row. Fields map 1-to-1 with the fasten JSON wire spec.
 ///
@@ -81,9 +85,45 @@ pub struct Row {
     pub extra: std::collections::HashMap<String, serde_json::Value>,
 }
 
+/// Prefixes of the sentinel request ids for rows written outside a request
+/// (spec/persistent-streams.md section 7), as the SDKs mint them.
+pub const SENTINEL_KINDS: &[&str] = &["boot", "sched", "bg", "lib", "orphan"];
+
+/// `n` random bytes from the system CSPRNG, as lowercase hex.
+fn random_hex(n: usize) -> Result<String, Error> {
+    let mut bytes = vec![0u8; n];
+    getrandom::fill(&mut bytes).map_err(|e| Error::Random(e.to_string()))?;
+    Ok(bytes.iter().fold(String::with_capacity(2 * n), |mut out, b| {
+        let _ = write!(out, "{b:02x}");
+        out
+    }))
+}
+
+/// An event id: `evt-` and 20 lowercase hex digits, the pattern
+/// spec/row-schema.json gives `id` and `origin_id`.
+pub fn mint_event_id() -> Result<String, Error> {
+    Ok(format!("evt-{}", random_hex(10)?))
+}
+
+/// A request id of 12 lowercase hex digits, as the SDKs mint one for a row
+/// with none in scope.
+pub fn mint_request_id() -> Result<String, Error> {
+    random_hex(6)
+}
+
+/// A sentinel request id, `<kind>-<service_id>-<12 hex>`, with `svc` for an
+/// empty `service_id`. `kind` is one of [`SENTINEL_KINDS`].
+pub fn mint_sentinel(kind: &str, service_id: &str) -> Result<String, Error> {
+    if !SENTINEL_KINDS.contains(&kind) {
+        return Err(Error::UnknownIdKind(kind.to_owned()));
+    }
+    let service = if service_id.is_empty() { "svc" } else { service_id };
+    Ok(format!("{kind}-{service}-{}", mint_request_id()?))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Row;
+    use super::*;
 
     #[test]
     fn chain_fields_are_typed_and_absent_ones_stay_absent() {
@@ -108,5 +148,33 @@ mod tests {
         }
         let back = serde_json::to_value(serde_json::from_value::<Row>(plain).unwrap()).unwrap();
         assert!(back.get("hash").is_none() && back.get("detail_salt").is_none());
+    }
+
+    fn hex_of(s: &str, n: usize) -> bool {
+        s.len() == n && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+
+    #[test]
+    fn event_ids_match_the_schema_and_do_not_repeat() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..20_000 {
+            let id = mint_event_id().unwrap();
+            assert!(id.starts_with("evt-") && hex_of(&id[4..], 20), "{id}");
+            assert!(seen.insert(id));
+        }
+    }
+
+    #[test]
+    fn sentinels() {
+        for kind in SENTINEL_KINDS {
+            let id = mint_sentinel(kind, "billing").unwrap();
+            let rest = id.strip_prefix(&format!("{kind}-billing-")).unwrap();
+            assert!(hex_of(rest, 12), "{id}");
+        }
+        assert!(mint_sentinel("boot", "").unwrap().starts_with("boot-svc-"));
+        assert!(matches!(mint_sentinel("request", "s"), Err(Error::UnknownIdKind(_))));
+        let ids: std::collections::HashSet<_> = (0..5000).map(|_| mint_sentinel("bg", "s").unwrap()).collect();
+        assert_eq!(ids.len(), 5000);
+        assert!(hex_of(&mint_request_id().unwrap(), 12));
     }
 }

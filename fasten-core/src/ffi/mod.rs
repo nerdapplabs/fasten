@@ -849,6 +849,36 @@ pub unsafe extern "C" fn fasten_store_free_str(s: *mut c_char) {
     }
 }
 
+/// Mint an id: `kind` `"event"` gives `evt-` and 20 hex digits; a sentinel
+/// kind (`"boot"`, `"sched"`, `"bg"`, `"lib"`, `"orphan"`) gives
+/// `<kind>-<service_id>-<12 hex>`, `service_id` NULL or empty meaning `svc`.
+#[no_mangle]
+pub unsafe extern "C" fn fasten_mint_id(
+    kind: *const c_char,
+    service_id: *const c_char,
+    out_id: *mut *mut c_char,
+    out_err: *mut *mut c_char,
+) -> FastenErrorCode {
+    let r = guarded(|| {
+        let kind = read_req(kind)?;
+        let service = read_opt(service_id)?.unwrap_or("");
+        match kind {
+            "event" => crate::row::mint_event_id(),
+            k => crate::row::mint_sentinel(k, service),
+        }
+    });
+    match r {
+        Ok(id) => {
+            set_error(out_id, &id);
+            FastenErrorCode::Ok
+        }
+        Err((code, msg)) => {
+            set_error(out_err, &msg);
+            code
+        }
+    }
+}
+
 /// Return a NUL-terminated version string (e.g. `"0.1.0"`).
 ///
 /// The returned pointer is valid for the lifetime of the process.

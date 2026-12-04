@@ -371,6 +371,14 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   that store returns `FASTEN_ERR_DRAINER_STOPPED`. Rust:
   `Drainer::stop_within`.
 
+### Added: fasten-core mints event ids and sentinel request ids
+
+- fasten-core: `fasten_mint_id(kind, service_id, out_id, out_err)` mints an
+  event id (`evt-` and 20 hex digits) or a sentinel request id
+  (`boot-`, `sched-`, `bg-`, `lib-` or `orphan-`, then the service id and 12
+  hex digits) from the system's cryptographic random source. Rust:
+  `row::mint_event_id` and `row::mint_sentinel`.
+
 ### Fixed: fasten-core redaction keeps number tokens and strings as written
 
 - fasten-core: `fasten_redact`, `fasten_redact_full`, `fasten_redact_opts`

@@ -881,6 +881,33 @@ void fasten_store_free_str(char* s);
  */
 const char* fasten_store_version(void);
 
+/* Ids */
+
+/**
+ * Mint an id from the system's cryptographic random source.
+ *
+ * @param kind        "event": "evt-" and 20 lowercase hex digits, the
+ *                    pattern spec/row-schema.json gives id and origin_id.
+ *                    "boot", "sched", "bg", "lib" or "orphan": a sentinel
+ *                    request id "<kind>-<service_id>-<12 hex>", as the
+ *                    Python, Go, JS, Rust and C++ SDKs mint them. Any other
+ *                    kind is FASTEN_ERR_NULL_ARG.
+ * @param service_id  For a sentinel; NULL or "" means "svc". Ignored for
+ *                    "event".
+ * @param out_id      On success: heap-allocated id. Free with
+ *                    fasten_store_free_str(). May be NULL.
+ * @param out_err     Set on error; may be NULL.
+ *
+ * @return FASTEN_OK, FASTEN_ERR_NULL_ARG for a NULL or unknown kind, or
+ *         FASTEN_ERR_BACKEND when the random source fails.
+ */
+FastenErrorCode fasten_mint_id(
+    const char* kind,
+    const char* service_id,
+    char**      out_id,
+    char**      out_err
+);
+
 /* Redaction */
 
 /**

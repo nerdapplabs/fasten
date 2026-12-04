@@ -146,6 +146,14 @@ pub enum Error {
     #[error("seal: {0}")]
     Seal(String),
 
+    /// The system random source failed, so no id could be minted.
+    #[error("random source unavailable: {0}")]
+    Random(String),
+
+    /// `fasten_mint_id` was asked for a kind it does not mint.
+    #[error("unknown id kind {0:?}: expected \"event\", \"boot\", \"sched\", \"bg\", \"lib\" or \"orphan\"")]
+    UnknownIdKind(String),
+
     /// A row, checkpoint or batch argument is not the JSON the call takes.
     /// Read with the chain's own parser, so number tokens stay exact.
     #[error("row JSON: {0}")]
@@ -228,6 +236,9 @@ impl From<&Error> for FastenErrorCode {
             Error::RowRejected(_)      => FastenErrorCode::ErrRowRejected,
             Error::Seal(_)             => FastenErrorCode::ErrBackend,
             Error::BadRow(_)           => FastenErrorCode::ErrBadJson,
+            Error::Random(_)           => FastenErrorCode::ErrBackend,
+            // An invalid argument, like a NULL or non-UTF-8 one.
+            Error::UnknownIdKind(_)    => FastenErrorCode::ErrNullArg,
             // A row the database can never take (a constraint, a data
             // error, a size limit): refused, not retried, as the drainer
             // treats it.
