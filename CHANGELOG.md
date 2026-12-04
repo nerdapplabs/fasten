@@ -281,6 +281,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   reads do not wait for each other or for a write. Connections open as
   calls overlap; when the server refuses another, the call waits for one
   the store already has. Writes on one node still make one chain.
+- fasten-core: a bad options JSON when opening a store, such as a
+  `pool_size` outside 1 to 64 or an unknown key, is `FASTEN_ERR_BAD_JSON`
+  with a message starting `open options: `, as
+  `open options: pool_size must be 1 to 64`.
 - Rust: `PostgresStreamStore` holds up to 4 connections, through
   fasten-core's store.
 

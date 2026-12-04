@@ -202,12 +202,15 @@ fn bad_input_is_refused_with_its_code() {
     let path = dir.join("s.db");
     let path = path.to_str().unwrap();
     assert_eq!(open_code("sqlite", path, "main.syslog", None).unwrap_err().0, FastenErrorCode::ErrBadTable, "SQLite takes no schema");
-    assert_eq!(open_code("sqlite", path, "syslog", Some(r#"{"wall": false}"#)).unwrap_err().0, FastenErrorCode::ErrBadJson);
+    let (code, msg) = open_code("sqlite", path, "syslog", Some(r#"{"wall": false}"#)).unwrap_err();
+    assert_eq!(code, FastenErrorCode::ErrBadJson);
+    assert!(msg.starts_with("open options: unknown field `wall`"), "{msg}");
     #[cfg(feature = "postgres")]
     for size in ["0", "65"] {
         let opts = format!(r#"{{"pool_size": {size}}}"#);
-        let code = open_code("postgres", "postgres://nobody@127.0.0.1:1/none", "syslog", Some(&opts)).err().unwrap().0;
+        let (code, msg) = open_code("postgres", "postgres://nobody@127.0.0.1:1/none", "syslog", Some(&opts)).err().unwrap();
         assert_eq!(code, FastenErrorCode::ErrBadJson, "{size}");
+        assert_eq!(msg, "open options: pool_size must be 1 to 64", "{size}");
     }
     let (code, msg) = open_code("oracle", path, "syslog", None).unwrap_err();
     assert_eq!(code, FastenErrorCode::ErrBadBackend);

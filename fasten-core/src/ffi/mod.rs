@@ -214,9 +214,8 @@ impl OpenOptions {
     pub(crate) fn pool_size(&self) -> Result<usize, Error> {
         match self.pool_size {
             None => Ok(crate::store::postgres::DEFAULT_POOL_SIZE),
-            Some(0) => Err(Error::BadRow("open options: pool_size must be above 0".into())),
-            Some(n) if n > MAX_POOL_SIZE => {
-                Err(Error::BadRow(format!("open options: pool_size must be at most {MAX_POOL_SIZE}")))
+            Some(n) if n == 0 || n > MAX_POOL_SIZE => {
+                Err(Error::BadOption(format!("pool_size must be 1 to {MAX_POOL_SIZE}")))
             }
             Some(n) => Ok(usize::try_from(n).unwrap_or(usize::MAX)),
         }
@@ -226,7 +225,7 @@ impl OpenOptions {
 /// The options in `json`, or the defaults when it is NULL.
 pub(crate) unsafe fn open_options(json: *const c_char) -> Result<OpenOptions, Error> {
     Ok(match read_opt(json)? {
-        Some(j) => serde_json::from_str(j)?,
+        Some(j) => serde_json::from_str(j).map_err(|e| Error::BadOption(e.to_string()))?,
         None => OpenOptions::default(),
     })
 }

@@ -224,7 +224,11 @@ fn open_takes_options_and_reports_codes() {
     let s = open_code("sqlite", &path, "audit_log", None).unwrap();
     assert_eq!(s.count(None).unwrap(), 1);
     drop(s);
-    assert_eq!(open_code("sqlite", &path, "audit_log", Some(r#"{"wall": false}"#)).err().unwrap().0, FastenErrorCode::ErrBadJson);
+    for bad in [r#"{"wall": false}"#, r#"{"pool_size": -1}"#, "{wal"] {
+        let (code, msg) = open_code("sqlite", &path, "audit_log", Some(bad)).err().unwrap();
+        assert_eq!(code, FastenErrorCode::ErrBadJson, "{bad}");
+        assert!(msg.starts_with("open options: "), "{bad}: {msg}");
+    }
     assert_eq!(open_code("sqlite", &path, "a;b", None).err().unwrap().0, FastenErrorCode::ErrBadTable);
     assert_eq!(open_code("oracle", &path, "audit_log", None).err().unwrap().0, FastenErrorCode::ErrBadBackend);
     let mut err = null_mut();
@@ -303,6 +307,7 @@ fn pool_size_is_capped() {
         let opts = format!(r#"{{"pool_size": {size}}}"#);
         let (code, msg) = open_code("postgres", "postgres://nobody@127.0.0.1:1/none", "t", Some(&opts)).err().unwrap();
         assert_eq!(code, FastenErrorCode::ErrBadJson, "{size}: {msg}");
+        assert_eq!(msg, "open options: pool_size must be 1 to 64", "{size}");
     }
 }
 

@@ -158,6 +158,11 @@ pub enum Error {
     /// Read with the chain's own parser, so number tokens stay exact.
     #[error("row JSON: {0}")]
     BadRow(String),
+
+    /// The options JSON passed when opening a store is not the object the
+    /// open takes.
+    #[error("open options: {0}")]
+    BadOption(String),
 }
 
 impl From<crate::chain::ChainError> for Error {
@@ -236,6 +241,7 @@ impl From<&Error> for FastenErrorCode {
             Error::RowRejected(_)      => FastenErrorCode::ErrRowRejected,
             Error::Seal(_)             => FastenErrorCode::ErrBackend,
             Error::BadRow(_)           => FastenErrorCode::ErrBadJson,
+            Error::BadOption(_)        => FastenErrorCode::ErrBadJson,
             Error::Random(_)           => FastenErrorCode::ErrBackend,
             // An invalid argument, like a NULL or non-UTF-8 one.
             Error::UnknownIdKind(_)    => FastenErrorCode::ErrNullArg,
