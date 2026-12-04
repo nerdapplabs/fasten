@@ -403,9 +403,11 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   and musl) and macOS x64 and arm64. Their calls run on the addon's own
   threads, off the event loop and libuv's thread pool, so a SQLite write
   waiting for another's lock or a stalled Postgres holds up neither
-  requests nor `fs`, `dns` or `crypto` work. On a glibc older than 2.34 the
-  addon is refused with an error naming the version. The package does not
-  use `node:sqlite` or `pg`.
+  requests nor `fs`, `dns` or `crypto` work. A store runs as many calls at
+  once as it has connections (one for SQLite) and queues the rest. A
+  worker thread that ends with store calls in flight drops their results.
+  On a glibc older than 2.34 the addon is refused with an error naming the
+  version. The package does not use `node:sqlite` or `pg`.
 - JS: `PostgresStore` and `PostgresStreamStore` take a connection string
   only; a pg `Pool` is refused with a `TypeError`. They hold up to 4
   connections; `poolSize` sets another number, up to 64. `SqliteStore`
@@ -417,7 +419,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `query({ tenantId: "" })` matches only rows stored with an empty tenant;
   leave `tenantId` out for every tenant. `redactRows` returns the ids it
   was given. A call after a store's `close()` rejects; one made before it
-  runs. A `limit` below 1 throws `RangeError`.
+  runs. A `limit` below 1 throws `RangeError`, and a stream store's `query`
+  or `search` returns at most 1000 rows.
 - JS: any other failure is a `CoreError` carrying fasten-core's error code
   as `code`, where the stores threw `AuditSealError` or
   `AuditOutcomeUnknownError`; the drainer retries it as it did those.

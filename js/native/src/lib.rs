@@ -10,8 +10,10 @@
 
 #![allow(clippy::missing_safety_doc)]
 
+use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::ptr::{null, null_mut};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use napi::bindgen_prelude::{BigInt, ToNapiValue};
 use napi::{sys, Env, JsUnknown, NapiRaw};
@@ -127,8 +129,34 @@ type Outcome = Result<Value, (Code, String)>;
 /// run on the addon's pool.
 pub struct Job(Box<dyn FnOnce() -> Outcome + Send>);
 
+/// Whether an env (the main thread's or a worker's) is still up. Its
+/// cleanup hook clears it before Node frees the env's threadsafe functions,
+/// and resolving a promise through a freed one aborts the process, so a call
+/// that returns after its worker ended drops its result instead.
+type Alive = Arc<Mutex<bool>>;
+
+fn env_alive(raw: sys::napi_env) -> napi::Result<Alive> {
+    static ENVS: OnceLock<Mutex<HashMap<usize, Alive>>> = OnceLock::new();
+    let envs = ENVS.get_or_init(Mutex::default);
+    let key = raw as usize;
+    let mut map = envs.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(alive) = map.get(&key) {
+        return Ok(alive.clone());
+    }
+    let alive: Alive = Arc::new(Mutex::new(true));
+    let hook = alive.clone();
+    let mut env = unsafe { Env::from_raw(raw) };
+    env.add_env_cleanup_hook((), move |()| {
+        *hook.lock().unwrap_or_else(PoisonError::into_inner) = false;
+        envs.lock().unwrap_or_else(PoisonError::into_inner).remove(&key);
+    })?;
+    map.insert(key, alive.clone());
+    Ok(alive)
+}
+
 impl ToNapiValue for Job {
     unsafe fn to_napi_value(raw: sys::napi_env, job: Self) -> napi::Result<sys::napi_value> {
+        let alive = env_alive(raw)?;
         let env = Env::from_raw(raw);
         let (deferred, promise) = env.create_deferred()?;
         let f = job.0;
@@ -140,7 +168,11 @@ impl ToNapiValue for Job {
             } else {
                 Err((ERR_UNKNOWN, "cannot start a thread for the call".into()))
             };
-            deferred.resolve(move |env| pair(env, outcome));
+            // Held while resolving, so the cleanup hook waits for it.
+            let alive = alive.lock().unwrap_or_else(PoisonError::into_inner);
+            if *alive {
+                deferred.resolve(move |env| pair(env, outcome));
+            }
         }));
         Ok(promise.raw())
     }

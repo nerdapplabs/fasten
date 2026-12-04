@@ -257,7 +257,9 @@ can share one file.
 
 The calls run on the addon's own threads, off the event loop and libuv's
 thread pool, so a wait for a write lock or a stalled database holds up
-neither requests nor `fs`, `dns` or `crypto` work.
+neither requests nor `fs`, `dns` or `crypto` work. A store runs as many
+calls at once as it has connections (one for SQLite, `poolSize` for
+Postgres) and queues the rest.
 
 fasten-core carries its own SQLite. Don't open a store's file with
 `node:sqlite` (or another SQLite library) in the same process while the

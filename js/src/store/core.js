@@ -22,6 +22,9 @@ import { cutoffTS, mapRow, snakeRow, unshippedIdentity } from "./rows.js";
 
 export { CoreError, nativeTarget } from "../native.js";
 
+// fasten-core's Postgres pool size when poolSize is not given.
+const DEFAULT_POOL_SIZE = 4;
+
 // FastenErrorCode values the stores act on.
 const ERR_ROW_REJECTED = 11;
 const ERR_BAD_JSON = 3;
@@ -84,6 +87,16 @@ class CoreHandle {
 		this._calls = 0;
 		/** @type {(() => void) | null} */
 		this._idle = null;
+		// A call holds a thread until the database answers, but a store runs
+		// only as many at once as it has connections: SQLite's one, or the
+		// Postgres pool. The rest wait here rather than each take a thread.
+		this._slots =
+			backend === "sqlite"
+				? 1
+				: Math.max(1, Number(options?.pool_size ?? DEFAULT_POOL_SIZE) || 1);
+		this._running = 0;
+		/** @type {(() => void)[]} */
+		this._waiting = [];
 		this._writeFailures = 0;
 	}
 
@@ -115,7 +128,18 @@ class CoreHandle {
 		this._calls++;
 		try {
 			const h = await this._open();
-			return await fn(h, native());
+			if (this._running >= this._slots) {
+				await new Promise((resolve) => this._waiting.push(resolve));
+			} else {
+				this._running++;
+			}
+			try {
+				return await fn(h, native());
+			} finally {
+				const next = this._waiting.shift();
+				if (next) next();
+				else this._running--;
+			}
 		} finally {
 			this._calls--;
 			if (this._calls === 0 && this._idle) this._idle();
@@ -170,6 +194,9 @@ function readLimit(limit) {
 	}
 	return limit;
 }
+
+// Spec persistent-streams §4 caps a stream read at 1000 rows.
+const streamLimit = (limit) => Math.min(readLimit(limit), 1000);
 
 // A reader query from the stores' camelCase filters. tenantId "" asks for
 // rows stored with an empty tenant; null or undefined is no tenant filter.
@@ -390,8 +417,9 @@ export class CoreAuditStore extends CoreHandle {
 	 * @param {number} limit
 	 */
 	async chainTail(sourceNodeId, limit) {
+		const max = readLimit(limit);
 		const text = await this._use((h, n) =>
-			call(n.storeChainTail, h, sourceNodeId, limit),
+			call(n.storeChainTail, h, sourceNodeId, max),
 		);
 		return chainRows(text);
 	}
@@ -405,11 +433,12 @@ export class CoreAuditStore extends CoreHandle {
 	 */
 	async listUnshipped(limit = 100, { serviceId, sourceNodeId, exact } = {}) {
 		unshippedIdentity(serviceId, sourceNodeId);
+		const max = readLimit(limit);
 		const text = await this._use((h, n) =>
 			call(
 				n.storeListUnshipped,
 				h,
-				limit,
+				max,
 				serviceId ?? null,
 				sourceNodeId ?? null,
 			),
@@ -530,14 +559,14 @@ export class CoreStreamStore extends CoreHandle {
 	}
 
 	/**
-	 * Up to `limit` rows, newest first. Every filter but since and until is
-	 * exact; those bound the timestamp, inclusive.
+	 * Up to `limit` rows (at most 1000), newest first. Every filter but since
+	 * and until is exact; those bound the timestamp, inclusive.
 	 * @param {Record<string, any>} [opts]
 	 */
 	async query({ limit = 100, ...filters } = {}) {
-		readLimit(limit);
+		const max = streamLimit(limit);
 		const f = streamFilter(filters);
-		const text = await this._use((h, n) => call(n.streamQuery, h, f, limit));
+		const text = await this._use((h, n) => call(n.streamQuery, h, f, max));
 		return parsePayload(text);
 	}
 
@@ -558,9 +587,9 @@ export class CoreStreamStore extends CoreHandle {
 	 * @param {{ q: string, since: string, until?: string | null, limit?: number }} opts
 	 */
 	async search({ q, since, until = null, limit = 50 }) {
-		readLimit(limit);
+		const max = streamLimit(limit);
 		const text = await this._use((h, n) =>
-			call(n.streamSearch, h, q, since, until || null, limit),
+			call(n.streamSearch, h, q, since, until || null, max),
 		);
 		return parsePayload(text);
 	}

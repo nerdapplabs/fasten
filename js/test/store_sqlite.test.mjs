@@ -380,6 +380,83 @@ test('a limit below 1 is refused, not read as no limit', async () => {
     await st.close();
 });
 
+test('listUnshipped and chainTail refuse a limit below 1', async () => {
+    const s = open();
+    await s.insert(makeRow({ monotonic_seq: 0, source_node_id: 'n-lim2' }));
+    await s.insert(makeRow({ monotonic_seq: 0, source_node_id: 'n-lim2' }));
+    for (const limit of [0, -1, 1.5]) {
+        await assert.rejects(s.listUnshipped(limit), RangeError, `listUnshipped ${limit}`);
+        await assert.rejects(s.chainTail('n-lim2', limit), RangeError, `chainTail ${limit}`);
+    }
+    assert.equal((await s.listUnshipped(1)).length, 1);
+    assert.equal((await s.chainTail('n-lim2', 1)).length, 1);
+});
+
+test('stream reads return at most 1000 rows (spec persistent-streams §4)', async () => {
+    const st = new SqliteStreamStore(dbPath(), { table: 'syslog' });
+    for (let i = 0; i < 1001; i++) st.insert({ event: 'cap', timestamp: '2026-01-01T00:00:00.000000Z' });
+    await st.insert({ event: 'cap', timestamp: '2026-01-01T00:00:00.000000Z' });
+    assert.equal(await st.count(), 1002);
+    assert.equal((await st.query({ limit: 1001 })).length, 1000);
+    const since = '2000-01-01T00:00:00.000000Z';
+    assert.equal((await st.search({ q: 'cap', since, limit: 1001 })).length, 1000);
+    await st.close();
+});
+
+// Threads in this process, from /proc: one per thread the addon started.
+const threadCount = () => readdirSync('/proc/self/task').length;
+
+test('calls queued on one store do not each take a thread', { skip: process.platform !== 'linux' }, async () => {
+    const path = dbPath();
+    const s = open(path);
+    await s.init();
+    const { released } = await holdLock(path, 1000);
+    const before = threadCount();
+    const inserts = Array.from({ length: 60 }, () => s.insert(makeRow({ monotonic_seq: 0, source_node_id: 'n-threads-cap' })));
+    await new Promise((r) => setTimeout(r, 300));
+    const during = threadCount();
+    await Promise.all(inserts);
+    await released;
+    assert.ok(during - before <= 4, `${during - before} threads started for 60 calls on one store`);
+});
+
+// Run in a child, as the abort it guards against ends the process.
+const TERMINATED_WORKER = `
+import { Worker } from 'node:worker_threads';
+const [store, path] = JSON.parse(process.argv[1]);
+const w = new Worker(\`
+    import { workerData, parentPort } from 'node:worker_threads';
+    const { SqliteStore } = await import(workerData.store);
+    const s = new SqliteStore(workerData.path);
+    for (let i = 0; i < 20; i++) {
+        const id = 'evt-term-' + i;
+        s.insert({ id, origin_id: id, monotonic_seq: 0, timestamp: '2026-08-21T10:00:00.000000Z',
+            code: 'C', action: 'a', severity: 'info', service_id: 'svc', source_node_id: 'n-term',
+            tenant_id: null, actor: 'x', actor_kind: 'user', target: 't', category: 'c',
+            domain: 'd', method: 'm', request_id: 'r', detail: {} }).catch(() => {});
+    }
+    parentPort.postMessage('sent');
+\`, { eval: true, workerData: { store, path } });
+await new Promise((r) => w.once('message', r));
+await w.terminate();
+await new Promise((r) => setTimeout(r, 2000));
+process.stdout.write('survived');
+`;
+
+test('a worker ended with calls in flight leaves the process running', async () => {
+    const path = dbPath();
+    await open(path).init();
+    const { released } = await holdLock(path, 1000);
+    const store = new URL('../src/store/sqlite.js', import.meta.url).href;
+    const child = spawn(process.execPath, ['--no-warnings', '--input-type=module', '-e', TERMINATED_WORKER, JSON.stringify([store, path])],
+        { stdio: ['ignore', 'pipe', 'inherit'] });
+    let out = '';
+    child.stdout.on('data', (d) => { out += d; });
+    const [code, signal] = await new Promise((resolve) => child.once('exit', (c, sig) => resolve([c, sig])));
+    await released;
+    assert.deepEqual({ code, signal, out }, { code: 0, signal: null, out: 'survived' });
+});
+
 test('the WAL and shared-memory files are owner-only too', { skip: process.platform === 'win32' }, async () => {
     const path = dbPath();
     const s = open(path);
