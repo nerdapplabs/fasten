@@ -1,58 +1,13 @@
 //! C ABI: redaction functions.
 
-use std::num::NonZeroU64;
 use std::os::raw::c_char;
-use std::sync::{Arc, Mutex, PoisonError};
-
-use serde::Deserialize;
 
 use super::util::{read_opt, read_req, set_error, write_to_buf, write_err_to_buf};
 use super::guarded;
 use crate::{
     error::{Error, FastenErrorCode},
-    redact::Redactor,
+    redact::{custom_redactor, redact_with, ExtraValuePattern, RedactOptions},
 };
-
-/// Extra keys, replacement, value patterns as `(pattern, replacement)`, and
-/// whether numbers get the card rule: everything a `Redactor` is built from.
-type RedactorArgs = (Vec<String>, String, Vec<(String, String)>, bool);
-
-/// Redactors built, most recently used last. Hosts pass the same settings on
-/// every emit and log line, so this skips recompiling the patterns each
-/// call; a few entries cover a host that redacts with more than one set.
-static REDACTORS: Mutex<Vec<(RedactorArgs, Arc<Redactor>)>> = Mutex::new(Vec::new());
-const REDACTORS_KEPT: usize = 16;
-
-fn custom_redactor(
-    extra_keys: Vec<String>,
-    replacement: &str,
-    extra_vp: Vec<ExtraValuePattern>,
-    check_numbers: bool,
-) -> Result<Arc<Redactor>, Error> {
-    let args: RedactorArgs = (
-        extra_keys,
-        replacement.to_owned(),
-        extra_vp.into_iter().map(|p| (p.pattern, p.replacement)).collect(),
-        check_numbers,
-    );
-    let mut cache = REDACTORS.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(i) = cache.iter().position(|(built_from, _)| *built_from == args) {
-        let hit = cache.remove(i);
-        let r = hit.1.clone();
-        cache.push(hit);
-        return Ok(r);
-    }
-    let key_refs: Vec<&str> = args.0.iter().map(String::as_str).collect();
-    let vp_refs: Vec<(&str, &str)> = args.2.iter().map(|(p, r)| (p.as_str(), r.as_str())).collect();
-    let r = Arc::new(
-        Redactor::new(&key_refs, &args.1).with_value_patterns(&vp_refs)?.with_check_numbers(args.3),
-    );
-    if cache.len() == REDACTORS_KEPT {
-        cache.remove(0);
-    }
-    cache.push((args, r.clone()));
-    Ok(r)
-}
 
 /// Redact a JSON value using the global default key-pattern + value-shape rules.
 ///
@@ -153,13 +108,6 @@ pub unsafe extern "C" fn fasten_redact_full_buf(
     }
 }
 
-/// JSON shape for an extra value-shape pattern passed to `fasten_redact_full`.
-#[derive(Deserialize)]
-struct ExtraValuePattern {
-    pattern:     String,
-    replacement: String,
-}
-
 /// Redact a JSON value with fully-custom key patterns, replacement token, and
 /// extra value-shape patterns.
 ///
@@ -216,62 +164,12 @@ pub unsafe extern "C" fn fasten_redact_full(
     }
 }
 
-/// Options for `fasten_redact_opts`. Every field is optional.
-#[derive(Deserialize, Default)]
-#[serde(default, deny_unknown_fields)]
-struct RedactOptions {
-    extra_keys:           Vec<String>,
-    replacement:          String,
-    extra_value_patterns: Vec<ExtraValuePattern>,
-    check_numbers:        bool,
-    max_bytes:            Option<NonZeroU64>,
-    unredactable_marker:  bool,
-}
-
-/// What an input over `max_bytes` becomes, in the SDKs' shape and field
-/// order: the marker object for an object, its summary string for any other
-/// value. It holds nothing of the input but its size.
-fn truncated_marker(size: u64, cap: u64, object: bool) -> String {
-    let summary = format!("<truncated {size} bytes; cap {cap}>");
-    if object {
-        format!(
-            r#"{{"_truncated":true,"_truncated_bytes":{size},"_max_detail_bytes":{cap},"_summary":"{summary}"}}"#
-        )
-    } else {
-        format!("\"{summary}\"")
-    }
-}
-
-/// What an input that cannot be redacted becomes, shaped as
-/// [`truncated_marker`].
-fn unredactable_marker(object: bool) -> String {
-    if object {
-        r#"{"_redact_failed":true,"_summary":"<unredactable>"}"#.to_owned()
-    } else {
-        r#""<unredactable>""#.to_owned()
-    }
-}
-
-fn redact_with_options(input: &str, options_json: Option<&str>) -> Result<String, crate::error::Error> {
+fn redact_with_options(input: &str, options_json: Option<&str>) -> Result<String, Error> {
     let opts: RedactOptions = match options_json {
         Some(json) if !json.is_empty() => serde_json::from_str(json)?,
         _ => RedactOptions::default(),
     };
-    let redactor =
-        custom_redactor(opts.extra_keys, &opts.replacement, opts.extra_value_patterns, opts.check_numbers)?;
-    let object = input.trim_start_matches([' ', '\t', '\n', '\r']).starts_with('{');
-    // The SDKs cap the JSON they send, before redaction, so the size in the
-    // marker is the one each of them reports today.
-    if let Some(cap) = opts.max_bytes {
-        let size = input.len() as u64;
-        if size > cap.get() {
-            return Ok(truncated_marker(size, cap.get(), object));
-        }
-    }
-    match redactor.redact_json(input) {
-        Err(_) if opts.unredactable_marker => Ok(unredactable_marker(object)),
-        out => out,
-    }
+    redact_with(input, &opts)
 }
 
 /// Redact a JSON value with options given as one JSON object:
@@ -334,8 +232,10 @@ pub unsafe extern "C" fn fasten_redact_opts_buf(
 mod tests {
     use std::ffi::{CStr, CString};
     use std::ptr;
+    use std::sync::{Arc, Mutex, PoisonError};
 
     use super::*;
+    use crate::redact::{Redactor, RedactorArgs, REDACTORS};
 
     /// A replacement that isn't UTF-8 is treated as unset: the default
     /// "***", not a failed redaction.

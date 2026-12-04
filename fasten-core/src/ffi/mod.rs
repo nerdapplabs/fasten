@@ -879,6 +879,26 @@ pub unsafe extern "C" fn fasten_mint_id(
     }
 }
 
+/// Build an unsealed audit row from an emit; see [`crate::row::build`].
+#[no_mangle]
+pub unsafe extern "C" fn fasten_row_build(
+    input_json: *const c_char,
+    out_row_json: *mut *mut c_char,
+    out_err: *mut *mut c_char,
+) -> FastenErrorCode {
+    let r = guarded(|| crate::row::build(read_req(input_json)?));
+    match r {
+        Ok(row) => {
+            set_error(out_row_json, &row);
+            FastenErrorCode::Ok
+        }
+        Err((code, msg)) => {
+            set_error(out_err, &msg);
+            code
+        }
+    }
+}
+
 /// Return a NUL-terminated version string (e.g. `"0.1.0"`).
 ///
 /// The returned pointer is valid for the lifetime of the process.

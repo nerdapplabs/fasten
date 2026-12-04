@@ -13,9 +13,11 @@
 //! on a `serde_json::Value` for callers that hold one.
 
 use regex::Regex;
+use serde::Deserialize;
 use serde_json::Value;
 use std::borrow::Cow;
-use std::sync::LazyLock;
+use std::num::NonZeroU64;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use crate::chain::{plain_json, Json, JsonString};
 use crate::error::Error;
@@ -455,6 +457,118 @@ impl Redactor {
 }
 
 pub static REDACTOR: LazyLock<Redactor> = LazyLock::new(Redactor::default);
+
+/// Extra keys, replacement, value patterns as `(pattern, replacement)`, and
+/// whether numbers get the card rule: everything a `Redactor` is built from.
+pub(crate) type RedactorArgs = (Vec<String>, String, Vec<(String, String)>, bool);
+
+/// Redactors built, most recently used last. Hosts pass the same settings on
+/// every emit and log line, so this skips recompiling the patterns each
+/// call; a few entries cover a host that redacts with more than one set.
+pub(crate) static REDACTORS: Mutex<Vec<(RedactorArgs, Arc<Redactor>)>> = Mutex::new(Vec::new());
+const REDACTORS_KEPT: usize = 16;
+
+pub(crate) fn custom_redactor(
+    extra_keys: Vec<String>,
+    replacement: &str,
+    extra_vp: Vec<ExtraValuePattern>,
+    check_numbers: bool,
+) -> Result<Arc<Redactor>, Error> {
+    let args: RedactorArgs = (
+        extra_keys,
+        replacement.to_owned(),
+        extra_vp.into_iter().map(|p| (p.pattern, p.replacement)).collect(),
+        check_numbers,
+    );
+    let mut cache = REDACTORS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(i) = cache.iter().position(|(built_from, _)| *built_from == args) {
+        let hit = cache.remove(i);
+        let r = hit.1.clone();
+        cache.push(hit);
+        return Ok(r);
+    }
+    let key_refs: Vec<&str> = args.0.iter().map(String::as_str).collect();
+    let vp_refs: Vec<(&str, &str)> = args.2.iter().map(|(p, r)| (p.as_str(), r.as_str())).collect();
+    let r = Arc::new(
+        Redactor::new(&key_refs, &args.1).with_value_patterns(&vp_refs)?.with_check_numbers(args.3),
+    );
+    if cache.len() == REDACTORS_KEPT {
+        cache.remove(0);
+    }
+    cache.push((args, r.clone()));
+    Ok(r)
+}
+
+/// An extra value-shape pattern: a regex and the token a match becomes.
+#[derive(Deserialize, Clone, Debug)]
+pub struct ExtraValuePattern {
+    pub pattern:     String,
+    pub replacement: String,
+}
+
+/// The options of `fasten_redact_opts`; every field is optional.
+#[derive(Deserialize, Default, Clone, Debug)]
+#[serde(default, deny_unknown_fields)]
+pub struct RedactOptions {
+    pub extra_keys:           Vec<String>,
+    pub replacement:          String,
+    pub extra_value_patterns: Vec<ExtraValuePattern>,
+    pub check_numbers:        bool,
+    pub max_bytes:            Option<NonZeroU64>,
+    pub unredactable_marker:  bool,
+}
+
+/// What an input over `max_bytes` becomes, in the SDKs' shape and field
+/// order: the marker object for an object, its summary string for any other
+/// value. It holds nothing of the input but its size.
+fn truncated_marker(size: u64, cap: u64, object: bool) -> String {
+    let summary = format!("<truncated {size} bytes; cap {cap}>");
+    if object {
+        format!(
+            r#"{{"_truncated":true,"_truncated_bytes":{size},"_max_detail_bytes":{cap},"_summary":"{summary}"}}"#
+        )
+    } else {
+        format!("\"{summary}\"")
+    }
+}
+
+/// What an input that cannot be redacted becomes, shaped as
+/// [`truncated_marker`].
+fn unredactable_marker(object: bool) -> String {
+    if object {
+        r#"{"_redact_failed":true,"_summary":"<unredactable>"}"#.to_owned()
+    } else {
+        r#""<unredactable>""#.to_owned()
+    }
+}
+
+
+/// Redact JSON text with `opts`, as `fasten_redact_opts` does: input over
+/// `max_bytes` is the truncation marker, and with `unredactable_marker`
+/// input that cannot be redacted is that marker instead of an error. The
+/// redactor built for a set of options is kept for the next call.
+pub fn redact_with(input: &str, opts: &RedactOptions) -> Result<String, Error> {
+    let redactor = custom_redactor(
+        opts.extra_keys.clone(),
+        &opts.replacement,
+        opts.extra_value_patterns.clone(),
+        opts.check_numbers,
+    )?;
+    let object = input.trim_start_matches([' ', '\t', '\n', '\r']).starts_with('{');
+    // The SDKs cap the JSON they send, before redaction, so the size in the
+    // marker is the one each of them reports today.
+    if let Some(cap) = opts.max_bytes {
+        let size = input.len() as u64;
+        if size > cap.get() {
+            return Ok(truncated_marker(size, cap.get(), object));
+        }
+    }
+    match redactor.redact_json(input) {
+        Err(_) if opts.unredactable_marker => Ok(unredactable_marker(object)),
+        out => out,
+    }
+}
+
 
 #[cfg(test)]
 mod tests {

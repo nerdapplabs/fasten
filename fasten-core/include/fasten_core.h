@@ -908,6 +908,60 @@ FastenErrorCode fasten_mint_id(
     char**      out_err
 );
 
+/**
+ * Build an unsealed audit row from an emit, as the SDKs build one.
+ *
+ * @param input_json  JSON object:
+ *   {
+ *     "code": "USER_CREATED",        required, non-empty
+ *     "target": "u-1",               required string (may be empty)
+ *     "actor": "system",             optional, default "system"
+ *     "actor_kind": "service",       optional, default "service"
+ *     "method": "sdk",               optional, default "sdk"
+ *     "severity": "warn",            optional; the meta's when absent or null
+ *     "request_id": "...",           optional; 12 hex digits are minted
+ *                                    when absent, null or ""
+ *     "service_id": "api",           required, non-empty
+ *     "source_node_id": "n1",        required, non-empty
+ *     "tenant_id": "t1",             optional
+ *     "meta": {...},                 required: the code's Meta as
+ *                                    fasten_meta_of() returns it
+ *     "redact": {...},               optional: fasten_redact_opts() options
+ *     "detail": {...}                optional object; absent or null is {}
+ *   }
+ *   detail is read as written, so its number tokens and strings reach the
+ *   row unchanged unless redacted.
+ * @param out_row_json  On success: heap-allocated row JSON in the wire
+ *   shape: a new event id as id and origin_id, timestamp now as
+ *   YYYY-MM-DDTHH:MM:SS.ffffffZ, wire_version "1", monotonic_seq 0, action,
+ *   category and domain from the meta, pii_in_detail from the meta, tenant_id
+ *   and shipped_at null when unset, prev_hash and hash "", and detail last.
+ *   Free with fasten_store_free_str(). May be NULL.
+ * @param out_err  Set on error; may be NULL.
+ *
+ * detail: for a pii_in_detail code only the meta's detail_passthrough_keys
+ * are kept and redacted, then "_redacted": "***" and "_pii_in_detail": true
+ * are set over them (whatever the replacement); any other detail is
+ * redacted whole. Redaction is fasten_redact_opts() with "redact": an
+ * oversize detail is the truncation marker (with the two PII markers added
+ * for a PII code), sized as the compact JSON of the detail (the kept keys
+ * for a PII code).
+ *
+ * @return FASTEN_OK; FASTEN_ERR_BAD_JSON for input that is not that object
+ *   (a field of the wrong type, a string with an unpaired surrogate outside
+ *   detail, an unknown or repeated key, a detail that is not an object, an
+ *   empty code, service_id or source_node_id, a severity outside debug, info,
+ *   warn, error, critical) or a redaction option fasten_redact_opts()
+ *   refuses; FASTEN_ERR_ID_MISMATCH when meta.id names another code;
+ *   FASTEN_ERR_NULL_ARG for a NULL input; FASTEN_ERR_BACKEND when the random
+ *   source fails.
+ */
+FastenErrorCode fasten_row_build(
+    const char* input_json,
+    char**      out_row_json,
+    char**      out_err
+);
+
 /* Redaction */
 
 /**

@@ -1,4 +1,4 @@
-//! Row helpers over the C ABI: `fasten_mint_id`.
+//! Row helpers over the C ABI: `fasten_mint_id` and `fasten_row_build`.
 
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
@@ -6,8 +6,19 @@ use std::ptr::{null, null_mut};
 
 use fasten_core::FastenErrorCode;
 
+#[repr(C)]
+struct FastenStore {
+    _private: [u8; 0],
+}
+
 extern "C" {
     fn fasten_store_free_str(s: *mut c_char);
+    fn fasten_row_build(input_json: *const c_char, out_row_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_store_connect(backend: *const c_char, connstr: *const c_char, table: *const c_char, options_json: *const c_char, out_store: *mut *mut FastenStore, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_store_insert_returning(store: *mut FastenStore, row_json: *const c_char, out_row_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_store_close(store: *mut FastenStore);
+    fn fasten_chain_seal(prev_hash: *const c_char, row_json: *const c_char, out_row_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_chain_verify(rows_json: *const c_char, checkpoints_json: *const c_char, partial: i32, out_result_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_mint_id(kind: *const c_char, service_id: *const c_char, out_id: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
 }
 
@@ -53,4 +64,74 @@ fn mint_id_kinds() {
     assert_eq!(code, FastenErrorCode::ErrNullArg, "{msg}");
     let code = unsafe { fasten_mint_id(null(), null(), null_mut(), null_mut()) };
     assert_eq!(code, FastenErrorCode::ErrNullArg);
+}
+
+fn call2(f: unsafe extern "C" fn(*const c_char, *mut *mut c_char, *mut *mut c_char) -> FastenErrorCode, input: &str) -> (FastenErrorCode, String) {
+    let input = CString::new(input).unwrap();
+    let (mut out, mut err) = (null_mut(), null_mut());
+    let code = unsafe { f(input.as_ptr(), &mut out, &mut err) };
+    let (out, err) = (take(out), take(err));
+    (code, if code == FastenErrorCode::Ok { out } else { err })
+}
+
+fn build_input(detail: &str, extra: &str) -> String {
+    let meta = serde_json::json!({
+        "id": "ORDER_PLACED", "domain": "order", "category": "billing", "action": "create",
+        "severity": "info", "description": "d", "emitter": "svc", "retention_class": "medium",
+        "high_volume": false, "pii_in_detail": false, "declared_unused": false, "detail_passthrough_keys": [],
+    });
+    format!(r#"{{"code":"ORDER_PLACED","target":"o-1","service_id":"api","source_node_id":"n1","meta":{meta},"detail":{detail}{extra}}}"#)
+}
+
+fn detail_of(row: &str) -> String {
+    fasten_core::chain::Json::object_members(row).unwrap().get("detail".as_bytes()).unwrap().1.to_owned()
+}
+
+#[test]
+fn row_build_over_the_c_abi() {
+    let (code, row) = call2(fasten_row_build, &build_input(r#"{"n":123456789012345678901234567890,"f":75.0,"api_key":"k"}"#, ""));
+    assert_eq!(code, FastenErrorCode::Ok, "{row}");
+    assert_eq!(detail_of(&row), r#"{"api_key":"***","f":75.0,"n":123456789012345678901234567890}"#);
+    let (code, msg) = call2(fasten_row_build, &build_input("{}", r#","target":"dup""#));
+    assert_eq!(code, FastenErrorCode::ErrBadJson, "{msg}");
+    let code = unsafe { fasten_row_build(null(), null_mut(), null_mut()) };
+    assert_eq!(code, FastenErrorCode::ErrNullArg);
+}
+
+/// A row core builds is stored, sealed and verified by core, detail tokens
+/// and all.
+#[test]
+fn built_row_seals_and_verifies() {
+    let detail = r#"{"f":75.0,"n":123456789012345678901234567890,"t":"café"}"#;
+    let (code, row) = call2(fasten_row_build, &build_input(detail, ""));
+    assert_eq!(code, FastenErrorCode::Ok, "{row}");
+
+    // Through a store, which allocates the seq and seals.
+    let (backend, conn, table) = (CString::new("sqlite").unwrap(), CString::new(":memory:").unwrap(), CString::new("audit_log").unwrap());
+    let mut store = null_mut();
+    assert_eq!(unsafe { fasten_store_connect(backend.as_ptr(), conn.as_ptr(), table.as_ptr(), null(), &mut store, null_mut()) }, FastenErrorCode::Ok);
+    let row_c = CString::new(row.clone()).unwrap();
+    let mut out = null_mut();
+    let mut err = null_mut();
+    assert_eq!(unsafe { fasten_store_insert_returning(store, row_c.as_ptr(), &mut out, &mut err) }, FastenErrorCode::Ok, "{}", take(err));
+    let stored = take(out);
+    unsafe { fasten_store_close(store) };
+    assert_eq!(detail_of(&stored), "{\"f\":75.0,\"n\":123456789012345678901234567890,\"t\":\"caf\u{e9}\"}");
+
+    // Sealed directly, at seq 1.
+    let genesis = CString::new("genesis").unwrap();
+    let at_one = CString::new(row.replacen(r#""monotonic_seq":0"#, r#""monotonic_seq":1"#, 1)).unwrap();
+    let mut sealed = null_mut();
+    assert_eq!(unsafe { fasten_chain_seal(genesis.as_ptr(), at_one.as_ptr(), &mut sealed, null_mut()) }, FastenErrorCode::Ok);
+    let sealed = take(sealed);
+
+    for rows in [format!("[{stored}]"), format!("[{sealed}]")] {
+        let rows = CString::new(rows).unwrap();
+        let mut out = null_mut();
+        let code = unsafe { fasten_chain_verify(rows.as_ptr(), null(), 0, &mut out, null_mut()) };
+        let result = take(out);
+        assert_eq!(code, FastenErrorCode::Ok, "{result}");
+        let result: serde_json::Value = serde_json::from_str(&result).unwrap();
+        assert_eq!((result["ok"].as_bool(), result["sealed_rows"].as_u64()), (Some(true), Some(1)), "{result}");
+    }
 }

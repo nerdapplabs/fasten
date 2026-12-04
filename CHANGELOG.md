@@ -379,6 +379,16 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   hex digits) from the system's cryptographic random source. Rust:
   `row::mint_event_id` and `row::mint_sentinel`.
 
+### Added: fasten-core builds the audit row for an emit
+
+- fasten-core: `fasten_row_build(input_json, out_row_json, out_err)` builds
+  the unsealed row an emit produces from the emit's fields, the service's
+  identity, the code's meta and the redaction options: ids, timestamp,
+  defaults, the PII passthrough and its markers, and redaction with the size
+  cap, with the detail's number tokens and strings kept as written. Rust:
+  `row::build`, and `redact::redact_with` for the `fasten_redact_opts` path.
+- Rust: `emit` builds its rows through fasten-core.
+
 ### Fixed: fasten-core redaction keeps number tokens and strings as written
 
 - fasten-core: `fasten_redact`, `fasten_redact_full`, `fasten_redact_opts`
