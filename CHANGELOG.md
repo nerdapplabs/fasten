@@ -328,7 +328,7 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   library. On Linux, build `libfasten_core.a` with Rust and pass its
   directory to the linker; on macOS, for macOS and iOS, build
   `swift/CFastenCore.xcframework` with `swift/scripts/build-xcframework.sh`
-  (the README shows both). The package no longer links the system
+  (the README shows both). The package does not link the system
   `libsqlite3`.
 - Swift: `SQLiteStore` seals each row into its node's hash chain as it
   stores it, and the sealed row is written to stdout a second time, as in
@@ -337,7 +337,7 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   mode the first line is written before the store is called.
 - Swift: `AuditStore.insert(_:)` returns the row as stored. A custom store
   must return it with its seq: `row.withMonotonicSeq(seq)` when the store
-  assigned the seq (`withMonotonicSeq(_:)` is now public). A store that
+  assigned the seq (`withMonotonicSeq(_:)` is public). A store that
   seals returns the sealed row.
   `AuditRow` has `canonicalFormID`, `detailSalt` and `detailCommitment`,
   set on a sealed row.
@@ -353,8 +353,7 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   old Swift release sealed redactable, on a table only Swift wrote, run
   `UPDATE audit_log SET hash = '', prev_hash = '' WHERE canonical_form_id = '1' AND hash <> ''`
   with the `sqlite3` tool before the first run of this release, with the
-  store closed. Run later, it breaks the node's chain: this release seals
-  its first row onto the last legacy hash, which the statement clears.
+  store closed; run later, it breaks the node's chain.
 - Swift: fasten-core carries its own SQLite. Do not open the store's
   database file through another SQLite library in the same process while
   the store is open: the two do not see each other's file locks.
