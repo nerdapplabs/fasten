@@ -32,8 +32,6 @@ from .canonical_ts import canonical_now, canonical_ts, parse_canonical
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from .attrs import AuditRow
-
 _log = logging.getLogger(__name__)
 _FIELDS = frozenset(("source_node_id", "monotonic_seq", "hash", "anchored_at"))
 
@@ -180,17 +178,29 @@ class HttpCheckpointSink:
             raise OSError(f"checkpoint sink {where}: HTTP {status}")
 
 
+class ChainTipLike(Protocol):
+    """What take_checkpoints reads of a node's tip: ``fasten.store.ChainTip``,
+    which SQLiteStore and PostgresStore return, or an ``AuditRow``."""
+
+    @property
+    def source_node_id(self) -> str: ...
+    @property
+    def monotonic_seq(self) -> int: ...
+    @property
+    def hash(self) -> str: ...
+
+
 class CheckpointStore(Protocol):
     """What take_checkpoints reads: each node's sealed row with the highest
     monotonic_seq, by node id. SQLiteStore and PostgresStore implement it."""
 
-    def chain_tips(self) -> "list[AuditRow]": ...
+    def chain_tips(self) -> "Sequence[ChainTipLike]": ...
 
 
 def take_checkpoints(store: CheckpointStore) -> list[Checkpoint]:
     """One checkpoint per node in ``store`` with a sealed row, by node id.
     ``store.chain_tips()`` (SQLiteStore, PostgresStore) gives each node's
-    latest sealed row."""
+    latest sealed row's node, seq and hash."""
     now = canonical_now()
     out: list[Checkpoint] = []
     for tip in store.chain_tips():

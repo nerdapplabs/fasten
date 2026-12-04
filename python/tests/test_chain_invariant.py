@@ -82,7 +82,7 @@ def test_restart_seeds_seq_scoped_to_own_identity():
     # Sanity: global MAX is now 100 (node A dominates), but the hub's own
     # sub-chain max is still 1.
     assert store.max_monotonic_seq() == 100
-    assert store.max_monotonic_seq(service_id=HUB_SVC, source_node_id=HUB_NODE) == 1
+    assert [r.monotonic_seq for r in store.chain_tail(HUB_NODE, 1)] == [1]
 
     # Session 2: restart with a fresh Engine on the same store.
     hub2 = Engine()

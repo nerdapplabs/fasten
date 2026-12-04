@@ -31,7 +31,7 @@ def make_row(**overrides):
     defaults = dict(
         id=row_id,
         origin_id=row_id,
-        monotonic_seq=1,
+        monotonic_seq=0,
         timestamp=datetime.now(timezone.utc),
         code="USER_CREATED",
         action="create",

@@ -9,6 +9,7 @@ then the Python store appends a row to the same chain.
 from __future__ import annotations
 
 import json
+import contextlib
 import sqlite3
 from pathlib import Path
 
@@ -48,7 +49,8 @@ def _js_rows() -> list[tuple[dict, str]]:
 
 
 def _js_table(path: Path) -> None:
-    with sqlite3.connect(path) as conn:
+    # Closed here, before a store opens the file (see _sqlite_tool).
+    with contextlib.closing(sqlite3.connect(path)) as conn, conn:
         conn.executescript(JS_DDL.read_text(encoding="utf-8"))
         cols = ", ".join(_COLUMNS + ("detail",))
         marks = ", ".join("?" * (len(_COLUMNS) + 1))
