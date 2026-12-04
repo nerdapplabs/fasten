@@ -255,8 +255,9 @@ constructed, so a later `process.chdir` does not move it.
 The table is fasten-core's, which every SDK's SQLite store uses, so they
 can share one file.
 
-The calls run off the event loop, on libuv's thread pool, so a wait for a
-write lock does not hold up requests.
+The calls run on the addon's own threads, off the event loop and libuv's
+thread pool, so a wait for a write lock or a stalled database holds up
+neither requests nor `fs`, `dns` or `crypto` work.
 
 fasten-core carries its own SQLite. Don't open a store's file with
 `node:sqlite` (or another SQLite library) in the same process while the
@@ -286,12 +287,15 @@ dbname=app`) are errors, not files, for
 every one of the three variables: `init()` throws, naming the scheme but no
 other part of the DSN, and creates nothing.
 
-A bad DSN surfaces in one of two places. A scheme, path or table name
-`init()` cannot use makes `init()` throw. A Postgres DSN that parses but
-cannot connect (a wrong host or password) surfaces on the store's first
-call, which is the first emit or log line: in queue mode the drainer
-retries it and logs `audit_drain_failed`, in raise mode `emit()` rejects,
-and a stream write is counted as failed.
+A bad DSN surfaces in one of two places. A scheme or table name `init()`
+cannot use makes `init()` throw. A store opens on its first call, so a
+SQLite path that cannot be opened (a missing directory, no permission) or
+a Postgres DSN that parses but cannot connect (a wrong host or password)
+surfaces there, which is the first emit or log line: in queue mode the
+drainer retries it and logs `audit_drain_failed`, in raise mode `emit()`
+rejects, and a stream write is counted as failed. To fail at startup
+instead, open the store yourself, `await store.init()`, and pass it to
+`init()`.
 
 A re-init with the same DSN keeps the store it opened; a re-init with
 another DSN, or with a store passed in instead, closes the store it no

@@ -3,6 +3,8 @@ name: JS native addon
 # Builds the fasten-sdk npm package's native addon (js/native) for each
 # platform the package ships, as prebuilds/<platform>/fasten.node, one
 # artifact per platform. The release puts them all in the one npm tarball.
+# A pull request or push that touches the addon or fasten-core builds every
+# platform too, so a build that breaks on one fails there, not at release.
 #
 # OpenSSL is compiled in (native-tls "vendored"), so a binary needs only the
 # C library. glibc binaries are built in the Python wheels' manylinux_2_34
@@ -15,6 +17,19 @@ name: JS native addon
 # not load.
 
 on:
+  pull_request:
+    paths:
+      - 'js/native/**'
+      - 'fasten-core/**'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/js-native.yml'
+  push:
+    branches: [main, dev]
+    paths:
+      - 'js/native/**'
+      - 'fasten-core/**'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/js-native.yml'
   workflow_call:
   workflow_dispatch:
 

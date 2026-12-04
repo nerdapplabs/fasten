@@ -1,8 +1,8 @@
 // @ts-check
 // The bundled stores are fasten-core's, through the native addon in
 // prebuilds/ (built from js/native), so every SDK numbers, seals, reads and
-// purges rows the same way. Each call runs on libuv's thread pool, not on
-// the event loop.
+// purges rows the same way. Each call runs on the addon's own threads, not
+// on the event loop or libuv's thread pool.
 import { AuditRowRejectedError } from "../audit_queue.js";
 import {
 	bigintReplacer,
@@ -112,10 +112,9 @@ class CoreHandle {
 	 */
 	async _use(fn) {
 		if (this._closed) throw new Error("fasten: the store is closed");
-		const h = await this._open();
-		if (this._closed) throw new Error("fasten: the store is closed");
 		this._calls++;
 		try {
+			const h = await this._open();
 			return await fn(h, native());
 		} finally {
 			this._calls--;
@@ -161,6 +160,17 @@ class CoreHandle {
 	}
 }
 
+// fasten-core reads a limit of 0 as no limit; spec persistent-streams §4
+// refuses one below 1.
+function readLimit(limit) {
+	if (!Number.isInteger(limit) || limit < 1 || limit > 0xffffffff) {
+		throw new RangeError(
+			`fasten: limit must be a whole number of 1 or more (got ${limit})`,
+		);
+	}
+	return limit;
+}
+
 // A reader query from the stores' camelCase filters. tenantId "" asks for
 // rows stored with an empty tenant; null or undefined is no tenant filter.
 function readQuery(
@@ -180,7 +190,7 @@ function readQuery(
 	};
 	for (const [k, col] of Object.entries(keys)) if (f[k]) q[col] = f[k];
 	if (f.tenantId != null) q.tenant_id = f.tenantId;
-	if (limit !== undefined) q.limit = limit;
+	if (limit !== undefined) q.limit = readLimit(limit);
 	if (offset) q.offset = offset;
 	if (afterSeq) q.after_seq = afterSeq;
 	return JSON.stringify(q);
@@ -352,7 +362,7 @@ export class CoreAuditStore extends CoreHandle {
 	 */
 	async search({ q, since, until = null, limit = 50, tenantId = null }) {
 		/** @type {Record<string, unknown>} */
-		const s = { q, since, limit };
+		const s = { q, since, limit: readLimit(limit) };
 		if (until) s.until = until;
 		if (tenantId != null) s.tenant_id = tenantId;
 		const text = await this._use((h, n) =>
@@ -525,6 +535,7 @@ export class CoreStreamStore extends CoreHandle {
 	 * @param {Record<string, any>} [opts]
 	 */
 	async query({ limit = 100, ...filters } = {}) {
+		readLimit(limit);
 		const f = streamFilter(filters);
 		const text = await this._use((h, n) => call(n.streamQuery, h, f, limit));
 		return parsePayload(text);
@@ -547,6 +558,7 @@ export class CoreStreamStore extends CoreHandle {
 	 * @param {{ q: string, since: string, until?: string | null, limit?: number }} opts
 	 */
 	async search({ q, since, until = null, limit = 50 }) {
+		readLimit(limit);
 		const text = await this._use((h, n) =>
 			call(n.streamSearch, h, q, since, until || null, limit),
 		);

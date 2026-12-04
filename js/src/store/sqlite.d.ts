@@ -13,10 +13,7 @@ import type {
 	Row,
 } from "../index.js";
 
-/** An error fasten-core returned, with its FastenErrorCode as `code`. */
-export class CoreError extends Error {
-	readonly code: number;
-}
+export { CoreError } from "../index.js";
 
 export interface SqliteStoreOptions {
 	/** Table name, a plain SQL identifier. Defaults to "audit_log". */

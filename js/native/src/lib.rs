@@ -1,8 +1,9 @@
 //! The fasten-sdk npm package's native addon: fasten-core's audit and stream
 //! stores, through the same C ABI every other SDK calls, linked in.
 //!
-//! Each store call runs on libuv's thread pool, so the event loop never
-//! waits on the database, and resolves to `[code, value]`: 0 and the value,
+//! Each store call runs on the addon's own threads, so neither the event
+//! loop nor libuv's thread pool waits on the database, and resolves to
+//! `[code, value]`: 0 and the value,
 //! or a `FastenErrorCode` and the error text, which the JS layer throws with
 //! the code. A handle crosses as a BigInt. `chainVerify` does no I/O and
 //! returns its `[code, value]` at once, for JS's synchronous `verifyChain`.
@@ -12,9 +13,11 @@
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::ptr::{null, null_mut};
 
-use napi::bindgen_prelude::{AsyncTask, BigInt};
-use napi::{Env, JsUnknown, Task};
+use napi::bindgen_prelude::{BigInt, ToNapiValue};
+use napi::{sys, Env, JsUnknown, NapiRaw};
 use napi_derive::napi;
+
+mod pool;
 
 // Links fasten-core, whose C ABI the declarations below name.
 use fasten_core as _;
@@ -92,6 +95,8 @@ extern "C" {
 /// `FASTEN_ERR_NULL_ARG`, for an argument that cannot cross: a string with a
 /// NUL byte.
 const ERR_NULL_ARG: Code = 4;
+/// `FASTEN_ERR_UNKNOWN`.
+const ERR_UNKNOWN: Code = 99;
 
 /// A handle, sent to the thread pool as an address.
 #[derive(Clone, Copy)]
@@ -118,19 +123,26 @@ pub enum Value {
 
 type Outcome = Result<Value, (Code, String)>;
 
-/// One call to run on the thread pool.
-pub struct Job(Option<Box<dyn FnOnce() -> Outcome + Send>>);
+/// One store call: returned to JS as a promise of its `[code, value]`, and
+/// run on the addon's pool.
+pub struct Job(Box<dyn FnOnce() -> Outcome + Send>);
 
-impl Task for Job {
-    type Output = Outcome;
-    type JsValue = JsUnknown;
-
-    fn compute(&mut self) -> napi::Result<Outcome> {
-        Ok(self.0.take().map_or_else(|| Err((ERR_NULL_ARG, "called twice".into())), |f| f()))
-    }
-
-    fn resolve(&mut self, env: Env, outcome: Outcome) -> napi::Result<JsUnknown> {
-        pair(env, outcome)
+impl ToNapiValue for Job {
+    unsafe fn to_napi_value(raw: sys::napi_env, job: Self) -> napi::Result<sys::napi_value> {
+        let env = Env::from_raw(raw);
+        let (deferred, promise) = env.create_deferred()?;
+        let f = job.0;
+        pool::submit(Box::new(move |run| {
+            let outcome = if run {
+                // A panic would end the pool thread with the promise unsettled.
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+                    .unwrap_or_else(|_| Err((ERR_UNKNOWN, "the call panicked".into())))
+            } else {
+                Err((ERR_UNKNOWN, "cannot start a thread for the call".into()))
+            };
+            deferred.resolve(move |env| pair(env, outcome));
+        }));
+        Ok(promise.raw())
     }
 }
 
@@ -169,8 +181,8 @@ fn pair(env: Env, outcome: Outcome) -> napi::Result<JsUnknown> {
     Ok(pair.into_unknown())
 }
 
-fn job(f: impl FnOnce() -> Outcome + Send + 'static) -> AsyncTask<Job> {
-    AsyncTask::new(Job(Some(Box::new(f))))
+fn job(f: impl FnOnce() -> Outcome + Send + 'static) -> Job {
+    Job(Box::new(f))
 }
 
 fn cs(s: &str) -> Result<CString, (Code, String)> {
@@ -249,13 +261,13 @@ pub fn chain_verify(env: Env, rows: String, checkpoints: Option<String>, partial
 // Audit store
 
 #[napi]
-pub fn store_connect(backend: String, connstr: String, table: String, options: Option<String>) -> AsyncTask<Job> {
+pub fn store_connect(backend: String, connstr: String, table: String, options: Option<String>) -> Job {
     job(move || open(fasten_store_connect, &backend, &connstr, &table, options.as_deref()))
 }
 
 /// Close once the calls running on other threads return.
 #[napi]
-pub fn store_close(h: BigInt) -> AsyncTask<Job> {
+pub fn store_close(h: BigInt) -> Job {
     let h = Handle::from_js(&h);
     job(move || {
         unsafe { fasten_store_close(h.raw()) };
@@ -264,7 +276,7 @@ pub fn store_close(h: BigInt) -> AsyncTask<Job> {
 }
 
 #[napi]
-pub fn store_insert_returning(h: BigInt, row: String) -> AsyncTask<Job> {
+pub fn store_insert_returning(h: BigInt, row: String) -> Job {
     let h = Handle::from_js(&h);
     job(move || {
         let r = cs(&row)?;
@@ -273,7 +285,7 @@ pub fn store_insert_returning(h: BigInt, row: String) -> AsyncTask<Job> {
 }
 
 #[napi]
-pub fn store_insert_sealed(h: BigInt, row: String, pii_in_detail: bool) -> AsyncTask<Job> {
+pub fn store_insert_sealed(h: BigInt, row: String, pii_in_detail: bool) -> Job {
     let h = Handle::from_js(&h);
     job(move || {
         let r = cs(&row)?;
@@ -282,7 +294,7 @@ pub fn store_insert_sealed(h: BigInt, row: String, pii_in_detail: bool) -> Async
 }
 
 #[napi]
-pub fn store_ingest_replicated(h: BigInt, rows: String, local_node_id: Option<String>) -> AsyncTask<Job> {
+pub fn store_ingest_replicated(h: BigInt, rows: String, local_node_id: Option<String>) -> Job {
     let h = Handle::from_js(&h);
     job(move || {
         let (r, n) = (cs(&rows)?, opt_cs(local_node_id.as_deref())?);
@@ -291,7 +303,7 @@ pub fn store_ingest_replicated(h: BigInt, rows: String, local_node_id: Option<St
 }
 
 #[napi]
-pub fn store_list_unshipped(h: BigInt, limit: u32, service_id: Option<String>, node: Option<String>) -> AsyncTask<Job> {
+pub fn store_list_unshipped(h: BigInt, limit: u32, service_id: Option<String>, node: Option<String>) -> Job {
     let h = Handle::from_js(&h);
     job(move || {
         let (s, n) = (opt_cs(service_id.as_deref())?, opt_cs(node.as_deref())?);
@@ -300,7 +312,7 @@ pub fn store_list_unshipped(h: BigInt, limit: u32, service_id: Option<String>, n
 }
 
 #[napi]
-pub fn store_mark_shipped(h: BigInt, ids: String) -> AsyncTask<Job> {
+pub fn store_mark_shipped(h: BigInt, ids: String) -> Job {
     let h = Handle::from_js(&h);
     job(move || {
         let i = cs(&ids)?;
@@ -309,7 +321,7 @@ pub fn store_mark_shipped(h: BigInt, ids: String) -> AsyncTask<Job> {
 }
 
 #[napi]
-pub fn store_purge(h: BigInt, before: String, respect_unshipped: bool) -> AsyncTask<Job> {
+pub fn store_purge(h: BigInt, before: String, respect_unshipped: bool) -> Job {
     let h = Handle::from_js(&h);
     job(move || {
         let b = cs(&before)?;
@@ -319,7 +331,7 @@ pub fn store_purge(h: BigInt, before: String, respect_unshipped: bool) -> AsyncT
 
 /// `[candidates JSON, sealed form-"1" rows left out]`.
 #[napi]
-pub fn store_redaction_candidates(h: BigInt, before: String, codes: String) -> AsyncTask<Job> {
+pub fn store_redaction_candidates(h: BigInt, before: String, codes: String) -> Job {
     let h = Handle::from_js(&h);
     job(move || {
         let (b, c) = (cs(&before)?, cs(&codes)?);
@@ -332,7 +344,7 @@ pub fn store_redaction_candidates(h: BigInt, before: String, codes: String) -> A
 }
 
 #[napi]
-pub fn store_redact_rows(h: BigInt, ids: String) -> AsyncTask<Job> {
+pub fn store_redact_rows(h: BigInt, ids: String) -> Job {
     let h = Handle::from_js(&h);
     job(move || {
         let i = cs(&ids)?;
@@ -341,7 +353,7 @@ pub fn store_redact_rows(h: BigInt, ids: String) -> AsyncTask<Job> {
 }
 
 #[napi]
-pub fn store_read(h: BigInt, query: Option<String>) -> AsyncTask<Job> {
+pub fn store_read(h: BigInt, query: Option<String>) -> Job {
     let h = Handle::from_js(&h);
     job(move || {
         let q = opt_cs(query.as_deref())?;
@@ -350,7 +362,7 @@ pub fn store_read(h: BigInt, query: Option<String>) -> AsyncTask<Job> {
 }
 
 #[napi]
-pub fn store_read_count(h: BigInt, query: Option<String>) -> AsyncTask<Job> {
+pub fn store_read_count(h: BigInt, query: Option<String>) -> Job {
     let h = Handle::from_js(&h);
     job(move || {
         let q = opt_cs(query.as_deref())?;
@@ -359,7 +371,7 @@ pub fn store_read_count(h: BigInt, query: Option<String>) -> AsyncTask<Job> {
 }
 
 #[napi]
-pub fn store_search(h: BigInt, search: String) -> AsyncTask<Job> {
+pub fn store_search(h: BigInt, search: String) -> Job {
     let h = Handle::from_js(&h);
     job(move || {
         let s = cs(&search)?;
@@ -368,7 +380,7 @@ pub fn store_search(h: BigInt, search: String) -> AsyncTask<Job> {
 }
 
 #[napi]
-pub fn store_sources(h: BigInt, since: Option<String>, until: Option<String>) -> AsyncTask<Job> {
+pub fn store_sources(h: BigInt, since: Option<String>, until: Option<String>) -> Job {
     let h = Handle::from_js(&h);
     job(move || {
         let (s, u) = (opt_cs(since.as_deref())?, opt_cs(until.as_deref())?);
@@ -377,7 +389,7 @@ pub fn store_sources(h: BigInt, since: Option<String>, until: Option<String>) ->
 }
 
 #[napi]
-pub fn store_chain_tail(h: BigInt, node: String, limit: u32) -> AsyncTask<Job> {
+pub fn store_chain_tail(h: BigInt, node: String, limit: u32) -> Job {
     let h = Handle::from_js(&h);
     job(move || {
         let n = cs(&node)?;
@@ -386,13 +398,13 @@ pub fn store_chain_tail(h: BigInt, node: String, limit: u32) -> AsyncTask<Job> {
 }
 
 #[napi]
-pub fn store_chain_tips(h: BigInt) -> AsyncTask<Job> {
+pub fn store_chain_tips(h: BigInt) -> Job {
     let h = Handle::from_js(&h);
     job(move || text(|o, e| unsafe { fasten_store_chain_tips(h.raw(), o, e) }))
 }
 
 #[napi]
-pub fn store_chain_rows(h: BigInt, filter: Option<String>) -> AsyncTask<Job> {
+pub fn store_chain_rows(h: BigInt, filter: Option<String>) -> Job {
     let h = Handle::from_js(&h);
     job(move || {
         let f = opt_cs(filter.as_deref())?;
@@ -403,12 +415,12 @@ pub fn store_chain_rows(h: BigInt, filter: Option<String>) -> AsyncTask<Job> {
 // Stream store
 
 #[napi]
-pub fn stream_open(backend: String, connstr: String, table: String, options: Option<String>) -> AsyncTask<Job> {
+pub fn stream_open(backend: String, connstr: String, table: String, options: Option<String>) -> Job {
     job(move || open(fasten_stream_open, &backend, &connstr, &table, options.as_deref()))
 }
 
 #[napi]
-pub fn stream_close(h: BigInt) -> AsyncTask<Job> {
+pub fn stream_close(h: BigInt) -> Job {
     let h = Handle::from_js(&h);
     job(move || {
         unsafe { fasten_stream_close(h.raw()) };
@@ -417,7 +429,7 @@ pub fn stream_close(h: BigInt) -> AsyncTask<Job> {
 }
 
 #[napi]
-pub fn stream_insert(h: BigInt, row: String) -> AsyncTask<Job> {
+pub fn stream_insert(h: BigInt, row: String) -> Job {
     let h = Handle::from_js(&h);
     job(move || {
         let r = cs(&row)?;
@@ -426,7 +438,7 @@ pub fn stream_insert(h: BigInt, row: String) -> AsyncTask<Job> {
 }
 
 #[napi]
-pub fn stream_query(h: BigInt, filter: Option<String>, limit: u32) -> AsyncTask<Job> {
+pub fn stream_query(h: BigInt, filter: Option<String>, limit: u32) -> Job {
     let h = Handle::from_js(&h);
     job(move || {
         let f = opt_cs(filter.as_deref())?;
@@ -435,7 +447,7 @@ pub fn stream_query(h: BigInt, filter: Option<String>, limit: u32) -> AsyncTask<
 }
 
 #[napi]
-pub fn stream_count(h: BigInt, filter: Option<String>) -> AsyncTask<Job> {
+pub fn stream_count(h: BigInt, filter: Option<String>) -> Job {
     let h = Handle::from_js(&h);
     job(move || {
         let f = opt_cs(filter.as_deref())?;
@@ -444,7 +456,7 @@ pub fn stream_count(h: BigInt, filter: Option<String>) -> AsyncTask<Job> {
 }
 
 #[napi]
-pub fn stream_search(h: BigInt, q: String, since: String, until: Option<String>, limit: u32) -> AsyncTask<Job> {
+pub fn stream_search(h: BigInt, q: String, since: String, until: Option<String>, limit: u32) -> Job {
     let h = Handle::from_js(&h);
     job(move || {
         let (qq, s, u) = (cs(&q)?, cs(&since)?, opt_cs(until.as_deref())?);
@@ -453,7 +465,7 @@ pub fn stream_search(h: BigInt, q: String, since: String, until: Option<String>,
 }
 
 #[napi]
-pub fn stream_purge(h: BigInt, before: String) -> AsyncTask<Job> {
+pub fn stream_purge(h: BigInt, before: String) -> Job {
     let h = Handle::from_js(&h);
     job(move || {
         let b = cs(&before)?;

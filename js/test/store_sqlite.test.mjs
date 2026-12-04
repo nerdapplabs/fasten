@@ -6,6 +6,7 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
@@ -334,6 +335,49 @@ test('SqliteStreamStore waits for the write lock as SqliteStore does', async () 
     assert.ok(waited >= 100, `waited ${waited} ms`);
     assert.equal(await s.count(), 1);
     await s.close();
+});
+
+test('calls waiting on a write lock leave the libuv pool to fs', async () => {
+    const path = dbPath();
+    const waiting = Array.from({ length: 6 }, () => open(path));
+    await Promise.all(waiting.map((s) => s.init()));
+    const { released } = await holdLock(path, 1500);
+    const inserts = waiting.map((s, i) => s.insert(makeRow({ monotonic_seq: 0, source_node_id: `n-pool-${i}` })));
+    await new Promise((r) => setTimeout(r, 100));
+    const t0 = Date.now();
+    await readFile(path);
+    const took = Date.now() - t0;
+    await Promise.all(inserts);
+    await released;
+    assert.ok(took < 500, `fs.readFile took ${took} ms`);
+});
+
+test('calls made before close() in the same tick run', async () => {
+    const s = open();
+    const inserts = Array.from({ length: 50 }, () => s.insert(makeRow({ monotonic_seq: 0, source_node_id: 'n-close' })));
+    const closed = s.close();
+    const settled = await Promise.allSettled(inserts);
+    assert.deepEqual(settled.filter((r) => r.status === 'rejected').map((r) => r.reason.message), []);
+    await closed;
+    await assert.rejects(s.insert(makeRow()), /the store is closed/);
+});
+
+test('a limit below 1 is refused, not read as no limit', async () => {
+    const s = open();
+    await s.insert(makeRow({ monotonic_seq: 0, source_node_id: 'n-lim' }));
+    const since = '2000-01-01T00:00:00.000000Z';
+    for (const limit of [0, -1, 1.5]) {
+        await assert.rejects(s.query({ limit }), RangeError, `query ${limit}`);
+        await assert.rejects(s.search({ q: 'a', since, limit }), RangeError, `search ${limit}`);
+    }
+    const st = new SqliteStreamStore(dbPath(), { table: 'syslog' });
+    await st.insert({ event: 'lim', timestamp: '2026-01-01T00:00:00.000000Z' });
+    for (const limit of [0, -1]) {
+        await assert.rejects(st.query({ limit }), RangeError, `stream query ${limit}`);
+        await assert.rejects(st.search({ q: 'lim', since, limit }), RangeError, `stream search ${limit}`);
+    }
+    assert.equal((await st.query({ limit: 1 })).length, 1);
+    await st.close();
 });
 
 test('the WAL and shared-memory files are owner-only too', { skip: process.platform === 'win32' }, async () => {

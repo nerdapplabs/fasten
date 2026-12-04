@@ -349,9 +349,12 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - JS: `SqliteStore`, `PostgresStore`, `SqliteStreamStore` and
   `PostgresStreamStore` are fasten-core's stores, through a native addon
   the npm package carries for Linux x64 and arm64 (glibc 2.34 or later,
-  and musl) and macOS x64 and arm64. Their calls run off the event loop,
-  so a SQLite write waiting for another's lock does not block it. The
-  package does not use `node:sqlite` or `pg`.
+  and musl) and macOS x64 and arm64. Their calls run on the addon's own
+  threads, off the event loop and libuv's thread pool, so a SQLite write
+  waiting for another's lock or a stalled Postgres holds up neither
+  requests nor `fs`, `dns` or `crypto` work. On a glibc older than 2.34 the
+  addon is refused with an error naming the version. The package does not
+  use `node:sqlite` or `pg`.
 - JS: `PostgresStore` and `PostgresStreamStore` take a connection string
   only; a pg `Pool` is refused with a `TypeError`. They hold up to 4
   connections; `poolSize` sets another number, up to 64. `SqliteStore`
@@ -362,7 +365,17 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `AuditRowRejectedError`, and the drainer dead-letters it.
   `query({ tenantId: "" })` matches only rows stored with an empty tenant;
   leave `tenantId` out for every tenant. `redactRows` returns the ids it
-  was given. A call after a store's `close()` rejects.
+  was given. A call after a store's `close()` rejects; one made before it
+  runs. A `limit` below 1 throws `RangeError`.
+- JS: any other failure is a `CoreError` carrying fasten-core's error code
+  as `code`, where the stores threw `AuditSealError` or
+  `AuditOutcomeUnknownError`; the drainer retries it as it did those.
+  `CoreError` is exported from `fasten-sdk` too, since `verifyChain` can
+  throw it.
+- JS: a store opened from `FASTEN_AUDIT_DSN`, `FASTEN_API_DSN` or
+  `FASTEN_SYSLOG_DSN` opens on its first call, so a SQLite path that cannot
+  be opened surfaces there, as a Postgres DSN that cannot connect does,
+  rather than making `init()` throw.
 - JS: the Postgres stores do not read `PGHOST`, `PGUSER`, `PGPASSWORD`
   or the other `PG*` variables: put everything in the DSN.
 - JS: fasten-core carries its own SQLite. Do not open a store's database

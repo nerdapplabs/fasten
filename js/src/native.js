@@ -19,30 +19,42 @@ export class CoreError extends Error {
 /** @type {any} */
 let _native = null;
 
+// The linux-*-gnu prebuilds are built against this glibc.
+const GLIBC_FLOOR = [2, 34];
+
+// The glibc version on Linux, as "2.36"; undefined on musl or elsewhere.
+function glibcVersion() {
+	if (process.platform !== "linux") return undefined;
+	// The report otherwise resolves each open socket's host name, which can
+	// be slow.
+	const report = /** @type {any} */ (process.report);
+	if (!report) return undefined;
+	const excludeNetwork = report.excludeNetwork;
+	report.excludeNetwork = true;
+	try {
+		return report.getReport().header?.glibcVersionRuntime || undefined;
+	} finally {
+		report.excludeNetwork = excludeNetwork;
+	}
+}
+
 /**
  * This platform's prebuilds/ directory name: linux-x64-gnu,
  * linux-arm64-musl, darwin-arm64 and so on.
  * @returns {string}
  */
 export function nativeTarget() {
-	let target = `${process.platform}-${process.arch}`;
-	if (process.platform === "linux") {
-		// A glibc runtime reports its version; musl does not. The report
-		// otherwise resolves each open socket's host name, which can be slow.
-		const report = /** @type {any} */ (process.report);
-		let header;
-		if (report) {
-			const excludeNetwork = report.excludeNetwork;
-			report.excludeNetwork = true;
-			try {
-				header = report.getReport().header;
-			} finally {
-				report.excludeNetwork = excludeNetwork;
-			}
-		}
-		target += header?.glibcVersionRuntime ? "-gnu" : "-musl";
-	}
-	return target;
+	const target = `${process.platform}-${process.arch}`;
+	if (process.platform !== "linux") return target;
+	return target + (glibcVersion() ? "-gnu" : "-musl");
+}
+
+function belowGlibcFloor(version) {
+	const [major = 0, minor = 0] = version.split(".").map(Number);
+	return (
+		major < GLIBC_FLOOR[0] ||
+		(major === GLIBC_FLOOR[0] && minor < GLIBC_FLOOR[1])
+	);
 }
 
 // The prebuilt addon for this platform. FASTEN_NATIVE_ADDON names another
@@ -61,6 +73,12 @@ export function native() {
 		if (!existsSync(path)) {
 			throw new Error(
 				`fasten: no native addon for ${target} (looked for ${path}); set FASTEN_NATIVE_ADDON to its path`,
+			);
+		}
+		const glibc = glibcVersion();
+		if (glibc && belowGlibcFloor(glibc)) {
+			throw new Error(
+				`fasten: the native addon for ${target} needs glibc ${GLIBC_FLOOR.join(".")} or later; this system has ${glibc}. Build js/native on it and set FASTEN_NATIVE_ADDON to the result`,
 			);
 		}
 	}

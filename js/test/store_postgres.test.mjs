@@ -997,8 +997,6 @@ test('four stores waiting on the node lock at once write one unbroken chain', { 
         const PER = 10;
         // Hold the node lock until every store has inserts waiting on it, so
         // the writers really overlap instead of taking turns by chance.
-        // The watcher connects first: the waiting store calls hold libuv's
-        // threads, which a new connection's host lookup needs.
         const holder = await admin.connect();
         const watcher = await admin.connect();
         let pending;

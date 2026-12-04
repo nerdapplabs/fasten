@@ -389,6 +389,16 @@ describe('verifying in fasten-core', () => {
         `], { env: { ...process.env, FASTEN_NATIVE_ADDON: '/nonexistent/fasten.node' }, encoding: 'utf8' });
         assert.match(out, /^threw: .*nonexistent/);
     });
+
+    test('a glibc older than the prebuild needs is named, not a dlopen error', { skip: process.platform !== 'linux' }, () => {
+        const out = execFileSync(process.execPath, ['--input-type=module', '-e', `
+            const real = process.report.getReport.bind(process.report);
+            process.report.getReport = () => { const r = real(); r.header.glibcVersionRuntime = '2.31'; return r; };
+            const { native } = await import(${JSON.stringify(new URL('../src/native.js', import.meta.url).href)});
+            try { native(); process.stdout.write('loaded'); } catch (err) { process.stdout.write('threw: ' + err.message); }
+        `], { encoding: 'utf8' });
+        assert.match(out, /^threw: fasten: the native addon for linux-\w+-gnu needs glibc 2\.34 or later; this system has 2\.31/);
+    });
 });
 
 describe('checkpoint vectors', () => {
