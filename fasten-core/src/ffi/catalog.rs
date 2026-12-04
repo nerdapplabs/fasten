@@ -1,12 +1,11 @@
 //! C ABI: code catalog functions.
 
-use std::collections::HashMap;
 use std::os::raw::c_char;
 
 use super::util::{read_req, set_error, write_to_buf, write_err_to_buf};
 use super::guarded;
 use crate::{
-    catalog::{Meta, GLOBAL_REGISTRY},
+    catalog::{parse_codes, GLOBAL_REGISTRY},
     error::FastenErrorCode,
 };
 
@@ -36,7 +35,7 @@ pub unsafe extern "C" fn fasten_register_codes(
     let r = guarded(|| {
         let domain_str = read_req(domain)?;
         let json_str   = read_req(codes_json)?;
-        let codes: HashMap<String, Meta> = serde_json::from_str(json_str)?;
+        let codes = parse_codes(json_str)?;
         GLOBAL_REGISTRY
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -72,7 +71,7 @@ pub unsafe extern "C" fn fasten_catalog_validate(
     let r = guarded(|| {
         let domain_str = read_req(domain)?;
         let json_str   = read_req(codes_json)?;
-        let codes: HashMap<String, Meta> = serde_json::from_str(json_str)?;
+        let codes = parse_codes(json_str)?;
         let checked = GLOBAL_REGISTRY
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -169,7 +168,7 @@ pub unsafe extern "C" fn fasten_register_codes_buf(
     let r = guarded(|| {
         let domain_str = read_req(domain)?;
         let json_str   = read_req(codes_json)?;
-        let codes: HashMap<String, Meta> = serde_json::from_str(json_str)?;
+        let codes = parse_codes(json_str)?;
         GLOBAL_REGISTRY
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

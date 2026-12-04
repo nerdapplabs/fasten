@@ -67,6 +67,15 @@ pub enum Error {
     #[error("register: duplicate code {0:?}")]
     DuplicateCode(String),
 
+    /// A code key given twice in one batch.
+    #[error("register: code {0:?} appears twice in the batch")]
+    DuplicateInBatch(String),
+
+    /// A code's `severity` or `retention_class` is outside the spec's set
+    /// (spec/row-schema.json): the key, the field, the value, the set.
+    #[error("register: code {0:?}: {1}={2:?} is not one of {{{3}}}")]
+    InvalidMetaValue(String, &'static str, String, &'static str),
+
     /// `fasten_drainer_enqueue` called with no drainer installed.
     #[error("no drainer installed; call fasten_drainer_start first")]
     DrainerNotInstalled,
@@ -193,6 +202,9 @@ impl From<&Error> for FastenErrorCode {
             Error::IdMismatch { .. }   => FastenErrorCode::ErrIdMismatch,
             Error::DomainMismatch { .. } => FastenErrorCode::ErrDomainMismatch,
             Error::DuplicateCode(_)    => FastenErrorCode::ErrDuplicateCode,
+            Error::DuplicateInBatch(_) => FastenErrorCode::ErrDuplicateCode,
+            // A field value the catalog's schema refuses.
+            Error::InvalidMetaValue(..) => FastenErrorCode::ErrBadJson,
             Error::DrainerNotInstalled => FastenErrorCode::ErrNullArg,
             Error::DrainerStopped      => FastenErrorCode::ErrDrainerStopped,
             // A negative rc is the host saying the row itself was refused.

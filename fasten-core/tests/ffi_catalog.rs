@@ -137,3 +137,26 @@ fn null_and_non_utf8_arguments() {
     let code = unsafe { fasten_catalog_validate(domain.as_ptr(), codes.as_ptr(), null_mut(), null_mut()) };
     assert_eq!(code, FastenErrorCode::ErrNullArg);
 }
+
+#[test]
+fn value_and_repeated_key_refusals_match_register() {
+    let _held = REGISTRY.lock().unwrap_or_else(PoisonError::into_inner);
+    unsafe { fasten_registry_clear() };
+    let mut bad_sev = meta("user");
+    bad_sev["severity"] = json!("fatal");
+    let mut bad_rc = meta("user");
+    bad_rc["retention_class"] = json!("forever");
+    let one = meta("user").to_string();
+    let cases = [
+        (json!({"USER_X": bad_sev}).to_string(), FastenErrorCode::ErrBadJson, "severity=\"fatal\""),
+        (json!({"USER_X": bad_rc}).to_string(), FastenErrorCode::ErrBadJson, "retention_class=\"forever\""),
+        (format!(r#"{{"USER_X":{one},"USER_Y":{one},"USER_X":{one}}}"#), FastenErrorCode::ErrDuplicateCode, "\"USER_X\" appears twice"),
+    ];
+    for (codes, want, text) in &cases {
+        let (code, msg) = validate("user", codes);
+        assert_eq!(code, *want, "{codes}: {msg}");
+        assert!(msg.contains(text), "{msg}");
+        assert_eq!(register("user", codes), (code, msg), "{codes}");
+        assert_eq!(dump(), "", "{codes}");
+    }
+}

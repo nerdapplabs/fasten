@@ -1029,12 +1029,15 @@ FastenErrorCode fasten_redact_opts(
  *   FASTEN_ERR_INVALID_KEY      code key is not UPPER_SNAKE_CASE
  *   FASTEN_ERR_ID_MISMATCH      Meta.id disagrees with the dict key
  *   FASTEN_ERR_DOMAIN_MISMATCH  Meta.domain disagrees with domain argument
- *   FASTEN_ERR_DUPLICATE_CODE   code was already registered
+ *   FASTEN_ERR_DUPLICATE_CODE   code was already registered, or its key is
+ *                               given twice in codes_json
+ *   FASTEN_ERR_BAD_JSON         codes_json is not an object of Meta objects,
+ *                               or a severity outside debug, info, warn,
+ *                               error, critical, or a retention_class outside
+ *                               short, medium, long (spec/row-schema.json)
  *
  * A batch with any code refused registers none. Codes are checked in sorted
  * key order, so a batch with several faults always reports the same one.
- * Severity and retention_class values are not checked. A key given twice in
- * codes_json keeps its last value.
  *
  * @return FASTEN_OK on success, error code otherwise (out_err set).
  */

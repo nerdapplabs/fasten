@@ -345,6 +345,11 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `catalog::check_codes` and `CodeRegistry::validate` do the same.
 - fasten-core: `fasten_register_codes` registers a batch whole or not at
   all, and a batch with several faults always reports the same one.
+- fasten-core: `fasten_register_codes` and `fasten_catalog_validate` refuse
+  a severity outside `debug`, `info`, `warn`, `error`, `critical` and a
+  `retention_class` outside `short`, `medium`, `long` with
+  `FASTEN_ERR_BAD_JSON`, and a code key given twice in the codes JSON with
+  `FASTEN_ERR_DUPLICATE_CODE`.
 
 ### Added: fasten-core's drainer can take rows past capacity
 
