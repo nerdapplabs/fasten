@@ -185,7 +185,7 @@ DSN forms of the Python SDK:
 
 `?table=` names the table (default `audit_log`, `api_log`, `syslog`) and is
 taken off a Postgres DSN before connecting; `?wal=false` turns WAL off on
-SQLite. A SQLite path is used as written (`%20` stays `%20`) and a
+SQLite. A bare SQLite path with any other parameter is refused. A SQLite path is used as written (`%20` stays `%20`) and a
 `#fragment` is dropped, as Python's parser does. A store passed in `Config`
 wins over the environment. The scheme is compared in lower case.
 `OpenStreamStore` takes the same SQLite forms. As in Python, JS and Rust, a
@@ -193,7 +193,7 @@ wins over the environment. The scheme is compared in lower case.
 
 The stores are fasten-core's, so no `database/sql` driver is needed. A
 Postgres store holds up to 4 connections; `fasten.WithPoolSize(n)` sets
-another number, and `fasten.WithoutWAL()` turns WAL off on SQLite. Call
+another number from 1 to 64, and `fasten.WithoutWAL()` turns WAL off on SQLite. Call
 `Close` on a store you opened when you are done with it.
 
 fasten-core carries its own SQLite. Don't open a store's SQLite file through

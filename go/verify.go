@@ -29,6 +29,9 @@ func Seal(prevHash string, row Row) (Row, error) {
 	refused := func(err error) (Row, error) {
 		return row, fmt.Errorf("fasten.Seal: row %s: %s", row.ID, strings.TrimPrefix(err.Error(), "fasten: "))
 	}
+	if err := noNUL("the prev hash", prevHash); err != nil {
+		return refused(err)
+	}
 	text, err := chainRowJSON(row, true)
 	if err != nil {
 		return refused(err)

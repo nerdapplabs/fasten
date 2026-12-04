@@ -10,6 +10,7 @@ import "C"
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"unsafe"
 )
 
@@ -113,6 +114,9 @@ func coreRedactJSONOpts(inJSON, extraKeysJSON, replacement string) (string, erro
 // coreRegisterCodes registers codes in fasten-core's catalog. Validation
 // errors from the core are returned as Go errors.
 func coreRegisterCodes(domain, codesJSON string) error {
+	if err := noNUL("the domain", domain); err != nil {
+		return fmt.Errorf("fasten.Register: %s", strings.TrimPrefix(err.Error(), "fasten: "))
+	}
 	cDomain := C.CString(domain)
 	defer C.free(unsafe.Pointer(cDomain))
 	cCodes := C.CString(codesJSON)
@@ -134,6 +138,9 @@ func coreRegisterCodes(domain, codesJSON string) error {
 
 // coreMetaOfJSON returns the code's metadata as JSON, or "{}" if unknown.
 func coreMetaOfJSON(code string) (string, error) {
+	if strings.IndexByte(code, 0) >= 0 {
+		return "{}", nil
+	}
 	cs := C.CString(code)
 	defer C.free(unsafe.Pointer(cs))
 	var outJSON, outErr *C.char

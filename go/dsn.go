@@ -20,7 +20,7 @@ import (
 //   - sqlite:///rel.db (relative), sqlite:////abs.db (absolute), or a bare
 //     path;
 //   - ?table=name names the table, and ?wal=false turns SQLite's WAL
-//     journal off.
+//     journal off. A bare path with any other parameter is an error.
 //
 // A SQLite path is used as written, without decoding %XX escapes, and a
 // #fragment is dropped, as Python's urlparse does. Any other scheme, and
@@ -75,13 +75,19 @@ func parseStoreDSN(dsn, defaultTable string) (storeDSN, error) {
 		return sqliteDSN(path, table, wal, defaultTable)
 	case "":
 		path, query := splitDSNPath(dsn)
-		// table and wal are ours; any other parameter is left for the driver.
+		// fasten-core takes a bare path as the file name, so a driver
+		// parameter would open a second, empty database named with it.
 		table, wal, kept := dsnParams(query)
-		d, err := sqliteDSN(path, table, wal, defaultTable)
-		if err == nil && len(kept) > 0 {
-			d.conn += "?" + strings.Join(kept, "&")
+		if len(kept) > 0 {
+			names := make([]string, len(kept))
+			for i, p := range kept {
+				k, _, _ := strings.Cut(p, "=")
+				names[i] = queryUnescape(k)
+			}
+			return storeDSN{}, fmt.Errorf("SQLite DSN parameter %s not supported; "+
+				"only table and wal are", strings.Join(names, ", "))
 		}
-		return d, err
+		return sqliteDSN(path, table, wal, defaultTable)
 	default:
 		// Text before a ':' is a scheme only when "//" follows; otherwise
 		// it can be a user name or a host.

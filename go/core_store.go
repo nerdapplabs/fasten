@@ -11,6 +11,7 @@ import "C"
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"sync"
@@ -85,10 +86,23 @@ func (c *cstrings) orNil(s string) *C.char {
 	return c.of(s)
 }
 
-func (c cstrings) free() {
-	for _, p := range c {
+// free has a pointer receiver because callers defer it before any of():
+// a value receiver would be the empty slice as it stood at the defer.
+func (c *cstrings) free() {
+	for _, p := range *c {
 		C.free(p)
 	}
+	*c = nil
+}
+
+// noNUL refuses a string argument C would cut short at its first NUL byte.
+func noNUL(what string, ss ...string) error {
+	for _, s := range ss {
+		if strings.IndexByte(s, 0) >= 0 {
+			return errors.New("fasten: " + what + " holds a NUL byte")
+		}
+	}
+	return nil
 }
 
 // StoreOption sets an option on a store from fasten-core.
@@ -97,9 +111,12 @@ type StoreOption func(map[string]any)
 // WithoutWAL turns off SQLite's WAL journal, which is on by default.
 func WithoutWAL() StoreOption { return func(o map[string]any) { o["wal"] = false } }
 
-// WithPoolSize lets a PostgreSQL store hold up to n connections (n above 0;
+// WithPoolSize lets a PostgreSQL store hold up to n connections (1 to 64;
 // fasten-core's default is 4), opened as calls overlap.
 func WithPoolSize(n int) StoreOption { return func(o map[string]any) { o["pool_size"] = n } }
+
+// maxPoolSize is fasten-core's MAX_POOL_SIZE.
+const maxPoolSize = 64
 
 func optionsJSON(opts []StoreOption) (string, error) {
 	if len(opts) == 0 {
@@ -108,6 +125,9 @@ func optionsJSON(opts []StoreOption) (string, error) {
 	o := map[string]any{}
 	for _, opt := range opts {
 		opt(o)
+	}
+	if n, ok := o["pool_size"].(int); ok && (n < 1 || n > maxPoolSize) {
+		return "", fmt.Errorf("fasten: WithPoolSize(%d): the pool size must be 1 to %d", n, maxPoolSize)
 	}
 	b, err := json.Marshal(o)
 	return string(b), err
@@ -167,6 +187,9 @@ type coreAudit struct {
 func openCoreAudit(backend, connstr, table string, opts []StoreOption) (*coreAudit, error) {
 	o, err := optionsJSON(opts)
 	if err != nil {
+		return nil, err
+	}
+	if err := noNUL("the store location or table name", connstr, table); err != nil {
 		return nil, err
 	}
 	var cs cstrings
@@ -231,6 +254,11 @@ func (c *coreAudit) insertReturning(row Row) (Row, error) {
 		return Row{}, err
 	}
 	defer c.mu.RUnlock()
+	// Seal commits a nil Detail as {}; stored as null, the row would
+	// reseal to another hash, and form 2 reads null as a redacted detail.
+	if row.Detail == nil {
+		row.Detail = map[string]any{}
+	}
 	b, err := coreRowJSON(row)
 	if err != nil {
 		return Row{}, err
@@ -511,7 +539,9 @@ func (c *coreAudit) search(q, since, until, tenantID string, limit int) ([]Row, 
 		return nil, err
 	}
 	defer c.mu.RUnlock()
-	if limit <= 0 {
+	// fasten-core's match stops at a NUL in q, which would match every
+	// row; a stored row is JSON, which escapes NUL, so none holds q.
+	if limit <= 0 || strings.IndexByte(q, 0) >= 0 {
 		return []Row{}, nil
 	}
 	s := map[string]any{"q": q, "since": since, "limit": limit}
@@ -555,9 +585,33 @@ func (c *coreAudit) sources(since, until time.Time) ([]map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	var out []map[string]any
-	if err := json.Unmarshal([]byte(text), &out); err != nil {
+	var found []struct {
+		SourceNodeID string  `json:"source_node_id"`
+		ServiceID    string  `json:"service_id"`
+		TenantID     *string `json:"tenant_id"`
+		Rows         int     `json:"rows"`
+		FirstSeen    *string `json:"first_seen"`
+		LastSeen     *string `json:"last_seen"`
+	}
+	if err := json.Unmarshal([]byte(text), &found); err != nil {
 		return nil, err
+	}
+	orNil := func(s *string) any {
+		if s == nil {
+			return nil
+		}
+		return *s
+	}
+	var out []map[string]any
+	for _, f := range found {
+		out = append(out, map[string]any{
+			"source_node_id": f.SourceNodeID,
+			"service_id":     f.ServiceID,
+			"tenant_id":      orNil(f.TenantID),
+			"rows":           f.Rows,
+			"first_seen":     orNil(f.FirstSeen),
+			"last_seen":      orNil(f.LastSeen),
+		})
 	}
 	return out, nil
 }
@@ -570,6 +624,9 @@ func (c *coreAudit) chainTail(node string, limit int) ([]Row, error) {
 	defer c.mu.RUnlock()
 	if limit <= 0 {
 		return []Row{}, nil
+	}
+	if err := noNUL("the node", node); err != nil {
+		return nil, err
 	}
 	var cs cstrings
 	defer cs.free()
@@ -630,6 +687,9 @@ type coreStream struct {
 func openCoreStream(backend, connstr, table string, opts []StoreOption) (*coreStream, error) {
 	o, err := optionsJSON(opts)
 	if err != nil {
+		return nil, err
+	}
+	if err := noNUL("the store location or table name", connstr, table); err != nil {
 		return nil, err
 	}
 	var cs cstrings
@@ -760,8 +820,12 @@ func (c *coreStream) search(q, since, until string, limit int) ([]map[string]any
 		return nil, err
 	}
 	defer c.mu.RUnlock()
-	if limit <= 0 {
+	// As in coreAudit.search: C would cut q at the NUL.
+	if limit <= 0 || strings.IndexByte(q, 0) >= 0 {
 		return []map[string]any{}, nil
+	}
+	if err := noNUL("the time bound", since, until); err != nil {
+		return nil, err
 	}
 	var cs cstrings
 	defer cs.free()
@@ -781,6 +845,9 @@ func (c *coreStream) purge(before string) (int64, error) {
 		return 0, err
 	}
 	defer c.mu.RUnlock()
+	if err := noNUL("the time bound", before); err != nil {
+		return 0, err
+	}
 	var cs cstrings
 	defer cs.free()
 	b := cs.of(before)

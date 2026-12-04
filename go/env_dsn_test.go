@@ -74,7 +74,6 @@ func TestParseStoreDSN_Forms(t *testing.T) {
 		{"/var/a.db?table=t1", sqlite("/var/a.db", "t1", true)},
 		{"./a.db", sqlite("./a.db", "audit_log", true)},
 		{"sqlite:///a.db?table=&wal=true", sqlite("a.db", "audit_log", true)},
-		{"/var/a.db?table=t1&_pragma=busy_timeout(5000)", sqlite("/var/a.db?_pragma=busy_timeout(5000)", "t1", true)},
 		{"postgres://u:p@db/app?table=audit.rows&sslmode=disable", pg("postgres://u:p@db/app?sslmode=disable", "audit.rows")},
 		{"PostgreSQL://db/app?table=t", pg("postgresql://db/app", "t")},
 		{"postgres://db/app", pg("postgres://db/app", "audit_log")},

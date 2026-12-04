@@ -369,10 +369,15 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   opts...)` and `NewPostgresStreamStore(dsn, table, opts...)`.
   `OpenStreamStore` is unchanged. No `database/sql` driver is needed for
   them, and each has a `Close`; a call after it returns an error.
+- Go: a SQLite DSN that is a bare path takes only the `table` and `wal`
+  parameters. Any other, such as `_pragma=busy_timeout(100)`, is an error
+  that names it.
+- Go: a NUL byte in a store path, table name, node or time bound is an
+  error, and an audit or stream search for text holding one matches no row.
 - Go: an audit store call checks its context's deadline and cancellation
   before it starts, not while it runs.
 - Go: `WithoutWAL()` turns off SQLite's WAL; the Postgres stores hold up to
-  4 connections, and `WithPoolSize(n)` sets another number.
+  4 connections, and `WithPoolSize(n)` sets another number from 1 to 64.
 - Go: a row the store can never take, such as a different row under a
   stored id, a row with its own seq at a seq another row on its node holds,
   or a value too long for an index, is refused and dead-lettered.

@@ -207,6 +207,11 @@ func (s *auditStore) ListUnshippedOriginated(ctx context.Context, serviceID, sou
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// fasten-core reads an empty identity as every unshipped row; the
+	// engine writes no row with an empty service or node.
+	if serviceID == "" || sourceNodeID == "" {
+		return nil, nil
+	}
 	return s.c.listUnshipped(limit, serviceID, sourceNodeID)
 }
 

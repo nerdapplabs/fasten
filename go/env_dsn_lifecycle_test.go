@@ -199,7 +199,6 @@ func TestParseStoreDSN_PathsAsPythonParsesThem(t *testing.T) {
 		{"sqlite://app:pw@db/%zz", "%zz", "audit_log"},
 		{"sqlite:rel.db", "rel.db", "audit_log"},
 		{"/a.db?table=t#frag", "/a.db", "t"},
-		{"./a.db?x#y?table=t", "./a.db?x", "audit_log"},
 		{"sqlite:///a.db?table=my%5Ft", "a.db", "my_t"},
 	} {
 		d, err := parseStoreDSN(c.dsn, "audit_log")
