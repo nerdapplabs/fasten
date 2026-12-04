@@ -13,27 +13,81 @@ enum SQLiteCLI {
     /// SQL NULL as "NULL".
     @discardableResult
     static func run(_ path: String, _ sql: String) throws -> [[String]] {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = ["-batch", "-ascii", "-nullvalue", "NULL", path]
-        let input = Pipe(), output = Pipe(), errors = Pipe()
-        process.standardInput = input
-        process.standardOutput = output
-        process.standardError = errors
-        try process.run()
-        input.fileHandleForWriting.write(Data(".timeout 5000\n\(sql)\n".utf8))
-        input.fileHandleForWriting.closeFile()
-        let out = output.fileHandleForReading.readDataToEndOfFile()
-        let err = errors.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else {
-            throw FastenTestError("sqlite3 exited \(process.terminationStatus): "
-                                  + String(decoding: err, as: UTF8.self))
+        let r = try ChildProcess.run(
+            executable, ["-batch", "-ascii", "-nullvalue", "NULL", path],
+            input: ".timeout 5000\n\(sql)\n")
+        guard r.status == 0 else {
+            throw FastenTestError("sqlite3 exited \(r.status): " + String(decoding: r.errors, as: UTF8.self))
         }
-        return String(decoding: out, as: UTF8.self)
+        return String(decoding: r.output, as: UTF8.self)
             .split(separator: "\u{1E}", omittingEmptySubsequences: false)
             .filter { !$0.isEmpty }
             .map { $0.split(separator: "\u{1F}", omittingEmptySubsequences: false).map(String.init) }
+    }
+}
+
+/// A child process that cannot hang the test run. Its input is written and
+/// its output drained on threads of their own, so neither side blocks on a
+/// full pipe, and its exit is polled against a deadline. `waitUntilExit()`
+/// is not used: on Linux it spins the calling thread's run loop, which is
+/// the main run loop in a test, the one whose wakeups XCTest has lost (see
+/// FastenTestCase).
+enum ChildProcess {
+    struct Result {
+        let status: Int32
+        let output: Data
+        let errors: Data
+    }
+
+    static func run(_ executable: String, _ arguments: [String], input: String,
+                    timeout: TimeInterval = 30) throws -> Result {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        let stdin = Pipe(), stdout = Pipe(), stderr = Pipe()
+        process.standardInput = stdin
+        process.standardOutput = stdout
+        process.standardError = stderr
+        try process.run()
+
+        let done = DispatchGroup()
+        let box = Box()
+        DispatchQueue.global().async(group: done) {
+            stdin.fileHandleForWriting.write(Data(input.utf8))
+            stdin.fileHandleForWriting.closeFile()
+        }
+        DispatchQueue.global().async(group: done) {
+            box.set(output: stdout.fileHandleForReading.readDataToEndOfFile())
+        }
+        DispatchQueue.global().async(group: done) {
+            box.set(errors: stderr.fileHandleForReading.readDataToEndOfFile())
+        }
+        try waitForExit(process, timeout: timeout, what: executable)
+        guard done.wait(timeout: .now() + timeout) == .success else {
+            throw FastenTestError("\(executable): its output did not end within \(timeout)s")
+        }
+        return Result(status: process.terminationStatus, output: box.output, errors: box.errors)
+    }
+
+    /// Polls until `process` exits; past `timeout` it is killed and this throws.
+    static func waitForExit(_ process: Process, timeout: TimeInterval, what: String) throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while process.isRunning {
+            guard Date() < deadline else {
+                process.terminate()
+                throw FastenTestError("\(what) still running after \(timeout)s; killed")
+            }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+    }
+
+    private final class Box: @unchecked Sendable {
+        private let lock = NSLock()
+        private var out = Data(), err = Data()
+        var output: Data { lock.lock(); defer { lock.unlock() }; return out }
+        var errors: Data { lock.lock(); defer { lock.unlock() }; return err }
+        func set(output: Data) { lock.lock(); out = output; lock.unlock() }
+        func set(errors: Data) { lock.lock(); err = errors; lock.unlock() }
     }
 }
 
@@ -70,7 +124,7 @@ final class SQLiteLockHolder {
         guard process.isRunning else { return }
         input.fileHandleForWriting.write(Data("COMMIT;\n".utf8))
         input.fileHandleForWriting.closeFile()
-        process.waitUntilExit()
+        try? ChildProcess.waitForExit(process, timeout: 10, what: "sqlite3 lock holder")
     }
 
     deinit { release() }

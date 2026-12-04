@@ -8,6 +8,7 @@ on:
       - 'fasten-core/**'
       - 'spec/**'
       - '.github/workflows/fasten-swift.yml'
+      - 'scripts/swift-test-watchdog.sh'
       - '.github/actions/setup-swift/**'
   pull_request:
     paths:
@@ -15,6 +16,7 @@ on:
       - 'fasten-core/**'
       - 'spec/**'
       - '.github/workflows/fasten-swift.yml'
+      - 'scripts/swift-test-watchdog.sh'
       - '.github/actions/setup-swift/**'
   workflow_call:
 
@@ -74,6 +76,7 @@ jobs:
       - name: Build
         run: swift build -Xlinker -L"$PWD/.core"
 
-      # A hung XCTest run fails the step instead of running to the job timeout.
+      # A hung run prints every thread of the test process and fails, so the
+      # log shows where it hung instead of a bare timeout.
       - name: Test
-        run: timeout 600 swift test -Xlinker -L"$PWD/.core"
+        run: sh ../scripts/swift-test-watchdog.sh 600 -Xlinker -L"$PWD/.core"
