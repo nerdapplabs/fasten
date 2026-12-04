@@ -746,11 +746,15 @@ def test_close_waits_for_its_drainer_when_reinit_swaps_it_out(tmp_path, monkeypa
 
     def reinit_then_flush(timeout):
         reinits.append(_reinit_in_background(FlakyStore(str(tmp_path / "new.db"))))
-        threading.Timer(1.3, gate.set).start()   # after this flush gives up
-        return flush(timeout)
+        # A short flush that gives up leaves close nearly its whole window to
+        # wait for the old drainer, so a slow runner cannot use it up.
+        drained = flush(0.2)
+        assert not drained
+        gate.set()
+        return drained
 
     monkeypatch.setattr(_default, "flush", reinit_then_flush)
-    assert fasten.close(timeout=2.0)
+    assert fasten.close(timeout=6.0)
     assert [r.id for r in _rows(old)] == [row.id]
     reinits[0].join(timeout=5)
 
