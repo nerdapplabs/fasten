@@ -333,13 +333,47 @@ pub(crate) fn clash_refused(e: Error) -> Error {
 /// stores that text, since a `Row`'s `serde_json::Value` cannot hold every
 /// detail its writer hashed (an integer past 64 bits, an unpaired
 /// surrogate). The row's own `detail` is left null.
-fn row_and_detail(json: &str) -> Result<(Row, &str), Error> {
+///
+/// Refused as `serde` refuses them, so this accepts no row it would not: a
+/// repeated key, a missing `detail`, and a number `serde` cannot read
+/// (`NaN`, `Infinity`, or one past the f64 range).
+pub(crate) fn row_and_detail(json: &str) -> Result<(Row, &str), Error> {
     let members = crate::chain::Json::object_members(json)?;
-    let detail_key = crate::chain::JsonString::from("detail");
-    let rest: Vec<&str> = members.iter().filter(|(k, _)| **k != detail_key).map(|(_, (member, _))| *member).collect();
-    let row: Row = serde_json::from_str(&format!("{{{},\"detail\":null}}", rest.join(",")))?;
-    let detail = members.get("detail".as_bytes()).map_or("{}", |(_, value)| *value);
+    let detail = members.get("detail".as_bytes()).map(|(_, value)| *value);
+    let mut fields: Vec<&str> =
+        members.iter().filter(|(k, _)| **k != *"detail").map(|(_, (member, _))| *member).collect();
+    // Left out when absent, so serde names the missing field.
+    if detail.is_some() {
+        fields.push("\"detail\":null");
+    }
+    let row: Row = serde_json::from_str(&format!("{{{}}}", fields.join(",")))?;
+    let detail = detail.ok_or_else(|| Error::BadRow("missing field `detail`".into()))?;
+    if !finite(&crate::chain::Json::parse(detail)?) {
+        return Err(Error::BadRow(format!("row {}: detail holds NaN, Infinity or a number out of range", row.id)));
+    }
     Ok((row, detail))
+}
+
+fn finite(v: &crate::chain::Json) -> bool {
+    use crate::chain::Json;
+    match v {
+        Json::Number(tok) => tok.parse::<f64>().is_ok_and(f64::is_finite),
+        Json::Array(items) => items.iter().all(finite),
+        Json::Object(map) => map.values().all(finite),
+        Json::Null | Json::Bool(_) | Json::String(_) => true,
+    }
+}
+
+/// `row` as wire JSON with `detail`, JSON text, as its detail in place of
+/// `row.detail`, so its number tokens and strings reach the reader as
+/// written.
+pub(crate) fn row_with_detail(row: &Row, detail: &str) -> Result<String, Error> {
+    let serde_json::Value::Object(mut fields) = serde_json::to_value(row)? else {
+        unreachable!("a Row serialises to an object")
+    };
+    fields.remove("detail");
+    let head = serde_json::to_string(&fields)?;
+    Ok(format!("{},\"detail\":{detail}}}", &head[..head.len() - 1]))
 }
 
 /// Insert a JSON-encoded audit row.
@@ -390,13 +424,7 @@ pub unsafe extern "C" fn fasten_store_insert_returning(
         }
         let (row, detail) = row_and_detail(read_req(row_json)?)?;
         let (stored, text) = h.store.insert_stored_text(&row, detail).map_err(|e| refused_for(e, &row))?;
-        let serde_json::Value::Object(mut fields) = serde_json::to_value(&stored)? else {
-            unreachable!("a Row serialises to an object")
-        };
-        fields.remove("detail");
-        let head = serde_json::to_string(&fields)?;
-        // The detail as its text, so its number tokens come back as stored.
-        Ok(format!("{},\"detail\":{text}}}", &head[..head.len() - 1]))
+        row_with_detail(&stored, &text)
     });
     match r {
         Ok(json) => {
@@ -720,14 +748,23 @@ struct CallbackStore {
     lock: Mutex<()>,
 }
 
-impl Store for CallbackStore {
-    fn insert(&self, row: &Row) -> Result<(), Error> {
-        let json = serde_json::to_string(row)?;
+impl CallbackStore {
+    fn call(&self, json: String) -> Result<(), Error> {
         let cs = CString::new(json).map_err(|_| Error::NullArg)?;
         let _serial = self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let rc = unsafe { (self.fn_ptr)(cs.as_ptr(), self.ud.0) };
         if rc != 0 { Err(Error::CallbackFailed(rc)) }
         else { Ok(()) }
+    }
+}
+
+impl Store for CallbackStore {
+    fn insert(&self, row: &Row) -> Result<(), Error> {
+        self.call(serde_json::to_string(row)?)
+    }
+    // The host stores the row itself, so it gets the detail as written.
+    fn insert_text(&self, row: &Row, detail: &str) -> Result<(), Error> {
+        self.call(row_with_detail(row, detail)?)
     }
     fn ping(&self) -> Result<(), Error> { Ok(()) }
     fn query(&self, _: &Filter) -> Result<Vec<Row>, Error> { Ok(vec![]) }
@@ -838,6 +875,49 @@ mod tests {
     use super::*;
     use crate::row::Row;
     use crate::store::Store;
+
+    const FIELDS: &str = r#""wire_version":"1","id":"e","origin_id":"e","monotonic_seq":0,"timestamp":"t","code":"C","action":"a","severity":"info","service_id":"s","source_node_id":"n","actor":"u","actor_kind":"user","target":"t","category":"c","domain":"d","method":"sdk","request_id":"r""#;
+
+    /// The detail comes back as its text in the row, whatever its type, the
+    /// spelling of its key or the whitespace around it.
+    #[test]
+    fn row_and_detail_slices_the_detail_as_written() {
+        let cases = [
+            (format!(r#"{{{FIELDS},"detail":{{"n":1e2,"z":-0}}}}"#), r#"{"n":1e2,"z":-0}"#),
+            (format!(r#"{{{FIELDS},"detail":[1,2.50]}}"#), "[1,2.50]"),
+            (format!("{{ \"detail\" :\n\t7 ,\n{FIELDS} }}"), "7"),
+            (format!(r#"{{{FIELDS},"detail":"s"}}"#), r#""s""#),
+            (format!(r#"{{{FIELDS},"detail":null}}"#), "null"),
+            (format!(r#"{{{FIELDS},"detail":{{"tiny":1e-400,"huge":123456789012345678901234567890}}}}"#),
+             r#"{"tiny":1e-400,"huge":123456789012345678901234567890}"#),
+        ];
+        for (json, want) in &cases {
+            let (row, detail) = row_and_detail(json).unwrap_or_else(|e| panic!("{json}: {e}"));
+            assert_eq!(detail, *want);
+            assert_eq!((row.id.as_str(), &row.detail), ("e", &serde_json::Value::Null));
+        }
+    }
+
+    /// What `serde` refuses in a row is refused, as bad JSON.
+    #[test]
+    fn row_and_detail_refuses_what_serde_refuses() {
+        let cases = [
+            (format!(r#"{{{FIELDS},"detail":{{"v":NaN}}}}"#), "NaN"),
+            (format!(r#"{{{FIELDS},"detail":[Infinity]}}"#), "NaN"),
+            (format!(r#"{{{FIELDS},"detail":-Infinity}}"#), "NaN"),
+            (format!(r#"{{{FIELDS},"detail":{{"v":1e400}}}}"#), "NaN"),
+            (format!("{{{FIELDS}}}"), "missing field `detail`"),
+            (format!(r#"{{{FIELDS},"detail":{{}},"detail":{{}}}}"#), "duplicate object key"),
+            (format!(r#"{{{FIELDS},"id":"f","detail":{{}}}}"#), "duplicate object key"),
+            ("{}".to_owned(), "missing field `wire_version`"),
+            (r#"{"detail":{}}"#.to_owned(), "missing field `wire_version`"),
+        ];
+        for (json, want) in &cases {
+            let err = row_and_detail(json).map(|_| ()).unwrap_err();
+            assert_eq!(FastenErrorCode::from(&err), FastenErrorCode::ErrBadJson, "{json}");
+            assert!(err.to_string().contains(want), "{json}: {err}");
+        }
+    }
 
     /// A non-zero rc from the host callback is reported as
     /// `CallbackFailed(rc)` (issue #36).

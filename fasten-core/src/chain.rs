@@ -203,8 +203,8 @@ impl Json {
 
     /// The members of the JSON object `text`, each as its text in `text`:
     /// the whole `"key": value` member, and the value alone. Parsed as
-    /// [`Json::parse`] parses, so a repeated key keeps its last member.
-    /// Text that is not an object is an error.
+    /// [`Json::parse`] parses, except that a repeated key is an error, as
+    /// `serde` refuses one in a row. Text that is not an object is an error.
     pub fn object_members(text: &str) -> Result<BTreeMap<JsonString, (&str, &str)>, ChainError> {
         let mut p = Parser { src: text, pos: 0 };
         p.skip_ws();
@@ -232,7 +232,10 @@ impl Json {
                 p.skip_ws();
                 let value = p.pos;
                 p.value(1)?;
-                members.insert(key, (&text[start..p.pos], &text[value..p.pos]));
+                if members.insert(key, (&text[start..p.pos], &text[value..p.pos])).is_some() {
+                    p.pos = start;
+                    return Err(p.err("duplicate object key"));
+                }
                 p.skip_ws();
                 match p.peek() {
                     Some(b',') => p.pos += 1,
@@ -574,9 +577,10 @@ impl Canon {
         }
     }
 
-    // A string as CPython writes it with ensure_ascii: short escapes where it
-    // has them, and \uXXXX (UTF-16 units) for everything outside ' '..'~'.
-    // An unpaired surrogate is written as its own \uXXXX.
+    // A string as CPython writes it: short escapes where it has them, and
+    // \uXXXX (UTF-16 units) for the rest outside ' '..'~', which with `ascii`
+    // (ensure_ascii) is all of it and without it only control characters,
+    // DEL when escaped, and an unpaired surrogate, always its own \uXXXX.
     fn write_str(self, s: &JsonString, out: &mut String) {
         out.push('"');
         for code in s.code_points() {

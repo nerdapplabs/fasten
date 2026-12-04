@@ -265,7 +265,8 @@ pub trait Store: Send + Sync {
 
     /// Insert `row` as [`Store::insert`] does and return it as stored: with
     /// the seq and chain fields the store gave it. A row with a seq of its
-    /// own is returned as given.
+    /// own is returned as given, its timestamp, and `shipped_at` when set,
+    /// in the wire form it was stored in.
     ///
     /// When a row with this id is already stored, nothing is written. If
     /// the stored row is the same event (and, for a row with its own seq,
