@@ -13,34 +13,44 @@ use crate::{
     redact::Redactor,
 };
 
-/// Extra keys, replacement, and value patterns as `(pattern, replacement)`.
-type RedactorArgs = (Vec<String>, String, Vec<(String, String)>);
+/// Extra keys, replacement, value patterns as `(pattern, replacement)`, and
+/// whether numbers get the card rule: everything a `Redactor` is built from.
+type RedactorArgs = (Vec<String>, String, Vec<(String, String)>, bool);
 
-/// The last custom redactor built, with the arguments it was built from.
-/// Hosts pass the same config on every emit, so this skips recompiling the
-/// patterns each call.
-static LAST_REDACTOR: Mutex<Option<(RedactorArgs, Arc<Redactor>)>> = Mutex::new(None);
+/// Redactors built, most recently used last. Hosts pass the same settings on
+/// every emit and log line, so this skips recompiling the patterns each
+/// call; a few entries cover a host that redacts with more than one set.
+static REDACTORS: Mutex<Vec<(RedactorArgs, Arc<Redactor>)>> = Mutex::new(Vec::new());
+const REDACTORS_KEPT: usize = 16;
 
 fn custom_redactor(
     extra_keys: Vec<String>,
     replacement: &str,
     extra_vp: Vec<ExtraValuePattern>,
+    check_numbers: bool,
 ) -> Result<Arc<Redactor>, Error> {
     let args: RedactorArgs = (
         extra_keys,
         replacement.to_owned(),
         extra_vp.into_iter().map(|p| (p.pattern, p.replacement)).collect(),
+        check_numbers,
     );
-    let mut last = LAST_REDACTOR.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((built_from, r)) = last.as_ref() {
-        if *built_from == args {
-            return Ok(r.clone());
-        }
+    let mut cache = REDACTORS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(i) = cache.iter().position(|(built_from, _)| *built_from == args) {
+        let hit = cache.remove(i);
+        let r = hit.1.clone();
+        cache.push(hit);
+        return Ok(r);
     }
     let key_refs: Vec<&str> = args.0.iter().map(String::as_str).collect();
     let vp_refs: Vec<(&str, &str)> = args.2.iter().map(|(p, r)| (p.as_str(), r.as_str())).collect();
-    let r = Arc::new(Redactor::new(&key_refs, &args.1).with_value_patterns(&vp_refs)?);
-    *last = Some((args, r.clone()));
+    let r = Arc::new(
+        Redactor::new(&key_refs, &args.1).with_value_patterns(&vp_refs)?.with_check_numbers(args.3),
+    );
+    if cache.len() == REDACTORS_KEPT {
+        cache.remove(0);
+    }
+    cache.push((args, r.clone()));
     Ok(r)
 }
 
@@ -135,7 +145,7 @@ pub unsafe extern "C" fn fasten_redact_full_buf(
             _ => vec![],
         };
 
-        custom_redactor(extra_keys, repl, extra_vp)?.redact_json(input)
+        custom_redactor(extra_keys, repl, extra_vp, false)?.redact_json(input)
     });
     match r {
         Ok(json)      => write_to_buf(out_buf, buf_len as usize, &json),
@@ -192,7 +202,7 @@ pub unsafe extern "C" fn fasten_redact_full(
             None => vec![],
         };
 
-        custom_redactor(extra_keys, repl, extra_vp)?.redact_json(input)
+        custom_redactor(extra_keys, repl, extra_vp, false)?.redact_json(input)
     });
     match r {
         Ok(json) => {
@@ -247,15 +257,8 @@ fn redact_with_options(input: &str, options_json: Option<&str>) -> Result<String
         Some(json) if !json.is_empty() => serde_json::from_str(json)?,
         _ => RedactOptions::default(),
     };
-    let key_refs: Vec<&str> = opts.extra_keys.iter().map(String::as_str).collect();
-    let vp_refs: Vec<(&str, &str)> = opts
-        .extra_value_patterns
-        .iter()
-        .map(|p| (p.pattern.as_str(), p.replacement.as_str()))
-        .collect();
-    let redactor = Redactor::new(&key_refs, &opts.replacement)
-        .with_value_patterns(&vp_refs)?
-        .with_check_numbers(opts.check_numbers);
+    let redactor =
+        custom_redactor(opts.extra_keys, &opts.replacement, opts.extra_value_patterns, opts.check_numbers)?;
     let object = input.trim_start_matches([' ', '\t', '\n', '\r']).starts_with('{');
     // The SDKs cap the JSON they send, before redaction, so the size in the
     // marker is the one each of them reports today.
@@ -506,6 +509,74 @@ mod tests {
         assert_eq!(redact_opts(r#"{"a":1}"#, Some(bad_pattern)).0, FastenErrorCode::ErrBadJson);
         let both = Some(r#"{"unredactable_marker":true,"max_bytes":3}"#);
         assert!(redact_opts(r#"{"a":"#, both).1.starts_with(r#"{"_truncated":true,"#));
+    }
+
+    /// Held by tests that fill the cache or read it, so one does not evict
+    /// what the other checks.
+    static CACHE_TESTS: Mutex<()> = Mutex::new(());
+
+    fn cached(args: &RedactorArgs) -> Option<Arc<Redactor>> {
+        let cache = REDACTORS.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.iter().find(|(a, _)| a == args).map(|(_, r)| r.clone())
+    }
+
+    /// `fasten_redact_opts` keeps the redactor it builds and reuses it for
+    /// the same settings, however the options text orders or spaces them.
+    #[test]
+    fn opts_reuse_the_built_redactor() {
+        let _serial = CACHE_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let args: RedactorArgs = (vec!["reuse_k".into()], "[reuse]".into(), vec![], true);
+        let (code, out) = redact_opts(
+            r#"{"reuse_k":1,"card":4111111111111111}"#,
+            Some(r#"{"check_numbers":true,"replacement":"[reuse]","extra_keys":["reuse_k"]}"#),
+        );
+        assert_eq!((code, out.as_str()), (FastenErrorCode::Ok, r#"{"card":"***CC***","reuse_k":"[reuse]"}"#));
+        let first = cached(&args).expect("redactor kept");
+        let (_, again) = redact_opts(
+            r#"{"reuse_k":2}"#,
+            Some(r#"{ "extra_keys" : ["reuse_k"], "replacement":"[reuse]", "check_numbers":true, "max_bytes":100 }"#),
+        );
+        assert_eq!(again, r#"{"reuse_k":"[reuse]"}"#);
+        assert!(Arc::ptr_eq(&first, &cached(&args).unwrap()));
+    }
+
+    /// Calls that alternate settings each get their own: a stale redactor
+    /// would apply the wrong replacement or number rule.
+    #[test]
+    fn opts_follow_changing_settings() {
+        let input = r#"{"card":4111111111111111,"token":"x"}"#;
+        for _ in 0..3 {
+            let (_, out) = redact_opts(input, Some(r#"{"check_numbers":true,"replacement":"[A]"}"#));
+            assert_eq!(out, r#"{"card":"***CC***","token":"[A]"}"#);
+            let (_, out) = redact_opts(input, Some(r#"{"replacement":"[A]"}"#));
+            assert_eq!(out, r#"{"card":4111111111111111,"token":"[A]"}"#);
+            let (_, out) = redact_opts(input, Some(r#"{"replacement":"[B]","extra_keys":["card"]}"#));
+            assert_eq!(out, r#"{"card":"[B]","token":"[B]"}"#);
+        }
+    }
+
+    /// Threads redacting with more settings than the cache keeps each get
+    /// their own result.
+    #[test]
+    fn opts_concurrent_calls() {
+        let _serial = CACHE_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let threads: Vec<_> = (0..12)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    for i in 0..200 {
+                        let numbers = i % 2 == 0;
+                        let options = format!(r#"{{"replacement":"[t{t}]","check_numbers":{numbers}}}"#);
+                        let (code, out) = redact_opts(r#"{"card":4111111111111111,"token":"x"}"#, Some(&options));
+                        let card = if numbers { r#""***CC***""# } else { "4111111111111111" };
+                        assert_eq!(code, FastenErrorCode::Ok);
+                        assert_eq!(out, format!(r#"{{"card":{card},"token":"[t{t}]"}}"#));
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
     }
 
     /// The `_buf` variant takes the same options.

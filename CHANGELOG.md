@@ -332,6 +332,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   cannot redact comes back as `{"_redact_failed":true,"_summary":"<unredactable>"}`
   (or `"<unredactable>"` for a value that is not an object) instead of an
   error.
+- fasten-core: `fasten_redact_opts` and `fasten_redact_full` keep the
+  patterns they build for up to 16 sets of options, so redacting every
+  event with the same options compiles them once.
 
 ### Fixed: fasten-core redaction keeps number tokens and strings as written
 

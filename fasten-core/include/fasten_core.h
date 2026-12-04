@@ -988,6 +988,10 @@ FastenErrorCode fasten_redact_full(
  *
  * An unknown field is an error.
  *
+ * The patterns built for a set of options are kept, for up to 16 sets, so a
+ * caller that redacts every event with the same options compiles them once.
+ * fasten_redact_full shares that store.
+ *
  * @param in_json      NUL-terminated UTF-8 JSON.
  * @param options_json Optional: the options object. NULL = defaults.
  * @param out_json     On success: heap-allocated redacted JSON.
