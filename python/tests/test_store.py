@@ -190,3 +190,29 @@ def test_a_table_name_the_store_refuses_is_a_value_error(open_store):
     with pytest.raises(ValueError):
         open_store()
 
+
+
+def test_a_read_with_limit_0_returns_no_rows(store):
+    # fasten-core reads limit 0 as no limit; the stores' limit=0 is no rows.
+    store.insert(make_row())
+    assert store.query(limit=0) == []
+    assert store.list_unshipped(limit=0) == []
+    assert store.list_unshipped(limit=0, service_id="svc", source_node_id="node-1") == []
+    assert store.search(q="a@b", since="1970-01-01T00:00:00.000000Z", limit=0) == []
+    assert store.chain_tail("node-1", 0) == []
+    assert len(store.query(limit=1)) == 1
+    streams = StreamStore(":memory:", "api_log")
+    streams.insert({"timestamp": "2026-01-01T00:00:00.000000Z", "event": "e"})
+    assert streams.query(limit=0) == []
+    assert streams.search(q="e", since="1970-01-01T00:00:00.000000Z", limit=0) == []
+    assert len(streams.query(limit=1)) == 1
+
+
+def test_chain_tips_are_what_take_checkpoints_reads(store):
+    from fasten.checkpoints import take_checkpoints
+    from fasten.store import ChainTip
+    stored = store.allocate_and_insert_originated(make_row())
+    tips = store.chain_tips()
+    assert tips == [ChainTip("node-1", stored.monotonic_seq, stored.hash)]
+    [cp] = take_checkpoints(store)
+    assert (cp.source_node_id, cp.monotonic_seq, cp.hash) == tuple(tips[0])

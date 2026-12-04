@@ -1,5 +1,7 @@
 """fasten doctor CLI output."""
 
+import os
+
 import pytest
 
 from fasten.cli import _doctor
@@ -222,3 +224,26 @@ def test_error_keeps_details_without_the_password(doctor_env, monkeypatch, capsy
                         lambda d, *a: (_ for _ in ()).throw(OSError("connection refused")))
     out = _run(capsys)
     assert "OSError: connection refused" in out
+
+
+@pytest.mark.skipif(not os.environ.get("FASTEN_TEST_POSTGRES_DSN"),
+                    reason="set FASTEN_TEST_POSTGRES_DSN")
+def test_the_postgres_audit_probe_connects_as_init_does(doctor_env, monkeypatch, capsys):
+    # A password only in PGPASSWORD reached the server through libpq, so the
+    # check passed while fasten.init failed on the same DSN.
+    from urllib.parse import urlsplit, urlunsplit
+
+    from fasten.store.postgres import PostgresStore
+    full = os.environ["FASTEN_TEST_POSTGRES_DSN"]
+    PostgresStore(full).close()
+    u = urlsplit(full)
+    bare = urlunsplit(u._replace(netloc=f"{u.username}@{u.hostname}:{u.port}"))
+    monkeypatch.setenv("PGPASSWORD", u.password)
+    with pytest.raises(RuntimeError):
+        PostgresStore.from_dsn(bare)
+    monkeypatch.setenv("FASTEN_AUDIT_DSN", bare)
+    out = _run(capsys)
+    assert "audit_dsn     postgres (connected" not in out
+    assert "audit_dsn     postgres: " in out
+    monkeypatch.setenv("FASTEN_AUDIT_DSN", full)
+    assert "audit_dsn     postgres (connected" in _run(capsys)

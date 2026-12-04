@@ -79,6 +79,16 @@ other's locks, and closing the `sqlite3` connection drops the store's, which
 then fails with "disk I/O error" and can corrupt the file. Read it from
 another process, or through the store.
 
+`PostgresStore` and `PostgresStreamStore` connect through fasten-core, not
+libpq, so the DSN holds everything. Put the user, host, port and database in
+it rather than in `PGUSER`, `PGHOST` or the other `PG*` variables; the
+password, URL-encoded, rather than in `PGPASSWORD` or `~/.pgpass`; and the
+parameters of a `service=` entry, written out. `sslrootcert` is refused:
+add a private CA to the system's trusted roots. `sslmode=require` checks the
+server certificate and host name: for a self-signed server, trust its
+certificate the same way, or use `sslmode=prefer`, which encrypts without
+checking.
+
 To send the lines somewhere else, such as a file or a log shipper, pass a
 function that takes each line: one JSON object, without a newline. It runs
 on the thread that wrote the row, which can be the store's background

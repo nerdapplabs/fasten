@@ -961,6 +961,77 @@ def test_a_forked_child_never_closes_the_parents_handle(tmp_path, monkeypatch):
     assert store.count() == 0
 
 
+# The child leaves through a normal exit, so atexit hooks and finalizers run
+# as in a gunicorn or Celery worker; pytest's own exit cannot run in a child.
+_FORK_EXIT_SCRIPT = """
+import gc, os, sys, time, warnings
+from fasten import core_ffi
+from fasten.store.postgres import PostgresStore
+from fasten.store.sqlite import SQLiteStore
+
+backend, target, action, log = sys.argv[1:5]
+real = core_ffi.close_handle
+
+def logged(*args):
+    with open(log, "a") as f:
+        f.write(f"{os.getpid()}\\n")
+    return real(*args)
+
+core_ffi.close_handle = logged
+store = SQLiteStore(target) if backend == "sqlite" else PostgresStore.from_dsn(target)
+store.count()
+store._enter()  # a call another thread has inside core at the fork
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore", DeprecationWarning)
+    pid = os.fork()
+if pid == 0:
+    if action == "close":
+        store.close()
+    else:
+        del store
+        gc.collect()
+    sys.exit(0)
+store._leave()
+deadline = time.monotonic() + 15
+while True:
+    done, status = os.waitpid(pid, os.WNOHANG)
+    if done:
+        break
+    if time.monotonic() > deadline:
+        os.kill(pid, 9)
+        os.waitpid(pid, 0)
+        print("child hung")
+        sys.exit(1)
+    time.sleep(0.05)
+closed_in_child = open(log).read().split() if os.path.exists(log) else []
+print(os.waitstatus_to_exitcode(status), store.count(), len(closed_in_child))
+"""
+
+
+def _fork_targets(tmp_path):
+    targets = [("sqlite", str(tmp_path / "a.db"))]
+    if os.environ.get("FASTEN_TEST_POSTGRES_DSN"):
+        targets.append(("postgres", os.environ["FASTEN_TEST_POSTGRES_DSN"]
+                        + f"?table=fork_exit_{os.getpid()}"))
+    return targets
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+@pytest.mark.parametrize("action", ["drop", "close"])
+def test_a_forked_child_that_exits_leaves_the_parents_store_alone(tmp_path, action):
+    # A child that drops or closes a store it never used, with a parent call
+    # in flight at the fork, exits at once, closes nothing, and the parent's
+    # store keeps working. close() in the child waited for that call forever.
+    import subprocess
+    for backend, target in _fork_targets(tmp_path):
+        log = tmp_path / f"{backend}-{action}.log"
+        out = subprocess.run(
+            [sys.executable, "-c", _FORK_EXIT_SCRIPT, backend, target, action, str(log)],
+            capture_output=True, text=True, timeout=60)
+        assert out.returncode == 0, (backend, out.stdout, out.stderr)
+        assert out.stdout.split() == ["0", "0", "0"], (backend, out.stdout, out.stderr)
+
+
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
 def test_a_forked_child_whose_reopen_fails_tries_again(tmp_path, monkeypatch):
     # A failed reopen fails the call and leaves the child unable to use the

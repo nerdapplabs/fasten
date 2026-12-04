@@ -348,8 +348,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 - Python: `SQLiteStore`, `PostgresStore`, `StreamStore` and
   `PostgresStreamStore` are fasten-core's stores, with the same
-  constructors and calls. The stores do not need psycopg; the
-  `postgres` extra is only for the Postgres probe in `fasten doctor`.
+  constructors and calls except as listed here. The stores do not need
+  psycopg; the `postgres` extra is only for `fasten doctor`'s probe of a
+  Postgres `FASTEN_API_DSN`.
   `PostgresStore` and `PostgresStreamStore` hold up to 4 connections;
   `pool_size=` sets another number.
 - Python: a row the store can never take raises
@@ -360,12 +361,29 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - Python: `max_monotonic_seq()` takes no arguments and covers every node;
   `chain_tail(node, 1)` gives a node's newest row. A store's `close()`
   waits for calls running on other threads, and a call after it raises
-  `RuntimeError`.
-- Python: the Postgres stores do not use libpq. They do not
-  read `PGHOST`, `PGUSER`, `PGPASSWORD` or the other `PG*` variables,
-  `.pgpass` or `service=`, and refuse libpq-only parameters such as
-  `sslrootcert`: put everything in the DSN. `sslmode=require` checks
-  the server certificate and host name, as `verify-full` does.
+  `RuntimeError`. A forked child that has not used a store neither
+  closes nor waits on the parent's connections, whether it closes the
+  store, drops it or exits.
+- Python: `chain_tips()` returns `fasten.store.ChainTip` (node id, seq
+  and hash) for each node, not the row; `CheckpointStore.chain_tips` may
+  return either.
+- Python: `insert(row)` and `insert_originated(row)` with
+  `monotonic_seq=0` number and seal the row, as
+  `allocate_and_insert_originated` does.
+- Python: the Postgres stores do not use libpq, so a DSN that leans on
+  libpq fails with `postgres: invalid configuration` or an invalid
+  connection string. Put in the DSN what libpq read from elsewhere:
+  the user, host, port and database for `PGUSER`, `PGHOST` and the
+  other `PG*` variables; the password, URL-encoded, for `PGPASSWORD`
+  and `~/.pgpass`; the parameters of the `service=` entry, written out.
+  `sslrootcert` is refused: add a private CA to the system's trusted
+  roots. `sslmode=require` checks the server certificate and host
+  name, as `verify-full` does: for a self-signed server, trust its
+  certificate the same way, or use `sslmode=prefer`, which encrypts
+  without checking.
+- Python: `fasten doctor` probes a Postgres `FASTEN_AUDIT_DSN` through
+  fasten-core's read-only open, so it fails on a DSN `fasten.init`
+  fails on.
 - Python: fasten-core carries its own SQLite. Do not open a store's
   database file with the `sqlite3` module in the same process while the
   store is open: the two do not see each other's file locks.

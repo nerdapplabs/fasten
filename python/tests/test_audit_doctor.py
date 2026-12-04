@@ -15,6 +15,8 @@ import pytest
 import fasten
 from fasten.store.sqlite import SQLiteStore
 
+from ._sqlite_tool import sqlite_exec
+
 
 def _client():
     pytest.importorskip("fastapi")
@@ -60,20 +62,18 @@ def test_doctor_verifies_chain_oldest_first_clean_chain():
     assert chain["sealed_rows"] == 3
 
 
-def test_doctor_pinpoints_tampered_row_at_correct_seq():
+def test_doctor_pinpoints_tampered_row_at_correct_seq(tmp_path):
     """Tamper row seq=2 (middle) in a 3-row chain. verify_chain must report
     first_break_at=2. With newest-first ordering it would report the wrong
     seq or false-negative entirely."""
-    _init()
+    path = tmp_path / "audit.db"
+    fasten.init(
+        service_id="svc", node_id="node",
+        audit_store=SQLiteStore(str(path)),
+        audit_store_failure_strategy="raise",
+    )
     _emit_n(3)
-
-    # Tamper directly in SQLite so verify_chain sees the change on next read.
-    store = fasten.audit_store()
-    conn = getattr(store, "_mem_conn", None)
-    if conn is None:
-        pytest.skip("cannot reach underlying connection for tamper")
-    conn.execute("UPDATE audit_log SET detail = '{\"i\": 99}' WHERE monotonic_seq = 2")
-    conn.commit()
+    sqlite_exec(path, "UPDATE audit_log SET detail = '{\"i\": 99}' WHERE monotonic_seq = 2")
 
     resp = _client().get("/api/v1/logs/audit/doctor")
     assert resp.status_code == 200
