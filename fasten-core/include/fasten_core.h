@@ -206,6 +206,12 @@ void fasten_store_close(FastenStore* store);
  * (spec §8.2). On a table created by this library a (source_node_id,
  * monotonic_seq) clash is an error.
  *
+ * detail is sealed and stored as it is written in row_json, so each number
+ * token and string in it is kept: an integer past 64 bits, 75.0 and an
+ * unpaired surrogate included. timestamp, and shipped_at when set, are
+ * stored in the wire form (UTC, six fractional digits); one that is not
+ * RFC 3339 is FASTEN_ERR_ROW_REJECTED.
+ *
  * @param store    Non-null handle returned by fasten_store_connect().
  * @param row_json UTF-8 JSON object matching the fasten wire schema.
  *                 Required fields: id, wire_version, origin_id,
@@ -549,9 +555,8 @@ FastenErrorCode fasten_chain_verify(
  * checked here: verify the batch first, or use
  * fasten_store_ingest_replicated(). A row whose id is stored with the same
  * hash is a no-op, even if its unhashed fields differ; another hash under a
- * stored id is FASTEN_ERR_ROW_REJECTED. A (source_node_id, monotonic_seq)
- * clash is FASTEN_ERR_BACKEND, but for a sealed row it does not clear on
- * retry.
+ * stored id is FASTEN_ERR_ROW_REJECTED, and so is a (source_node_id,
+ * monotonic_seq) clash, which cannot clear on retry.
  *
  * @param pii_in_detail  The row's flag, which the hash does not cover; a
  *                       pii_in_detail key in row_json is ignored.

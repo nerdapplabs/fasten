@@ -296,6 +296,25 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   whose `pii_in_detail` is a boolean, as in older Go tables, keeps working
   without the `pii` index.
 
+### Fixed: fasten-core stores a row's detail as it was written
+
+- fasten-core: `fasten_store_insert` and `fasten_store_insert_returning`
+  seal and store a row's `detail` as it is written in the row JSON. An
+  integer past 64 bits was stored as a double, and a detail holding an
+  unpaired surrogate was refused. The row `fasten_store_insert_returning`
+  returns carries the detail as stored. Rust: `Store::insert_text` and
+  `Store::insert_stored_text` take the detail as JSON text.
+- fasten-core: the `detail` column holds non-ASCII text as it is, however
+  the writer escaped it, for rows inserted and rows replicated alike, so
+  search finds it. Rows replicated in were stored with it escaped.
+- fasten-core: an insert stores `timestamp`, and `shipped_at` when set, in
+  the wire form (UTC, six fractional digits) on every table, and refuses
+  one that is not RFC 3339 with `FASTEN_ERR_ROW_REJECTED`. Only a
+  PostgreSQL `TIMESTAMPTZ` column was checked before.
+- fasten-core: `fasten_store_insert_sealed` reports a `(source_node_id,
+  monotonic_seq)` clash as `FASTEN_ERR_ROW_REJECTED`, since it cannot clear
+  on retry, instead of `FASTEN_ERR_BACKEND`.
+
 ### Changed: C++'s audit stores are fasten-core's
 
 - C++: `SqliteStore` and `PostgresStore` are fasten-core's stores, with the

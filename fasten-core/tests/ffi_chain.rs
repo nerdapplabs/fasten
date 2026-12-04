@@ -40,6 +40,7 @@ extern "C" {
     fn fasten_store_chain_rows(store: *mut FastenStore, filter_json: *const c_char, out_rows_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_store_chain_tips(store: *mut FastenStore, out_tips_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_store_list_unshipped_sealed(store: *mut FastenStore, limit: u32, service_id: *const c_char, source_node_id: *const c_char, out_rows_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_store_search(store: *mut FastenStore, search_json: *const c_char, out_rows_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
 }
 
 type Out = Result<String, (FastenErrorCode, String)>;
@@ -428,6 +429,37 @@ fn insert_returns_the_stored_row(h: &Handle) {
     assert_eq!(without.unwrap_err().0, FastenErrorCode::ErrRowRejected);
 }
 
+/// An allocated row is sealed and stored with its detail as written: every
+/// awkward token survives the insert, the retry and the chain read, and the
+/// rows verify. Non-ASCII text is stored unescaped, however the writer
+/// escaped it (Python's json.dumps escapes it), so search finds it.
+fn insert_keeps_the_detail_as_written(h: &Handle) {
+    let detail = AWKWARD_DETAIL.replace('}', r#","city":"Z\u00fcrich"}"#);
+    let first = insert(h, &wire(0, "x-1", "x", &detail)).unwrap();
+    assert_tokens(&first);
+    let again = insert(h, &wire(0, "x-1", "x", &detail)).unwrap();
+    assert_tokens(&again);
+    assert_eq!(hash_of(&again), hash_of(&first));
+    // The same event with the long integer rounded is another event.
+    let rounded = detail.replace("123456789012345678901234567890", "1.2345678901234568e+29");
+    assert_eq!(insert(h, &wire(0, "x-1", "x", &rounded)).unwrap_err().0, FastenErrorCode::ErrRowRejected);
+    let back: Vec<String> = chain_rows(h).into_iter().filter(|r| r.contains(r#""source_node_id":"x""#)).collect();
+    assert_eq!(back.len(), 1);
+    assert_tokens(&back[0]);
+    let v = verify(&array(&back), None, false);
+    assert_eq!((v["ok"].clone(), v["sealed_rows"].clone()), (json!(true), json!(1)), "{v}");
+    let found = call(|o, e| unsafe { fasten_store_search(h.0, cs(r#"{"q":"zürich","since":"","limit":0}"#).as_ptr(), o, e) }).unwrap();
+    assert!(found.contains(r#""id":"x-1""#), "{found}");
+
+    // A timestamp is stored in the wire form; one that is not RFC 3339 is refused.
+    let offset = wire(0, "x-2", "x", "{}").replace("2026-01-01T00:00:00.000000Z", "2026-01-01T02:00:00.5+02:00");
+    assert_eq!(parse(&insert(h, &offset).unwrap())["timestamp"], json!("2026-01-01T00:00:00.500000Z"));
+    let undated = wire(0, "x-3", "x", "{}").replace("2026-01-01T00:00:00.000000Z", "yesterday");
+    assert_eq!(insert(h, &undated).unwrap_err().0, FastenErrorCode::ErrRowRejected);
+    let without = status(|e| unsafe { fasten_store_insert(h.0, cs(&undated).as_ptr(), e) });
+    assert_eq!(without.unwrap_err().0, FastenErrorCode::ErrRowRejected);
+}
+
 /// A row redacted after it was stored comes back from a retry as stored:
 /// detail null and no salt, so it still verifies.
 fn insert_returning_gives_a_redacted_row_as_stored(h: &Handle) {
@@ -460,9 +492,9 @@ fn sealed_rows_round_trip(h: &Handle) {
     // So is a timestamp that is not RFC 3339.
     let undated = seal("genesis", &wire(1, "b-t", "bt", "{}")).replace("2026-01-01T00:00:01.000000Z", "yesterday");
     assert_eq!(status(|e| unsafe { fasten_store_insert_sealed(h.0, cs(&undated).as_ptr(), 0, e) }).unwrap_err().0, FastenErrorCode::ErrRowRejected);
-    // Another row at a taken seq is a clash, which stays a backend error.
+    // Another row at a taken seq can never be stored there: refused.
     let clash = seal("genesis", &wire(1, "b-x", "b", "{}"));
-    assert_eq!(status(|e| unsafe { fasten_store_insert_sealed(h.0, cs(&clash).as_ptr(), 0, e) }).unwrap_err().0, FastenErrorCode::ErrBackend);
+    assert_eq!(status(|e| unsafe { fasten_store_insert_sealed(h.0, cs(&clash).as_ptr(), 0, e) }).unwrap_err().0, FastenErrorCode::ErrRowRejected);
 
     let back: Vec<String> = chain_rows(h).into_iter().filter(|r| r.contains(r#""source_node_id":"b""#)).collect();
     assert_eq!(back.len(), 2);
@@ -592,6 +624,7 @@ fn sqlite_store_chain_calls() {
     let h = open("sqlite", ":memory:", "audit_log");
     insert_returns_the_stored_row(&h);
     insert_returning_gives_a_redacted_row_as_stored(&h);
+    insert_keeps_the_detail_as_written(&h);
     sealed_rows_round_trip(&h);
     store_calls_refuse_bad_arguments(&h);
     rows_replicate(&open("sqlite", ":memory:", "audit_log"), &open("sqlite", ":memory:", "audit_log"));
@@ -711,6 +744,7 @@ mod postgres {
         let h = open("postgres", &dsn, &a);
         insert_returns_the_stored_row(&h);
         insert_returning_gives_a_redacted_row_as_stored(&h);
+        insert_keeps_the_detail_as_written(&h);
         sealed_rows_round_trip(&h);
         store_calls_refuse_bad_arguments(&h);
         rows_replicate(&open("postgres", &dsn, &b), &open("postgres", &dsn, &c));

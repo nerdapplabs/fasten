@@ -15,7 +15,7 @@ use crate::{
 
 use super::{
     at_seq_sql, chain_row, chain_tips_sql, check_originated, column_seq, non_empty, purge_cutoff, purge_sql,
-    sealed_at, sealed_columns, seq_taken, stored_seq, tip_sql, where_of, wire_ts, AuditQuery, AuditSearch, Outcome,
+    sealed_at, sealed_columns, seq_taken, stored_seq, tip_sql, where_of, detail_column, wire_row, AuditQuery, AuditSearch, Outcome,
     RedactGate, RedactionCandidates, Source, Store, added_columns, audit_indexes, audit_table_sql, missing_required,
     object_name, select_list, SELECT_COLUMNS,
 };
@@ -588,22 +588,8 @@ impl PostgresStore {
     /// `None`, `row.detail` as `serde_json` renders it. A stored id is left
     /// as it is.
     fn put(&self, row: &Row, detail: Option<&str>) -> Result<Outcome, Error> {
-        // A TIMESTAMPTZ column holds the instant, so the row is written in
-        // the wire form it reads back in, and is sealed over that form.
-        let in_columns;
-        let row = if self.tz.timestamp || self.tz.shipped_at {
-            let mut r = row.clone();
-            if self.tz.timestamp {
-                r.timestamp = wire_ts(&r.id, "timestamp", &r.timestamp)?;
-            }
-            if self.tz.shipped_at {
-                r.shipped_at = r.shipped_at.as_deref().map(|s| wire_ts(&r.id, "shipped_at", s)).transpose()?;
-            }
-            in_columns = r;
-            &in_columns
-        } else {
-            row
-        };
+        let row = &wire_row(row)?;
+        let given = detail;
         let cols = &self.columns;
         let rendered;
         let detail = if let Some(text) = detail {
@@ -645,7 +631,7 @@ impl PostgresStore {
                     Some(r) => Some(r.try_get(0)?),
                     None => None,
                 };
-                sealed_at(row, seq, tip.as_deref().unwrap_or(crate::chain::GENESIS))?
+                sealed_at(row, seq, tip.as_deref().unwrap_or(crate::chain::GENESIS), given)?
             } else {
                 // A table the Python store created, or one from before the
                 // UNIQUE constraint, does not stop a second row at this seq.
@@ -836,8 +822,17 @@ impl Store for PostgresStore {
         self.put(row, None).map(|_| ())
     }
 
+    fn insert_text(&self, row: &Row, detail: &str) -> Result<(), Error> {
+        self.put(row, Some(&detail_column(row, detail)?)).map(|_| ())
+    }
+
     fn insert_stored(&self, row: &Row) -> Result<Row, Error> {
-        self.put(row, None)?.stored(row)
+        self.put(row, None)?.stored(&wire_row(row)?)
+    }
+
+    fn insert_stored_text(&self, row: &Row, detail: &str) -> Result<(Row, String), Error> {
+        let detail = detail_column(row, detail)?;
+        self.put(row, Some(&detail))?.stored_text(&wire_row(row)?, &detail)
     }
 
     fn insert_sealed(&self, row: &ChainRow, pii_in_detail: bool) -> Result<(), Error> {

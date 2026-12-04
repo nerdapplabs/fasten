@@ -617,7 +617,8 @@ fn rows_every_sdk_sealed_are_ingested_as_they_were_sealed() {
     }
 }
 
-// On Postgres the detail column holds the sender's detail text.
+// On Postgres the detail column holds the sender's detail: its number
+// tokens as sent and its text unescaped.
 #[cfg(feature = "store-postgres")]
 #[test]
 fn postgres_stores_the_detail_text_as_sent() {
@@ -630,7 +631,7 @@ fn postgres_stores_the_detail_text_as_sent() {
         assert_eq!(store.ingest_replicated(&rows, None).unwrap().inserted, rows.len());
         let raw = pg::raw_details(&dsn, &table);
         for r in &rows {
-            assert_eq!(raw[&r.row.id], r.row.detail.to_string(), "{file} {}", r.row.id);
+            assert_eq!(raw[&r.row.id], fasten_core::chain::stored_json(&r.row.detail), "{file} {}", r.row.id);
         }
     }
 }

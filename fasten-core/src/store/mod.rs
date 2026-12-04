@@ -247,8 +247,21 @@ pub trait Store: Send + Sync {
     /// the hash of a row this process built, but not always of a row sealed
     /// elsewhere: a `Row` cannot hold `-0`, an integer past 64 bits, `NaN` or
     /// an unpaired surrogate as its writer hashed them. Store those with
-    /// [`Store::insert_sealed`].
+    /// [`Store::insert_sealed`], or pass the detail text to
+    /// [`Store::insert_text`].
+    ///
+    /// The timestamp, and `shipped_at` when set, are stored in the wire form
+    /// (spec §4.3); one that is not RFC 3339 is `RowRejected`.
     fn insert(&self, row: &Row) -> Result<(), Error>;
+
+    /// [`Store::insert`], with `detail`, JSON text, in place of `row.detail`.
+    /// The detail is sealed and stored as that text, so each number token
+    /// and string in it is kept as written, an integer past 64 bits or an
+    /// unpaired surrogate included. A store without its own reads the text
+    /// into `row.detail`, and refuses a detail a `Row` cannot hold.
+    fn insert_text(&self, row: &Row, detail: &str) -> Result<(), Error> {
+        self.insert(&with_detail(row, detail)?)
+    }
 
     /// Insert `row` as [`Store::insert`] does and return it as stored: with
     /// the seq and chain fields the store gave it. A row with a seq of its
@@ -262,9 +275,19 @@ pub trait Store: Send + Sync {
         Err(Error::Unsupported("insert_stored"))
     }
 
+    /// [`Store::insert_stored`], with `detail` as [`Store::insert_text`]
+    /// takes it. Returns the row as stored and the text of its detail,
+    /// which is `detail` for a row written now and the stored text for one
+    /// already stored; the returned row's own `detail` is not that text.
+    fn insert_stored_text(&self, row: &Row, detail: &str) -> Result<(Row, String), Error> {
+        let stored = self.insert_stored(&with_detail(row, detail)?)?;
+        let text = serde_json::to_string(&stored.detail)?;
+        Ok((stored, text))
+    }
+
     /// Persist a sealed row from elsewhere exactly as it was sealed: every
     /// field as given, and `detail` as the text of `row.detail`
-    /// ([`crate::chain::Json`]'s `Display`), so each number token and string
+    /// ([`crate::chain::stored_json`]), so each number token and string
     /// reads back as it was hashed. `pii_in_detail` is the row's flag, which
     /// a `ChainRow` does not carry.
     ///
@@ -461,8 +484,9 @@ pub trait Store: Send + Sync {
 /// store read for the node, sealed after `prev_hash`. Chain fields the caller
 /// set are dropped first: the store picks the seq, so a hash sealed over
 /// another seq could never verify.
+/// `detail`, when given, is the detail's text, which is what is sealed.
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
-pub(crate) fn sealed_at(row: &Row, seq: i64, prev_hash: &str) -> Result<Row, Error> {
+pub(crate) fn sealed_at(row: &Row, seq: i64, prev_hash: &str, detail: Option<&str>) -> Result<Row, Error> {
     // The hash covers the seq, so it must be the number the column holds.
     let seq = u64::try_from(seq).map_err(|_| {
         Error::Store(format!("node '{}': next monotonic_seq {seq} is negative", row.source_node_id))
@@ -476,7 +500,43 @@ pub(crate) fn sealed_at(row: &Row, seq: i64, prev_hash: &str) -> Result<Row, Err
         detail_commitment: None,
         ..row.clone()
     };
-    crate::chain::seal_row(prev_hash, &row).map_err(|e| Error::Seal(e.to_string()))
+    let chain = match detail {
+        Some(text) => chain_row(&row, text)?,
+        None => ChainRow::from(&row),
+    };
+    let mut sealed = row;
+    crate::chain::seal(prev_hash, &chain).map_err(|e| Error::Seal(e.to_string()))?.stamp(&mut sealed);
+    Ok(sealed)
+}
+
+/// `row` with `detail` read into its `detail`, for a store that holds the
+/// detail as a `serde_json::Value`.
+fn with_detail(row: &Row, detail: &str) -> Result<Row, Error> {
+    let value = serde_json::from_str(detail)
+        .map_err(|e| Error::RowRejected(format!("row {}: detail: {e}", row.id)))?;
+    Ok(Row { detail: value, ..row.clone() })
+}
+
+/// The `detail` column text for a detail given as JSON text: each number
+/// token and string as written, keys sorted, non-ASCII text unescaped
+/// whatever escapes the writer used, so search matches it.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn detail_column(row: &Row, detail: &str) -> Result<String, Error> {
+    crate::chain::Json::parse(detail)
+        .map(|v| crate::chain::stored_json(&v))
+        .map_err(|e| Error::RowRejected(format!("row {}: detail: {e}", row.id)))
+}
+
+/// `row` with its timestamp, and `shipped_at` when set, in the wire form
+/// (spec §4.3), which the stores compare as text and the other SDKs read
+/// back; one that is not RFC 3339 is `RowRejected`. The hash covers the
+/// instant, not the text, so a sealed row keeps its hash.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn wire_row(row: &Row) -> Result<Row, Error> {
+    let mut r = row.clone();
+    r.timestamp = wire_ts(&r.id, "timestamp", &r.timestamp)?;
+    r.shipped_at = r.shipped_at.as_deref().map(|s| wire_ts(&r.id, "shipped_at", s)).transpose()?;
+    Ok(r)
 }
 
 /// The seq of a row with one of its own, as the BIGINT column takes it.
@@ -547,18 +607,34 @@ impl Outcome {
     /// `RowRejected`. Its detail is the stored one, null once redacted, so
     /// the row returned is the row stored and verifies as it does.
     pub(crate) fn stored(self, row: &Row) -> Result<Row, Error> {
+        self.stored_as(row, &ChainRow::from(row)).map(|(held, _)| held)
+    }
+
+    /// [`Outcome::stored`] for a row inserted with `detail` as its detail
+    /// text, and the text of the stored row's detail.
+    pub(crate) fn stored_text(self, row: &Row, detail: &str) -> Result<(Row, String), Error> {
+        match self {
+            Outcome::Inserted(stored) => Ok((stored, detail.to_string())),
+            held @ Outcome::Held(..) => held.stored_as(row, &chain_row(row, detail)?),
+        }
+    }
+
+    fn stored_as(self, row: &Row, chain: &ChainRow) -> Result<(Row, String), Error> {
         let (held, detail) = match self {
-            Outcome::Inserted(stored) => return Ok(stored),
+            Outcome::Inserted(stored) => {
+                let text = serde_json::to_string(&stored.detail)?;
+                return Ok((stored, text));
+            }
             Outcome::Held(held, detail) => (held, detail),
         };
-        let same = chain_row(&held, &detail)?.same_event(&ChainRow::from(row))
+        let same = chain_row(&held, &detail)?.same_event(chain)
             && (row.monotonic_seq == 0
                 || (row.monotonic_seq == held.monotonic_seq
                     && row.hash.as_deref().unwrap_or("") == held.hash.as_deref().unwrap_or("")));
         if !same {
             return Err(differs(&row.id));
         }
-        Ok(held)
+        Ok((held, detail))
     }
 
     /// The result of `insert_sealed` for `row`: a row already stored must
@@ -575,7 +651,7 @@ impl Outcome {
 /// Python and Go stores cannot read back.
 pub(crate) fn wire_ts(id: &str, field: &str, ts: &str) -> Result<String, Error> {
     crate::replication::canonical_timestamp(ts)
-        .ok_or_else(|| Error::RowRejected(format!("row {id}: {field} is not an RFC 3339 timestamp")))
+        .ok_or_else(|| Error::RowRejected(format!("row {id}: {field} {ts:?} is not an RFC 3339 timestamp")))
 }
 
 /// `row` as the columns `insert_sealed` writes, and the text of its detail.
@@ -622,7 +698,7 @@ pub fn sealed_columns(row: &ChainRow, pii_in_detail: bool) -> Result<(Row, Strin
         detail_commitment: row.detail_commitment.clone(),
         ..Default::default()
     };
-    Ok((columns, row.detail.to_string()))
+    Ok((columns, crate::chain::stored_json(&row.detail)))
 }
 
 /// Selects the hash of a node's sealed row with the highest seq, which its
