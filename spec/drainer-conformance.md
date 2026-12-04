@@ -308,7 +308,7 @@ these fields:
 | `last_error` | string\|null | Error string from the most recent failure, null when healthy |
 | `dead_lettered_total` | int | Total rows moved to the DLQ |
 | `dead_letter_depth` | int | Rows currently in the DLQ ring |
-| `capacity_semantics` | string | `"block"`: `put()` blocks when full. All SDKs except JS, which reports `"warn_only"` and never blocks. |
+| `capacity_semantics` | string | `"block"`: `put()` blocks when full. All SDKs except JS, which reports `"warn_only"` and never blocks. fasten-core's drainer reports `"warn_only"` when started with `"on_full": "warn_only"` and then never blocks either. |
 
 `dead_letter_depth` is bounded by an internal ring of 10 entries. Once the
 ring is full, the oldest entry is dropped.

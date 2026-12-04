@@ -1261,9 +1261,19 @@ typedef void (*FastenStoredRowFn)(const char* row_json, void* userdata);
  *                     100), "retry_initial_ms" (first backoff, default
  *                     100), "retry_max_ms" (backoff ceiling, default
  *                     60000), "retry_jitter" (true: +/-20% uniform jitter,
- *                     the default) and "max_attempts" (dead-letter
- *                     threshold, default 50). Numbers must be above 0; a
- *                     bad value or any other key is FASTEN_ERR_BAD_JSON.
+ *                     the default), "max_attempts" (dead-letter
+ *                     threshold, default 50) and "on_full" (below).
+ *                     Numbers must be above 0; a bad value or any other
+ *                     key is FASTEN_ERR_BAD_JSON.
+ *
+ * on_full is what fasten_drainer_enqueue does once "capacity" rows are
+ * queued or in flight. "block" (the default) waits for a slot.
+ * "warn_only" never waits: the row is taken and the queue grows past
+ * capacity, which then only sets the thresholds for the audit_queue_high_water
+ * (depth at 50% of capacity) and audit_queue_near_full (80%) events, each
+ * sent once per crossing and re-armed when depth falls below 50%, as the JS
+ * drainer does. fasten_drainer_stats_json() reports it as
+ * "capacity_semantics": "block" or "warn_only".
  * @param sys_log      Receives the drainer's sys events (audit_drain_*,
  *                     audit_queue_*); NULL sends them to stderr. Called
  *                     with no drainer lock held, from the drain thread or
@@ -1302,7 +1312,8 @@ FastenErrorCode fasten_drainer_start(
 /**
  * Enqueue a row JSON for asynchronous insertion.
  *
- * Blocks under back-pressure (queue full + store slow). Returns
+ * Blocks under back-pressure (queue full + store slow), unless the drainer
+ * was started with "on_full": "warn_only". Returns
  * FASTEN_ERR_NULL_ARG when no drainer is installed, and
  * FASTEN_ERR_DRAINER_STOPPED when the drainer is stopping and the row was
  * not queued; in both cases the caller should store the row itself.

@@ -28,6 +28,28 @@ const HW_ERR_PCT: f64 = 0.80;
 const DEGRADED_AFTER: usize = 5;
 const DLQ_RING_SIZE: usize = 10;
 
+/// What an enqueue does when `capacity` rows are already in flight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnFull {
+    /// Wait for a slot (back-pressure). Stats report `"block"`.
+    #[default]
+    Block,
+    /// Take the row at once, past capacity; capacity only sets the
+    /// high-water and near-full thresholds. Stats report `"warn_only"`, as
+    /// the JS drainer does.
+    WarnOnly,
+}
+
+impl OnFull {
+    pub fn capacity_semantics(self) -> &'static str {
+        match self {
+            OnFull::Block => "block",
+            OnFull::WarnOnly => "warn_only",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DrainerConfig {
     pub capacity: usize,
@@ -35,6 +57,7 @@ pub struct DrainerConfig {
     pub retry_max: Duration,
     pub retry_jitter: bool,
     pub max_attempts: usize,
+    pub on_full: OnFull,
 }
 
 impl Default for DrainerConfig {
@@ -45,6 +68,7 @@ impl Default for DrainerConfig {
             retry_max: Duration::from_secs(60),
             retry_jitter: true,
             max_attempts: 50,
+            on_full: OnFull::Block,
         }
     }
 }
@@ -63,36 +87,37 @@ pub struct QueueStats {
     pub capacity_semantics: &'static str,
 }
 
+/// Occupied slots. With `block`, `acquire` waits while all `capacity` are
+/// taken; without it, `acquire` never waits and the count may pass
+/// `capacity`.
 struct Sem {
     capacity: usize,
-    state: Mutex<usize>,
+    block: bool,
+    used: Mutex<usize>,
     cv: Condvar,
 }
 
 impl Sem {
-    fn new(capacity: usize) -> Self {
-        Self { capacity, state: Mutex::new(capacity), cv: Condvar::new() }
+    fn new(capacity: usize, block: bool) -> Self {
+        Self { capacity, block, used: Mutex::new(0), cv: Condvar::new() }
     }
     fn acquire(&self) {
-        let mut n = lock_or_recover(&self.state);
-        while *n == 0 {
+        let mut n = lock_or_recover(&self.used);
+        while self.block && *n >= self.capacity {
             n = cv_wait_or_recover(&self.cv, n);
         }
-        *n -= 1;
+        *n += 1;
     }
     fn release(&self) {
-        let mut n = lock_or_recover(&self.state);
-        if *n < self.capacity {
-            *n += 1;
-        }
+        let mut n = lock_or_recover(&self.used);
+        *n = n.saturating_sub(1);
         self.cv.notify_one();
     }
     fn used(&self) -> usize {
-        self.capacity - *lock_or_recover(&self.state)
+        *lock_or_recover(&self.used)
     }
     fn release_all(&self) {
-        let mut n = lock_or_recover(&self.state);
-        *n = self.capacity;
+        *lock_or_recover(&self.used) = 0;
         self.cv.notify_all();
     }
 }
@@ -202,6 +227,7 @@ impl Drainer {
             cfg.capacity = DrainerConfig::default().capacity;
         }
         let capacity = cfg.capacity;
+        let block = cfg.on_full == OnFull::Block;
         let inner = Arc::new(DrainerInner {
             store,
             cfg,
@@ -210,7 +236,7 @@ impl Drainer {
             queue: Mutex::new(VecDeque::new()),
             queue_cv: Condvar::new(),
             flush_cv: Condvar::new(),
-            slots: Sem::new(capacity),
+            slots: Sem::new(capacity, block),
             stop: AtomicBool::new(false),
             exited: AtomicBool::new(false),
             panicked: AtomicBool::new(false),
@@ -229,7 +255,8 @@ impl Drainer {
         Arc::new(Self { inner, handle: Mutex::new(Some(handle)) })
     }
 
-    /// Enqueue a row. Blocks when the queue is full (back-pressure).
+    /// Enqueue a row. With [`OnFull::Block`] it blocks when the queue is
+    /// full (back-pressure); with [`OnFull::WarnOnly`] it never blocks.
     /// Returns `false` if the drainer is already stopped (row abandoned).
     pub fn enqueue(&self, row: Row) -> bool {
         self.push(Queued { row, detail: None })
@@ -250,7 +277,7 @@ impl Drainer {
             }));
             return false;
         }
-        // Blocks while the queue is full.
+        // Blocks while the queue is full, unless on_full is warn_only.
         self.inner.slots.acquire();
         if self.inner.stop.load(Ordering::SeqCst) {
             // Shutdown raced us; release and abandon.
@@ -363,7 +390,7 @@ impl Drainer {
             last_error: st.last_error.clone(),
             dead_lettered_total: st.dead_lettered_total,
             dead_letter_depth: st.dlq.len(),
-            capacity_semantics: "block",
+            capacity_semantics: self.inner.cfg.on_full.capacity_semantics(),
         }
     }
 
@@ -826,6 +853,7 @@ mod stop_tests {
             retry_max: Duration::from_millis(5),
             retry_jitter: false,
             max_attempts: 3,
+            ..DrainerConfig::default()
         });
         d.stop(Duration::from_secs(2));
         d.inner.slots.acquire();
@@ -843,6 +871,7 @@ mod stop_tests {
             retry_max: Duration::from_millis(5),
             retry_jitter: false,
             max_attempts: 3,
+            ..DrainerConfig::default()
         });
         assert_eq!(d.stats().capacity, DrainerConfig::default().capacity);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -920,6 +949,7 @@ mod stop_tests {
             retry_max: Duration::from_secs(60),
             retry_jitter: false,
             max_attempts: 50,
+            ..DrainerConfig::default()
         });
         assert!(d.enqueue(Row { id: "bad".into(), ..Row::default() }));
         assert!(d.enqueue(Row { id: "good".into(), ..Row::default() }));
@@ -952,6 +982,7 @@ mod stop_tests {
             retry_max: Duration::from_millis(5),
             retry_jitter: false,
             max_attempts: 50,
+            ..DrainerConfig::default()
         }, DrainerHooks { sys_log: Some(Arc::new(move |line: &str| {
             sink.lock().unwrap().push(serde_json::from_str(line).unwrap());
         })), ..DrainerHooks::default() });
@@ -1020,6 +1051,7 @@ mod stop_tests {
             retry_max: Duration::from_millis(5),
             retry_jitter: false,
             max_attempts,
+            ..DrainerConfig::default()
         }, DrainerHooks { sys_log: Some(Arc::new(move |line: &str| {
             sink.lock().unwrap().push(serde_json::from_str(line).unwrap());
         })), ..DrainerHooks::default() });
@@ -1089,6 +1121,7 @@ mod stop_tests {
                 retry_max: Duration::from_millis(5),
                 retry_jitter: false,
                 max_attempts: 2,
+                ..DrainerConfig::default()
             }, DrainerHooks { sys_log: Some(Arc::new(move |line: &str| {
                 sink.lock().unwrap().push(serde_json::from_str(line).unwrap());
             })), ..DrainerHooks::default() });
@@ -1125,6 +1158,7 @@ mod stop_tests {
                 retry_max: Duration::from_secs(60),
                 retry_jitter: false,
                 max_attempts: 50,
+                ..DrainerConfig::default()
             }, DrainerHooks { sys_log: Some(Arc::new(move |line: &str| {
                 sink.lock().unwrap().push(serde_json::from_str(line).unwrap());
             })), ..DrainerHooks::default() });

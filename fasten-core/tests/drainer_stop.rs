@@ -53,6 +53,7 @@ fn cfg(capacity: usize, retry: Duration) -> DrainerConfig {
         retry_max: retry,
         retry_jitter: false,
         max_attempts: 50,
+        ..DrainerConfig::default()
     }
 }
 

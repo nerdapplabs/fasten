@@ -464,6 +464,7 @@ impl Engine {
             if let Some(s) = store {
                 self.install_drainer(s, cfg_stored.output.clone(), DrainerConfig {
                     capacity, retry_initial, retry_max, retry_jitter, max_attempts,
+                    ..DrainerConfig::default()
                 });
             } else {
                 self.uninstall_drainer();

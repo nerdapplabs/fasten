@@ -346,6 +346,14 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - fasten-core: `fasten_register_codes` registers a batch whole or not at
   all, and a batch with several faults always reports the same one.
 
+### Added: fasten-core's drainer can take rows past capacity
+
+- fasten-core: `fasten_drainer_start` takes `"on_full": "warn_only"`: an
+  enqueue never waits, the queue grows past `capacity`, and capacity only
+  sets the `audit_queue_high_water` and `audit_queue_near_full` thresholds,
+  as in the JS drainer. Stats report `"capacity_semantics": "warn_only"`.
+  `"block"`, the default, waits for a slot. Rust: `DrainerConfig::on_full`.
+
 ### Fixed: fasten-core redaction keeps number tokens and strings as written
 
 - fasten-core: `fasten_redact`, `fasten_redact_full`, `fasten_redact_opts`

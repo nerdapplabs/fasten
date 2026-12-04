@@ -10,7 +10,7 @@ use std::time::Duration;
 use std::sync::Arc;
 
 use crate::{
-    drainer::{Drainer, DrainerConfig, DrainerHooks, StoredRow, SysLog},
+    drainer::{Drainer, DrainerConfig, DrainerHooks, OnFull, StoredRow, SysLog},
     error::{Error, FastenErrorCode},
     row::Row,
     store::{Filter, RedactionCandidates, Store},
@@ -109,8 +109,9 @@ impl Store for ArcStoreShim {
     fn redact_rows(&self, ids: &[String]) -> Result<Vec<String>, Error> { self.0.redact_rows(ids) }
 }
 
-/// The drainer's settings, as JSON. Each is optional and must be above 0
-/// when given; an unknown key is an error.
+/// The drainer's settings, as JSON. Each is optional and the numbers must be
+/// above 0 when given; `on_full` is `"block"` or `"warn_only"`. An unknown
+/// key is an error.
 #[derive(serde::Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 struct InstallConfig {
@@ -119,6 +120,7 @@ struct InstallConfig {
     retry_max_ms: Option<u64>,
     retry_jitter: Option<bool>,
     max_attempts: Option<u32>,
+    on_full: Option<OnFull>,
 }
 
 impl InstallConfig {
@@ -141,6 +143,7 @@ impl InstallConfig {
             retry_jitter: c.retry_jitter.unwrap_or(d.retry_jitter),
             max_attempts: positive("max_attempts", c.max_attempts.map(u64::from))?
                 .map_or(d.max_attempts, |v| usize::try_from(v).unwrap_or(usize::MAX)),
+            on_full: c.on_full.unwrap_or_default(),
         })
     }
 }
@@ -404,6 +407,42 @@ mod tests {
             }
             unsafe { fasten_store_close(h) };
         }
+    }
+
+    #[test]
+    fn on_full_setting() {
+        let parse = |j: &str| InstallConfig::parse(Some(j)).map(|c| c.on_full);
+        assert_eq!(InstallConfig::parse(None).unwrap().on_full, OnFull::Block);
+        assert_eq!(parse(r#"{"on_full":"block"}"#).unwrap(), OnFull::Block);
+        assert_eq!(parse(r#"{"on_full":"warn_only"}"#).unwrap(), OnFull::WarnOnly);
+        for bad in [r#"{"on_full":"drop"}"#, r#"{"on_full":true}"#, r#"{"on_full":"WARN_ONLY"}"#] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// Over the C ABI, warn_only takes rows past capacity and the stats say
+    /// so.
+    #[test]
+    fn warn_only_over_the_c_abi() {
+        let h = unsafe { fasten_store_from_callback(Some(slow_ok), std::ptr::null_mut(), std::ptr::null_mut()) };
+        let cfg = CString::new(r#"{"capacity":2,"on_full":"warn_only"}"#).unwrap();
+        let rc = unsafe {
+            fasten_drainer_start(h, cfg.as_ptr(), None, std::ptr::null_mut(), None, std::ptr::null_mut(), std::ptr::null_mut())
+        };
+        assert_eq!(rc, FastenErrorCode::Ok);
+        for _ in 0..50 {
+            let rc = unsafe { fasten_drainer_enqueue(h, ROW.as_ptr().cast::<c_char>(), std::ptr::null_mut()) };
+            assert_eq!(rc, FastenErrorCode::Ok);
+        }
+        let mut out: *mut c_char = std::ptr::null_mut();
+        assert_eq!(unsafe { fasten_drainer_stats_json(h, &mut out, std::ptr::null_mut()) }, FastenErrorCode::Ok);
+        let stats: serde_json::Value =
+            serde_json::from_str(unsafe { std::ffi::CStr::from_ptr(out) }.to_str().unwrap()).unwrap();
+        unsafe { crate::ffi::fasten_store_free_str(out) };
+        assert_eq!(stats["capacity_semantics"], "warn_only");
+        assert!(stats["high_water"].as_u64().unwrap() > 2, "{stats}");
+        unsafe { fasten_drainer_close(h) };
+        unsafe { fasten_store_close(h) };
     }
 
     static CLOSE_CALLS: AtomicUsize = AtomicUsize::new(0);
