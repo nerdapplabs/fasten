@@ -250,6 +250,10 @@ func marshalCodesForRust(domain string, codes map[Code]Meta) (string, error) {
 		if rc == "" {
 			rc = "medium"
 		}
+		sev := string(meta.Severity)
+		if sev == "" {
+			sev = string(SevInfo)
+		}
 		passthrough := meta.DetailPassthroughKeys
 		if passthrough == nil {
 			passthrough = []string{}
@@ -258,7 +262,7 @@ func marshalCodesForRust(domain string, codes map[Code]Meta) (string, error) {
 			Domain:                string(meta.Domain),
 			Category:              meta.Category,
 			Action:                meta.Action,
-			Severity:              string(meta.Severity),
+			Severity:              sev,
 			Description:           meta.Description,
 			Emitter:               meta.Emitter,
 			ID:                    string(meta.ID),

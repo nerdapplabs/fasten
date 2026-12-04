@@ -354,6 +354,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `retention_class` outside `short`, `medium`, `long` with
   `FASTEN_ERR_BAD_JSON`, and a code key given twice in the codes JSON with
   `FASTEN_ERR_DUPLICATE_CODE`.
+- Go: `fasten.Register` refuses a `Severity` outside `debug`, `info`,
+  `warn`, `error`, `critical`, such as `"warning"`. An unset `Severity` is
+  `info`, as in a catalog file.
 
 ### Added: fasten-core's drainer can take rows past capacity
 
