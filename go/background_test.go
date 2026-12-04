@@ -2,7 +2,6 @@ package fasten
 
 import (
 	"context"
-	"database/sql"
 	"testing"
 
 	_ "modernc.org/sqlite"
@@ -61,15 +60,7 @@ func TestGo_InheritsParent(t *testing.T) {
 
 func TestBackground_SysLogCorrelatable(t *testing.T) {
 	resetGlobals(t)
-	db, err := sql.Open("sqlite", ":memory:")
-	if err != nil {
-		t.Fatalf("sql.Open: %v", err)
-	}
-	t.Cleanup(func() { db.Close() })
-	ss, err := NewStreamStore(db, "syslog")
-	if err != nil {
-		t.Fatalf("NewStreamStore: %v", err)
-	}
+	ss := newStreamStore(t, "syslog")
 	if err := Init(Config{ServiceID: "svc", NodeID: "node", SyslogStore: ss}); err != nil {
 		t.Fatalf("Init: %v", err)
 	}

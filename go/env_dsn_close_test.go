@@ -2,12 +2,36 @@ package fasten
 
 import (
 	"context"
+	"io"
 	"net/http/httptest"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+// closeSpy records when the engine closes an env store. A closed store
+// must not be called, so tests ask the spy instead.
+type closeSpy struct {
+	io.Closer
+	done atomic.Bool
+}
+
+func (c *closeSpy) Close() error {
+	err := c.Closer.Close()
+	c.done.Store(true)
+	return err
+}
+
+func (c *closeSpy) closed() bool { return c.done.Load() }
+
+// spyOnClose makes es report its close to the returned spy.
+func spyOnClose(es *envStore) *closeSpy {
+	c := &closeSpy{Closer: es.db}
+	es.db = c
+	return c
+}
 
 // hungAuditStore is an audit store whose inserts wait until unblock.
 type hungAuditStore struct {
@@ -86,6 +110,7 @@ func TestEnvDSN_CloseDoesNotWaitOnAHungInsert(t *testing.T) {
 				t.Fatalf("Init: %v", err)
 			}
 			held := e.envStores["FASTEN_AUDIT_DSN"]
+			heldClose := spyOnClose(held)
 			emitted := make(chan struct{})
 			go func() {
 				defer close(emitted)
@@ -112,13 +137,13 @@ func TestEnvDSN_CloseDoesNotWaitOnAHungInsert(t *testing.T) {
 				t.Fatalf("Close took %v", took)
 			}
 			emitPromptly(t, e)
-			if err := held.db.Ping(); err != nil {
-				t.Fatalf("the store was closed under the running insert: %v", err)
+			if heldClose.closed() {
+				t.Fatal("the store was closed under the running insert")
 			}
 
 			hung.unblock()
 			waitClosed(t, emitted, "the hung emit to return")
-			waitFor(t, 10*time.Second, "the store to close", func() bool { return held.db.Ping() != nil })
+			waitFor(t, 10*time.Second, "the store to close", heldClose.closed)
 		})
 	}
 }
@@ -134,6 +159,7 @@ func TestEnvDSN_InitDoesNotStallEmitsBehindAHungInsert(t *testing.T) {
 		t.Fatalf("Init: %v", err)
 	}
 	held := e.envStores["FASTEN_AUDIT_DSN"]
+	heldClose := spyOnClose(held)
 	emitted := make(chan struct{})
 	go func() {
 		defer close(emitted)
@@ -157,8 +183,8 @@ func TestEnvDSN_InitDoesNotStallEmitsBehindAHungInsert(t *testing.T) {
 		t.Fatalf("Init returned (%v) while an insert on the old store was running", err)
 	default:
 	}
-	if err := held.db.Ping(); err != nil {
-		t.Fatalf("the old store was closed under the running insert: %v", err)
+	if heldClose.closed() {
+		t.Fatal("the old store was closed under the running insert")
 	}
 
 	hung.unblock()
@@ -171,7 +197,7 @@ func TestEnvDSN_InitDoesNotStallEmitsBehindAHungInsert(t *testing.T) {
 		t.Fatal("Init did not return once the insert did")
 	}
 	waitClosed(t, emitted, "the hung emit to return")
-	if err := held.db.Ping(); err == nil {
+	if !heldClose.closed() {
 		t.Fatal("the old store is still open")
 	}
 	if got := len(auditRows(t, dir+"/a.db")); got != 1 {
@@ -189,6 +215,7 @@ func TestEnvDSN_LaterCloseWaitsForAnEarlierClose(t *testing.T) {
 		t.Fatalf("Init: %v", err)
 	}
 	held := e.envStores["FASTEN_AUDIT_DSN"]
+	heldClose := spyOnClose(held)
 	emitted := make(chan struct{})
 	go func() {
 		defer close(emitted)
@@ -218,7 +245,7 @@ func TestEnvDSN_LaterCloseWaitsForAnEarlierClose(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("Close did not return")
 	}
-	if err := held.db.Ping(); err == nil {
+	if !heldClose.closed() {
 		t.Fatal("the store is still open")
 	}
 	waitClosed(t, emitted, "the hung emit to return")

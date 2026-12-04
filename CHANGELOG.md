@@ -360,6 +360,48 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - Rust: a failed reconnect reads `audit store: cannot connect again
   (postgres <SQLSTATE>)`, and a failed read `audit store read: ...`.
 
+### Changed: Go's stores are fasten-core's (breaking)
+
+- Go: `SQLiteStore`, `PostgresStore`, `StreamStore` and
+  `PostgresStreamStore` are fasten-core's stores, and take a path or a DSN
+  instead of a `*sql.DB`: `NewSQLiteStore(path, table, opts...)`,
+  `NewPostgresStore(dsn, table, opts...)`, `NewStreamStore(path, table,
+  opts...)` and `NewPostgresStreamStore(dsn, table, opts...)`.
+  `OpenStreamStore` is unchanged. No `database/sql` driver is needed for
+  them, and each has a `Close`; a call after it returns an error.
+- Go: a SQLite DSN that is a bare path takes only the `table` and `wal`
+  parameters. Any other, such as `_pragma=busy_timeout(100)`, is an error
+  that names it.
+- Go: a NUL byte in a store path, table name, node or time bound is an
+  error, and an audit or stream search for text holding one matches no row.
+- Go: an audit store call checks its context's deadline and cancellation
+  before it starts, not while it runs.
+- Go: `WithoutWAL()` turns off SQLite's WAL; the Postgres stores hold up to
+  4 connections, and `WithPoolSize(n)` sets another number from 1 to 64.
+- Go: a row the store can never take, such as a different row under a
+  stored id, a row with its own seq at a seq another row on its node holds,
+  or a value too long for an index, is refused and dead-lettered.
+- Go: a new Postgres table keeps `timestamp` and `shipped_at` as text in
+  the canonical form, as every SDK's does; a table Go created with
+  `TIMESTAMPTZ` columns keeps working.
+- Go: `Seal`, `VerifyChain` and `VerifyChainWithCheckpoints` are
+  fasten-core's. `Seal` returns `(Row, error)`: a row it cannot seal is an
+  error. That is an empty prev hash, a kept
+  `DetailSalt` that is not 64 lowercase hex digits, a negative
+  `MonotonicSeq`, a timestamp year outside 1 to 9999, or a `Detail` that
+  does not encode as JSON. A row `VerifyChain` cannot read, such as one
+  with a negative `MonotonicSeq`, is a break.
+- Go: `MaxMonotonicSeq` is per node, whatever service wrote the rows, and
+  rows from `ChainTips` carry only the node, seq and hash.
+- Go: the Postgres stores do not read `PGHOST`, `PGUSER`, `PGPASSWORD`
+  or the other `PG*` variables, or `.pgpass`: put everything in the DSN.
+  `sslmode=require` checks the server certificate and host name, as
+  `verify-full` does.
+- Go: fasten-core carries its own SQLite. Do not open a store's database
+  file through another SQLite library in the same process, such as
+  `modernc.org/sqlite`, while the store is open: the two do not see each
+  other's file locks.
+
 ### Added: the reader's audit reads in fasten-core
 
 - fasten-core: the reader's audit reads over the C ABI on SQLite and

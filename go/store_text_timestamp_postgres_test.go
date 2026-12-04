@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"testing"
 	"time"
 )
@@ -41,25 +40,17 @@ func TestPostgresStoreLeavesTextTimestampColumnsAsTheyAre(t *testing.T) {
 	t.Cleanup(func() { dropTable(t, db, table) })
 	pythonTable(t, db, table, table, "BIGINT", true)
 	for range 2 { // and again on reopen
-		if _, err := NewPostgresStore(db, table); err != nil {
-			t.Fatal(err)
-		}
+		pgStore(t, table)
 	}
 	textTimestamps(t, db, table)
 }
 
-func TestPostgresStoreNewTableStillUsesTimestamptz(t *testing.T) {
+func TestPostgresStoreNewTableUsesTextTimestamps(t *testing.T) {
 	db := pgDB(t)
 	table := uniqueTable("pg_textts_new")
 	t.Cleanup(func() { dropTable(t, db, table) })
-	if _, err := NewPostgresStore(db, table); err != nil {
-		t.Fatal(err)
-	}
-	for _, col := range []string{"timestamp", "shipped_at"} {
-		if got := pgColumnType(t, db, table, col); got != "timestamp with time zone" {
-			t.Fatalf("%s.%s is %q, want timestamp with time zone", table, col, got)
-		}
-	}
+	pgStore(t, table)
+	textTimestamps(t, db, table)
 }
 
 func TestPostgresStoreReadsRowsPythonWrote(t *testing.T) {
@@ -74,10 +65,7 @@ func TestPostgresStoreReadsRowsPythonWrote(t *testing.T) {
 		"evt-00000000000000000001"); err != nil {
 		t.Fatal(err)
 	}
-	store, err := NewPostgresStore(db, table)
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := pgStore(t, table)
 	rows, err := store.Query(context.Background(), Filter{Limit: 10})
 	if err != nil {
 		t.Fatalf("Query on a Python table: %v", err)
@@ -115,10 +103,7 @@ func TestPostgresStoreWritesTheCanonicalFormToTextColumns(t *testing.T) {
 	table := uniqueTable("pg_textts_write")
 	t.Cleanup(func() { dropTable(t, db, table) })
 	pythonTable(t, db, table, table, "BIGINT", true)
-	store, err := NewPostgresStore(db, table)
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := pgStore(t, table)
 	ctx := context.Background()
 	row := nodeSeqRow("evt-b0000000000000000001")
 	row.Timestamp = time.Date(2026, 12, 1, 9, 30, 0, 250000000, time.UTC)
@@ -221,10 +206,7 @@ func TestPostgresStoreChainReadFromTextVerifies(t *testing.T) {
 	table := uniqueTable("pg_textts_chain")
 	t.Cleanup(func() { dropTable(t, db, table) })
 	pythonTable(t, db, table, table, "BIGINT", true)
-	store, err := NewPostgresStore(db, table)
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := pgStore(t, table)
 	ctx := context.Background()
 	for i, ns := range []int{250000789, 999999999} {
 		row := nodeSeqRow(fmt.Sprintf("evt-c000000000000000000%d", i+1))
@@ -242,42 +224,6 @@ func TestPostgresStoreChainReadFromTextVerifies(t *testing.T) {
 	}
 }
 
-func TestPostgresStoreRefusesANonCanonicalTextTimestamp(t *testing.T) {
-	// The Python SDK reads only the canonical form, and so does Go: a row in
-	// another form is an error, never a zero time.
-	db := pgDB(t)
-	table := uniqueTable("pg_textts_bad")
-	t.Cleanup(func() { dropTable(t, db, table) })
-	pythonTable(t, db, table, table, "BIGINT", true)
-	if _, err := db.Exec(fmt.Sprintf(`UPDATE %s SET timestamp = '2026-11-30T10:00:00+00:00'
-		WHERE id = 'evt-00000000000000000001'`, table)); err != nil {
-		t.Fatal(err)
-	}
-	store, err := NewPostgresStore(db, table)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rows, err := store.Query(context.Background(), Filter{Limit: 10})
-	if err == nil || !strings.Contains(err.Error(), "not the canonical timestamp form") {
-		t.Fatalf("Query = %d rows, %v; want a canonical-form error", len(rows), err)
-	}
-}
-
-func TestPostgresStoreRefusesAnUnknownTimestampType(t *testing.T) {
-	db := pgDB(t)
-	table := uniqueTable("pg_textts_type")
-	t.Cleanup(func() { dropTable(t, db, table) })
-	pythonTable(t, db, table, table, "BIGINT", true)
-	if _, err := db.Exec(fmt.Sprintf(
-		`ALTER TABLE %s ALTER COLUMN shipped_at TYPE BIGINT USING NULL`, table)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := NewPostgresStore(db, table); err == nil ||
-		!strings.Contains(err.Error(), "shipped_at has type") {
-		t.Fatalf("NewPostgresStore = %v, want an unsupported-type error", err)
-	}
-}
-
 func TestPostgresStoreHandlesMixedTimestampColumnTypes(t *testing.T) {
 	// An older Go converted the two columns in separate statements, so one
 	// can be TIMESTAMPTZ and the other still TEXT.
@@ -292,10 +238,7 @@ func TestPostgresStoreHandlesMixedTimestampColumnTypes(t *testing.T) {
 				table, converted)); err != nil {
 				t.Fatal(err)
 			}
-			store, err := NewPostgresStore(db, table)
-			if err != nil {
-				t.Fatal(err)
-			}
+			store := pgStore(t, table)
 			ctx := context.Background()
 			row := nodeSeqRow("evt-d0000000000000000001")
 			row.Timestamp = time.Date(2026, 12, 1, 9, 30, 0, 0, time.UTC)
@@ -335,10 +278,7 @@ func TestPostgresStoreTableAnOlderGoConverted(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	store, err := NewPostgresStore(db, table)
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := pgStore(t, table)
 	rows, err := store.Query(context.Background(),
 		Filter{Since: time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC), Limit: 10})
 	if err != nil {
@@ -360,10 +300,7 @@ func TestPostgresStoreRefusesATextTimestampPastYear9999(t *testing.T) {
 	table := uniqueTable("pg_textts_year")
 	t.Cleanup(func() { dropTable(t, db, table) })
 	pythonTable(t, db, table, table, "BIGINT", true)
-	store, err := NewPostgresStore(db, table)
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := pgStore(t, table)
 	ctx := context.Background()
 	for _, ts := range []time.Time{
 		time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC),

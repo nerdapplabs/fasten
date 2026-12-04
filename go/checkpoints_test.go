@@ -3,7 +3,6 @@ package fasten
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,7 +26,7 @@ func cpChain(n int, node, target string) []Row {
 	prev := "genesis"
 	for i := 1; i <= n; i++ {
 		r := cpRow(i, node, target)
-		r = Seal(prev, r)
+		r = mustSeal(prev, r)
 		rows = append(rows, r)
 		prev = r.Hash
 	}
@@ -144,7 +143,7 @@ func cpChainFrom(start, n int, node, target string) []Row {
 	rows := make([]Row, 0, n)
 	prev := "genesis"
 	for i := start; i < start+n; i++ {
-		r := Seal(prev, cpRow(i, node, target))
+		r := mustSeal(prev, cpRow(i, node, target))
 		rows = append(rows, r)
 		prev = r.Hash
 	}
@@ -470,9 +469,13 @@ type cpStore interface {
 	ChainTail(ctx context.Context, sourceNodeID string, limit int) ([]Row, error)
 }
 
+// rawExec runs one SQL statement on a store's database from outside it.
+type rawExec func(t *testing.T, query string)
+
 // runCheckpointStoreCases runs the store-backed cases against fresh stores
-// from open, which also returns the store's db and table.
-func runCheckpointStoreCases(t *testing.T, open func(t *testing.T) (cpStore, *sql.DB, string)) {
+// from open, which also returns raw SQL access to the store's database and
+// the store's table.
+func runCheckpointStoreCases(t *testing.T, open func(t *testing.T) (cpStore, rawExec, string)) {
 	ctx := context.Background()
 	emit := func(t *testing.T, s cpStore, n int, node, target string) []Row {
 		t.Helper()
@@ -504,13 +507,6 @@ func runCheckpointStoreCases(t *testing.T, open func(t *testing.T) (cpStore, *sq
 		}
 		return cps
 	}
-	exec := func(t *testing.T, db *sql.DB, q string) {
-		t.Helper()
-		if _, err := db.Exec(q); err != nil {
-			t.Fatal(err)
-		}
-	}
-
 	t.Run("published checkpoint verifies", func(t *testing.T) {
 		s, _, _ := open(t)
 		emit(t, s, 4, "node-1", "u1")
@@ -532,10 +528,10 @@ func runCheckpointStoreCases(t *testing.T, open func(t *testing.T) (cpStore, *sq
 	})
 
 	t.Run("rows deleted from the end", func(t *testing.T) {
-		s, db, table := open(t)
+		s, exec, table := open(t)
 		emit(t, s, 8, "node-1", "u1")
 		cps := take(t, s)
-		exec(t, db, fmt.Sprintf("DELETE FROM %s WHERE monotonic_seq > 5", table))
+		exec(t, fmt.Sprintf("DELETE FROM %s WHERE monotonic_seq > 5", table))
 		rows := tail(t, s)
 		if !VerifyChain(rows).OK {
 			t.Fatal("cut chain verifies on its own")
@@ -545,10 +541,10 @@ func runCheckpointStoreCases(t *testing.T, open func(t *testing.T) (cpStore, *sq
 	})
 
 	t.Run("resealed from genesis", func(t *testing.T) {
-		s, db, table := open(t)
+		s, exec, table := open(t)
 		emit(t, s, 5, "node-1", "u1")
 		cps := take(t, s)
-		exec(t, db, fmt.Sprintf("DELETE FROM %s", table))
+		exec(t, fmt.Sprintf("DELETE FROM %s", table))
 		emit(t, s, 6, "node-1", "u-rewritten")
 		rows := tail(t, s)
 		if !VerifyChain(rows).OK {
@@ -584,9 +580,14 @@ func runCheckpointStoreCases(t *testing.T, open func(t *testing.T) (cpStore, *sq
 }
 
 func TestCheckpointsSQLite(t *testing.T) {
-	runCheckpointStoreCases(t, func(t *testing.T) (cpStore, *sql.DB, string) {
-		s := ingestStore(t)
-		return s, s.db, s.table
+	runCheckpointStoreCases(t, func(t *testing.T) (cpStore, rawExec, string) {
+		path := filepath.Join(t.TempDir(), "cp.db")
+		s := fileSQLiteStore(t, path, "fasten_audit")
+		exec := func(t *testing.T, q string) {
+			t.Helper()
+			sqliteExec(t, path, q)
+		}
+		return s, exec, "fasten_audit"
 	})
 }
 

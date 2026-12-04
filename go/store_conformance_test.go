@@ -2,7 +2,6 @@ package fasten
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -13,10 +12,8 @@ import (
 	"time"
 )
 
-// spec/store-conformance.json on Go's stores: what every audit store does.
-// fasten-core's stores pass every case; knownDifferences lists where Go's
-// own stores differ today. Each entry goes when Go's stores are
-// fasten-core's, and the list must then be empty.
+// spec/store-conformance.json on Go's stores, which are fasten-core's: what
+// every audit store does. knownDifferences lists where Go's API differs.
 
 // conformStore is what the corpus drives; Sources is optional.
 type conformStore interface {
@@ -39,21 +36,11 @@ type conformSources interface {
 
 // "backend|case|step": what Go's store does there instead.
 var knownDifferences = map[string]string{
-	"sqlite|" + conformDupID + "|2":             "a different row under a stored id is taken without an error, and lost",
-	"postgres|" + conformDupID + "|2":           "a different row under a stored id is taken without an error, and lost",
-	"sqlite|" + conformOwnSeq + "|1":            "a row at a taken seq is taken without an error, and lost",
-	"sqlite|" + conformReads + "|10":            "an empty TenantID is no tenant filter, so rows without a tenant cannot be asked for",
-	"postgres|" + conformReads + "|10":          "an empty TenantID is no tenant filter, so rows without a tenant cannot be asked for",
-	"sqlite|search ignores case beyond ASCII|2": "SQLite's lower() folds ASCII letters only",
-	"postgres|" + conformSourcesCase + "|3":     "PostgresStore has no Sources",
+	"sqlite|" + conformReads + "|10":   "an empty TenantID is no tenant filter, so rows without a tenant cannot be asked for",
+	"postgres|" + conformReads + "|10": "an empty TenantID is no tenant filter, so rows without a tenant cannot be asked for",
 }
 
-const (
-	conformDupID       = "the same row again is stored once; a different row under its id is refused"
-	conformOwnSeq      = "a row with a seq of its own is stored as given; one at a taken seq is refused"
-	conformReads       = "reads are newest first, with exact filters and paging"
-	conformSourcesCase = "sources count rows per node, service and tenant"
-)
+const conformReads = "reads are newest first, with exact filters and paging"
 
 type conformCorpus struct {
 	RowDefaults map[string]any `json:"row_defaults"`
@@ -373,15 +360,6 @@ func runConformance(t *testing.T, backend string, open func(t *testing.T, table 
 
 func TestSQLiteStoreConforms(t *testing.T) {
 	runConformance(t, "sqlite", func(t *testing.T, table string) conformStore {
-		db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), table+".db"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { db.Close() })
-		s, err := NewSQLiteStore(db, table)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return s
+		return fileSQLiteStore(t, filepath.Join(t.TempDir(), table+".db"), table)
 	})
 }

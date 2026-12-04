@@ -10,8 +10,7 @@ import (
 // A Python-sealed row with a whole-number float still verifies after a
 // store round trip: the read keeps the "75.0" token.
 func TestStore_ReadKeepsDetailNumberTokens(t *testing.T) {
-	store, done := newMemStore(t, "audit_numbers_read")
-	defer done()
+	store := memSQLiteStore(t, "audit_numbers_read")
 	ctx := context.Background()
 
 	var row Row
@@ -40,8 +39,7 @@ func TestStore_ReadKeepsDetailNumberTokens(t *testing.T) {
 func TestEmit_KeepsLargeIntegersInDetail(t *testing.T) {
 	registerTestCodes(t)
 	resetGlobals(t)
-	store, done := newMemStore(t, "audit_numbers_emit")
-	t.Cleanup(done)
+	store := memSQLiteStore(t, "audit_numbers_emit")
 	if err := Init(Config{ServiceID: "svc-1", NodeID: "node-1", AuditStore: store,
 		AuditStoreFailureStrategy: "raise"}); err != nil {
 		t.Fatalf("Init: %v", err)

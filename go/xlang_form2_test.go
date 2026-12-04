@@ -32,7 +32,8 @@ func TestCrossLanguage_Form2(t *testing.T) {
 			if row.CanonicalFormID != "2" {
 				t.Fatalf("expected form 2, got %q", row.CanonicalFormID)
 			}
-			if got := rowHashForm2(row); got != row.Hash {
+			// A redacted row has no detail left to commit to again.
+			if got := mustSeal(row.PrevHash, row).Hash; row.Detail != nil && got != row.Hash {
 				t.Fatalf("hash mismatch\n  python = %s\n  go     = %s", row.Hash, got)
 			}
 			if res := VerifyChain([]Row{row}); !res.OK {
@@ -95,12 +96,13 @@ func TestCrossLanguage_GoSealedVectorIsStable(t *testing.T) {
 		if r.CanonicalFormID != "2" {
 			t.Errorf("%s: form = %q want 2", r.ID, r.CanonicalFormID)
 		}
-		if got := detailCommitment(r.DetailSalt, r.Detail); got != r.DetailCommitment {
-			t.Errorf("%s: commitment drifted:\n got %s\nwant %s", r.ID, got, r.DetailCommitment)
+		got := mustSeal(r.PrevHash, r)
+		if got.DetailCommitment != r.DetailCommitment {
+			t.Errorf("%s: commitment drifted:\n got %s\nwant %s", r.ID, got.DetailCommitment, r.DetailCommitment)
 		}
-		if got := hashFnByForm[r.CanonicalFormID](r, canonicalJSON); got != r.Hash {
-			t.Errorf("%s: hash drifted — regenerate the vector and update Python:\n got %s\nwant %s",
-				r.ID, got, r.Hash)
+		if got.Hash != r.Hash {
+			t.Errorf("%s: hash drifted, regenerate the vector and update Python:\n got %s\nwant %s",
+				r.ID, got.Hash, r.Hash)
 		}
 	}
 	if res := VerifyChain(rows); !res.OK {
@@ -156,11 +158,12 @@ func TestCrossLanguage_GoVerifiesAJSSealedChain(t *testing.T) {
 			}
 			continue
 		}
-		if got := detailCommitment(r.DetailSalt, r.Detail); got != r.DetailCommitment {
-			t.Errorf("%s: commitment disagrees with JS:\n got %s\nwant %s", r.ID, got, r.DetailCommitment)
+		got := mustSeal(r.PrevHash, r)
+		if got.DetailCommitment != r.DetailCommitment {
+			t.Errorf("%s: commitment disagrees with JS:\n got %s\nwant %s", r.ID, got.DetailCommitment, r.DetailCommitment)
 		}
-		if got := hashFnByForm[r.CanonicalFormID](r, canonicalJSON); got != r.Hash {
-			t.Errorf("%s: hash disagrees with JS:\n got %s\nwant %s", r.ID, got, r.Hash)
+		if got.Hash != r.Hash {
+			t.Errorf("%s: hash disagrees with JS:\n got %s\nwant %s", r.ID, got.Hash, r.Hash)
 		}
 	}
 	if redacted != 1 {
@@ -241,9 +244,9 @@ func TestCrossLanguage_GoAcceptsEveryPythonSealedForm(t *testing.T) {
 	if err := json.Unmarshal(raw, &f); err != nil {
 		t.Fatalf("parse vector: %v", err)
 	}
-	if f.CurrentForm != currentCanonicalFormID {
-		t.Errorf("SDKs seal different forms: python %q, go %q — cross-SDK rows will not verify",
-			f.CurrentForm, currentCanonicalFormID)
+	if got := mustSeal("genesis", bareRow(1, "evt-1")).CanonicalFormID; f.CurrentForm != got {
+		t.Errorf("SDKs seal different forms: python %q, go %q; cross-SDK rows will not verify",
+			f.CurrentForm, got)
 	}
 	if len(f.Cases) == 0 {
 		t.Fatal("empty vector")
@@ -258,12 +261,10 @@ func TestCrossLanguage_GoAcceptsEveryPythonSealedForm(t *testing.T) {
 				t.Fatalf("Go rejects a Python-sealed row: %s", res.Reason)
 			}
 			// The commitment with the current encoding alone: VerifyChain
-			// also tries Go's older encodings, so the check above can pass
-			// through a fallback. Numbers here are json.Number and keep
-			// Python's text, so pyNumbers itself is checked by
-			// TestCrossLanguage_GoSealedNumbersVector and pynumber_test.go.
+			// also tries older encodings, so the check above can pass
+			// through a fallback.
 			if row.CanonicalFormID == "2" && row.Detail != nil {
-				if got := detailCommitment(row.DetailSalt, row.Detail); got != row.DetailCommitment {
+				if got := mustSeal(row.PrevHash, row).DetailCommitment; got != row.DetailCommitment {
 					t.Errorf("detail commitment %s, want %s", got, row.DetailCommitment)
 				}
 			}
@@ -298,11 +299,12 @@ func TestCrossLanguage_GoVerifiesARustSealedChain(t *testing.T) {
 			}
 			continue
 		}
-		if got := detailCommitment(r.DetailSalt, r.Detail); got != r.DetailCommitment {
-			t.Errorf("%s: commitment disagrees with Rust:\n got %s\nwant %s", r.ID, got, r.DetailCommitment)
+		got := mustSeal(r.PrevHash, r)
+		if got.DetailCommitment != r.DetailCommitment {
+			t.Errorf("%s: commitment disagrees with Rust:\n got %s\nwant %s", r.ID, got.DetailCommitment, r.DetailCommitment)
 		}
-		if got := hashFnByForm[r.CanonicalFormID](r, canonicalJSON); got != r.Hash {
-			t.Errorf("%s: hash disagrees with Rust:\n got %s\nwant %s", r.ID, got, r.Hash)
+		if got.Hash != r.Hash {
+			t.Errorf("%s: hash disagrees with Rust:\n got %s\nwant %s", r.ID, got.Hash, r.Hash)
 		}
 	}
 	if redacted != 1 {

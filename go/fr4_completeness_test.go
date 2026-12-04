@@ -2,7 +2,6 @@ package fasten
 
 import (
 	"context"
-	"database/sql"
 	"testing"
 	"time"
 )
@@ -12,24 +11,8 @@ import (
 // hole in durable history does not heal.
 func TestStoreDegradedStickyThroughSuccessfulWrite(t *testing.T) {
 	registerTestCodes(t)
-	apiDB, err := sql.Open("sqlite", ":memory:")
-	if err != nil {
-		t.Fatalf("sql.Open(api): %v", err)
-	}
-	t.Cleanup(func() { apiDB.Close() })
-	apiStore, err := NewStreamStore(apiDB, "api_sticky")
-	if err != nil {
-		t.Fatalf("NewStreamStore: %v", err)
-	}
-	auditDB, err := sql.Open("sqlite", ":memory:")
-	if err != nil {
-		t.Fatalf("sql.Open(audit): %v", err)
-	}
-	t.Cleanup(func() { auditDB.Close() })
-	auditStore, err := NewSQLiteStore(auditDB, "audit_sticky")
-	if err != nil {
-		t.Fatalf("NewSQLiteStore: %v", err)
-	}
+	apiStore := newStreamStore(t, "api_sticky")
+	auditStore := memSQLiteStore(t, "audit_sticky")
 	if err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: auditStore, APIStore: apiStore}); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
@@ -65,24 +48,8 @@ func TestStoreDegradedStickyThroughSuccessfulWrite(t *testing.T) {
 // durability class when they differ.
 func TestCorrelateMixedDurabilityClasses(t *testing.T) {
 	registerTestCodes(t)
-	auditDB, err := sql.Open("sqlite", ":memory:")
-	if err != nil {
-		t.Fatalf("sql.Open(audit): %v", err)
-	}
-	t.Cleanup(func() { auditDB.Close() })
-	auditStore, err := NewSQLiteStore(auditDB, "audit_mix")
-	if err != nil {
-		t.Fatalf("NewSQLiteStore: %v", err)
-	}
-	apiDB, err := sql.Open("sqlite", ":memory:")
-	if err != nil {
-		t.Fatalf("sql.Open(api): %v", err)
-	}
-	t.Cleanup(func() { apiDB.Close() })
-	apiStore, err := NewStreamStore(apiDB, "api_mix")
-	if err != nil {
-		t.Fatalf("NewStreamStore: %v", err)
-	}
+	auditStore := memSQLiteStore(t, "audit_mix")
+	apiStore := newStreamStore(t, "api_mix")
 	// audit -> store, api -> store-degraded, sys -> ring (no sys store).
 	if err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: auditStore, APIStore: apiStore}); err != nil {
 		t.Fatalf("Init: %v", err)
@@ -100,15 +67,7 @@ func TestCorrelateMixedDurabilityClasses(t *testing.T) {
 // boolean (counts < totals) so callers don't re-derive it.
 func TestCorrelateTruncatedFlag(t *testing.T) {
 	registerTestCodes(t)
-	auditDB, err := sql.Open("sqlite", ":memory:")
-	if err != nil {
-		t.Fatalf("sql.Open: %v", err)
-	}
-	t.Cleanup(func() { auditDB.Close() })
-	auditStore, err := NewSQLiteStore(auditDB, "audit_trunc")
-	if err != nil {
-		t.Fatalf("NewSQLiteStore: %v", err)
-	}
+	auditStore := memSQLiteStore(t, "audit_trunc")
 	if err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: auditStore, AuditStoreFailureStrategy: "raise"}); err != nil {
 		t.Fatalf("Init: %v", err)
 	}

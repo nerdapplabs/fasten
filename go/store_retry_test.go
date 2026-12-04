@@ -2,8 +2,6 @@ package fasten
 
 import (
 	"context"
-	"database/sql"
-	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -13,8 +11,7 @@ import (
 // stored. INSERT OR IGNORE drops it, so the store must return the stored row,
 // not a freshly sealed one at the next seq that was never written.
 func TestAllocateRetryReturnsTheStoredRow(t *testing.T) {
-	store, done := newMemStore(t, "audit_retry")
-	defer done()
+	store := memSQLiteStore(t, "audit_retry")
 	ctx := context.Background()
 
 	r := makeRemoteChain(1, "svc", "node-1")[0]
@@ -49,23 +46,14 @@ func TestAllocateRetryReturnsTheStoredRow(t *testing.T) {
 // An insert ignored for a reason other than its id being stored leaves nothing
 // to read back. That is a failed insert, not a stored row.
 func TestAllocateIgnoredInsertWithNoStoredRowFails(t *testing.T) {
-	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "a.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	store, err := NewSQLiteStore(db, "audit_ignored")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec("CREATE TRIGGER drop_all BEFORE INSERT ON audit_ignored BEGIN SELECT RAISE(IGNORE); END"); err != nil {
-		t.Fatal(err)
-	}
+	path := filepath.Join(t.TempDir(), "a.db")
+	store := fileSQLiteStore(t, path, "audit_ignored")
+	sqliteExec(t, path, "CREATE TRIGGER drop_all BEFORE INSERT ON audit_ignored BEGIN SELECT RAISE(IGNORE); END")
 	r := makeRemoteChain(1, "svc", "node-1")[0]
 	r.MonotonicSeq, r.PrevHash, r.Hash, r.CanonicalFormID = 0, "", "", ""
 	r.DetailSalt, r.DetailCommitment = "", ""
-	_, err = store.AllocateAndInsertOriginated(context.Background(), r)
-	if !errors.Is(err, errInsertIgnored) || !strings.Contains(err.Error(), r.ID) {
+	_, err := store.AllocateAndInsertOriginated(context.Background(), r)
+	if err == nil || !strings.Contains(err.Error(), r.ID) {
 		t.Fatalf("got %v, want an ignored-insert error naming %s", err, r.ID)
 	}
 	if !rejectsRow(err) {

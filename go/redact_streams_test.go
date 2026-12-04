@@ -3,7 +3,6 @@ package fasten
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"errors"
 	"io"
 	"log/slog"
@@ -202,9 +201,7 @@ func TestPersistFailure_StderrIsTypeOnly(t *testing.T) {
 func TestAuditEmit_RedactsThroughStore(t *testing.T) {
 	resetGlobals(t)
 	registerTestCodes(t)
-	db, _ := sql.Open("sqlite", ":memory:")
-	t.Cleanup(func() { db.Close() })
-	store, _ := NewSQLiteStore(db, "audit_pii")
+	store := memSQLiteStore(t, "audit_pii")
 	if err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: store,
 		AuditStoreFailureStrategy: "raise"}); err != nil {
 		t.Fatalf("Init: %v", err)

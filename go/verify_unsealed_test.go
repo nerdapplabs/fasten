@@ -26,7 +26,7 @@ func TestVerifyUnsealedRowsBeforeTheChainStartsAreSkipped(t *testing.T) {
 	}
 	prev := "genesis"
 	for i := range chain {
-		chain[i] = Seal(prev, chain[i])
+		chain[i] = mustSeal(prev, chain[i])
 		prev = chain[i].Hash
 	}
 	if res := VerifyChain(append(legacy, chain...)); !res.OK {
@@ -132,7 +132,7 @@ func TestVerifyAnEditBelowADuplicateSeqIsTheFirstBreak(t *testing.T) {
 	rows[1].Target = "edited" // hash mismatch at 2
 	dup := makeRemoteChain(4, "svc", "node-1")[3]
 	dup.ID = "evt-dup"
-	dup = Seal(rows[3].Hash, dup)
+	dup = mustSeal(rows[3].Hash, dup)
 	if res := VerifyChain(append(rows, dup)); res.OK || res.FirstBreakAt != 2 {
 		t.Fatalf("want a break at 2, got %+v", res)
 	}
@@ -145,7 +145,7 @@ func TestVerifyADuplicateSeqBreaksAndARedeliveredRowDoesNot(t *testing.T) {
 	}
 	dup := rows[1]
 	dup.ID = "evt-dup"
-	dup = Seal(rows[0].Hash, dup)
+	dup = mustSeal(rows[0].Hash, dup)
 	res := VerifyChain(append(append([]Row{}, rows...), dup))
 	// Same reason as Python, which quotes the node with !r.
 	if res.OK || res.FirstBreakAt != 2 || !strings.Contains(res.Reason, "duplicate monotonic_seq 2 on node 'node-1'") {
@@ -162,7 +162,7 @@ func TestVerifyChecksEverySealedCopyOfARow(t *testing.T) {
 	}
 	edited := rows[1]
 	edited.Target = "edited" // hash left as it was
-	resealed := Seal(rows[0].Hash, edited)
+	resealed := mustSeal(rows[0].Hash, edited)
 	for _, extra := range []Row{edited, resealed} {
 		for _, in := range [][]Row{
 			append(append([]Row{}, rows...), extra),

@@ -2,20 +2,20 @@
 
 package fasten
 
-import (
-	"database/sql"
-	"testing"
-)
+import "testing"
 
 func TestCheckpointsPostgres(t *testing.T) {
-	runCheckpointStoreCases(t, func(t *testing.T) (cpStore, *sql.DB, string) {
+	runCheckpointStoreCases(t, func(t *testing.T) (cpStore, rawExec, string) {
 		db := pgDB(t)
 		table := uniqueTable("checkpoints")
 		t.Cleanup(func() { dropTable(t, db, table) })
-		s, err := NewPostgresStore(db, table)
-		if err != nil {
-			t.Fatal(err)
+		s := pgStore(t, table)
+		exec := func(t *testing.T, q string) {
+			t.Helper()
+			if _, err := db.Exec(q); err != nil {
+				t.Fatal(err)
+			}
 		}
-		return s, db, table
+		return s, exec, table
 	})
 }

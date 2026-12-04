@@ -27,7 +27,8 @@ func TestJSSQLiteTable_GoAppendsAndVerifies(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read vector: %v", err)
 	}
-	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "js.db"))
+	path := filepath.Join(t.TempDir(), "js.db")
+	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -88,10 +89,15 @@ func TestJSSQLiteTable_GoAppendsAndVerifies(t *testing.T) {
 		t.Fatalf("node-js rows = %d want 5", len(ids))
 	}
 
-	store, err := NewSQLiteStore(db, "audit_log")
+	// fasten-core's SQLite must have the file to itself.
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewSQLiteStore(path, "audit_log")
 	if err != nil {
 		t.Fatalf("NewSQLiteStore on the JS table: %v", err)
 	}
+	defer store.Close()
 	id := "evt-" + strings.Repeat("a", 20)
 	tenant := "t-go"
 	sealed, err := store.AllocateAndInsertOriginated(ctx, Row{

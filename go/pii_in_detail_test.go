@@ -2,7 +2,6 @@ package fasten
 
 import (
 	"context"
-	"database/sql"
 	"strings"
 	"testing"
 
@@ -152,16 +151,8 @@ func TestNonPII_KeepsDetail(t *testing.T) {
 // ── #3 SQLite column persists pii_in_detail ──────────────────────────────
 
 func TestPII_SQLitePersistsColumn(t *testing.T) {
-	db, err := sql.Open("sqlite", ":memory:")
-	if err != nil {
-		t.Fatalf("sqlite open: %v", err)
-	}
-	defer db.Close()
 
-	store, err := NewSQLiteStore(db, "audit_pii_test")
-	if err != nil {
-		t.Fatalf("NewSQLiteStore: %v", err)
-	}
+	store := memSQLiteStore(t, "audit_pii_test")
 
 	row := Row{
 		ID: "evt-pii", OriginID: "evt-pii", MonotonicSeq: 1,

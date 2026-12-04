@@ -2,9 +2,9 @@ package fasten
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"testing"
 
 	_ "modernc.org/sqlite"
@@ -46,8 +46,7 @@ func form2Vector(t *testing.T) Row {
 }
 
 func TestForm2_StoreRoundTripPreservesCommitment(t *testing.T) {
-	store, done := newMemStore(t, "audit_form2_rt")
-	defer done()
+	store := memSQLiteStore(t, "audit_form2_rt")
 	ctx := context.Background()
 
 	want := form2Vector(t)
@@ -90,8 +89,8 @@ func TestForm2_StoreRoundTripPreservesCommitment(t *testing.T) {
 // still verify — that is the whole reason the commitment replaces detail in the
 // hash. If the store dropped the commitment, this could not be checked at all.
 func TestForm2_RedactedRowStillVerifies(t *testing.T) {
-	store, done := newMemStore(t, "audit_form2_redact")
-	defer done()
+	path := filepath.Join(t.TempDir(), "a.db")
+	store := fileSQLiteStore(t, path, "audit_form2_redact")
 	ctx := context.Background()
 
 	row := form2Vector(t)
@@ -100,11 +99,7 @@ func TestForm2_RedactedRowStillVerifies(t *testing.T) {
 	}
 	// Redact in place, exactly as spec §7.1 prescribes: detail and salt go,
 	// hash / prev_hash / monotonic_seq stay.
-	if _, err := store.db.ExecContext(ctx,
-		"UPDATE audit_form2_redact SET detail = 'null', detail_salt = '' WHERE id = ?",
-		row.ID); err != nil {
-		t.Fatalf("redact: %v", err)
-	}
+	sqliteExec(t, path, "UPDATE audit_form2_redact SET detail = 'null', detail_salt = '' WHERE id = ?", row.ID)
 
 	rows, err := store.Query(ctx, Filter{Limit: 10})
 	if err != nil {
@@ -121,14 +116,10 @@ func TestForm2_RedactedRowStillVerifies(t *testing.T) {
 // A table another SDK created has nullable salt and commitment columns, and
 // the Rust SDK redacts the salt to NULL. Reading such a row must not fail.
 func TestForm2_NullSaltReadsAsEmpty(t *testing.T) {
-	db, err := sql.Open("sqlite", ":memory:")
-	if err != nil {
-		t.Fatalf("sqlite open: %v", err)
-	}
-	defer db.Close()
 	// The Go table, with the two columns nullable as Python, JS and Rust
 	// create them.
-	if _, err := db.Exec(`CREATE TABLE audit_null_salt (
+	path := filepath.Join(t.TempDir(), "a.db")
+	sqliteExec(t, path, `CREATE TABLE audit_null_salt (
     id TEXT PRIMARY KEY, origin_id TEXT NOT NULL, monotonic_seq INTEGER NOT NULL,
     timestamp TEXT NOT NULL, code TEXT NOT NULL, action TEXT NOT NULL,
     severity TEXT NOT NULL, service_id TEXT NOT NULL, source_node_id TEXT NOT NULL,
@@ -138,24 +129,15 @@ func TestForm2_NullSaltReadsAsEmpty(t *testing.T) {
     pii_in_detail INTEGER NOT NULL DEFAULT 0, shipped_at TEXT,
     wire_version TEXT NOT NULL DEFAULT '1', hash TEXT NOT NULL DEFAULT '',
     prev_hash TEXT NOT NULL DEFAULT '', canonical_form_id TEXT NOT NULL DEFAULT '1',
-    detail_salt TEXT, detail_commitment TEXT)`); err != nil {
-		t.Fatalf("create table: %v", err)
-	}
-	store, err := NewSQLiteStore(db, "audit_null_salt")
-	if err != nil {
-		t.Fatalf("NewSQLiteStore: %v", err)
-	}
+    detail_salt TEXT, detail_commitment TEXT)`)
+	store := fileSQLiteStore(t, path, "audit_null_salt")
 	ctx := context.Background()
 
 	row := form2Vector(t)
 	if err := store.Insert(ctx, row); err != nil {
 		t.Fatalf("insert: %v", err)
 	}
-	if _, err := db.ExecContext(ctx,
-		"UPDATE audit_null_salt SET detail = 'null', detail_salt = NULL WHERE id = ?",
-		row.ID); err != nil {
-		t.Fatalf("redact: %v", err)
-	}
+	sqliteExec(t, path, "UPDATE audit_null_salt SET detail = 'null', detail_salt = NULL WHERE id = ?", row.ID)
 
 	rows, err := store.Query(ctx, Filter{Limit: 10})
 	if err != nil {

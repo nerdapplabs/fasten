@@ -1,7 +1,6 @@
 package fasten
 
 import (
-	"database/sql"
 	"testing"
 
 	_ "modernc.org/sqlite"
@@ -54,15 +53,7 @@ func TestStreamStore_PurgeNoneWhenAllNewer(t *testing.T) {
 // later reads.
 func TestStreamStore_PurgeReflectedInReads(t *testing.T) {
 	resetGlobals(t)
-	db, err := sql.Open("sqlite", ":memory:")
-	if err != nil {
-		t.Fatalf("sql.Open: %v", err)
-	}
-	t.Cleanup(func() { db.Close() })
-	syslogStore, err := NewStreamStore(db, "syslog")
-	if err != nil {
-		t.Fatalf("NewStreamStore: %v", err)
-	}
+	syslogStore := newStreamStore(t, "syslog")
 	if err := Init(Config{ServiceID: "svc", NodeID: "node", SyslogStore: syslogStore}); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
