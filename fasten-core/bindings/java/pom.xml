@@ -6,12 +6,12 @@
     <modelVersion>4.0.0</modelVersion>
 
     <groupId>sh.fasten</groupId>
-    <artifactId>fasten-store-core</artifactId>
+    <artifactId>fasten-core</artifactId>
     <version>0.1.0</version>
     <packaging>jar</packaging>
 
-    <name>fasten-store-core</name>
-    <description>Java binding for libfasten_store_core: SQLite and PostgreSQL audit store via C ABI</description>
+    <name>fasten-core</name>
+    <description>Java binding for libfasten_core: SQLite and PostgreSQL audit store via C ABI</description>
     <url>https://fasten.sh</url>
 
     <licenses>

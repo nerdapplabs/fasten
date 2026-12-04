@@ -322,6 +322,12 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   removed: use the Python, Go, JS or Swift SDK, which call the store's C
   ABI themselves. The Java binding stays.
 
+### Changed: fasten-core's Java binding is named fasten-core
+
+- Java binding (`fasten-core/bindings/java`): the artifact is
+  `sh.fasten:fasten-core`, it loads `libfasten_core`, and
+  `FASTEN_CORE_LIB` gives the library's path.
+
 ### Changed: C++'s audit stores are fasten-core's
 
 - C++: `SqliteStore` and `PostgresStore` are fasten-core's stores, with the
