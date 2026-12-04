@@ -4,7 +4,8 @@
 use pg::types::ToSql;
 
 use super::postgres::{
-    check_pool_size, connect_client, connection_lost, reconnect_failed, Pool, DEFAULT_POOL_SIZE, VALID_TIMEOUT,
+    check_pool_size, connect_client, connect_readonly_client, connection_lost, readable_columns, reconnect_failed, Pool,
+    DEFAULT_POOL_SIZE, VALID_TIMEOUT,
 };
 use super::stream::{
     count_sql, ddl, insert_sql, lifted_values, purge_sql, search_sql, select_sql, StreamFilter, StreamParam,
@@ -25,6 +26,7 @@ pub struct PostgresStreamStore {
     table: String,
     insert_sql: String,
     pool: Pool<pg::Client>,
+    readonly: bool,
 }
 
 impl std::fmt::Debug for PostgresStreamStore {
@@ -49,8 +51,8 @@ fn refs(boxed: &[Box<dyn ToSql + Sync>]) -> Vec<&(dyn ToSql + Sync)> {
 }
 
 /// A client to replace a lost or closed one.
-fn reconnect(dsn: &str) -> Result<pg::Client, Error> {
-    connect_client(dsn).map_err(|e| reconnect_failed(&e))
+fn reconnect(dsn: &str, readonly: bool) -> Result<pg::Client, Error> {
+    if readonly { connect_readonly_client(dsn) } else { connect_client(dsn) }.map_err(|e| reconnect_failed(&e))
 }
 
 impl PostgresStreamStore {
@@ -62,8 +64,8 @@ impl PostgresStreamStore {
     }
 
     /// [`PostgresStreamStore::connect`], with at most `pool_size`
-    /// connections (at least one, at most
-    /// [`MAX_POOL_SIZE`](super::postgres::MAX_POOL_SIZE)).
+    /// connections, 1 to [`MAX_POOL_SIZE`](super::postgres::MAX_POOL_SIZE);
+    /// any other size is `Error::BadOption`.
     pub fn connect_pooled(dsn: &str, table: &str, pool_size: usize) -> Result<Self, Error> {
         validate_table_name(table)?;
         check_pool_size(pool_size)?;
@@ -72,7 +74,35 @@ impl PostgresStreamStore {
         let insert_sql = insert_sql(table, |n| format!("${n}"))?;
         let mut client = connect_client(dsn)?;
         bootstrap(&mut client, table, schema, &ddl)?;
-        Ok(Self { dsn: dsn.to_string(), table: table.to_string(), insert_sql, pool: Pool::new(pool_size, client) })
+        Ok(Self { dsn: dsn.to_string(), table: table.to_string(), insert_sql, pool: Pool::new(pool_size, client), readonly: false })
+    }
+
+    /// Open an existing stream table read-only: nothing is created or
+    /// altered, and inserts and purges are refused, by the store and by the
+    /// session. A missing table, one without the stream columns, and one
+    /// this role may not read are errors. The table is found along the
+    /// `search_path`.
+    pub fn connect_readonly(dsn: &str, table: &str) -> Result<Self, Error> {
+        validate_table_name(table)?;
+        let (schema, bare) = split_table(table);
+        let insert_sql = insert_sql(table, |n| format!("${n}"))?;
+        let mut client = connect_readonly_client(dsn)?;
+        let types = readable_columns(&mut client, table, bare, schema, |n| super::schema::STREAM_COLUMNS.iter().any(|c| c.name == n))?;
+        let missing = super::stream::missing_columns(|c| types.iter().any(|(n, _)| n == c));
+        if !missing.is_empty() {
+            return Err(Error::Store(format!("{table} is not a log table: no {}", missing.join(", "))));
+        }
+        Ok(Self {
+            dsn: dsn.to_string(),
+            table: table.to_string(),
+            insert_sql,
+            pool: Pool::new(DEFAULT_POOL_SIZE, client),
+            readonly: true,
+        })
+    }
+
+    fn writable(&self) -> Result<(), Error> {
+        if self.readonly { Err(super::stream::read_only(&self.table)) } else { Ok(()) }
     }
 
     /// Run `f` on the connection, opening one first when there is none or it
@@ -82,11 +112,11 @@ impl PostgresStreamStore {
     /// call that cannot run again.
     fn call<T>(&self, retry: bool, f: impl Fn(&mut pg::Client) -> Result<T, pg::Error>) -> Result<T, Error> {
         let healthy = |c: &mut pg::Client| !c.is_closed() && (retry || c.is_valid(VALID_TIMEOUT).is_ok());
-        let mut guard = self.pool.take(healthy, || reconnect(&self.dsn))?;
+        let mut guard = self.pool.take(healthy, || reconnect(&self.dsn, self.readonly))?;
         for attempt in 0..2 {
             if guard.as_ref().is_none_or(pg::Client::is_closed) {
                 *guard = None;
-                *guard = Some(reconnect(&self.dsn)?);
+                *guard = Some(reconnect(&self.dsn, self.readonly)?);
             }
             let Some(client) = guard.as_mut() else { break };
             match f(client) {
@@ -127,6 +157,7 @@ fn bootstrap(client: &mut pg::Client, table: &str, schema: Option<&str>, ddl: &[
 
 impl StreamStore for PostgresStreamStore {
     fn insert(&self, payload: &StreamPayload) -> Result<(), Error> {
+        self.writable()?;
         // A NULL is bound with its column's type: INTEGER for status.
         let mut values: Vec<Box<dyn ToSql + Sync>> = lifted_values(payload.row())
             .iter()
@@ -157,11 +188,15 @@ impl StreamStore for PostgresStreamStore {
     }
 
     fn search_payloads(&self, q: &str, since: &str, until: Option<&str>, limit: u32) -> Result<Vec<String>, Error> {
+        if super::term_matches_nothing(q) {
+            return Ok(Vec::new());
+        }
         let (sql, values) = search_sql(&self.table, q, since, until, limit, true);
         self.texts(&sql, &values)
     }
 
     fn purge(&self, before: &str) -> Result<u64, Error> {
+        self.writable()?;
         let (sql, cutoff) = purge_sql(&self.table, before, "$1")?;
         self.call(false, |c| c.execute(sql.as_str(), &[&cutoff]))
     }

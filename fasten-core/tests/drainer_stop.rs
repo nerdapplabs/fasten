@@ -53,6 +53,7 @@ fn cfg(capacity: usize, retry: Duration) -> DrainerConfig {
         retry_max: retry,
         retry_jitter: false,
         max_attempts: 50,
+        ..DrainerConfig::default()
     }
 }
 
@@ -140,6 +141,20 @@ fn no_retry_after_stop() {
     assert_eq!(lost[0]["row_id"], "r-1");
     assert_eq!(lost[0]["error_type"], "CallbackFailed");
     assert!(!events.lock().unwrap().iter().any(|l| l.contains("audit_drain_dead_letter")));
+}
+
+/// A row in backoff when a bounded stop returns is not tried again: the
+/// host may free its store once the stop has returned.
+#[test]
+fn no_retry_after_a_bounded_stop_returns() {
+    let store = TestStore::new(true, Duration::ZERO);
+    let attempts = store.attempts.clone();
+    let d = Drainer::new(Box::new(store), cfg(4, Duration::from_secs(10)));
+    d.enqueue(row("r-1"));
+    thread::sleep(Duration::from_millis(50)); // first attempt failed, now backing off
+    let report = d.stop_within(Duration::ZERO);
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(attempts.load(Ordering::SeqCst), 1, "retried after stop: {report:?}");
 }
 
 /// Blocks in insert until released, then panics.

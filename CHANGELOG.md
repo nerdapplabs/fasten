@@ -281,6 +281,11 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   reads do not wait for each other or for a write. Connections open as
   calls overlap; when the server refuses another, the call waits for one
   the store already has. Writes on one node still make one chain.
+- fasten-core: a bad options JSON when opening a store, such as a
+  `pool_size` outside 1 to 64 or an unknown key, is `FASTEN_ERR_BAD_JSON`
+  with a message starting `open options: `, as
+  `open options: pool_size must be 1 to 64`. Rust's `connect_pooled` on
+  either store refuses the same sizes with the same message.
 - Rust: `PostgresStreamStore` holds up to 4 connections, through
   fasten-core's store.
 
@@ -332,6 +337,107 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - fasten-core: `fasten-core/bindings/python`, `go`, `node` and `swift` are
   removed: use the Python, Go, JS or Swift SDK, which call the store's C
   ABI themselves. The Java binding stays.
+
+### Added: fasten-core caps the size of a value it redacts
+
+- fasten-core: `fasten_redact_opts` takes `max_bytes`: input longer than
+  that many bytes comes back as the truncation marker the SDKs write
+  (`_truncated`, `_truncated_bytes`, `_max_detail_bytes`, `_summary`), or
+  its summary string for a value that is not an object.
+- fasten-core: `fasten_redact_opts` takes `unredactable_marker`: input it
+  cannot redact comes back as `{"_redact_failed":true,"_summary":"<unredactable>"}`
+  (or `"<unredactable>"` for a value that is not an object) instead of an
+  error.
+- fasten-core: `fasten_redact_opts` and `fasten_redact_full` keep the
+  patterns they build for up to 16 sets of options, so redacting every
+  event with the same options compiles them once.
+
+### Added: fasten-core checks a code catalog without registering it
+
+- fasten-core: `fasten_catalog_validate(domain, codes_json,
+  out_normalized_json, out_err)` returns the verdict and error code
+  `fasten_register_codes` would, and on success the codes as
+  `fasten_meta_of` would return them. The registry is not changed. Rust:
+  `catalog::check_codes` and `CodeRegistry::validate` do the same.
+- fasten-core: `fasten_register_codes` registers a batch whole or not at
+  all, and a batch with several faults always reports the same one.
+- fasten-core: `fasten_register_codes` and `fasten_catalog_validate` refuse
+  a severity outside `debug`, `info`, `warn`, `error`, `critical` and a
+  `retention_class` outside `short`, `medium`, `long` with
+  `FASTEN_ERR_BAD_JSON`, and a code key given twice in the codes JSON with
+  `FASTEN_ERR_DUPLICATE_CODE`.
+- Go: `fasten.Register` refuses a `Severity` outside `debug`, `info`,
+  `warn`, `error`, `critical`, such as `"warning"`. An unset `Severity` is
+  `info`, as in a catalog file.
+
+### Added: fasten-core's drainer can take rows past capacity
+
+- fasten-core: `fasten_drainer_start` takes `"on_full": "warn_only"`: an
+  enqueue never waits, the queue grows past `capacity`, and capacity only
+  sets the `audit_queue_high_water` and `audit_queue_near_full` thresholds,
+  as in the JS drainer. Stats report `"capacity_semantics": "warn_only"`.
+  `"block"`, the default, waits for a slot. Rust: `DrainerConfig::on_full`.
+
+### Added: fasten-core closes its drainer within a deadline
+
+- fasten-core: `fasten_drainer_close_within(store, timeout_ms,
+  out_report_json, out_err)` closes the drainer as `fasten_drainer_close`
+  does but returns by the deadline even when the store is stuck in an
+  insert. The rows still queued and the one in that insert are reported
+  with `audit_drain_lost_at_stop` (`error_type` `stop_timeout`) and in the
+  report's `lost_row_ids`; the thread left behind finishes its insert
+  without calling the host again. Until it does, `fasten_drainer_start` on
+  that store returns `FASTEN_ERR_DRAINER_STOPPED`. Rust:
+  `Drainer::stop_within`.
+- fasten-core: a row the drain thread has taken but not begun to insert,
+  or is waiting out a retry backoff for, when `fasten_drainer_close_within`
+  gives up is not tried, so the only insert after the close has returned
+  is the one already begun.
+- fasten-core: `fasten_drainer_start` on another thread while
+  `fasten_drainer_close_within` is still waiting on a stuck insert returns
+  `FASTEN_ERR_DRAINER_STOPPED`, as it does once the close has returned.
+
+### Added: fasten-core mints event ids and sentinel request ids
+
+- fasten-core: `fasten_mint_id(kind, service_id, out_id, out_err)` mints an
+  event id (`evt-` and 20 hex digits) or a sentinel request id
+  (`boot-`, `sched-`, `bg-`, `lib-` or `orphan-`, then the service id and 12
+  hex digits) from the system's cryptographic random source. Rust:
+  `row::mint_event_id` and `row::mint_sentinel`.
+
+### Added: fasten-core builds the audit row for an emit
+
+- fasten-core: `fasten_row_build(input_json, out_row_json, out_err)` builds
+  the unsealed row an emit produces from the emit's fields, the service's
+  identity, the code's meta and the redaction options: ids, timestamp,
+  defaults, the PII passthrough and its markers, and redaction with the size
+  cap, with the detail's number tokens and strings kept as written. Rust:
+  `row::build`, and `redact::redact_with` for the `fasten_redact_opts` path.
+- fasten-core: a detail nested deeper than 127 levels, more than its row
+  can hold and still seal and verify, gets the truncation marker when over
+  `max_bytes`, else the unredactable marker when `unredactable_marker` is
+  set, rather than failing the build. For a PII code only the passthrough
+  keys count. `fasten_store_insert`, `fasten_store_insert_returning` and
+  `fasten_drainer_enqueue` refuse a row holding such a detail with
+  `FASTEN_ERR_BAD_JSON`.
+- Rust: `emit` builds its rows through fasten-core. A detail nested deeper
+  than fasten-core redacts is the unredactable marker, and the emit goes
+  through.
+
+### Fixed: fasten-core redaction keeps number tokens and strings as written
+
+- fasten-core: `fasten_redact`, `fasten_redact_full`, `fasten_redact_opts`
+  and their `_buf` variants write every number and string they do not
+  redact as it is in the input: an integer past 64 bits keeps its digits,
+  `75.0` stays `75.0`, `-0` and `1E+2` are kept, and an unpaired surrogate
+  such as `"\udcff"` is kept instead of failing the call. Keys stay sorted
+  and non-ASCII text stays unescaped.
+
+### Changed: fasten-core's Java binding is named fasten-core
+
+- Java binding (`fasten-core/bindings/java`): the artifact is
+  `sh.fasten:fasten-core`, it loads `libfasten_core`, and
+  `FASTEN_CORE_LIB` gives the library's path.
 
 ### Changed: Swift's audit store is fasten-core's, and seals rows
 
@@ -489,7 +595,7 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - Rust: `PostgresStore` is fasten-core's PostgreSQL store, as `SqliteStore`
   is SQLite's; the SDK does not depend on the `postgres` crate. It holds up
   to 4 connections; `PostgresStore::with_pool_size`
-  sets another number, at most 64.
+  sets another number, 1 to 64.
 - Rust: a new PostgreSQL table enforces one row per node and seq with
   `uq_<table>_node_seq`, and gets the `unshipped` and `pii` indexes.
 - Rust: a write whose connection ends during COMMIT runs once more on a
@@ -561,6 +667,16 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   WAL.
 - fasten-core and Rust: search on SQLite, audit and log stores alike,
   ignores case for every letter, as on PostgreSQL: `école` finds `ÉCOLE`.
+- fasten-core and Rust: a search term holding a NUL matches no row, on
+  SQLite and PostgreSQL, audit and log stores alike.
+- fasten-core: `fasten_stream_search_json` takes a log search's terms as a
+  JSON object, so a term can hold a NUL, which the C string
+  `fasten_stream_search` takes cannot.
+- fasten-core: `fasten_stream_open_readonly` opens an existing log table
+  without creating or altering anything, and refuses inserts and purges, so
+  a health check can probe a log table with read-only credentials. A
+  missing file or table is an error rather than a new empty table, and so
+  is a table without the log columns.
 - fasten-core: a PostgreSQL store that loses its connection and cannot
   connect again reports `cannot connect again (postgres <SQLSTATE>)` (or
   `(tls)`), such as `(postgres 53300)` for too many clients, leaving out

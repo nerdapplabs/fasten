@@ -184,6 +184,18 @@ impl Json {
         Ok(value)
     }
 
+    /// Parse a row's detail as it is parsed inside its row, one level
+    /// down: a detail this takes keeps its row within the nesting limit.
+    pub fn parse_detail(text: &str) -> Result<Json, ChainError> {
+        let mut p = Parser { src: text, pos: 0 };
+        let value = p.value(1)?;
+        p.skip_ws();
+        if p.pos != text.len() {
+            return Err(p.err("trailing characters"));
+        }
+        Ok(value)
+    }
+
     /// Parse a JSON array of values, such as a batch of rows, as [`Json::parse`]
     /// does, with each item nested no deeper than it may be on its own: a row
     /// that seals on its own then verifies in a batch.
@@ -204,7 +216,9 @@ impl Json {
     /// The members of the JSON object `text`, each as its text in `text`:
     /// the whole `"key": value` member, and the value alone. Parsed as
     /// [`Json::parse`] parses, except that a repeated key is an error, as
-    /// `serde` refuses one in a row. Text that is not an object is an error.
+    /// `serde` refuses one in a row, and a value is checked to be well formed
+    /// at any depth, so one nested past [`Json::parse`]'s limit is left for
+    /// its reader to refuse or not. Text that is not an object is an error.
     pub fn object_members(text: &str) -> Result<BTreeMap<JsonString, (&str, &str)>, ChainError> {
         let mut p = Parser { src: text, pos: 0 };
         p.skip_ws();
@@ -231,7 +245,7 @@ impl Json {
                 p.pos += 1;
                 p.skip_ws();
                 let value = p.pos;
-                p.value(1)?;
+                p.skip()?;
                 if members.insert(key, (&text[start..p.pos], &text[value..p.pos])).is_some() {
                     p.pos = start;
                     return Err(p.err("duplicate object key"));
@@ -275,6 +289,17 @@ impl Json {
         match self {
             Json::Array(items) => Some(items),
             _ => None,
+        }
+    }
+
+    /// Whether every number in the value is one `serde` reads: not `NaN`,
+    /// `Infinity` or past the f64 range.
+    pub fn is_finite(&self) -> bool {
+        match self {
+            Json::Number(tok) => tok.parse::<f64>().is_ok_and(f64::is_finite),
+            Json::Array(items) => items.iter().all(Json::is_finite),
+            Json::Object(map) => map.values().all(Json::is_finite),
+            Json::Null | Json::Bool(_) | Json::String(_) => true,
         }
     }
 }
@@ -337,6 +362,69 @@ impl Parser<'_> {
             Some(_) => Err(self.err("unexpected character")),
             None => Err(self.err("unexpected end")),
         }
+    }
+
+    /// Step over one value, checking it is well formed, without building it
+    /// and without a depth limit: the open containers are kept on a heap
+    /// stack, not the call stack.
+    fn skip(&mut self) -> Result<(), ChainError> {
+        let mut open: Vec<u8> = Vec::new();
+        loop {
+            self.skip_ws();
+            match self.peek() {
+                Some(c @ (b'{' | b'[')) => {
+                    let close = if c == b'{' { b'}' } else { b']' };
+                    self.pos += 1;
+                    self.skip_ws();
+                    if self.peek() == Some(close) {
+                        self.pos += 1;
+                    } else {
+                        open.push(close);
+                        if close == b'}' {
+                            self.key()?;
+                        }
+                        continue;
+                    }
+                }
+                _ => {
+                    self.value(0)?;
+                }
+            }
+            loop {
+                let Some(&close) = open.last() else { return Ok(()) };
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => {
+                        self.pos += 1;
+                        if close == b'}' {
+                            self.key()?;
+                        }
+                        break;
+                    }
+                    Some(c) if c == close => {
+                        self.pos += 1;
+                        open.pop();
+                    }
+                    _ if close == b'}' => return Err(self.err("expected ',' or '}'")),
+                    _ => return Err(self.err("expected ',' or ']'")),
+                }
+            }
+        }
+    }
+
+    /// An object key and its `:`.
+    fn key(&mut self) -> Result<(), ChainError> {
+        self.skip_ws();
+        if self.peek() != Some(b'"') {
+            return Err(self.err("expected an object key"));
+        }
+        self.string()?;
+        self.skip_ws();
+        if self.peek() != Some(b':') {
+            return Err(self.err("expected ':'"));
+        }
+        self.pos += 1;
+        Ok(())
     }
 
     fn literal(&mut self, word: &str, value: Json) -> Result<Json, ChainError> {
@@ -536,6 +624,9 @@ const STORED: Canon = Canon { py_numbers: false, escape_del: true, ascii: false 
 const GO_RAW_DEL: Canon = Canon { py_numbers: false, escape_del: false, ascii: true };
 // DEL written raw with CPython's numbers, which Python's verifier accepts.
 const PY_RAW_DEL: Canon = Canon { py_numbers: true, escape_del: false, ascii: true };
+// Numbers as stored and text as it is with DEL raw: what serde_json writes
+// for a string, so redacted text reads as it did through serde_json.
+const PLAIN: Canon = Canon { py_numbers: false, escape_del: false, ascii: false };
 
 impl Canon {
     fn render(self, v: &Json) -> String {
@@ -618,6 +709,14 @@ impl Canon {
 /// are escaped. Parsing the text gives `v` back.
 pub fn stored_json(v: &Json) -> String {
     STORED.render(v)
+}
+
+/// `v` as redaction writes it: sorted keys, no whitespace, each number
+/// token as it is held and text as it is. Only `"`, `\`, control
+/// characters and an unpaired surrogate are escaped, as `serde_json` escapes
+/// a string. Parsing the text gives `v` back.
+pub fn plain_json(v: &Json) -> String {
+    PLAIN.render(v)
 }
 
 /// Canonical JSON of `v`: sorted keys, no whitespace, non-ASCII and DEL

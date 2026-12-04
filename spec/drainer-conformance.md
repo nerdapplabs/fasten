@@ -311,7 +311,7 @@ these fields:
 | `last_error` | string\|null | Error string from the most recent failure, null when healthy |
 | `dead_lettered_total` | int | Total rows moved to the DLQ |
 | `dead_letter_depth` | int | Rows currently in the DLQ ring |
-| `capacity_semantics` | string | `"block"`: `put()` blocks when full. All SDKs except JS, which reports `"warn_only"` and never blocks. |
+| `capacity_semantics` | string | `"block"`: `put()` blocks when full. All SDKs except JS, which reports `"warn_only"` and never blocks. fasten-core's drainer reports `"warn_only"` when started with `"on_full": "warn_only"` and then never blocks either. |
 
 `dead_letter_depth` is bounded by an internal ring of 10 entries. Once the
 ring is full, the oldest entry is dropped.
@@ -547,6 +547,10 @@ first five delays are 100 ms, 200 ms, 400 ms, 800 ms and 1600 ms.
    may release that callback once stop returns; if it takes longer than
    the stop timeout, emit `audit_drain_stop_slow`. Other implementations
    MAY join with a short timeout.
+   fasten-core's `fasten_drainer_close_within` is the bounded form: at
+   its deadline it reports the rows still queued and the one in the
+   store call lost, and leaves the thread to finish that call without
+   calling the host again.
 
 A row that fails its shutdown attempt, or is still unstored when the
 shutdown timeout passes, is reported with `audit_drain_lost_at_stop`, not

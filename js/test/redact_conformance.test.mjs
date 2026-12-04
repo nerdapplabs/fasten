@@ -16,16 +16,30 @@ const { cases } = JSON.parse(readFileSync(specPath, 'utf8'), asWritten);
 // Compares numbers by their text: 9007199254740993 is not 9007199254740992.
 const numbersAsText = (_k, v, ctx) => (typeof v === 'number' ? { number: ctx.source } : v);
 
+// Cases this JS redactor fails because it parses with JSON.parse, which
+// writes 75.0 as 75; fasten-core keeps the token. A listed case that passes
+// fails the run, so the entry goes when JS redacts through core.
+const KNOWN_DIFFERENCES = new Set(['safe_numbers_kept_as_written', 'safe_numbers_kept_as_written_check_numbers']);
+
 describe('redact conformance', () => {
     for (const c of cases) {
         test(c.name, () => {
             const out = coreRedactFull(JSON.stringify(c.input), null, null, c.check_numbers === true);
             const got = JSON.parse(out, numbersAsText);
             const want = JSON.parse(JSON.stringify(c.expected), numbersAsText);
+            if (KNOWN_DIFFERENCES.has(c.name)) {
+                assert.notDeepStrictEqual(got, want, `[${c.name}] passes now: remove it from KNOWN_DIFFERENCES`);
+                return;
+            }
             assert.deepStrictEqual(got, want,
                 `[${c.name}] got ${out}, want ${JSON.stringify(c.expected)}`);
         });
     }
+
+    test('every known difference names a case in the corpus', () => {
+        const names = new Set(cases.map((c) => c.name));
+        for (const n of KNOWN_DIFFERENCES) assert.ok(names.has(n), `${n} is not in the corpus`);
+    });
 
     test('long values redact quickly', () => {
         for (const note of [

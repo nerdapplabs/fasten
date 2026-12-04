@@ -87,8 +87,8 @@ impl PostgresStore {
         Self::with_pool_size(dsn, table, fasten_core::store::postgres::DEFAULT_POOL_SIZE)
     }
 
-    /// [`PostgresStore::new`], holding up to `pool_size` connections (at
-    /// least one) instead of four.
+    /// [`PostgresStore::new`], holding up to `pool_size` connections (1 to
+    /// 64) instead of four.
     pub fn with_pool_size(dsn: &str, table: impl Into<String>, pool_size: usize) -> Result<Self, crate::Error> {
         let table = table.into();
         let inner = off_runtime(|| fasten_core::PostgresStore::connect_pooled(dsn, &table, pool_size)).map_err(|e| match e {
@@ -124,7 +124,7 @@ mod tests {
             .err()
             .expect("must fail")
             .to_string();
-        assert!(err.contains("pool size"), "{err}");
+        assert!(err.ends_with("open options: pool_size must be 1 to 64"), "{err}");
     }
 
     use super::*;

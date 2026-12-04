@@ -192,7 +192,7 @@ pub trait StreamStore: Send + Sync {
 
     /// The payload texts of rows within `[since, until]` whose payload holds
     /// `q`, ignoring case, newest first, at most `limit` (0 for all). `%`,
-    /// `_` and `\` in `q` match literally.
+    /// `_` and `\` in `q` match literally; a `q` with a NUL matches no row.
     fn search_payloads(&self, q: &str, since: &str, until: Option<&str>, limit: u32) -> Result<Vec<String>, Error>;
 
     /// Delete rows with a timestamp before `before` and return how many.
@@ -261,6 +261,18 @@ pub(crate) fn search_sql(
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) fn purge_sql(table: &str, before: &str, placeholder: &str) -> Result<(String, String), Error> {
     Ok((format!("DELETE FROM {table} WHERE timestamp < {placeholder}"), super::purge_cutoff(before)?))
+}
+
+/// The stream columns a table lacks, by `has`, in table order.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn missing_columns(has: impl Fn(&str) -> bool) -> Vec<&'static str> {
+    super::schema::STREAM_COLUMNS.iter().map(|c| c.name).filter(|c| !has(c)).collect()
+}
+
+/// The error for a write to a store opened read-only.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn read_only(table: &str) -> Error {
+    Error::Store(format!("{table} was opened read-only"))
 }
 
 /// The row as payload text: compact JSON, non-ASCII left as it is, as the

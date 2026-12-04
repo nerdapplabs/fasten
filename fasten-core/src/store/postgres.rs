@@ -33,14 +33,20 @@ struct Inner {
 
 impl Inner {
     fn connect(dsn: &str, insert_sql: &str, readonly: bool) -> Result<Self, Error> {
-        let mut client = connect_client(dsn)?;
         if readonly {
-            client.batch_execute("SET default_transaction_read_only = on")?;
-            return Ok(Self { client, stmt: None });
+            return Ok(Self { client: connect_readonly_client(dsn)?, stmt: None });
         }
+        let mut client = connect_client(dsn)?;
         let stmt = client.prepare(insert_sql)?;
         Ok(Self { client, stmt: Some(stmt) })
     }
+}
+
+/// A client whose session refuses writes, for a read-only store.
+pub(crate) fn connect_readonly_client(dsn: &str) -> Result<pg::Client, Error> {
+    let mut client = connect_client(dsn)?;
+    client.batch_execute("SET default_transaction_read_only = on")?;
+    Ok(client)
 }
 
 /// A failed reconnect, reported by kind and SQLSTATE only: the driver's
@@ -289,10 +295,11 @@ pub const DEFAULT_POOL_SIZE: usize = 4;
 /// allocation.
 pub const MAX_POOL_SIZE: usize = 64;
 
-/// `pool_size` refused above [`MAX_POOL_SIZE`], before anything connects.
+/// `pool_size` refused when 0 or above [`MAX_POOL_SIZE`], before anything
+/// connects, with the message an open's options JSON gets for it.
 pub(crate) fn check_pool_size(pool_size: usize) -> Result<(), Error> {
-    if pool_size > MAX_POOL_SIZE {
-        return Err(Error::Store(format!("pool size {pool_size} is above the most a store takes, {MAX_POOL_SIZE}")));
+    if pool_size == 0 || pool_size > MAX_POOL_SIZE {
+        return Err(Error::BadOption(format!("pool_size must be 1 to {MAX_POOL_SIZE}")));
     }
     Ok(())
 }
@@ -425,9 +432,9 @@ impl PostgresStore {
         Self::connect_pooled(dsn, table, DEFAULT_POOL_SIZE)
     }
 
-    /// [`PostgresStore::connect`], with at most `pool_size` connections
-    /// (at least one, at most [`MAX_POOL_SIZE`]): calls that overlap run on
-    /// their own connections.
+    /// [`PostgresStore::connect`], with at most `pool_size` connections, 1
+    /// to [`MAX_POOL_SIZE`] (any other size is `Error::BadOption`): calls
+    /// that overlap run on their own connections.
     pub fn connect_pooled(dsn: &str, table: &str, pool_size: usize) -> Result<Self, Error> {
         validate_table_name(table)?;
         check_pool_size(pool_size)?;
@@ -458,30 +465,9 @@ impl PostgresStore {
         let insert_sql = build_insert_sql(table, &[]);
         let inner = Inner::connect(dsn, &insert_sql, true)?;
         let mut client = inner.client;
-        let info = column_info(&mut client, bare, schema)?;
-        if info.iter().all(|(_, _, readable)| !readable) {
-            // Missing, or not granted at all: let Postgres say which.
-            let why = match client.batch_execute(&format!("SELECT 1 FROM {table} LIMIT 0")) {
-                Err(e) if e.code() == Some(&pg::error::SqlState::UNDEFINED_TABLE) => "does not exist".to_owned(),
-                Err(e) => format!("cannot be read: {}", e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_owned())),
-                Ok(()) => "has no columns this role can see".to_owned(),
-            };
-            return Err(Error::Store(format!("table {table} {why}")));
-        }
         // An audit column the role cannot read would be read as missing: a
         // sealed table would verify with nothing sealed.
-        let unreadable: Vec<&str> = info
-            .iter()
-            .filter(|(n, _, readable)| !readable && SELECT_COLUMNS.split(',').any(|c| c == n))
-            .map(|(n, _, _)| n.as_str())
-            .collect();
-        if !unreadable.is_empty() {
-            return Err(Error::Store(format!(
-                "this role cannot read column {} of {table}; grant SELECT on the whole table",
-                unreadable.join(", ")
-            )));
-        }
-        let types: Vec<(String, String)> = info.into_iter().map(|(n, t, _)| (n, t)).collect();
+        let types = readable_columns(&mut client, table, bare, schema, |n| SELECT_COLUMNS.split(',').any(|c| c == n))?;
         let addable = added_columns(true);
         let missing = missing_required(&addable, |c| types.iter().any(|(n, _)| n == c));
         if !missing.is_empty() {
@@ -762,6 +748,9 @@ impl Store for PostgresStore {
     }
 
     fn search_rows(&self, s: &AuditSearch) -> Result<Vec<ReplicatedRow>, Error> {
+        if super::term_matches_nothing(&s.q) {
+            return Ok(Vec::new());
+        }
         // A TIMESTAMPTZ column is never NULL-coalesced to text.
         let ts = if self.tz.timestamp { "timestamp" } else { "COALESCE(timestamp, '')" };
         // E'\\' is one backslash whatever standard_conforming_strings says.
@@ -1353,6 +1342,37 @@ fn column_info(
         &[&schema.map(str::to_lowercase), &bare.to_lowercase()],
     )?;
     Ok(rows.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect())
+}
+
+/// The columns of an existing `table` and their types, for a read-only
+/// store. A missing table, one this role may read no column of, and one
+/// with a `needed` column the role may not read are errors.
+pub(crate) fn readable_columns(
+    client: &mut pg::Client,
+    table: &str,
+    bare: &str,
+    schema: Option<&str>,
+    needed: impl Fn(&str) -> bool,
+) -> Result<Vec<(String, String)>, Error> {
+    let info = column_info(client, bare, schema)?;
+    if info.iter().all(|(_, _, readable)| !readable) {
+        // Missing, or not granted at all: let Postgres say which.
+        let why = match client.batch_execute(&format!("SELECT 1 FROM {table} LIMIT 0")) {
+            Err(e) if e.code() == Some(&pg::error::SqlState::UNDEFINED_TABLE) => "does not exist".to_owned(),
+            Err(e) => format!("cannot be read: {}", e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_owned())),
+            Ok(()) => "has no columns this role can see".to_owned(),
+        };
+        return Err(Error::Store(format!("table {table} {why}")));
+    }
+    let unreadable: Vec<&str> =
+        info.iter().filter(|(n, _, readable)| !readable && needed(n)).map(|(n, _, _)| n.as_str()).collect();
+    if !unreadable.is_empty() {
+        return Err(Error::Store(format!(
+            "this role cannot read column {} of {table}; grant SELECT on the whole table",
+            unreadable.join(", ")
+        )));
+    }
+    Ok(info.into_iter().map(|(n, t, _)| (n, t)).collect())
 }
 
 /// Refuse a TIMESTAMPTZ `timestamp` that keeps fewer than 6 fractional

@@ -107,6 +107,36 @@ pub unsafe extern "C" fn fasten_stream_open(
     })
 }
 
+/// Open an existing stream table read-only and set `out_store` to its
+/// handle: nothing is created or altered, and inserts and purges are
+/// refused. A missing table is an error.
+#[no_mangle]
+pub unsafe extern "C" fn fasten_stream_open_readonly(
+    backend: *const c_char,
+    connstr: *const c_char,
+    table: *const c_char,
+    out_store: *mut *mut FastenStreamHandle,
+    out_err: *mut *mut c_char,
+) -> FastenErrorCode {
+    open_into(out_store, out_err, || {
+        let backend = read_req(backend)?;
+        let connstr = read_req(connstr)?;
+        let table = read_req(table)?;
+        #[cfg(not(any(feature = "sqlite", feature = "postgres")))]
+        let _ = (connstr, table);
+        let store: Box<dyn StreamStore> = match backend {
+            #[cfg(feature = "sqlite")]
+            "sqlite" => Ok(Box::new(crate::store::stream_sqlite::SqliteStreamStore::open_readonly(connstr, table)?)
+                as Box<dyn StreamStore>),
+            #[cfg(feature = "postgres")]
+            "postgres" => Ok(Box::new(crate::store::stream_postgres::PostgresStreamStore::connect_readonly(connstr, table)?)
+                as Box<dyn StreamStore>),
+            other => Err(Error::UnknownBackend(other.to_owned())),
+        }?;
+        Ok(Box::into_raw(Box::new(FastenStreamHandle { store, gate: Gate::default() })))
+    })
+}
+
 /// Close a stream store. New calls are refused from here on; close waits for
 /// calls already running on other threads, then frees the handle. Safe with
 /// NULL.
@@ -206,6 +236,37 @@ pub unsafe extern "C" fn fasten_stream_search(
         }
         let (q, since, until) = (read_req(q)?, read_req(since)?, read_opt(until)?);
         payload_array(&h.store.search_payloads(q, since, until, limit)?)
+    });
+    finish(r, |json| set_error(out_rows_json, &json), out_err)
+}
+
+/// The terms of `fasten_stream_search_json`.
+#[derive(serde::Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct StreamSearch {
+    q: String,
+    since: String,
+    until: Option<String>,
+    limit: u32,
+}
+
+/// `fasten_stream_search` with its terms as a JSON object: `q`, `since`,
+/// `until` and `limit`, each optional. A JSON string can hold a NUL, which a
+/// C string cannot.
+#[no_mangle]
+pub unsafe extern "C" fn fasten_stream_search_json(
+    handle: *mut FastenStreamHandle,
+    search_json: *const c_char,
+    out_rows_json: *mut *mut c_char,
+    out_err: *mut *mut c_char,
+) -> FastenErrorCode {
+    let r = guarded(|| {
+        let h = enter(handle)?;
+        if out_rows_json.is_null() {
+            return Err(Error::NullArg);
+        }
+        let s: StreamSearch = serde_json::from_str(read_req(search_json)?)?;
+        payload_array(&h.store.search_payloads(&s.q, &s.since, s.until.as_deref(), s.limit)?)
     });
     finish(r, |json| set_error(out_rows_json, &json), out_err)
 }

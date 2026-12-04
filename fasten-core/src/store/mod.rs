@@ -128,6 +128,15 @@ impl AuditSearch {
     }
 }
 
+/// Whether a search term can match no row. A stored row is JSON text, which
+/// escapes a NUL, so a term with one matches nothing; `SQLite`'s LIKE would
+/// stop reading the pattern at it and match every row, and Postgres text
+/// cannot hold one.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn term_matches_nothing(q: &str) -> bool {
+    q.contains('\0')
+}
+
 /// A read's `limit` as a SQL LIMIT value: 0, no limit, is the largest
 /// BIGINT, which SQLite and Postgres both take. For the SDK's stores; not a
 /// stable API.
@@ -384,7 +393,7 @@ pub trait Store: Send + Sync {
     }
 
     /// A free-text search of `detail` (spec §9), newest first, each row with
-    /// its `pii_in_detail`.
+    /// its `pii_in_detail`. A `q` with a NUL matches no row.
     fn search_rows(&self, _s: &AuditSearch) -> Result<Vec<ReplicatedRow>, Error> {
         Err(Error::Unsupported("search_rows"))
     }

@@ -446,20 +446,18 @@ pub(crate) fn registry() -> &'static RwLock<HashMap<String, Meta>> {
 
 /// Register a batch of codes for a domain.
 ///
-/// The codes are validated by a fresh `fasten_core::catalog::CodeRegistry`
-/// so the rules live in one place, then added to this SDK's registry.
+/// The codes are validated by `fasten_core::catalog::check_codes` so the
+/// rules live in one place, then added to this SDK's registry.
 /// Nothing is added if any code fails.
 pub fn register<I>(domain: Domain, codes: I) -> Result<(), Error>
 where
     I: IntoIterator<Item = (String, Meta)>,
 {
-    use fasten_core::catalog::CodeRegistry as CoreReg;
     let codes: Vec<(String, Meta)> = codes.into_iter().collect();
 
-    // A throw-away registry, so the global one in fasten-core is untouched.
-    let core_map: HashMap<String, fasten_core::catalog::Meta> =
-        codes.iter().map(|(id, m)| (id.clone(), to_core_meta(m))).collect();
-    CoreReg::new().register(&domain, core_map).map_err(map_core_catalog_err)?;
+    // fasten-core's checks, without its global registry.
+    fasten_core::catalog::check_codes(&domain, codes.iter().map(|(id, m)| (id.clone(), to_core_meta(m))))
+        .map_err(map_core_catalog_err)?;
 
     // Reject codes registered by earlier calls.
     let mut guard = registry().write().expect("registry poisoned");
@@ -711,6 +709,7 @@ pub(crate) fn redact_value(
     }
 }
 
+#[cfg(test)]
 fn redact_detail(
     detail: HashMap<String, serde_json::Value>,
     extra: Option<&[String]>,
@@ -1199,65 +1198,32 @@ impl EmitBuilder {
 
     pub(crate) fn build_row(self, cfg: &Config) -> Result<Row, Error> {
         let meta = meta_of(&self.code).ok_or_else(|| Error::UnknownCode(self.code.clone()))?;
-        let hex = uuid::Uuid::new_v4().simple().to_string();
-        let id = format!("evt-{}", &hex[..20]);
-        let request_id = current_request_id().unwrap_or_else(mint_id);
-        let detail = if meta.pii_in_detail {
-            let passthrough: std::collections::HashSet<&str> =
-                meta.detail_passthrough_keys.iter().map(String::as_str).collect();
-            let kept: HashMap<String, serde_json::Value> = self
-                .detail
-                .into_iter()
-                .filter(|(k, _)| passthrough.contains(k.as_str()))
-                .collect();
-            let mut out = redact_detail(
-                kept,
-                cfg.extra_redact_keys.as_deref(),
-                cfg.redact_replacement.as_deref(),
-                cfg.redact_numbers == Some(true),
-            );
-            out.insert("_redacted".into(), serde_json::Value::String(REDACT_REPLACEMENT.into()));
-            out.insert("_pii_in_detail".into(), serde_json::Value::Bool(true));
-            out
-        } else {
-            redact_detail(
-                self.detail,
-                cfg.extra_redact_keys.as_deref(),
-                cfg.redact_replacement.as_deref(),
-                cfg.redact_numbers == Some(true),
-            )
-        };
-        let row = Row {
-            wire_version: "1".into(),
-            id: id.clone(),
-            origin_id: id,
-            // Spec §8: the store allocates the seq.
-            monotonic_seq: 0,
-            // Microseconds, the precision the stores keep (spec §4.3).
-            timestamp: chrono::SubsecRound::trunc_subsecs(Utc::now(), 6),
-            code: self.code,
-            action: meta.action,
-            severity: self.severity.unwrap_or(meta.severity),
-            service_id: cfg.service_id.clone(),
-            source_node_id: cfg.node_id.clone(),
-            tenant_id: cfg.tenant_id.clone(),
-            actor: self.actor,
-            actor_kind: self.actor_kind,
-            target: self.target,
-            category: meta.category,
-            domain: meta.domain,
-            method: self.method,
-            request_id,
-            detail,
-            pii_in_detail: meta.pii_in_detail,
-            prev_hash: String::new(),
-            hash: String::new(),
-            canonical_form_id: String::new(),
-            detail_salt: None,
-            detail_commitment: None,
-            shipped_at: None,
-        };
-        Ok(row)
+        // fasten-core builds the row as every SDK does: ids, timestamp, the
+        // PII passthrough and redaction.
+        let input = serde_json::json!({
+            "code": self.code,
+            "target": self.target,
+            "actor": self.actor,
+            "actor_kind": self.actor_kind,
+            "method": self.method,
+            "severity": self.severity.map(|s| s.to_string()),
+            "request_id": current_request_id(),
+            "service_id": cfg.service_id,
+            "source_node_id": cfg.node_id,
+            "tenant_id": cfg.tenant_id,
+            "meta": to_core_meta(&meta),
+            "redact": {
+                "extra_keys": cfg.extra_redact_keys.clone().unwrap_or_default(),
+                "replacement": cfg.redact_replacement.clone().unwrap_or_default(),
+                "check_numbers": cfg.redact_numbers == Some(true),
+                // An emit never fails on its detail.
+                "unredactable_marker": true,
+            },
+            "detail": self.detail,
+        });
+        let built = fasten_core::row::build(&input.to_string())
+            .map_err(|e| Error::InvalidConfig(format!("emit: {e}")))?;
+        parse_built_row(&built).map_err(|e| Error::InvalidConfig(format!("emit: {e}")))
     }
 
     /// Write `row` to stdout as an audit line. A row that cannot be
@@ -1300,6 +1266,22 @@ impl EmitBuilder {
         }
     }
 
+}
+
+/// The row fasten-core built, read a detail member at a time: serde's
+/// nesting limit counts from where it starts reading, and a detail as deep
+/// as fasten-core redacts is one level past it inside the row.
+fn parse_built_row(built: &str) -> Result<Row, Box<dyn std::error::Error>> {
+    use fasten_core::chain::Json;
+    let members = Json::object_members(built)?;
+    let mut fields: Vec<&str> = members.iter().filter(|(k, _)| **k != *"detail").map(|(_, (m, _))| *m).collect();
+    fields.push(r#""detail":{}"#);
+    let mut row: Row = serde_json::from_str(&format!("{{{}}}", fields.join(",")))?;
+    let detail = members.get("detail".as_bytes()).map_or("{}", |(_, v)| *v);
+    for (key, (_, value)) in Json::object_members(detail)? {
+        row.detail.insert(key.to_string_lossy(), serde_json::from_str(value)?);
+    }
+    Ok(row)
 }
 
 /// Query filter for reader implementations.
@@ -1670,6 +1652,26 @@ mod tests {
             let v = serde_json::to_value(&row).unwrap();
             assert_eq!(v["prev_hash"], serde_json::json!(""));
             assert_eq!(v["hash"], serde_json::json!(""));
+        }
+    }
+
+    /// A deeply nested detail never fails an emit: up to the depth
+    /// fasten-core redacts it is emitted as given, past it the detail is
+    /// the unredactable marker.
+    #[test]
+    fn deep_detail_is_emitted() {
+        register("deep".into(), [("DEEP_EVENT".into(), plain_meta("deep"))]).unwrap();
+        let cfg = Config { service_id: "svc-deep".into(), node_id: "n".into(), ..Default::default() };
+        let nested = |n: usize| (0..n).fold(serde_json::json!(1), |v, _| serde_json::json!({ "a": v }));
+        for n in [100, 125, 126] {
+            let detail = HashMap::from([("a".to_string(), nested(n))]);
+            let row = EmitBuilder::new("DEEP_EVENT", "t").detail(detail.clone()).build_row(&cfg).unwrap_or_else(|e| panic!("{n}: {e}"));
+            assert_eq!(row.detail, detail, "{n}");
+        }
+        for n in [127, 128, 200, 1000] {
+            let detail = HashMap::from([("a".to_string(), nested(n))]);
+            let row = EmitBuilder::new("DEEP_EVENT", "t").detail(detail).build_row(&cfg).unwrap_or_else(|e| panic!("{n}: {e}"));
+            assert_eq!(serde_json::to_value(&row.detail).unwrap(), serde_json::json!({"_redact_failed": true, "_summary": "<unredactable>"}), "{n}");
         }
     }
 

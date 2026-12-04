@@ -17,7 +17,7 @@ use std::collections::VecDeque;
 use std::io::Write;
 use std::panic;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,28 @@ const HW_ERR_PCT: f64 = 0.80;
 const DEGRADED_AFTER: usize = 5;
 const DLQ_RING_SIZE: usize = 10;
 
+/// What an enqueue does when `capacity` rows are already in flight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnFull {
+    /// Wait for a slot (back-pressure). Stats report `"block"`.
+    #[default]
+    Block,
+    /// Take the row at once, past capacity; capacity only sets the
+    /// high-water and near-full thresholds. Stats report `"warn_only"`, as
+    /// the JS drainer does.
+    WarnOnly,
+}
+
+impl OnFull {
+    pub fn capacity_semantics(self) -> &'static str {
+        match self {
+            OnFull::Block => "block",
+            OnFull::WarnOnly => "warn_only",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DrainerConfig {
     pub capacity: usize,
@@ -35,6 +57,7 @@ pub struct DrainerConfig {
     pub retry_max: Duration,
     pub retry_jitter: bool,
     pub max_attempts: usize,
+    pub on_full: OnFull,
 }
 
 impl Default for DrainerConfig {
@@ -45,6 +68,7 @@ impl Default for DrainerConfig {
             retry_max: Duration::from_secs(60),
             retry_jitter: true,
             max_attempts: 50,
+            on_full: OnFull::Block,
         }
     }
 }
@@ -63,36 +87,37 @@ pub struct QueueStats {
     pub capacity_semantics: &'static str,
 }
 
+/// Occupied slots. With `block`, `acquire` waits while all `capacity` are
+/// taken; without it, `acquire` never waits and the count may pass
+/// `capacity`.
 struct Sem {
     capacity: usize,
-    state: Mutex<usize>,
+    block: bool,
+    used: Mutex<usize>,
     cv: Condvar,
 }
 
 impl Sem {
-    fn new(capacity: usize) -> Self {
-        Self { capacity, state: Mutex::new(capacity), cv: Condvar::new() }
+    fn new(capacity: usize, block: bool) -> Self {
+        Self { capacity, block, used: Mutex::new(0), cv: Condvar::new() }
     }
     fn acquire(&self) {
-        let mut n = lock_or_recover(&self.state);
-        while *n == 0 {
+        let mut n = lock_or_recover(&self.used);
+        while self.block && *n >= self.capacity {
             n = cv_wait_or_recover(&self.cv, n);
         }
-        *n -= 1;
+        *n += 1;
     }
     fn release(&self) {
-        let mut n = lock_or_recover(&self.state);
-        if *n < self.capacity {
-            *n += 1;
-        }
+        let mut n = lock_or_recover(&self.used);
+        *n = n.saturating_sub(1);
         self.cv.notify_one();
     }
     fn used(&self) -> usize {
-        self.capacity - *lock_or_recover(&self.state)
+        *lock_or_recover(&self.used)
     }
     fn release_all(&self) {
-        let mut n = lock_or_recover(&self.state);
-        *n = self.capacity;
+        *lock_or_recover(&self.used) = 0;
         self.cv.notify_all();
     }
 }
@@ -118,6 +143,8 @@ struct InternalStats {
     degraded_fired: bool,
     dead_lettered_total: usize,
     lost_at_stop_total: usize,
+    /// Ids of the rows reported lost at stop, in report order.
+    lost_ids: Vec<String>,
     dlq: VecDeque<Queued>,
 }
 
@@ -147,6 +174,31 @@ struct DrainerInner {
     /// FFI calls still using this drainer; see `begin_call`.
     calls: Mutex<usize>,
     calls_cv: Condvar,
+    /// The id of the row the drain thread took off the queue and has not
+    /// finished. Set under the queue lock, so a stop that empties the queue
+    /// under that lock sees every row it does not hold.
+    in_flight: Mutex<Option<String>>,
+    /// Set by a stop that gave up waiting for the drain thread. Hooks are
+    /// called under the read lock, so once it is set under the write lock
+    /// no hook runs or starts.
+    detached: RwLock<bool>,
+    /// Run by the drain thread before each store attempt, so a test can
+    /// hold it there.
+    #[cfg(test)]
+    before_attempt: Mutex<Option<Box<dyn Fn() + Send>>>,
+}
+
+/// What [`Drainer::stop_within`] did.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct StopReport {
+    /// Whether the drain thread finished by the deadline. When false it was
+    /// left running inside a store call and calls no hook again.
+    pub stopped: bool,
+    /// Rows reported with `audit_drain_lost_at_stop` by this stop: those
+    /// whose final attempt failed and, after a timeout, those still queued
+    /// and the one in the store call left behind, which that call may yet
+    /// store.
+    pub lost_row_ids: Vec<String>,
 }
 
 /// Receives each sys event as one JSON line (`shape`, `level`, `event`,
@@ -202,6 +254,7 @@ impl Drainer {
             cfg.capacity = DrainerConfig::default().capacity;
         }
         let capacity = cfg.capacity;
+        let block = cfg.on_full == OnFull::Block;
         let inner = Arc::new(DrainerInner {
             store,
             cfg,
@@ -210,7 +263,7 @@ impl Drainer {
             queue: Mutex::new(VecDeque::new()),
             queue_cv: Condvar::new(),
             flush_cv: Condvar::new(),
-            slots: Sem::new(capacity),
+            slots: Sem::new(capacity, block),
             stop: AtomicBool::new(false),
             exited: AtomicBool::new(false),
             panicked: AtomicBool::new(false),
@@ -219,6 +272,10 @@ impl Drainer {
             on_stored: hooks.on_stored,
             calls: Mutex::new(0),
             calls_cv: Condvar::new(),
+            in_flight: Mutex::new(None),
+            detached: RwLock::new(false),
+            #[cfg(test)]
+            before_attempt: Mutex::new(None),
         });
         let inner2 = inner.clone();
         #[allow(clippy::expect_used)]
@@ -229,7 +286,8 @@ impl Drainer {
         Arc::new(Self { inner, handle: Mutex::new(Some(handle)) })
     }
 
-    /// Enqueue a row. Blocks when the queue is full (back-pressure).
+    /// Enqueue a row. With [`OnFull::Block`] it blocks when the queue is
+    /// full (back-pressure); with [`OnFull::WarnOnly`] it never blocks.
     /// Returns `false` if the drainer is already stopped (row abandoned).
     pub fn enqueue(&self, row: Row) -> bool {
         self.push(Queued { row, detail: None })
@@ -250,7 +308,7 @@ impl Drainer {
             }));
             return false;
         }
-        // Blocks while the queue is full.
+        // Blocks while the queue is full, unless on_full is warn_only.
         self.inner.slots.acquire();
         if self.inner.stop.load(Ordering::SeqCst) {
             // Shutdown raced us; release and abandon.
@@ -363,7 +421,7 @@ impl Drainer {
             last_error: st.last_error.clone(),
             dead_lettered_total: st.dead_lettered_total,
             dead_letter_depth: st.dlq.len(),
-            capacity_semantics: "block",
+            capacity_semantics: self.inner.cfg.on_full.capacity_semantics(),
         }
     }
 
@@ -384,16 +442,66 @@ impl Drainer {
     /// and the host may drop that callback once stop returns. If the join
     /// takes longer than `timeout`, an `audit_drain_stop_slow` event says so.
     pub fn stop(&self, timeout: Duration) {
+        self.signal_stop();
+        self.join(Instant::now(), timeout);
+    }
+
+    /// [`Drainer::stop`], returning by `timeout` even if the drain thread is
+    /// stuck in a store call. Then the rows still queued and the one in that
+    /// call are reported lost, the thread is left to finish that call on its
+    /// own, holding what it uses, and it calls no hook again: no sys event,
+    /// no `on_stored`. A hook call already running when the deadline passes
+    /// is waited for.
+    pub fn stop_within(&self, timeout: Duration) -> StopReport {
+        let started = Instant::now();
+        let lost_before = lock_or_recover(&self.inner.stats).lost_ids.len();
+        self.signal_stop();
+        let deadline = started + timeout;
+        let stopped = {
+            let mut st = lock_or_recover(&self.inner.stats);
+            loop {
+                if self.inner.exited.load(Ordering::SeqCst) {
+                    break true;
+                }
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break false;
+                }
+                st = self.inner.flush_cv.wait_timeout(st, rem)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner).0;
+            }
+        };
+        if stopped {
+            self.join(started, timeout);
+        } else {
+            self.detach();
+        }
+        let st = lock_or_recover(&self.inner.stats);
+        let mut lost_row_ids: Vec<String> = Vec::new();
+        for id in &st.lost_ids[lost_before..] {
+            if !lost_row_ids.contains(id) {
+                lost_row_ids.push(id.clone());
+            }
+        }
+        StopReport { stopped, lost_row_ids }
+    }
+
+    /// Whether the drain thread has returned.
+    pub fn finished(&self) -> bool {
+        self.inner.exited.load(Ordering::SeqCst)
+    }
+
+    fn signal_stop(&self) {
         self.inner.stop.store(true, Ordering::SeqCst);
         self.inner.slots.release_all();
-        {
-            // Notify under the queue lock so the drain loop can't miss it
-            // between its stop check and its wait.
-            let _q = lock_or_recover(&self.inner.queue);
-            self.inner.queue_cv.notify_all();
-        }
+        // Notify under the queue lock so the drain loop can't miss it
+        // between its stop check and its wait.
+        let _q = lock_or_recover(&self.inner.queue);
+        self.inner.queue_cv.notify_all();
+    }
+
+    fn join(&self, started: Instant, timeout: Duration) {
         if let Some(h) = lock_or_recover(&self.handle).take() {
-            let started = Instant::now();
             let joined = h.join();
             let depth = lock_or_recover(&self.inner.queue).len();
             if joined.is_err() {
@@ -407,6 +515,29 @@ impl Drainer {
                 }));
             }
         }
+    }
+
+    /// Leave the drain thread to finish its store call alone: report the
+    /// rows it will not get to, stop its hooks, and drop the join handle.
+    fn detach(&self) {
+        let (queued, in_flight) = {
+            let mut q = lock_or_recover(&self.inner.queue);
+            let queued: Vec<Queued> = q.drain(..).collect();
+            (queued, lock_or_recover(&self.inner.in_flight).clone())
+        };
+        *self.inner.detached.write().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        let ids = in_flight.into_iter().chain(queued.into_iter().map(|q| q.row.id));
+        for id in ids {
+            self.inner.emit("error", "audit_drain_lost_at_stop", &serde_json::json!({
+                "error_type": "stop_timeout",
+                "row_id": id,
+            }));
+            let mut st = lock_or_recover(&self.inner.stats);
+            st.lost_at_stop_total += 1;
+            st.lost_ids.push(id);
+        }
+        self.inner.flush_cv.notify_all();
+        drop(lock_or_recover(&self.handle).take());
     }
 }
 
@@ -437,6 +568,7 @@ fn drain_rows(inner: &Arc<DrainerInner>) {
             let mut q = lock_or_recover(&inner.queue);
             loop {
                 if let Some(r) = q.pop_front() {
+                    *lock_or_recover(&inner.in_flight) = Some(r.row.id.clone());
                     break r;
                 }
                 if inner.stop.load(Ordering::Acquire) {
@@ -455,6 +587,17 @@ fn drain_rows(inner: &Arc<DrainerInner>) {
         let in_shutdown = inner.stop.load(Ordering::Relaxed);
 
         loop {
+            #[cfg(test)]
+            if let Some(hook) = &*lock_or_recover(&inner.before_attempt) {
+                hook();
+            }
+            // A bounded stop that gave up has reported the row lost, and the
+            // host may have freed its store since. Read under the lock detach
+            // sets it under, so no attempt begins once that stop returns. A
+            // plain stop still gives the row its one attempt at stop.
+            if *inner.detached.read().unwrap_or_else(std::sync::PoisonError::into_inner) {
+                break;
+            }
             // Don't let a panicking Store impl kill the thread.
             let call = panic::catch_unwind(panic::AssertUnwindSafe(|| store_row(inner, &item)));
             let Ok(result) = call else {
@@ -468,8 +611,11 @@ fn drain_rows(inner: &Arc<DrainerInner>) {
             match result {
                 Ok(stored) => {
                     if let (Some(hook), Some((stored, detail))) = (&inner.on_stored, stored) {
-                        // A panicking host hook must not take the drain thread down.
-                        let _ = panic::catch_unwind(panic::AssertUnwindSafe(|| hook(&stored, &detail)));
+                        let detached = inner.detached.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if !*detached {
+                            // A panicking host hook must not take the drain thread down.
+                            let _ = panic::catch_unwind(panic::AssertUnwindSafe(|| hook(&stored, &detail)));
+                        }
                     }
                     on_success(inner);
                     break;
@@ -500,6 +646,7 @@ fn drain_rows(inner: &Arc<DrainerInner>) {
                 }
             }
         }
+        *lock_or_recover(&inner.in_flight) = None;
     }
 }
 
@@ -694,6 +841,7 @@ fn on_lost_at_stop(inner: &DrainerInner, row: &Row, error_type: &str) {
     }));
     let mut st = lock_or_recover(&inner.stats);
     st.lost_at_stop_total += 1;
+    st.lost_ids.push(row.id.clone());
     inner.slots.release();
     drop(st);
     inner.flush_cv.notify_all();
@@ -730,6 +878,14 @@ fn compute_backoff_val(
 
 impl DrainerInner {
     fn sys_event(&self, level: &str, event: &str, fields: &serde_json::Value) {
+        let detached = self.detached.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*detached {
+            self.emit(level, event, fields);
+        }
+    }
+
+    /// Send a sys event whether or not the drainer is detached.
+    fn emit(&self, level: &str, event: &str, fields: &serde_json::Value) {
         match &self.sys_log {
             // A panicking host sink must not take the drain thread down.
             Some(sink) => {
@@ -826,12 +982,55 @@ mod stop_tests {
             retry_max: Duration::from_millis(5),
             retry_jitter: false,
             max_attempts: 3,
+            ..DrainerConfig::default()
         });
         d.stop(Duration::from_secs(2));
         d.inner.slots.acquire();
         let start = Instant::now();
         assert!(d.flush(Duration::from_secs(30)));
         assert!(start.elapsed() < Duration::from_secs(5), "flush waited for its timeout");
+    }
+
+    struct CountStore(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Store for CountStore {
+        fn insert(&self, _: &Row) -> Result<(), crate::error::Error> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn ping(&self) -> Result<(), crate::error::Error> { Ok(()) }
+        fn query(&self, _: &Filter) -> Result<Vec<Row>, crate::error::Error> { Ok(vec![]) }
+        fn count(&self, _: &Filter) -> Result<u64, crate::error::Error> { Ok(0) }
+        fn list_unshipped(&self, _: u32) -> Result<Vec<Row>, crate::error::Error> { Ok(vec![]) }
+        fn mark_shipped(&self, _: &[String]) -> Result<(), crate::error::Error> { Ok(()) }
+        fn purge(&self, _: &str, _: bool) -> Result<u64, crate::error::Error> { Ok(0) }
+        fn max_monotonic_seq(&self) -> Result<u64, crate::error::Error> { Ok(0) }
+    }
+
+    /// A drain thread that took a row but had not begun its store call when
+    /// a bounded stop gave up never begins it: the row was reported lost.
+    #[test]
+    fn no_store_call_begins_after_a_bounded_stop_gives_up() {
+        let inserts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let d = Drainer::new(Box::new(CountStore(Arc::clone(&inserts))), DrainerConfig::default());
+        let (at_tx, at_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let go_rx = Mutex::new(go_rx);
+        *lock_or_recover(&d.inner.before_attempt) = Some(Box::new(move || {
+            let _ = at_tx.send(());
+            let _ = lock_or_recover(&go_rx).recv();
+        }));
+        assert!(d.enqueue(Row { id: "r-1".into(), ..Row::default() }));
+        at_rx.recv_timeout(Duration::from_secs(5)).expect("the drain thread took the row");
+        let report = d.stop_within(Duration::ZERO);
+        assert_eq!(report, StopReport { stopped: false, lost_row_ids: vec!["r-1".into()] });
+        drop(go_tx);
+        let t0 = Instant::now();
+        while !d.finished() {
+            assert!(t0.elapsed() < Duration::from_secs(5), "the drain thread did not finish");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(inserts.load(Ordering::SeqCst), 0, "a store call began after stop_within returned");
     }
 
     /// A zero capacity takes the default instead of blocking every enqueue.
@@ -843,6 +1042,7 @@ mod stop_tests {
             retry_max: Duration::from_millis(5),
             retry_jitter: false,
             max_attempts: 3,
+            ..DrainerConfig::default()
         });
         assert_eq!(d.stats().capacity, DrainerConfig::default().capacity);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -920,6 +1120,7 @@ mod stop_tests {
             retry_max: Duration::from_secs(60),
             retry_jitter: false,
             max_attempts: 50,
+            ..DrainerConfig::default()
         });
         assert!(d.enqueue(Row { id: "bad".into(), ..Row::default() }));
         assert!(d.enqueue(Row { id: "good".into(), ..Row::default() }));
@@ -952,6 +1153,7 @@ mod stop_tests {
             retry_max: Duration::from_millis(5),
             retry_jitter: false,
             max_attempts: 50,
+            ..DrainerConfig::default()
         }, DrainerHooks { sys_log: Some(Arc::new(move |line: &str| {
             sink.lock().unwrap().push(serde_json::from_str(line).unwrap());
         })), ..DrainerHooks::default() });
@@ -1020,6 +1222,7 @@ mod stop_tests {
             retry_max: Duration::from_millis(5),
             retry_jitter: false,
             max_attempts,
+            ..DrainerConfig::default()
         }, DrainerHooks { sys_log: Some(Arc::new(move |line: &str| {
             sink.lock().unwrap().push(serde_json::from_str(line).unwrap());
         })), ..DrainerHooks::default() });
@@ -1089,6 +1292,7 @@ mod stop_tests {
                 retry_max: Duration::from_millis(5),
                 retry_jitter: false,
                 max_attempts: 2,
+                ..DrainerConfig::default()
             }, DrainerHooks { sys_log: Some(Arc::new(move |line: &str| {
                 sink.lock().unwrap().push(serde_json::from_str(line).unwrap());
             })), ..DrainerHooks::default() });
@@ -1125,6 +1329,7 @@ mod stop_tests {
                 retry_max: Duration::from_secs(60),
                 retry_jitter: false,
                 max_attempts: 50,
+                ..DrainerConfig::default()
             }, DrainerHooks { sys_log: Some(Arc::new(move |line: &str| {
                 sink.lock().unwrap().push(serde_json::from_str(line).unwrap());
             })), ..DrainerHooks::default() });

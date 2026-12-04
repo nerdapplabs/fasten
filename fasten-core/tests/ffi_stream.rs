@@ -20,11 +20,13 @@ struct FastenStreamStore {
 
 extern "C" {
     fn fasten_stream_open(backend: *const c_char, connstr: *const c_char, table: *const c_char, options_json: *const c_char, out_store: *mut *mut FastenStreamStore, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_stream_open_readonly(backend: *const c_char, connstr: *const c_char, table: *const c_char, out_store: *mut *mut FastenStreamStore, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_stream_close(store: *mut FastenStreamStore);
     fn fasten_stream_insert(store: *mut FastenStreamStore, row_json: *const c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_stream_query(store: *mut FastenStreamStore, filter_json: *const c_char, limit: u32, out_rows_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_stream_count(store: *mut FastenStreamStore, filter_json: *const c_char, out_count: *mut u64, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_stream_search(store: *mut FastenStreamStore, q: *const c_char, since: *const c_char, until: *const c_char, limit: u32, out_rows_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_stream_search_json(store: *mut FastenStreamStore, search_json: *const c_char, out_rows_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_stream_purge(store: *mut FastenStreamStore, before: *const c_char, out_deleted: *mut u64, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_store_free_str(s: *mut c_char);
 }
@@ -108,6 +110,12 @@ impl Store {
         };
         assert_eq!(rc, FastenErrorCode::Ok, "{}", take(err));
         serde_json::from_str(&take(out)).unwrap()
+    }
+
+    fn search_json(&self, search: &str) -> Result<Vec<Value>, (FastenErrorCode, String)> {
+        let (mut out, mut err) = (null_mut(), null_mut());
+        let rc = unsafe { fasten_stream_search_json(self.0, cs(search).as_ptr(), &mut out, &mut err) };
+        if rc == FastenErrorCode::Ok { Ok(serde_json::from_str(&take(out)).unwrap()) } else { Err((rc, take(err))) }
     }
 
     fn purge(&self, before: &str) -> Result<u64, (FastenErrorCode, String)> {
@@ -195,12 +203,15 @@ fn bad_input_is_refused_with_its_code() {
     let path = dir.join("s.db");
     let path = path.to_str().unwrap();
     assert_eq!(open_code("sqlite", path, "main.syslog", None).unwrap_err().0, FastenErrorCode::ErrBadTable, "SQLite takes no schema");
-    assert_eq!(open_code("sqlite", path, "syslog", Some(r#"{"wall": false}"#)).unwrap_err().0, FastenErrorCode::ErrBadJson);
+    let (code, msg) = open_code("sqlite", path, "syslog", Some(r#"{"wall": false}"#)).unwrap_err();
+    assert_eq!(code, FastenErrorCode::ErrBadJson);
+    assert!(msg.starts_with("open options: unknown field `wall`"), "{msg}");
     #[cfg(feature = "postgres")]
     for size in ["0", "65"] {
         let opts = format!(r#"{{"pool_size": {size}}}"#);
-        let code = open_code("postgres", "postgres://nobody@127.0.0.1:1/none", "syslog", Some(&opts)).err().unwrap().0;
+        let (code, msg) = open_code("postgres", "postgres://nobody@127.0.0.1:1/none", "syslog", Some(&opts)).err().unwrap();
         assert_eq!(code, FastenErrorCode::ErrBadJson, "{size}");
+        assert_eq!(msg, "open options: pool_size must be 1 to 64", "{size}");
     }
     let (code, msg) = open_code("oracle", path, "syslog", None).unwrap_err();
     assert_eq!(code, FastenErrorCode::ErrBadBackend);
@@ -342,5 +353,145 @@ fn search_ignores_case_beyond_ascii() {
         s.insert(r#"{"note": "école"}"#).unwrap();
         s.insert(r#"{"note": "ecole"}"#).unwrap();
         assert_eq!(s.search("École", "", None).len(), 2, "{backend}");
+    }
+}
+
+#[test]
+fn search_json_takes_the_same_terms() {
+    for (backend, connstr) in backends() {
+        let s = open(backend, &connstr, &uniq("syslog"), None).unwrap();
+        s.insert(r#"{"note": "100% sure", "timestamp": "2026-01-01T00:00:00.000000Z"}"#).unwrap();
+        s.insert(r#"{"note": "école", "timestamp": "2026-01-02T00:00:00.000000Z"}"#).unwrap();
+        s.insert(r#"{"note": "no time"}"#).unwrap();
+        let notes = |rows: Vec<Value>| rows.iter().map(|r| r["note"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(notes(s.search_json(r#"{"q": "ÉCOLE"}"#).unwrap()), ["école"], "{backend}");
+        assert_eq!(notes(s.search_json(r#"{"q": "%"}"#).unwrap()), ["100% sure"], "{backend}");
+        assert_eq!(notes(s.search_json(r#"{"q": "note", "since": "2026-01-02"}"#).unwrap()), ["école"], "{backend}");
+        assert_eq!(notes(s.search_json(r#"{"q": "note", "until": "2026-01-01T12:00:00.000000Z", "limit": 1}"#).unwrap()), ["no time"], "{backend}");
+        assert_eq!(s.search_json(r#"{"q": "note", "limit": 0}"#).unwrap().len(), 3, "{backend}");
+        assert_eq!(s.search_json(r#"{"q": "x", "tenant_id": "t"}"#).unwrap_err().0, FastenErrorCode::ErrBadJson, "{backend}");
+        assert_eq!(s.search_json(r#""note""#).unwrap_err().0, FastenErrorCode::ErrBadJson, "{backend}");
+    }
+}
+
+/// A stored payload is JSON text, which escapes a NUL, so a term with one
+/// matches no row, through the JSON search and through the store itself.
+#[test]
+fn a_nul_in_the_search_term_matches_no_row() {
+    use fasten_core::store::stream::StreamStore;
+    for (backend, connstr) in backends() {
+        let table = uniq("syslog");
+        let s = open(backend, &connstr, &table, None).unwrap();
+        s.insert(r#"{"note": "école", "timestamp": "2026-01-01T00:00:00.000000Z"}"#).unwrap();
+        for q in [r#"{"q": "\u0000nomatch"}"#, r#"{"q": "\u0000"}"#, r#"{"q": "école\u0000"}"#] {
+            assert_eq!(s.search_json(q).unwrap(), Vec::<Value>::new(), "{backend}: {q}");
+        }
+        let store: Box<dyn StreamStore> = match backend {
+            "sqlite" => Box::new(fasten_core::store::stream_sqlite::SqliteStreamStore::open(&connstr, &table, true).unwrap()),
+            #[cfg(feature = "postgres")]
+            "postgres" => Box::new(fasten_core::store::stream_postgres::PostgresStreamStore::connect(&connstr, &table).unwrap()),
+            _ => unreachable!(),
+        };
+        assert_eq!(store.search_payloads("école", "", None, 0).unwrap().len(), 1, "{backend}");
+        for q in ["\0nomatch", "\0", "école\0"] {
+            assert!(store.search_payloads(q, "", None, 0).unwrap().is_empty(), "{backend}: {q:?}");
+        }
+    }
+}
+
+fn open_readonly(backend: &str, connstr: &str, table: &str) -> Result<Store, (FastenErrorCode, String)> {
+    let (mut p, mut err) = (std::ptr::NonNull::dangling().as_ptr(), null_mut());
+    let rc = unsafe { fasten_stream_open_readonly(cs(backend).as_ptr(), cs(connstr).as_ptr(), cs(table).as_ptr(), &mut p, &mut err) };
+    if rc == FastenErrorCode::Ok {
+        assert!(!p.is_null());
+        Ok(Store(p))
+    } else {
+        assert!(p.is_null(), "no handle on failure");
+        Err((rc, take(err)))
+    }
+}
+
+/// The stream table layout without any index, as a writer may have left it.
+const BARE_TABLE: &str = "(seq INTEGER PRIMARY KEY, request_id TEXT, timestamp TEXT, level TEXT, service_id TEXT, event TEXT, method TEXT, path TEXT, status INTEGER, payload TEXT NOT NULL)";
+
+/// Run `sql` on the backend's database, outside any store.
+fn exec(backend: &str, connstr: &str, sql: &str) {
+    match backend {
+        "sqlite" => rusqlite::Connection::open(connstr).unwrap().execute_batch(sql).unwrap(),
+        #[cfg(feature = "postgres")]
+        "postgres" => fasten_core::store::postgres::connect_client(connstr).unwrap().batch_execute(sql).unwrap(),
+        _ => unreachable!(),
+    }
+}
+
+/// How many indexes `table` has, or None when there is no such table.
+fn indexes(backend: &str, connstr: &str, table: &str) -> Option<i64> {
+    match backend {
+        "sqlite" => {
+            let c = rusqlite::Connection::open(connstr).unwrap();
+            let n: i64 = c.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1", [table], |r| r.get(0)).unwrap();
+            (n == 1).then(|| c.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = ?1", [table], |r| r.get(0)).unwrap())
+        }
+        #[cfg(feature = "postgres")]
+        "postgres" => {
+            let mut c = fasten_core::store::postgres::connect_client(connstr).unwrap();
+            let exists: bool = c.query_one("SELECT to_regclass($1) IS NOT NULL", &[&table]).unwrap().get(0);
+            exists.then(|| c.query_one("SELECT COUNT(*) FROM pg_indexes WHERE tablename = $1", &[&table]).unwrap().get(0))
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// A read-only open reads an existing table, refuses writes, and creates
+/// and alters nothing: not the indexes a read-write open would add, not a
+/// missing table, not a missing schema or file.
+#[test]
+fn readonly_open_reads_refuses_writes_and_creates_nothing() {
+    for (backend, connstr) in backends() {
+        let table = uniq("ro_syslog");
+        exec(backend, &connstr, &format!("CREATE TABLE {table} {}", BARE_TABLE.replace("INTEGER PRIMARY KEY", if backend == "postgres" { "BIGSERIAL PRIMARY KEY" } else { "INTEGER PRIMARY KEY" })));
+        exec(backend, &connstr, &format!(
+            "INSERT INTO {table} (event, timestamp, payload) VALUES ('a', '2026-01-01T00:00:00.000000Z', '{{\"event\": \"a\", \"note\": \"École\"}}'), ('b', '2026-01-02T00:00:00.000000Z', '{{\"event\": \"b\"}}')"
+        ));
+        let s = open_readonly(backend, &connstr, &table).unwrap();
+        assert_eq!(s.count(None).unwrap(), 2, "{backend}");
+        assert_eq!(s.query(Some(r#"{"event": "b"}"#), 0).len(), 1, "{backend}");
+        assert_eq!(s.search("école", "", None).len(), 1, "{backend}");
+        let (code, msg) = s.insert(r#"{"event": "c"}"#).unwrap_err();
+        assert_eq!((code, msg.as_str()), (FastenErrorCode::ErrBackend, format!("{table} was opened read-only").as_str()), "{backend}");
+        let (code, msg) = s.purge("2027-01-01").unwrap_err();
+        assert_eq!((code, msg.as_str()), (FastenErrorCode::ErrBackend, format!("{table} was opened read-only").as_str()), "{backend}");
+        assert_eq!(s.count(None).unwrap(), 2, "{backend}");
+        drop(s);
+        assert_eq!(indexes(backend, &connstr, &table), Some(if backend == "postgres" { 1 } else { 0 }), "{backend}: no index added");
+
+        let missing = uniq("ro_missing");
+        let (code, msg) = open_readonly(backend, &connstr, &missing).unwrap_err();
+        assert_eq!((code, msg), (FastenErrorCode::ErrBackend, format!("table {missing} does not exist")), "{backend}");
+        assert_eq!(indexes(backend, &connstr, &missing), None, "{backend}: not created");
+
+        let other = uniq("ro_other");
+        exec(backend, &connstr, &format!("CREATE TABLE {other} (payload TEXT, x INTEGER)"));
+        let (code, msg) = open_readonly(backend, &connstr, &other).unwrap_err();
+        assert_eq!(code, FastenErrorCode::ErrBackend, "{backend}");
+        assert!(msg.starts_with(&format!("{other} is not a log table: no seq, request_id")), "{backend}: {msg}");
+        assert_eq!(open_readonly(backend, &connstr, "x; DROP TABLE y").unwrap_err().0, FastenErrorCode::ErrBadTable, "{backend}");
+    }
+    let dir = std::env::temp_dir().join(uniq("fasten-ffi-ro"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("none.db");
+    let (code, msg) = open_readonly("sqlite", path.to_str().unwrap(), "syslog").unwrap_err();
+    assert_eq!(code, FastenErrorCode::ErrBackend);
+    assert!(msg.ends_with("no such database file"), "{msg}");
+    assert!(!path.exists(), "no file created");
+    assert_eq!(open_readonly("sqlite", path.to_str().unwrap(), "main.syslog").unwrap_err().0, FastenErrorCode::ErrBadTable);
+    #[cfg(feature = "postgres")]
+    if let Some((_, dsn)) = backends().into_iter().find(|(b, _)| *b == "postgres") {
+        let schema = uniq("ro_schema");
+        let (code, msg) = open_readonly("postgres", &dsn, &format!("{schema}.syslog")).unwrap_err();
+        assert_eq!((code, msg), (FastenErrorCode::ErrBackend, format!("table {schema}.syslog does not exist")));
+        let mut c = fasten_core::store::postgres::connect_client(&dsn).unwrap();
+        let n: i64 = c.query_one("SELECT COUNT(*) FROM pg_namespace WHERE nspname = $1", &[&schema]).unwrap().get(0);
+        assert_eq!(n, 0, "no schema created");
     }
 }

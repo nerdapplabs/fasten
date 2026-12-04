@@ -59,6 +59,9 @@ pub struct FastenStoreHandle {
     retiring: Mutex<Vec<Arc<Drainer>>>,
     // Signalled when a drainer leaves `retiring`.
     retired: Condvar,
+    // Drainers a timed-out close left running in a store call; a new one
+    // does not start until they finish.
+    detached: Mutex<Vec<Arc<Drainer>>>,
     gate: Gate,
     // A host callback store, which holds no rows to read or return.
     callback: bool,
@@ -71,6 +74,7 @@ impl FastenStoreHandle {
             drainer: Mutex::new(None),
             retiring: Mutex::new(Vec::new()),
             retired: Condvar::new(),
+            detached: Mutex::new(Vec::new()),
             gate: Gate::default(),
             callback,
         }
@@ -204,14 +208,13 @@ impl OpenOptions {
     /// [`MAX_POOL_SIZE`](crate::store::postgres::MAX_POOL_SIZE).
     #[cfg(feature = "postgres")]
     pub(crate) fn pool_size(&self) -> Result<usize, Error> {
-        use crate::store::postgres::{DEFAULT_POOL_SIZE, MAX_POOL_SIZE};
+        use crate::store::postgres::{check_pool_size, DEFAULT_POOL_SIZE};
         match self.pool_size.map(|n| usize::try_from(n).unwrap_or(usize::MAX)) {
             None => Ok(DEFAULT_POOL_SIZE),
-            Some(0) => Err(Error::BadRow("open options: pool_size must be above 0".into())),
-            Some(n) if n > MAX_POOL_SIZE => {
-                Err(Error::BadRow(format!("open options: pool_size must be at most {MAX_POOL_SIZE}")))
+            Some(n) => {
+                check_pool_size(n)?;
+                Ok(n)
             }
-            Some(n) => Ok(n),
         }
     }
 }
@@ -219,7 +222,7 @@ impl OpenOptions {
 /// The options in `json`, or the defaults when it is NULL.
 pub(crate) unsafe fn open_options(json: *const c_char) -> Result<OpenOptions, Error> {
     Ok(match read_opt(json)? {
-        Some(j) => serde_json::from_str(j)?,
+        Some(j) => serde_json::from_str(j).map_err(|e| Error::BadOption(e.to_string()))?,
         None => OpenOptions::default(),
     })
 }
@@ -345,20 +348,10 @@ pub(crate) fn row_and_detail(json: &str) -> Result<(Row, &str), Error> {
     }
     let row: Row = serde_json::from_str(&format!("{{{}}}", fields.join(",")))?;
     let detail = detail.ok_or_else(|| Error::BadRow("missing field `detail`".into()))?;
-    if !finite(&crate::chain::Json::parse(detail)?) {
+    if !crate::chain::Json::parse_detail(detail)?.is_finite() {
         return Err(Error::BadRow(format!("row {}: detail holds NaN, Infinity or a number out of range", row.id)));
     }
     Ok((row, detail))
-}
-
-fn finite(v: &crate::chain::Json) -> bool {
-    use crate::chain::Json;
-    match v {
-        Json::Number(tok) => tok.parse::<f64>().is_ok_and(f64::is_finite),
-        Json::Array(items) => items.iter().all(finite),
-        Json::Object(map) => map.values().all(finite),
-        Json::Null | Json::Bool(_) | Json::String(_) => true,
-    }
 }
 
 /// `row` as wire JSON with `detail`, JSON text, as its detail in place of
@@ -849,6 +842,56 @@ pub unsafe extern "C" fn fasten_store_free_str(s: *mut c_char) {
     if !s.is_null() {
         // SAFETY: s was allocated in set_error via CString::into_raw.
         drop(CString::from_raw(s));
+    }
+}
+
+/// Mint an id: `kind` `"event"` gives `evt-` and 20 hex digits; a sentinel
+/// kind (`"boot"`, `"sched"`, `"bg"`, `"lib"`, `"orphan"`) gives
+/// `<kind>-<service_id>-<12 hex>`, `service_id` NULL or empty meaning `svc`.
+#[no_mangle]
+pub unsafe extern "C" fn fasten_mint_id(
+    kind: *const c_char,
+    service_id: *const c_char,
+    out_id: *mut *mut c_char,
+    out_err: *mut *mut c_char,
+) -> FastenErrorCode {
+    let r = guarded(|| {
+        let kind = read_req(kind)?;
+        let service = read_opt(service_id)?.unwrap_or("");
+        match kind {
+            "event" => crate::row::mint_event_id(),
+            k => crate::row::mint_sentinel(k, service),
+        }
+    });
+    match r {
+        Ok(id) => {
+            set_error(out_id, &id);
+            FastenErrorCode::Ok
+        }
+        Err((code, msg)) => {
+            set_error(out_err, &msg);
+            code
+        }
+    }
+}
+
+/// Build an unsealed audit row from an emit; see [`crate::row::build`].
+#[no_mangle]
+pub unsafe extern "C" fn fasten_row_build(
+    input_json: *const c_char,
+    out_row_json: *mut *mut c_char,
+    out_err: *mut *mut c_char,
+) -> FastenErrorCode {
+    let r = guarded(|| crate::row::build(read_req(input_json)?));
+    match r {
+        Ok(row) => {
+            set_error(out_row_json, &row);
+            FastenErrorCode::Ok
+        }
+        Err((code, msg)) => {
+            set_error(out_err, &msg);
+            code
+        }
     }
 }
 

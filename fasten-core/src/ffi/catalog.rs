@@ -1,12 +1,11 @@
 //! C ABI: code catalog functions.
 
-use std::collections::HashMap;
 use std::os::raw::c_char;
 
 use super::util::{read_req, set_error, write_to_buf, write_err_to_buf};
 use super::guarded;
 use crate::{
-    catalog::{Meta, GLOBAL_REGISTRY},
+    catalog::{parse_codes, GLOBAL_REGISTRY},
     error::FastenErrorCode,
 };
 
@@ -36,7 +35,7 @@ pub unsafe extern "C" fn fasten_register_codes(
     let r = guarded(|| {
         let domain_str = read_req(domain)?;
         let json_str   = read_req(codes_json)?;
-        let codes: HashMap<String, Meta> = serde_json::from_str(json_str)?;
+        let codes = parse_codes(json_str)?;
         GLOBAL_REGISTRY
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -45,6 +44,45 @@ pub unsafe extern "C" fn fasten_register_codes(
     });
     match r {
         Ok(()) => FastenErrorCode::Ok,
+        Err((code, msg)) => {
+            set_error(out_err, &msg);
+            code
+        }
+    }
+}
+
+/// Check a batch of codes as `fasten_register_codes` would, against the
+/// global registry as it stands, without registering them.
+///
+/// `out_normalized_json`: on success, a heap-allocated JSON object mapping
+///                        each code to its Meta as `fasten_meta_of` would
+///                        return it once registered. Free with
+///                        `fasten_store_free_str`. May be NULL.
+/// `out_err`:             set on error; may be NULL.
+///
+/// Returns `FASTEN_OK` (0), or the code `fasten_register_codes` would.
+#[no_mangle]
+pub unsafe extern "C" fn fasten_catalog_validate(
+    domain:              *const c_char,
+    codes_json:          *const c_char,
+    out_normalized_json: *mut *mut c_char,
+    out_err:             *mut *mut c_char,
+) -> FastenErrorCode {
+    let r = guarded(|| {
+        let domain_str = read_req(domain)?;
+        let json_str   = read_req(codes_json)?;
+        let codes = parse_codes(json_str)?;
+        let checked = GLOBAL_REGISTRY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .validate(domain_str, codes)?;
+        Ok(serde_json::to_string(&checked)?)
+    });
+    match r {
+        Ok(json) => {
+            set_error(out_normalized_json, &json);
+            FastenErrorCode::Ok
+        }
         Err((code, msg)) => {
             set_error(out_err, &msg);
             code
@@ -130,7 +168,7 @@ pub unsafe extern "C" fn fasten_register_codes_buf(
     let r = guarded(|| {
         let domain_str = read_req(domain)?;
         let json_str   = read_req(codes_json)?;
-        let codes: HashMap<String, Meta> = serde_json::from_str(json_str)?;
+        let codes = parse_codes(json_str)?;
         GLOBAL_REGISTRY
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
