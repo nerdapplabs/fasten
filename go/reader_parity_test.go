@@ -2,7 +2,6 @@ package fasten
 
 import (
 	"context"
-	"database/sql"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -19,15 +18,7 @@ func initAuditReader(t *testing.T) {
 	t.Helper()
 	resetGlobals(t)
 	registerTestCodes(t)
-	db, err := sql.Open("sqlite", ":memory:")
-	if err != nil {
-		t.Fatalf("sql.Open: %v", err)
-	}
-	t.Cleanup(func() { db.Close() })
-	store, err := NewSQLiteStore(db, "audit_parity")
-	if err != nil {
-		t.Fatalf("NewSQLiteStore: %v", err)
-	}
+	store := memSQLiteStore(t, "audit_parity")
 	if err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: store, AuditStoreFailureStrategy: "raise"}); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
@@ -328,8 +319,7 @@ func TestAuditDoctor_CountOnlyStoreDownReadsAsDownWhenScoped(t *testing.T) {
 func TestAuditDoctor_SamplesBySeqAfterAClockStepBack(t *testing.T) {
 	resetGlobals(t)
 	registerTestCodes(t)
-	store, closeFn := newMemStore(t, "clock_step")
-	defer closeFn()
+	store := memSQLiteStore(t, "clock_step")
 	t0 := time.Date(2026, 10, 30, 12, 0, 0, 0, time.UTC)
 	for i := 1; i <= 52; i++ {
 		ts := t0.Add(time.Duration(i) * time.Second)

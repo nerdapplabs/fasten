@@ -1,7 +1,6 @@
 package fasten
 
 import (
-	"database/sql"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -23,11 +22,7 @@ func TestPerEngineReaderConfig(t *testing.T) {
 	}
 
 	// A second engine with search enabled and its own syslog store.
-	db, _ := sql.Open("sqlite", ":memory:")
-	sysStore, err := NewStreamStore(db, "syslog")
-	if err != nil {
-		t.Fatal(err)
-	}
+	sysStore := newStreamStore(t, "syslog")
 	e2 := &Engine{}
 	if err := e2.Init(Config{ServiceID: "svc2", NodeID: "node2", SearchEnabled: true, SyslogStore: sysStore}); err != nil {
 		t.Fatal(err)

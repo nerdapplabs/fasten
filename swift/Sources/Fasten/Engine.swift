@@ -47,7 +47,8 @@ final class Engine: @unchecked Sendable {
                 maxAttempts:    maxAttempts,
                 sysLog: { [weak self] level, event, fields in
                     self?.log(level: level, event: event, fields: fields)
-                }
+                },
+                onStored: { [weak self] row in self?.writeSealed(row) }
             )
         }
         // The old drainer's unstored count is read at the swap, so a row
@@ -69,10 +70,14 @@ final class Engine: @unchecked Sendable {
         // stdout, which holds the transport lock and may be waiting for the
         // swap.
         transport.setOutput(output)
-        log(level: "error", event: "audit_chain_unavailable", fields: [
-            "store":  store.map { "\(type(of: $0))" } ?? "none",
-            "reason": "the Swift SDK does not seal rows (spec 2.1); rows are written unsealed",
-        ])
+        if store?.seals != true {
+            log(level: "error", event: "audit_chain_unavailable", fields: [
+                "store":  store.map { "\(type(of: $0))" } ?? "none",
+                "reason": store == nil
+                    ? "no audit store; rows are written to stdout unsealed (spec 8.1)"
+                    : "the store does not seal rows (spec 2.1); rows are stored unsealed",
+            ])
+        }
         if let old { retire(old, unstoredBefore: unstoredBefore) }
     }
 
@@ -112,8 +117,8 @@ final class Engine: @unchecked Sendable {
             // A stopped drainer refuses the row; store it here instead.
             if !d.enqueue(row) { storeInline(row, in: d.store, refused: true) }
         } else if strategy == .raise, let s = store {
-            try s.insert(row)
             transport.emit(row)
+            writeSealed(try s.insert(row))
         } else if let s = store {
             // Queue mode after close().
             transport.emit(row)
@@ -123,9 +128,15 @@ final class Engine: @unchecked Sendable {
         }
     }
 
+    /// The sealed row as stored, written again (spec 8 phase 2). A row the
+    /// store did not seal has no second line.
+    func writeSealed(_ stored: AuditRow) {
+        if !stored.hash.isEmpty { transport.emit(stored) }
+    }
+
     private func storeInline(_ row: AuditRow, in store: any AuditStore, refused: Bool) {
         do {
-            try store.insert(row)
+            writeSealed(try store.insert(row))
             if refused {
                 log(level: "info", event: "audit_drain_stored_inline", fields: ["row_id": row.id])
             }
@@ -135,8 +146,8 @@ final class Engine: @unchecked Sendable {
         }
     }
 
-    // seq comes from the store (spec 2.1). Swift does not seal, so prev_hash
-    // and hash stay empty and verify_chain skips these rows.
+    // seq and the chain fields come from the store (spec 2.1), so the row
+    // is built with seq 0 and no hash.
     private func makeRow(
         code: Code, meta: Meta, target: String, actor: String,
         actorKind: ActorKind, detail: [String: Any], method: Method,
@@ -213,8 +224,7 @@ final class Engine: @unchecked Sendable {
             log(level: "warn", event: "pii_redaction_skipped_legacy_form", fields: [
                 "rows": refused,
                 "reason": "canonical_form_id != 2; redacting would break the chain. The "
-                    + "personal data in these rows still exists. On a table only Swift wrote, "
-                    + "SQLiteStore.clearLegacySwiftHashes() makes them redactable.",
+                    + "personal data in these rows still exists.",
             ])
         }
         let candidates = try store.listRedactionCandidates(before: before, codes: codes)
@@ -226,7 +236,7 @@ final class Engine: @unchecked Sendable {
                 detail: ["redacted_seq": c.monotonicSeq, "reason": reason, "redacted_id": c.id],
                 method: .sdk, severity: nil)
             transport.emit(record)
-            try store.insert(record)
+            writeSealed(try store.insert(record))
             redacted += try store.redactRows(ids: [c.id])
         }
         return redacted
@@ -310,7 +320,8 @@ final class Engine: @unchecked Sendable {
 /// The engine behind the static Fasten API.
 let _defaultEngine = Engine()
 
-/// Error thrown by fasten itself (unknown code, bad table name, SQLite errors).
+/// Error thrown by fasten itself (unknown code, bad table name, a closed
+/// store). fasten-core failures throw `CoreError` or `RowRejectedError`.
 /// Its localizedDescription is the message; the drainer's last_error is
 /// "FastenError: <message>".
 public struct FastenError: Error, LocalizedError, CustomStringConvertible {

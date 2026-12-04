@@ -250,14 +250,16 @@ func (d *cFastenDrainer) insert(rowJSON string) C.int32_t {
 }
 
 // rejectsRow reports whether the store refused the row itself, so retrying
-// cannot help: a Postgres error in SQLSTATE class 22 (data exception), 23
-// (integrity violation) or 54 (program limit, such as a value too long for
-// an index), from lib/pq or pgx, or a SQLite constraint or datatype mismatch
-// (modernc.org/sqlite). A SQLite insert ignored with no row stored is
-// refused too, and so is a timestamp with no canonical text form. Class 42 is retried: a revoked grant or a renamed table is
-// the deploy, not the row. Same classes as fasten-core's sqlstate_rejects_row.
+// cannot help. fasten-core's stores say so with FASTEN_ERR_ROW_REJECTED; a
+// timestamp with no canonical text form is refused too. A store of the
+// caller's own says so with a Postgres error in SQLSTATE class 22 (data
+// exception), 23 (integrity violation) or 54 (program limit, such as a value
+// too long for an index), from lib/pq or pgx, or a SQLite constraint or
+// datatype mismatch (modernc.org/sqlite). Class 42 is retried: a revoked
+// grant or a renamed table is the deploy, not the row. Same classes as
+// fasten-core's sqlstate_rejects_row.
 func rejectsRow(err error) bool {
-	if errors.Is(err, errInsertIgnored) || errors.Is(err, errTimestampOutOfRange) {
+	if coreRowRejected(err) || errors.Is(err, errTimestampOutOfRange) {
 		return true
 	}
 	var pg interface{ SQLState() string }

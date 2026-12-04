@@ -11,11 +11,12 @@ import "testing"
 func TestPostgresStreamStore_Parity(t *testing.T) {
 	db := pgDB(t)
 	table := uniqueTable("sst")
-	s, err := NewPostgresStreamStore(db, table)
+	t.Cleanup(func() { dropTable(t, db, table) })
+	s, err := NewPostgresStreamStore(pgDSN(t), table)
 	if err != nil {
 		t.Fatalf("NewPostgresStreamStore: %v", err)
 	}
-	t.Cleanup(func() { dropTable(t, db, table) })
+	t.Cleanup(func() { s.Close() })
 
 	must(t, s.Insert(map[string]any{"level": "error", "event": "db.timeout", "service_id": "svc",
 		"message": "connection reset by peer", "timestamp": "2026-08-01T00:00:00Z", "request_id": "r-1"}))

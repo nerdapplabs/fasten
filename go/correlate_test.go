@@ -2,7 +2,6 @@ package fasten
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -33,15 +32,7 @@ func getJSON(t *testing.T, h http.Handler, path string) (map[string]any, int) {
 func TestCorrelate_AssemblesAllThreeStreams(t *testing.T) {
 	resetGlobals(t)
 	registerTestCodes(t)
-	db, err := sql.Open("sqlite", ":memory:")
-	if err != nil {
-		t.Fatalf("sql.Open: %v", err)
-	}
-	t.Cleanup(func() { db.Close() })
-	store, err := NewSQLiteStore(db, "audit_corr")
-	if err != nil {
-		t.Fatalf("NewSQLiteStore: %v", err)
-	}
+	store := memSQLiteStore(t, "audit_corr")
 	if err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: store, AuditStoreFailureStrategy: "raise"}); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
@@ -79,9 +70,7 @@ func TestCorrelate_AssemblesAllThreeStreams(t *testing.T) {
 
 func TestCorrelate_EmptyForUnknownRequestID(t *testing.T) {
 	resetGlobals(t)
-	db, _ := sql.Open("sqlite", ":memory:")
-	t.Cleanup(func() { db.Close() })
-	store, _ := NewSQLiteStore(db, "audit_corr2")
+	store := memSQLiteStore(t, "audit_corr2")
 	if err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: store}); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
@@ -108,11 +97,8 @@ func TestCorrelate_RequiresRequestID(t *testing.T) {
 
 func TestCorrelate_ReportsStoreWhenPersisted(t *testing.T) {
 	resetGlobals(t)
-	adb, _ := sql.Open("sqlite", ":memory:")
-	sdb, _ := sql.Open("sqlite", ":memory:")
-	t.Cleanup(func() { adb.Close(); sdb.Close() })
-	audit, _ := NewSQLiteStore(adb, "audit_corr3")
-	apiStore, _ := NewStreamStore(sdb, "api_log")
+	audit := memSQLiteStore(t, "audit_corr3")
+	apiStore := newStreamStore(t, "api_log")
 	if err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: audit, APIStore: apiStore}); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
@@ -170,9 +156,7 @@ func TestCorrelate_TotalsCountStoreHistoryAndAudit(t *testing.T) {
 	// the audit store (via CountFiltered).
 	resetGlobals(t)
 	registerTestCodes(t)
-	adb, _ := sql.Open("sqlite", ":memory:")
-	t.Cleanup(func() { adb.Close() })
-	audit, _ := NewSQLiteStore(adb, "audit_corr4")
+	audit := memSQLiteStore(t, "audit_corr4")
 	apiStore := newStreamStore(t, "api_log")
 	if err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: audit, APIStore: apiStore, AuditStoreFailureStrategy: "raise"}); err != nil {
 		t.Fatalf("Init: %v", err)

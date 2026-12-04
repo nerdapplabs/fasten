@@ -38,8 +38,7 @@ func orderRow(seq int64, ts time.Time, serviceID, nodeID string) Row {
 }
 
 func TestQuery_OrdersByTimeAcrossSubChains(t *testing.T) {
-	store, closeFn := newMemStore(t, "order_chains")
-	defer closeFn()
+	store := memSQLiteStore(t, "order_chains")
 	ctx := context.Background()
 	now := time.Now().UTC()
 
@@ -80,8 +79,7 @@ func TestQuery_OrdersByTimeAcrossSubChains(t *testing.T) {
 }
 
 func TestQuery_SameTimestampTiesBreakBySeq(t *testing.T) {
-	store, closeFn := newMemStore(t, "order_ties")
-	defer closeFn()
+	store := memSQLiteStore(t, "order_ties")
 	ctx := context.Background()
 	ts := time.Now().UTC()
 

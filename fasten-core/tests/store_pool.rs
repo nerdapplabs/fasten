@@ -287,3 +287,20 @@ fn a_refused_new_connection_waits_for_an_existing_one() {
     drop(store);
     drop_role(&mut admin, &role, &t.1);
 }
+
+/// A pool size of 0 or above the cap is refused before anything connects,
+/// by the call every SDK opens through, as an open's options are.
+#[test]
+fn pool_size_outside_1_to_the_cap_is_refused() {
+    use fasten_core::store::postgres::MAX_POOL_SIZE;
+    use fasten_core::store::stream_postgres::PostgresStreamStore;
+    let nowhere = "postgres://nobody@127.0.0.1:1/none";
+    for size in [0, MAX_POOL_SIZE + 1, usize::MAX] {
+        let audit = PostgresStore::connect_pooled(nowhere, "t", size).err().unwrap();
+        let stream = PostgresStreamStore::connect_pooled(nowhere, "t", size).err().unwrap();
+        for err in [audit, stream] {
+            assert_eq!(err.to_string(), "open options: pool_size must be 1 to 64", "{size}");
+            assert_eq!(fasten_core::FastenErrorCode::from(&err), fasten_core::FastenErrorCode::ErrBadJson, "{size}");
+        }
+    }
+}

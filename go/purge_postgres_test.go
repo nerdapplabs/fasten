@@ -9,10 +9,6 @@ func TestPurgePostgres(t *testing.T) {
 		db := pgDB(t)
 		table := uniqueTable("purge")
 		t.Cleanup(func() { dropTable(t, db, table) })
-		s, err := NewPostgresStore(db, table)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return s
+		return pgStore(t, table)
 	})
 }

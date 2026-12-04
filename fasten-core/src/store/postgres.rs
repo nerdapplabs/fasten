@@ -290,6 +290,20 @@ mod tls_tests {
 /// at connect, the rest when calls overlap.
 pub const DEFAULT_POOL_SIZE: usize = 4;
 
+/// The largest pool size a store takes: the pool's slots are allocated at
+/// connect, and a typo of a huge number would abort the process on the
+/// allocation.
+pub const MAX_POOL_SIZE: usize = 64;
+
+/// `pool_size` refused when 0 or above [`MAX_POOL_SIZE`], before anything
+/// connects, with the message an open's options JSON gets for it.
+pub(crate) fn check_pool_size(pool_size: usize) -> Result<(), Error> {
+    if pool_size == 0 || pool_size > MAX_POOL_SIZE {
+        return Err(Error::BadOption(format!("pool_size must be 1 to {MAX_POOL_SIZE}")));
+    }
+    Ok(())
+}
+
 /// A store's connections: `size` slots, each connected when first used. A
 /// call takes a free slot, or waits for one; a slot holds `None` until it
 /// connects, and again after its connection is found lost.
@@ -418,10 +432,12 @@ impl PostgresStore {
         Self::connect_pooled(dsn, table, DEFAULT_POOL_SIZE)
     }
 
-    /// [`PostgresStore::connect`], with at most `pool_size` connections
-    /// (at least one): calls that overlap run on their own connections.
+    /// [`PostgresStore::connect`], with at most `pool_size` connections, 1
+    /// to [`MAX_POOL_SIZE`] (any other size is `Error::BadOption`): calls
+    /// that overlap run on their own connections.
     pub fn connect_pooled(dsn: &str, table: &str, pool_size: usize) -> Result<Self, Error> {
         validate_table_name(table)?;
+        check_pool_size(pool_size)?;
 
         let (schema, bare) = split_table(table);
 
@@ -1600,7 +1616,7 @@ fn row_from_pg(r: &pg::Row) -> Result<Row, Error> {
     let col_str = |idx: usize| column::<String>(r, idx, &owner);
     let col_opt = |idx: usize| column::<Option<String>>(r, idx, &owner);
     let detail_str = col_str(18)?;
-    let detail = serde_json::from_str(&detail_str).unwrap_or(serde_json::Value::Null);
+    let detail = super::detail_value(&detail_str);
     let pii: i16 = column(r, 19, &owner)?;
     let seq = stored_seq(&id, column(r, 3, &owner)?)?;
     Ok(Row {

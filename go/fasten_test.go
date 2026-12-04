@@ -162,8 +162,7 @@ func TestEmit_RequiresInit(t *testing.T) {
 func TestEmit_UnknownCode(t *testing.T) {
 	resetGlobals(t)
 	registerTestCodes(t)
-	store, cleanup := newMemStore(t, "fasten_audit")
-	t.Cleanup(cleanup)
+	store := memSQLiteStore(t, "fasten_audit")
 	// spec §8.1: without an audit store rows go out unsealed, since sealing
 	// is the store's job (§2.1). So attach one.
 	if err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: store}); err != nil {
@@ -178,8 +177,7 @@ func TestEmit_UnknownCode(t *testing.T) {
 func TestEmit_Roundtrip(t *testing.T) {
 	resetGlobals(t)
 	registerTestCodes(t)
-	store, cleanup := newMemStore(t, "fasten_audit")
-	t.Cleanup(cleanup)
+	store := memSQLiteStore(t, "fasten_audit")
 	// spec §8.1: without an audit store rows go out unsealed, since sealing
 	// is the store's job (§2.1). So attach one, in raise mode so Emit
 	// returns the sealed row.
@@ -223,8 +221,7 @@ func TestEmit_Roundtrip(t *testing.T) {
 func TestEmit_MonotonicSeqIncreases(t *testing.T) {
 	resetGlobals(t)
 	registerTestCodes(t)
-	store, cleanup := newMemStore(t, "fasten_audit")
-	t.Cleanup(cleanup)
+	store := memSQLiteStore(t, "fasten_audit")
 	// spec §8.1: without an audit store rows go out unsealed, since sealing
 	// is the store's job (§2.1). So attach one, in raise mode so Emit
 	// returns the sealed row.
@@ -255,8 +252,7 @@ func TestRequestIDFromContext_Empty(t *testing.T) {
 func TestEmit_UsesContextRequestID(t *testing.T) {
 	resetGlobals(t)
 	registerTestCodes(t)
-	store, cleanup := newMemStore(t, "fasten_audit")
-	t.Cleanup(cleanup)
+	store := memSQLiteStore(t, "fasten_audit")
 	// spec §8.1: without an audit store rows go out unsealed, since sealing
 	// is the store's job (§2.1). So attach one.
 	if err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: store}); err != nil {

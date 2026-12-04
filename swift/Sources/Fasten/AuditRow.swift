@@ -24,6 +24,14 @@ public struct AuditRow: Codable, Sendable {
     public let shippedAt:      String?
     public let prevHash:       String
     public let hash:           String
+    // Set on a row a store sealed (form "2"); nil, and left off the line, before.
+    public internal(set) var canonicalFormID:  String? = nil
+    public internal(set) var detailSalt:       String? = nil
+    public internal(set) var detailCommitment: String? = nil
+    // The detail as the store holds it, JSON text, null for a redacted row.
+    // The sealed line carries it as is: the commitment covers its number
+    // tokens, and decoding to `detail` loses them (1e+16 comes back an Int).
+    var storedDetailJSON: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case wireVersion   = "wire_version"
@@ -39,26 +47,34 @@ public struct AuditRow: Codable, Sendable {
         case detail, shippedAt = "shipped_at"
         case prevHash      = "prev_hash"
         case hash
+        case canonicalFormID  = "canonical_form_id"
+        case detailSalt       = "detail_salt"
+        case detailCommitment = "detail_commitment"
     }
 }
 
 extension AuditRow {
-    func withMonotonicSeq(_ seq: Int) -> AuditRow {
-        copy(monotonicSeq: seq, detail: detail)
+    /// This row with `seq` as its `monotonic_seq`, for a custom store's
+    /// `insert` to return the row as stored when it assigned the seq.
+    public func withMonotonicSeq(_ seq: Int) -> AuditRow {
+        copy(monotonicSeq: seq, detail: detail, storedDetailJSON: storedDetailJSON)
     }
 
     func withDetail(_ newDetail: [String: AnyCodable]) -> AuditRow {
-        copy(monotonicSeq: monotonicSeq, detail: newDetail)
+        copy(monotonicSeq: monotonicSeq, detail: newDetail, storedDetailJSON: nil)
     }
 
-    private func copy(monotonicSeq: Int, detail: [String: AnyCodable]) -> AuditRow {
+    private func copy(monotonicSeq: Int, detail: [String: AnyCodable],
+                      storedDetailJSON: String?) -> AuditRow {
         AuditRow(wireVersion: wireVersion, id: id, originID: originID,
                  monotonicSeq: monotonicSeq, timestamp: timestamp, code: code,
                  action: action, severity: severity, serviceID: serviceID,
                  sourceNodeID: sourceNodeID, tenantID: tenantID, actor: actor,
                  actorKind: actorKind, target: target, category: category,
                  domain: domain, method: method, requestID: requestID,
-                 detail: detail, shippedAt: shippedAt, prevHash: prevHash, hash: hash)
+                 detail: detail, shippedAt: shippedAt, prevHash: prevHash, hash: hash,
+                 canonicalFormID: canonicalFormID, detailSalt: detailSalt,
+                 detailCommitment: detailCommitment, storedDetailJSON: storedDetailJSON)
     }
 }
 

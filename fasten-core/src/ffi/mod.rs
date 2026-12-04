@@ -192,7 +192,7 @@ unsafe fn result_to_rc(
 
 /// Options for opening a store, as JSON: `{"wal": false}` turns off
 /// `SQLite`'s WAL, which is on by default; `{"pool_size": n}` lets a Postgres
-/// store hold up to n connections (default 4, at most [`MAX_POOL_SIZE`]).
+/// store hold up to n connections (default 4, at most 64).
 /// Each backend ignores the other's option; any other key is an error.
 #[derive(serde::Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
@@ -203,21 +203,18 @@ pub(crate) struct OpenOptions {
     pub(crate) pool_size: Option<u32>,
 }
 
-/// The largest `pool_size`: the pool's slots are allocated at open, and a
-/// typo of a huge number would abort the process on the allocation.
-pub(crate) const MAX_POOL_SIZE: u32 = 64;
-
 impl OpenOptions {
     /// The pool size: the default when not given, refused when 0 or above
-    /// [`MAX_POOL_SIZE`].
+    /// [`MAX_POOL_SIZE`](crate::store::postgres::MAX_POOL_SIZE).
     #[cfg(feature = "postgres")]
     pub(crate) fn pool_size(&self) -> Result<usize, Error> {
-        match self.pool_size {
-            None => Ok(crate::store::postgres::DEFAULT_POOL_SIZE),
-            Some(n) if n == 0 || n > MAX_POOL_SIZE => {
-                Err(Error::BadOption(format!("pool_size must be 1 to {MAX_POOL_SIZE}")))
+        use crate::store::postgres::{check_pool_size, DEFAULT_POOL_SIZE};
+        match self.pool_size.map(|n| usize::try_from(n).unwrap_or(usize::MAX)) {
+            None => Ok(DEFAULT_POOL_SIZE),
+            Some(n) => {
+                check_pool_size(n)?;
+                Ok(n)
             }
-            Some(n) => Ok(usize::try_from(n).unwrap_or(usize::MAX)),
         }
     }
 }

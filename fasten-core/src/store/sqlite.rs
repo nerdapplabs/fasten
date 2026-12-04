@@ -103,8 +103,6 @@ pub(crate) fn register_fold(conn: &Connection) -> rusqlite::Result<()> {
     )
 }
 
-/// Create a missing database file with mode 0600, so `SQLite` does not create
-/// it with the umask. An existing file keeps its mode. If the file cannot be
 /// How long a connection waits for another's lock.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -127,6 +125,8 @@ fn enable_wal(conn: &Connection) -> Result<(), Error> {
     }
 }
 
+/// Create a missing database file with mode 0600, so `SQLite` does not create
+/// it with the umask. An existing file keeps its mode. If the file cannot be
 /// created, `Connection::open` reports the error.
 #[cfg(unix)]
 pub(crate) fn create_owner_only(path: &str) {
@@ -1125,16 +1125,15 @@ fn seq_column(r: &rusqlite::Row, idx: usize, owner: &str) -> rusqlite::Result<u6
     })
 }
 
-
-/// Map a rusqlite `Row` (column order from our SELECT) to a `Row` struct.
 /// A stored row as hashed, with its `pii_in_detail`, which the hash leaves out.
 fn flagged(row: &Row, detail: &str) -> Result<ReplicatedRow, Error> {
     Ok(ReplicatedRow { row: chain_row(row, detail)?, pii_in_detail: row.pii_in_detail })
 }
 
+/// Map a rusqlite `Row` (column order from our SELECT) to a `Row` struct.
 fn row_from_sqlite(r: &rusqlite::Row) -> rusqlite::Result<Row> {
     let detail_str: String = r.get(18)?;
-    let detail = serde_json::from_str(&detail_str).unwrap_or(serde_json::Value::Null);
+    let detail = super::detail_value(&detail_str);
     let pii: i64 = r.get(19)?;
     let id: String = r.get(0)?;
     let seq = seq_column(r, 3, &format!("row {id}"))?;

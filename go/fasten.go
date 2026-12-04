@@ -153,7 +153,7 @@ type Row struct {
 //
 // Python writes a whole-number float as "999.0", but a float64 re-encodes as
 // "999", so a Python-sealed row would fail VerifyChain here. With UseNumber
-// each value keeps its original token, which canonicalJSON writes back as is.
+// each value keeps its original token, which fasten-core hashes as written.
 func (r *Row) UnmarshalJSON(data []byte) error {
 	type rowAlias Row // alias drops the method set, preventing infinite recursion
 	aux := struct {

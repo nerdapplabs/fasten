@@ -2,7 +2,6 @@ package fasten
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -98,12 +97,7 @@ func TestRedactDetail_ReturnsUnredactableOnDeepNesting(t *testing.T) {
 func TestEmit_SurvivesDeepNesting(t *testing.T) {
 	registerTestCodes(t)
 	resetGlobals(t)
-	sdb, _ := sql.Open("sqlite", ":memory:")
-	t.Cleanup(func() { sdb.Close() })
-	store, err := NewSQLiteStore(sdb, "audit_deep")
-	if err != nil {
-		t.Fatalf("NewSQLiteStore: %v", err)
-	}
+	store := memSQLiteStore(t, "audit_deep")
 	if err := Init(Config{ServiceID: "svc", NodeID: "n", AuditStore: store}); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
@@ -124,18 +118,8 @@ func newReaderClient(t *testing.T, searchOn bool) http.Handler {
 	t.Helper()
 	registerTestCodes(t)
 	resetGlobals(t)
-	sdb, _ := sql.Open("sqlite", ":memory:")
-	t.Cleanup(func() { sdb.Close() })
-	store, err := NewSQLiteStore(sdb, "audit_q")
-	if err != nil {
-		t.Fatalf("NewSQLiteStore: %v", err)
-	}
-	ssdb, _ := sql.Open("sqlite", ":memory:")
-	t.Cleanup(func() { ssdb.Close() })
-	ss, err := NewStreamStore(ssdb, "sys_q")
-	if err != nil {
-		t.Fatalf("NewStreamStore: %v", err)
-	}
+	store := memSQLiteStore(t, "audit_q")
+	ss := newStreamStore(t, "sys_q")
 	if err := Init(Config{
 		ServiceID: "svc", NodeID: "n",
 		AuditStore:    store,
