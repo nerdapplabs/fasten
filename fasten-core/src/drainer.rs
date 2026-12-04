@@ -626,6 +626,12 @@ fn drain_rows(inner: &Arc<DrainerInner>) {
                         if inner.stop.load(Ordering::Relaxed) { break; }
                         thread::sleep(rem.min(Duration::from_millis(50)));
                     }
+                    // A bounded stop that gave up has reported the row lost,
+                    // and the host may have freed its store since. A plain
+                    // stop still gives the row its one attempt at stop.
+                    if *inner.detached.read().unwrap_or_else(std::sync::PoisonError::into_inner) {
+                        break;
+                    }
                 }
             }
         }
