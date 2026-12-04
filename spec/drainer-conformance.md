@@ -181,8 +181,8 @@ early warning again. A dip into the 50 to 80 % band re-arms neither flag.
 **Errors.** `error` and `last_error` SHOULD name the error type only, not
 its message: a driver message can carry row values, SQL or the database
 host.
-The JS drainer records the error's name (its class name when the name is
-pg's `error`); the Rust SDK records the variant of its error, such as
+The JS drainer records the error's name (its class name when it has none,
+or when a custom store's driver names it a bare `error`); the Rust SDK records the variant of its error, such as
 `AuditStoreInsert` or `AuditStoreRejected`. Python and Go drain through
 fasten-core over the C ABI, where the insert callback returns only a code,
 so their events carry fasten-core's `insert callback returned non-zero

@@ -2,16 +2,19 @@
 import threading
 from datetime import datetime, timezone, timedelta
 import pytest
+from fasten.store import RowRejectedError
 from fasten.store.sqlite import SQLiteStore
+from fasten.store.stream import StreamStore
 from fasten.attrs import AuditRow
 from fasten.context import mint_id
+from ._sqlite_tool import sqlite_exec
 
 
 def make_row(**overrides):
     defaults = dict(
         id=f"evt-{'a' * 20}",
         origin_id=f"evt-{'a' * 20}",
-        monotonic_seq=1,
+        monotonic_seq=0,
         timestamp=datetime.now(timezone.utc),
         code="USER_CREATED",
         action="create",
@@ -106,26 +109,6 @@ def test_query_naive_datetime_normalised_to_utc(tmp_path):
     )) == 1
 
 
-def test_per_thread_connection(tmp_path):
-    """A file-backed store opens one connection per thread."""
-    s = SQLiteStore(str(tmp_path / "perthread.db"))
-
-    seen_conns: set[int] = set()
-    barrier = threading.Barrier(4)
-
-    def worker(idx: int):
-        barrier.wait()
-        s.query(limit=1)
-        seen_conns.add(id(s._connect()))
-
-    threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    assert len(seen_conns) >= 4
-
-
 def test_memory_store_serialises_compound_ops(tmp_path):
     """`:memory:` uses one connection behind an RLock, so concurrent writers
     don't hit sqlite cursor errors."""
@@ -167,13 +150,69 @@ def test_allocate_retry_returns_the_stored_row(store):
 def test_allocate_ignored_insert_with_no_stored_row_raises(tmp_path):
     """An insert ignored for a reason other than its id being stored leaves
     nothing to read back. That is a failed insert, not a stored row."""
-    import sqlite3
     path = str(tmp_path / "a.db")
     s = SQLiteStore(path)
-    with sqlite3.connect(path) as c:
-        c.execute("CREATE TRIGGER drop_all BEFORE INSERT ON audit_log "
-                  "BEGIN SELECT RAISE(IGNORE); END")
+    sqlite_exec(path, "CREATE TRIGGER drop_all BEFORE INSERT ON audit_log "
+                      "BEGIN SELECT RAISE(IGNORE); END")
     row = make_row(monotonic_seq=0)
-    with pytest.raises(sqlite3.IntegrityError, match=row.id):
+    with pytest.raises(RowRejectedError, match=f"{row.id}: not inserted and not stored"):
         s.allocate_and_insert_originated(row)
     assert s.query(limit=10) == []
+
+
+def test_a_call_after_close_raises_and_close_is_idempotent(tmp_path):
+    s = SQLiteStore(str(tmp_path / "a.db"))
+    s.insert(make_row(monotonic_seq=0))
+    s.close()
+    s.close()
+    for call in (s.count, lambda: s.query(limit=1), lambda: s.insert(make_row(monotonic_seq=0))):
+        with pytest.raises(RuntimeError, match="the store is closed"):
+            call()
+
+
+def test_close_waits_for_a_running_call(tmp_path):
+    s = SQLiteStore(str(tmp_path / "a.db"))
+    s._calls += 1               # a call inside core
+    closed = threading.Event()
+    t = threading.Thread(target=lambda: (s.close(), closed.set()))
+    t.start()
+    assert not closed.wait(0.2), "close returned with a call running"
+    s._leave()
+    assert closed.wait(5)
+    t.join()
+
+
+@pytest.mark.parametrize("open_store", [
+    lambda: SQLiteStore(":memory:", table="x;drop"),
+    lambda: StreamStore(":memory:", "a.b"),
+])
+def test_a_table_name_the_store_refuses_is_a_value_error(open_store):
+    with pytest.raises(ValueError):
+        open_store()
+
+
+
+def test_a_read_with_limit_0_returns_no_rows(store):
+    # fasten-core reads limit 0 as no limit; the stores' limit=0 is no rows.
+    store.insert(make_row())
+    assert store.query(limit=0) == []
+    assert store.list_unshipped(limit=0) == []
+    assert store.list_unshipped(limit=0, service_id="svc", source_node_id="node-1") == []
+    assert store.search(q="a@b", since="1970-01-01T00:00:00.000000Z", limit=0) == []
+    assert store.chain_tail("node-1", 0) == []
+    assert len(store.query(limit=1)) == 1
+    streams = StreamStore(":memory:", "api_log")
+    streams.insert({"timestamp": "2026-01-01T00:00:00.000000Z", "event": "e"})
+    assert streams.query(limit=0) == []
+    assert streams.search(q="e", since="1970-01-01T00:00:00.000000Z", limit=0) == []
+    assert len(streams.query(limit=1)) == 1
+
+
+def test_chain_tips_are_what_take_checkpoints_reads(store):
+    from fasten.checkpoints import take_checkpoints
+    from fasten.store import ChainTip
+    stored = store.allocate_and_insert_originated(make_row())
+    tips = store.chain_tips()
+    assert tips == [ChainTip("node-1", stored.monotonic_seq, stored.hash)]
+    [cp] = take_checkpoints(store)
+    assert (cp.source_node_id, cp.monotonic_seq, cp.hash) == tuple(tips[0])

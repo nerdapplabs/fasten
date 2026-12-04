@@ -36,6 +36,7 @@ from fasten.context import mint_id
 from fasten.engine import AuditStoreError, Engine
 from fasten.retention import start_purger
 from fasten.store.sqlite import SQLiteStore
+from ._sqlite_tool import sqlite_exec
 
 PII = "RR_USER_EXPORTED"
 OPS = "RR_SERVICE_PINGED"
@@ -481,11 +482,7 @@ class TestFormCompatibility:
         db = new_db()
         store = SQLiteStore(db)
         row = aged(store, PII, {"email": "a@b.c"}, 40)
-        conn = store._connect()
-        conn.execute(
-            f"UPDATE {store._table} SET canonical_form_id = '1' WHERE id = ?",
-            (row.id,))
-        conn.commit()
+        sqlite_exec(db, "UPDATE audit_log SET canonical_form_id = '1' WHERE id = ?", (row.id,))
 
         records: list[logging.LogRecord] = []
 
@@ -493,7 +490,7 @@ class TestFormCompatibility:
             def emit(self, record: logging.LogRecord) -> None:
                 records.append(record)
 
-        logger = logging.getLogger("fasten.store.sqlite")
+        logger = logging.getLogger("fasten.store.core")
         handler = Capture()
         logger.addHandler(handler)
         try:

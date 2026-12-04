@@ -38,8 +38,8 @@ export function rejectsRow(err) {
 }
 
 /**
- * The type of an error: its name, or its class name when the name is pg's
- * "error". The drainer records the error type, as the other SDKs do.
+ * The type of an error: its name, or its class name when it has none or a
+ * custom store's driver names it a bare "error". The drainer records the error type, as the other SDKs do.
  * @param {any} err
  * @returns {string}
  */

@@ -80,7 +80,7 @@ def test_unsealed_rows_still_occupy_their_sequence(store):
     """MAX(seq) must include rows with an empty hash, or the counter restarts
     below existing unsealed rows."""
     import dataclasses
-    store._insert_row(dataclasses.replace(_row(99), monotonic_seq=42))
+    store.insert_originated(dataclasses.replace(_row(99), monotonic_seq=42))
     nxt = store.allocate_and_insert_originated(_row(1))
     assert nxt.monotonic_seq == 43
 
@@ -168,16 +168,16 @@ def test_sealed_form_1_row_is_counted_and_never_redacted(store, caplog):
         _row(32), code="USER_EXPORTED", timestamp=old,
         detail={"email": "l@m.n"}, monotonic_seq=900_002,
         canonical_form_id="1", prev_hash="genesis", hash="f" * 64)
-    store._insert_row(unsealed)
-    store._insert_row(legacy)
+    store.insert_originated(unsealed)
+    store.insert_replicated(legacy)
 
-    with caplog.at_level(logging.WARNING, logger="fasten.store.postgres"):
+    with caplog.at_level(logging.WARNING, logger="fasten.store.core"):
         got = store.list_redaction_candidates(
             before=datetime.now(timezone.utc) - timedelta(days=30),
             codes=["USER_EXPORTED"])
     assert [cid for cid, _ in got] == [unsealed.id]
     warnings = [r.getMessage() for r in caplog.records
-                if r.name == "fasten.store.postgres"]
+                if r.name == "fasten.store.core"]
     assert len(warnings) == 1 and " 1 row(s) " in warnings[0], warnings
 
     store.redact_rows(ids=[legacy.id])
@@ -205,7 +205,7 @@ def test_redact_rows_on_a_not_null_salt_column():
     unsealed = dataclasses.replace(
         _row(42), monotonic_seq=sealed.monotonic_seq + 1,
         detail_salt="", detail_commitment="")
-    store._insert_row(unsealed)
+    store.insert_originated(unsealed)
 
     assert store.redact_rows(ids=[sealed.id, unsealed.id]) == [sealed.id, unsealed.id]
 
