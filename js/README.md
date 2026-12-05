@@ -18,8 +18,8 @@ Requires Node 24 or later (uses `AsyncLocalStorage`, `node:test`, ESM).
 Rows, redaction, catalog checks and the stores are fasten-core's (the Rust
 library in
 [`fasten-core/`](https://github.com/nerdapplabs/fasten/tree/main/fasten-core)),
-through a native addon, so `register`, `emit` and the log lines need it as
-much as a store does. The npm package carries a prebuilt addon for Linux
+through a native addon, so `register`, `codes.load`, `emit`, `mintSentinel`,
+the log lines and the api and sys rows need it as much as a store does. The npm package carries a prebuilt addon for Linux
 x64 and arm64 (glibc 2.34 or later, and musl) and macOS x64 and arm64. From
 a source checkout, build it first (needs Rust):
 

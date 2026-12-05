@@ -442,8 +442,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `codes.load` check codes with `fasten_catalog_validate`, sentinel request
   ids come from `fasten_mint_id`, and the log lines are redacted with their
   size cap and markers by `fasten_redact_opts`, all through the native
-  addon, so JS writes what Rust writes. `register`, `emit` and the log
-  lines need the addon, as the stores do.
+  addon, so JS writes what Rust writes. `register`, `codes.load`, `emit`,
+  `mintSentinel`, the log lines and the api and sys rows (`writeApi`,
+  `pushApi`, `pushSyslog`) need the addon, as the stores do.
 - JS: row timestamps carry microseconds.
 - JS: detail keys are sorted by code point, in the row `emit` returns, on
   stdout and in the store, and the fields of a sys or api line after its
