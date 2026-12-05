@@ -75,30 +75,26 @@ def _configure(lib: ctypes.CDLL) -> None:
     c_int    = ctypes.c_int
     vp       = ctypes.c_void_p
 
-    lib.fasten_redact.restype  = c_int
-    lib.fasten_redact.argtypes = [c_char_p, ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p)]
-
-    lib.fasten_redact_full.restype  = c_int
-    lib.fasten_redact_full.argtypes = [
-        c_char_p, c_char_p, c_char_p, c_char_p,
-        ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p),
+    lib.fasten_redact_opts.restype  = c_int
+    lib.fasten_redact_opts.argtypes = [
+        c_char_p, c_char_p, ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p),
     ]
 
-    # Missing from a libfasten_core built before it; only check_numbers uses it.
-    if hasattr(lib, "fasten_redact_opts"):
-        lib.fasten_redact_opts.restype  = c_int
-        lib.fasten_redact_opts.argtypes = [
-            c_char_p, c_char_p, ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p),
-        ]
+    lib.fasten_catalog_validate.restype  = c_int
+    lib.fasten_catalog_validate.argtypes = [
+        c_char_p, c_char_p, ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p),
+    ]
+
+    lib.fasten_mint_id.restype  = c_int
+    lib.fasten_mint_id.argtypes = [
+        c_char_p, c_char_p, ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p),
+    ]
+
+    lib.fasten_row_build.restype  = c_int
+    lib.fasten_row_build.argtypes = [c_char_p, ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p)]
 
     lib.fasten_register_codes.restype  = c_int
     lib.fasten_register_codes.argtypes = [c_char_p, c_char_p, ctypes.POINTER(c_char_p)]
-
-    lib.fasten_meta_of.restype  = c_int
-    lib.fasten_meta_of.argtypes = [c_char_p, ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p)]
-
-    lib.fasten_registry_dump.restype  = c_int
-    lib.fasten_registry_dump.argtypes = [ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p)]
 
     lib.fasten_registry_clear.restype  = None
     lib.fasten_registry_clear.argtypes = []
@@ -301,61 +297,32 @@ def _rc_to_error(rc: int, msg: str) -> Exception:
     return err
 
 
-def redact_json(in_json: str) -> str:
-    """Redact a JSON string using global default patterns."""
-    lib = get_lib()
-    return _call_out_str(lib.fasten_redact, in_json.encode())
+def redact_opts(in_json: str, options: dict[str, Any]) -> str:
+    """Redact JSON text with ``fasten_redact_opts`` options."""
+    return _call_out_str(get_lib().fasten_redact_opts, in_json.encode(),
+                         json.dumps(options).encode())
 
 
-def redact_json_full(
-    in_json: str,
-    extra_keys: Optional[list[str]] = None,
-    replacement: Optional[str] = None,
-    extra_value_patterns: Optional[list[tuple[str, str]]] = None,
-    check_numbers: bool = False,
-    detail: bool = False,
-) -> str:
-    """Redact with custom key patterns, replacement, and value-shape patterns.
-    ``check_numbers`` checks numbers with no fractional part against the
-    card rule. ``detail`` takes the input as a row's detail, nested no
-    deeper than a row holds."""
-    lib    = get_lib()
-    if check_numbers or detail:
-        opts = {
-            "extra_keys": extra_keys or [],
-            "replacement": replacement or "",
-            "extra_value_patterns": [
-                {"pattern": p, "replacement": r} for (p, r) in (extra_value_patterns or [])
-            ],
-            "check_numbers": check_numbers,
-            "detail": detail,
-        }
-        return _call_out_str(lib.fasten_redact_opts, in_json.encode(), json.dumps(opts).encode())
-    ek_j   = json.dumps(extra_keys).encode() if extra_keys else None
-    repl_b = replacement.encode() if replacement else None
-    evp_j  = (
-        json.dumps([{"pattern": p, "replacement": r} for (p, r) in extra_value_patterns]).encode()
-        if extra_value_patterns else None
-    )
-    return _call_out_str(lib.fasten_redact_full, in_json.encode(), ek_j, repl_b, evp_j)
+def catalog_validate(domain: str, codes_json: str) -> str:
+    """The codes as ``fasten_register_codes`` would register them, as a JSON
+    object of Metas; nothing is registered."""
+    return _call_out_str(get_lib().fasten_catalog_validate, domain.encode(), codes_json.encode())
+
+
+def mint_id(kind: str, service_id: str = "") -> str:
+    """An event id (``kind`` "event") or a sentinel request id."""
+    return _call_out_str(get_lib().fasten_mint_id, kind.encode(), service_id.encode())
+
+
+def row_build(input_json: str) -> str:
+    """The unsealed audit row for an emit, as JSON (``fasten_row_build``)."""
+    return _call_out_str(get_lib().fasten_row_build, input_json.encode())
 
 
 def register_codes(domain: str, codes_json: str) -> None:
     """Validate and register a JSON dict of codes in fasten-core's registry."""
     lib = get_lib()
     _call_no_out(lib.fasten_register_codes, domain.encode(), codes_json.encode())
-
-
-def meta_of_json(code: str) -> str:
-    """Return the Meta JSON for `code`, or `"{}"` if not registered."""
-    lib = get_lib()
-    return _call_out_str(lib.fasten_meta_of, code.encode())
-
-
-def registry_dump() -> str:
-    """Return sorted `id,domain,severity` CSV (one line per code)."""
-    lib = get_lib()
-    return _call_out_str(lib.fasten_registry_dump)
 
 
 def registry_clear() -> None:

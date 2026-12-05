@@ -41,6 +41,24 @@ def fasten_yaml(tmp_path: Path) -> Path:
     return p
 
 
+def _sync_core_registry():
+    """Make fasten-core's registry hold the programmatic codes left in
+    _registry. fasten-core checks catalog files against it, and a test that
+    drops a registered code from _registry would leave it there."""
+    import json
+
+    from fasten import core_ffi
+    from fasten.codes import _meta_to_dict
+    from fasten.codes_yaml import _yaml_codes
+    by_domain: dict = {}
+    for name, meta in _registry.items():
+        if name not in _yaml_codes:
+            by_domain.setdefault(meta.domain, {})[name] = _meta_to_dict(name, meta)
+    core_ffi.registry_clear()
+    for domain, codes in by_domain.items():
+        core_ffi.register_codes(domain, json.dumps(codes))
+
+
 @pytest.fixture
 def clean_yaml_paths():
     """Reset yaml-load state and FLEET_/EXTRA_ codes around a test.
@@ -56,6 +74,7 @@ def clean_yaml_paths():
     for code in list(_registry):
         if code.startswith(("FLEET_", "EXTRA_")):
             del _registry[code]
+    _sync_core_registry()
     yield
     _loaded_paths.clear()
     _loaded_paths.extend(saved_paths)
@@ -69,6 +88,7 @@ def clean_yaml_paths():
     for k, v in saved_registry.items():
         if k not in _registry:
             _registry[k] = v
+    _sync_core_registry()
 
 
 def test_load_round_trip(fasten_yaml, clean_yaml_paths):
@@ -108,7 +128,7 @@ def test_load_passthrough_keys_must_be_strings(tmp_path, clean_yaml_paths):
           BAD_PASS:
             detail_passthrough_keys: tenant
     """))
-    with pytest.raises(AuditCatalogError, match="detail_passthrough_keys"):
+    with pytest.raises(AuditCatalogError, match="expected a sequence"):
         load(str(p))
 
 
@@ -120,7 +140,7 @@ def test_load_invalid_severity_raises(tmp_path, clean_yaml_paths):
           BAD_CODE:
             severity: huge
     """))
-    with pytest.raises(AuditCatalogError, match="severity='huge'"):
+    with pytest.raises(AuditCatalogError, match='severity="huge" is not one of'):
         load(str(p))
 
 
@@ -292,7 +312,7 @@ def test_reload_no_op_without_load(clean_yaml_paths):
 def test_load_passthrough_keys_null_empty_or_non_string(tmp_path, clean_yaml_paths, value):
     p = tmp_path / "bad.codes.yaml"
     p.write_text(f"domain: x\ncodes:\n  BAD_PASS:\n    detail_passthrough_keys: {value}\n")
-    with pytest.raises(AuditCatalogError, match="BAD_PASS: detail_passthrough_keys"):
+    with pytest.raises(AuditCatalogError, match=r"bad\.codes\.yaml: .*expected a (sequence|string)"):
         load(str(p))
 
 

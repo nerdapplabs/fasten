@@ -1,25 +1,23 @@
 """Redaction of secrets in log and audit payloads.
 
-Values are serialised to JSON and redacted by fasten-core
-(fasten-core/src/redact.rs): values under keys matching REDACT_PATTERNS are
-replaced, then string values that look like known secrets are replaced with a
-typed token. Dicts with keys JSON cannot encode keep those keys: their keys are
-matched here with the same patterns and each value is handed to the core with
-the same settings. Values JSON cannot encode, such as datetime, are converted
-with str() first.
+Values are serialised to compact JSON and redacted by fasten-core
+(``fasten_redact_opts``), which also applies the size cap and returns the
+truncation and unredactable markers. What stays here is what core cannot
+see: Python values JSON cannot encode. A dict with keys JSON cannot encode
+keeps those keys, and each of its values is handed to core with the same
+settings; a value such as datetime is converted with str() first.
 """
 from __future__ import annotations
 
 import json
 import logging
 import os
-import re
 import sys
 import traceback
 from typing import Any, Callable, Optional
 
 from . import core_ffi
-from .codes import _REDACT_PATTERNS, _REDACT_REPLACEMENT
+from .codes import _REDACT_REPLACEMENT
 
 # Per-value size cap. 64 KiB fits the largest real audit rows and keeps 2000
 # ring slots under 128 MiB. Override with FASTEN_MAX_DETAIL_BYTES.
@@ -35,19 +33,6 @@ def _max_detail_bytes() -> int:
     except ValueError:
         return _MAX_DETAIL_BYTES_DEFAULT
     return n if n > 0 else _MAX_DETAIL_BYTES_DEFAULT
-
-def _truncated_marker(value: Any, size: int, cap: int) -> Any:
-    """Replacement for an oversize value. A dict becomes a marker dict,
-    anything else a marker string; the original is never returned."""
-    marker = {
-        "_truncated": True,
-        "_truncated_bytes": size,
-        "_max_detail_bytes": cap,
-        "_summary": f"<truncated {size} bytes; cap {cap}>",
-    }
-    if isinstance(value, dict):
-        return marker
-    return marker["_summary"]
 
 
 _noted_redact_failures: set[str] = set()
@@ -68,8 +53,8 @@ def _note_redact_failure(exc: BaseException) -> None:
 
 
 def _unredactable_marker(value: Any) -> Any:
-    """Replacement for a value the core failed to redact (deep nesting,
-    invalid utf-8). The original is never returned."""
+    """fasten-core's unredactable marker, for a value core never sees: one
+    that cannot be encoded at all, or any value when core cannot be loaded."""
     marker = {
         "_redact_failed": True,
         "_summary": "<unredactable>",
@@ -77,6 +62,20 @@ def _unredactable_marker(value: Any) -> Any:
     if isinstance(value, dict):
         return marker
     return marker["_summary"]
+
+
+_MARKER_KEYS = (
+    frozenset({"_truncated", "_truncated_bytes", "_max_detail_bytes", "_summary"}),
+    frozenset({"_redact_failed", "_summary"}),
+)
+
+
+def _is_marker(out: Any) -> bool:
+    """Whether ``out``, core's result for a dict or list, is a marker rather
+    than the redacted value."""
+    if isinstance(out, dict):
+        return frozenset(out) in _MARKER_KEYS
+    return isinstance(out, str)
 
 
 def _safe_str(value: Any) -> str:
@@ -96,13 +95,42 @@ def _str_keys(value: Any) -> Any:
     return value
 
 
-def _json_for_size(value: Any) -> str:
-    """JSON text of a value json.dumps refused, for the size cap: keys and
-    values it cannot encode go through str()."""
+def _compact(value: Any, **kw: Any) -> str:
+    """Compact JSON with non-ASCII text as it is, the form core sizes a
+    value by."""
+    text = json.dumps(value, separators=(",", ":"), ensure_ascii=False, **kw)
     try:
-        return json.dumps(value, default=_safe_str)
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        # A lone surrogate has no UTF-8 form; escaped, core keeps it as written.
+        text = json.dumps(value, separators=(",", ":"), **kw)
+    return text
+
+
+def _compact_lenient(value: Any) -> str:
+    """Compact JSON of a value json.dumps refused as it is: keys and values
+    it cannot encode go through str()."""
+    try:
+        return _compact(value, default=_safe_str)
     except (TypeError, ValueError):
-        return json.dumps(_str_keys(value), default=_safe_str)
+        return _compact(_str_keys(value), default=_safe_str)
+
+
+def encode_detail(value: Any) -> str:
+    """``value`` as JSON text for core, with keys and values JSON cannot
+    encode taken through str(). A value that cannot be encoded at all (it
+    contains itself, or is nested too deep to encode) is the unredactable
+    marker."""
+    try:
+        return json.dumps(value)
+    except RecursionError:
+        pass
+    except (TypeError, ValueError):
+        try:
+            return json.dumps(_str_keys(value), default=_safe_str)
+        except (TypeError, ValueError, RecursionError):
+            pass
+    return json.dumps(_unredactable_marker(value))
 
 
 _warned_no_core = False
@@ -129,16 +157,6 @@ _STRUCTLOG_SKIP = frozenset({
     "timestamp", "level", "logger", "_record", "_from_structlog",
 })
 
-# Only used for dicts with keys JSON cannot encode.
-# The patterns use `$` for the end of the key. In Python `$` also matches
-# before a final newline, so they are compiled with `\Z`, as the core reads
-# them.
-_KEY_PATTERNS = tuple(re.sub(r"\$$", r"\\Z", p) for p in _REDACT_PATTERNS)
-
-_DEFAULT_KEY_RE: re.Pattern[str] = re.compile(
-    r"(?i)(" + "|".join(_KEY_PATTERNS) + r")"
-)
-
 
 class Redactor:
     def __init__(
@@ -156,34 +174,35 @@ class Redactor:
         self._extra_vp: list[tuple[str, str]] = [
             (pat, repl) for (_name, pat, repl) in (extra_value_patterns or [])
         ]
+        opts: dict[str, Any] = {}
+        if self._extra_keys:
+            opts["extra_keys"] = self._extra_keys
+        if self._replacement != _REDACT_REPLACEMENT:
+            opts["replacement"] = self._replacement
+        if self._extra_vp:
+            opts["extra_value_patterns"] = [
+                {"pattern": p, "replacement": r} for (p, r) in self._extra_vp]
+        if self._check_numbers:
+            opts["check_numbers"] = True
+        self._opts = opts
         # The core compiles the patterns (Rust regex syntax, not Python's), so
         # it checks them here. Otherwise a bad one surfaces in redact(), whose
         # catch-all turns every detail into the unredactable marker unnoticed.
         if self._extra_vp:
             try:
-                core_ffi.redact_json_full("{}", extra_value_patterns=self._extra_vp)
+                core_ffi.redact_opts("{}", opts)
             except RuntimeError as e:
                 raise ValueError(f"fasten: extra_value_redact_patterns: {e}") from None
-        # Use the simple fasten_redact path when no customisation is needed.
-        self._is_default = (
-            not self._extra_keys
-            and self._replacement == _REDACT_REPLACEMENT
-            and not self._extra_vp
-            and not self._check_numbers
-        )
-        # Python regex for the non-string-key fallback path.
-        if self._extra_keys:
-            extra_esc = "|".join(re.escape(k) for k in self._extra_keys)
-            combined  = "|".join(_KEY_PATTERNS) + "|" + extra_esc
-            self._key_re: re.Pattern[str] = re.compile(r"(?i)(" + combined + r")")
-        else:
-            self._key_re = _DEFAULT_KEY_RE
 
-    def _redact_leaf(self, value: Any) -> Any:
-        """Redact one value through the core with this Redactor's settings.
-        It goes in a list, which has no keys, so only value shapes apply."""
-        out = json.loads(self._fast_redact_json(json.dumps([value], default=_safe_str)))
-        return out[0]
+    def core_options(self, *, detail: bool = False) -> dict[str, Any]:
+        """This Redactor's settings as ``fasten_redact_opts`` options, with
+        the size cap and the unredactable marker. ``detail`` is for an audit
+        row's detail."""
+        return {**self._opts, "max_bytes": _max_detail_bytes(),
+                "unredactable_marker": True, "detail": detail}
+
+    def _core(self, in_json: str, options: Optional[dict[str, Any]] = None) -> Any:
+        return json.loads(core_ffi.redact_opts(in_json, self._opts if options is None else options))
 
     def _redact_native(self, value: Any) -> Any:
         """Redact a value json.dumps cannot encode as it is: a dict with keys
@@ -193,73 +212,56 @@ class Redactor:
         if isinstance(value, dict):
             if all(isinstance(k, str) for k in value):
                 try:
-                    in_json = json.dumps(value, default=_safe_str)
+                    in_json = _compact(value, default=_safe_str)
                 except TypeError:  # a nested dict has a key JSON cannot encode
                     pass
                 else:
-                    return json.loads(self._fast_redact_json(in_json))
-            result = {}
-            for k, v in value.items():
-                if isinstance(k, str) and self._key_re.search(k):
-                    result[k] = self._replacement
-                else:
-                    result[k] = self._redact_native(v)
-            return result
+                    return self._core(in_json)
+            # Core matches the text keys: under each one it redacts, the
+            # probe value 0 becomes the replacement.
+            probe = self._core(_compact({k: 0 for k in value if isinstance(k, str)}))
+            return {k: self._replacement if isinstance(k, str) and probe[k] != 0
+                    else self._redact_native(v)
+                    for k, v in value.items()}
         if isinstance(value, (list, tuple)):
             return [self._redact_native(v) for v in value]
-        return self._redact_leaf(value)
-
-    def _fast_redact_json(self, in_json: str, detail: bool = False) -> str:
-        if self._is_default and not detail:
-            return core_ffi.redact_json(in_json)
-        return core_ffi.redact_json_full(
-            in_json,
-            extra_keys=self._extra_keys or None,
-            replacement=self._replacement if self._replacement != _REDACT_REPLACEMENT else None,
-            extra_value_patterns=self._extra_vp or None,
-            check_numbers=self._check_numbers,
-            detail=detail,
-        )
+        # In a list, which has no keys, so only value shapes apply.
+        return self._core(_compact([value], default=_safe_str))[0]
 
     def redact(self, value: Any, *, detail: bool = False) -> Any:
         """Return a redacted copy of a dict, list or scalar.
 
-        Values over FASTEN_MAX_DETAIL_BYTES (default 64 KiB) are replaced by a
-        truncation marker, and values the core fails on (e.g. nesting deeper
-        than 128, or than 127 with ``detail``) by an ``<unredactable>``
-        marker, so emit() does not raise. The original value is never
-        returned in either case. ``detail`` is for an audit row's detail,
-        which sits one level down inside its row.
+        Values over FASTEN_MAX_DETAIL_BYTES (default 64 KiB) as compact JSON
+        are replaced by a truncation marker, and values the core cannot
+        redact (e.g. nesting deeper than 128, or than 127 with ``detail``)
+        by an ``<unredactable>`` marker, rather than raising. The original
+        value is never returned in either case. ``detail`` is for
+        an audit row's detail, which sits one level down inside its row.
 
         Raises OSError when libfasten_core can't be loaded.
         """
         try:
-            in_json = json.dumps(value)
+            in_json = _compact(value)
             # json.dumps turns int keys into strings; keep them as they are.
             native = isinstance(value, dict) and any(not isinstance(k, str) for k in value)
         except RecursionError:  # nesting too deep to encode
             return _unredactable_marker(value)
         except (TypeError, ValueError):
             try:
-                in_json = _json_for_size(value)
+                in_json = _compact_lenient(value)
             except (TypeError, ValueError, RecursionError):  # e.g. a circular reference
                 return _unredactable_marker(value)
             native = True
-        cap = _max_detail_bytes()
-        raw_bytes = len(in_json.encode("utf-8", errors="replace"))
-        if raw_bytes > cap:
-            return _truncated_marker(value, raw_bytes, cap)
         try:
-            if native:
-                # Redaction never nests deeper than its input, so a detail
-                # within the limit as JSON text stays within it redacted.
-                if detail:
-                    self._fast_redact_json(in_json, detail=True)
+            out = self._core(in_json, self.core_options(detail=detail))
+            # Core sized and checked the value as JSON text; a value within
+            # the cap and the depth is redacted again with its keys kept.
+            if native and isinstance(value, (dict, list, tuple)) and not _is_marker(out):
                 return self._redact_native(value)
-            return json.loads(self._fast_redact_json(in_json, detail=detail))
+            return out
         except OSError:  # libfasten_core didn't load
             raise
-        except Exception as e:  # noqa: BLE001  deep nesting or invalid utf-8
+        except Exception as e:  # noqa: BLE001  a bug on the redaction path
             _note_redact_failure(e)
             return _unredactable_marker(value)
 

@@ -1,7 +1,7 @@
 """Audit code catalog: enums and per-code metadata.
 
-Codes are validated by fasten-core in register(); this module keeps a Python
-copy of the validated metadata for lookups.
+Codes are validated by fasten-core, for register() and for catalog files
+alike; this module keeps a Python copy of the validated metadata for lookups.
 """
 from __future__ import annotations
 
@@ -61,25 +61,6 @@ class Method(str, Enum):
     def __str__(self) -> str: return self.value
 
 _REDACT_REPLACEMENT = '***'
-_REDACT_PATTERNS = (
-    'api[_-]?key',
-    'password',
-    'passwd',
-    'token',
-    'secret',
-    'authorization',
-    'bearer',
-    'm2m[_-]?key',
-    'cert[_-]?private',
-    'private[_-]?key',
-    'access[_-]?key',
-    'session[_-]?id',
-    'cookie',
-    'credential',
-    '[_-]pwd$',
-    'passphrase',
-    'dsn$',
-)
 # ── END FASTEN GENERATED ──────────────────────────────────────────────────
 
 
@@ -157,23 +138,39 @@ def _dict_to_meta(d: dict) -> Meta:
     )
 
 
+def _check(domain: Domain, codes: Mapping[str, dict]) -> dict[str, Meta]:
+    """``codes``, Meta dicts as fasten_register_codes takes them, checked by
+    fasten-core against its registry and returned as they would register,
+    without registering them. Raises AuditCatalogError for any refusal."""
+    try:
+        checked = json.loads(core_ffi.catalog_validate(domain, json.dumps(codes, default=str)))
+    except RuntimeError as e:
+        if getattr(e, "rc", None) == core_ffi.ERR_BAD_JSON:
+            raise AuditCatalogError(str(e)) from None
+        raise
+    # fasten-core forces SHORT without saying so; warn here.
+    for name, d in codes.items():
+        given = d.get("retention_class", "medium")
+        if d.get("pii_in_detail") is True and given != "short":
+            _logger.warning(
+                "fasten: code %s has pii_in_detail=True; "
+                "retention_class forced to SHORT (was %s).",
+                name, str(given).upper(),
+            )
+    return {name: _dict_to_meta(d) for name, d in checked.items()}
+
+
 def register(domain: Domain, codes: Mapping[str, Meta]) -> None:
     """Register codes for a domain.
 
     Keys must be UPPER_SNAKE_CASE and not already registered. ``Meta.id`` is
     filled from the key if empty and must match it otherwise; ``Meta.domain``
-    must equal ``domain``. pii_in_detail codes get retention_class SHORT.
+    must equal ``domain``; severity and retention_class must be in the
+    spec's sets. pii_in_detail codes get retention_class SHORT. A batch with
+    any code refused registers none.
 
     Raises AuditCatalogError on any violation.
     """
-    # fasten-core forces SHORT without saying so; warn here.
-    for name, meta in codes.items():
-        if meta.pii_in_detail and meta.retention_class is not RetentionClass.SHORT:
-            _logger.warning(
-                "fasten: code %s has pii_in_detail=True; "
-                "retention_class forced to SHORT (was %s).",
-                name, meta.retention_class.value.upper(),
-            )
     codes_dict = {name: _meta_to_dict(name, meta) for name, meta in codes.items()}
     from . import codes_yaml
     # Under the lock from the check to the mirror, so a load() of the same
@@ -186,11 +183,9 @@ def register(domain: Domain, codes: Mapping[str, Meta]) -> None:
             raise AuditCatalogError(
                 f"duplicate code {', '.join(taken)} (already loaded from a catalog file)"
             )
+        checked = _check(domain, codes_dict)
         core_ffi.register_codes(domain, json.dumps(codes_dict))
-        for name in codes:
-            meta_json = core_ffi.meta_of_json(name)
-            if meta_json and meta_json != "{}":
-                _registry[name] = _dict_to_meta(json.loads(meta_json))
+        _registry.update(checked)
 
 
 def meta_of(code: str) -> Optional[Meta]:
