@@ -133,7 +133,7 @@ pub unsafe extern "C" fn fasten_store_insert_sealed(
 ) -> FastenErrorCode {
     let r = guarded(|| {
         let h = enter(handle)?;
-        let row = ChainRow::from_json(read_req(row_json)?)?;
+        let row = ChainRow::from_value(&Json::parse_row(read_req(row_json)?)?)?;
         // A sealed row has its own seq, so a clash can never clear.
         h.store.insert_sealed(&row, pii_in_detail != 0).map_err(super::clash_refused)
     });

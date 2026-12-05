@@ -413,15 +413,19 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   defaults, the PII passthrough and its markers, and redaction with the size
   cap, with the detail's number tokens and strings kept as written. Rust:
   `row::build`, and `redact::redact_with` for the `fasten_redact_opts` path.
-- fasten-core: a detail nested deeper than 127 levels, more than its row
-  can hold and still seal and verify, gets the truncation marker when over
+- fasten-core: a detail nested deeper than 127 levels, past which its row
+  does not seal, gets the truncation marker when over
   `max_bytes`, else the unredactable marker when `unredactable_marker` is
   set, rather than failing the build. For a PII code only the passthrough
   keys count. `fasten_store_insert`, `fasten_store_insert_returning` and
   `fasten_drainer_enqueue` refuse a row holding such a detail with
-  `FASTEN_ERR_BAD_JSON`; Rust's `Store::insert`, `insert_stored`,
-  `insert_text` and `insert_sealed` refuse it as `RowRejected`, and
-  `chain_rows` reports a stored one as an error.
+  `FASTEN_ERR_BAD_JSON`; Rust's `Store::insert`, `insert_stored` and
+  `insert_text` refuse it as `RowRejected`. A sealed row whose detail is
+  one level deeper, as a row sealed on another node or stored by an older
+  writer can be, still reads back through `chain_rows`,
+  `list_unshipped_sealed` and a retried insert, verifies, and is stored by
+  `insert_sealed`, `fasten_store_insert_sealed` and
+  `fasten_store_ingest_replicated`.
 - fasten-core: `fasten_redact_opts` takes `"detail": true` to redact its
   input as a row's detail, with the same 127-level limit, so with
   `unredactable_marker` the result is always a detail a row stores. Rust:

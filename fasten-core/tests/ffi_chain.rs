@@ -92,6 +92,12 @@ fn hash_of(row: &str) -> String {
     ChainRow::from_json(row).unwrap().hash
 }
 
+/// [`hash_of`] for a sealed row whose detail may be a level deeper than
+/// sealing takes.
+fn hash_of_row(row: &str) -> String {
+    ChainRow::from_value(&chain::Json::parse_row(row).unwrap()).unwrap().hash
+}
+
 /// An awkward detail: a float with a zero fraction, an integer past 2^53,
 /// one past 64 bits, negative zero and an escaped unpaired surrogate. A
 /// reader that holds numbers as f64 loses the first two; `serde_json` loses
@@ -204,6 +210,46 @@ fn a_row_that_seals_verifies_in_a_batch() {
 
     let too_deep = wire(1, "deep-2", "deep", &nested(128));
     let (rc, msg) = call(|o, e| unsafe { fasten_chain_seal(cs("genesis").as_ptr(), cs(&too_deep).as_ptr(), o, e) }).unwrap_err();
+    assert_eq!(rc, FastenErrorCode::ErrBadJson);
+    assert!(msg.contains("nested too deeply"), "{msg}");
+}
+
+/// A row sealed with its detail one level deeper than fasten_chain_seal
+/// takes, as an older writer or another node sealed it, verifies, ingests,
+/// stores through insert_sealed and reads back through chain_rows and
+/// list_unshipped_sealed. A level deeper still is unreadable.
+#[test]
+fn a_row_sealed_one_level_deeper_still_reads_and_replicates() {
+    let sealed = |id: &str, levels: usize| {
+        let mut row = ChainRow::from_json(&wire(1, id, "older", "{}")).unwrap();
+        row.detail = (0..levels).fold(chain::Json::Number("0".into()), |v, _| chain::Json::Array(vec![v]));
+        let mut v = chain::seal("genesis", &row).unwrap().to_value();
+        if let chain::Json::Object(m) = &mut v {
+            m.insert("pii_in_detail".into(), chain::Json::Bool(false));
+        }
+        v.to_string()
+    };
+    let older = sealed("older-1", 128);
+    let r = verify(&format!("[{older}]"), None, false);
+    assert_eq!((r["ok"].clone(), r["sealed_rows"].clone()), (json!(true), json!(1)), "{r}");
+
+    let h = open("sqlite", ":memory:", "audit_log");
+    let out = call(|o, e| unsafe { fasten_store_ingest_replicated(h.0, cs(&format!("[{older}]")).as_ptr(), null(), o, e) });
+    let out = parse(&out.unwrap());
+    assert_eq!((out["inserted"].clone(), out["reason"].clone()), (json!(1), Value::Null), "{out}");
+    let stored = chain_rows(&h);
+    assert_eq!(stored.len(), 1);
+    assert_eq!(ChainRow::from_value(&chain::Json::parse_row(&stored[0]).unwrap()).unwrap().hash, hash_of_row(&older));
+    let unshipped = call(|o, e| unsafe { fasten_store_list_unshipped_sealed(h.0, 0, null(), null(), o, e) }).unwrap();
+    assert_eq!(chain::Json::parse_list(&unshipped).unwrap().len(), 1);
+
+    let h2 = open("sqlite", ":memory:", "audit_log");
+    status(|e| unsafe { fasten_store_insert_sealed(h2.0, cs(&older).as_ptr(), 0, e) }).unwrap();
+    status(|e| unsafe { fasten_store_insert_replicated(h2.0, cs(&older).as_ptr(), e) }).unwrap();
+    assert_eq!(chain_rows(&h2).len(), 1);
+
+    let too_deep = sealed("older-2", 129);
+    let (rc, msg) = status(|e| unsafe { fasten_store_insert_sealed(h2.0, cs(&too_deep).as_ptr(), 0, e) }).unwrap_err();
     assert_eq!(rc, FastenErrorCode::ErrBadJson);
     assert!(msg.contains("nested too deeply"), "{msg}");
 }
@@ -370,10 +416,7 @@ fn insert(h: &Handle, row: &str) -> Out {
 fn chain_rows(h: &Handle) -> Vec<String> {
     let out = call(|o, e| unsafe { fasten_store_chain_rows(h.0, null(), o, e) }).unwrap();
     // Split the array back into row texts with the crate's parser, which keeps tokens.
-    match chain::Json::parse(&out).unwrap() {
-        chain::Json::Array(items) => items.iter().map(ToString::to_string).collect(),
-        other => panic!("not an array: {other}"),
-    }
+    chain::Json::parse_list(&out).unwrap().iter().map(ToString::to_string).collect()
 }
 
 fn unshipped(h: &Handle, origin: Option<(&str, &str)>) -> Out {

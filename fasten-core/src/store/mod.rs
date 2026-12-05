@@ -260,7 +260,9 @@ pub trait Store: Send + Sync {
     /// [`Store::insert_text`].
     ///
     /// The timestamp, and `shipped_at` when set, are stored in the wire form
-    /// (spec §4.3); one that is not RFC 3339 is `RowRejected`.
+    /// (spec §4.3); one that is not RFC 3339 is `RowRejected`, and so is a
+    /// detail nested deeper than 127 levels, past which its row does not
+    /// seal.
     fn insert(&self, row: &Row) -> Result<(), Error>;
 
     /// [`Store::insert`], with `detail`, JSON text, in place of `row.detail`.
@@ -305,7 +307,10 @@ pub trait Store: Send + Sync {
     /// else is `RowRejected`. The hash is not verified here: verify the
     /// batch with `verify_chain` first. Storing the same row again is a
     /// no-op; a different row under a stored id is `RowRejected`, and a
-    /// clash on `(source_node_id, monotonic_seq)` is `SeqClash`.
+    /// clash on `(source_node_id, monotonic_seq)` is `SeqClash`. The row
+    /// was sealed where it was written, so its detail may be nested as deep
+    /// as [`Store::chain_rows`] reads one back, a level more than
+    /// [`Store::insert`] takes; deeper is `RowRejected`.
     fn insert_sealed(&self, _row: &ChainRow, _pii_in_detail: bool) -> Result<(), Error> {
         Err(Error::Unsupported("insert_sealed"))
     }
@@ -558,7 +563,7 @@ pub(crate) fn detail_value(text: &str) -> serde_json::Value {
 /// token and string as written, keys sorted, non-ASCII text unescaped
 /// whatever escapes the writer used, so search matches it. A detail is
 /// parsed as [`crate::chain::Json::parse_detail`] parses it, so a row
-/// stored is one `chain_rows` reads back.
+/// stored seals and its reader parses it whole.
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) fn detail_column(row: &Row, detail: &str) -> Result<String, Error> {
     crate::chain::Json::parse_detail(detail)
@@ -751,8 +756,12 @@ pub fn sealed_columns(row: &ChainRow, pii_in_detail: bool) -> Result<(Row, Strin
         detail_commitment: row.detail_commitment.clone(),
         ..Default::default()
     };
+    // A sealed row was hashed where it was written, so its detail is taken
+    // as deep as `chain_rows` reads one back rather than refused at the
+    // insert limit: refusing it would break replication of a row that
+    // verifies.
     let detail = crate::chain::stored_json(&row.detail);
-    crate::chain::Json::parse_detail(&detail)
+    crate::chain::Json::parse(&detail)
         .map_err(|e| Error::RowRejected(format!("row {}: detail: {e}", row.id)))?;
     Ok((columns, detail))
 }

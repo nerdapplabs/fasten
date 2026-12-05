@@ -211,7 +211,7 @@ void fasten_store_close(FastenStore* store);
  * token and string in it is kept: an integer past 64 bits, 75.0 and an
  * unpaired surrogate included. A detail holding NaN, Infinity or a number
  * out of the double range, or nested deeper than 127 levels (past which
- * its row does not seal or verify), a missing detail, and a key given
+ * its row does not seal), a missing detail, and a key given
  * twice are FASTEN_ERR_BAD_JSON. timestamp, and shipped_at when set, are stored in
  * the wire form (UTC, six fractional digits); one that is not RFC 3339 is
  * FASTEN_ERR_ROW_REJECTED. A callback store (fasten_store_from_callback)
@@ -531,7 +531,9 @@ FastenErrorCode fasten_chain_seal(
  *
  * A break is reported in the result, not as an error. The result is a JSON
  * object: {"ok", "total_rows", "sealed_rows", "first_break_at",
- * "first_break_node", "reason"}. "ok" is also true when nothing was sealed,
+ * "first_break_node", "reason"}. A row's detail may be nested up to 128
+ * levels, one more than fasten_chain_seal() takes, as a row sealed by an
+ * older writer or another node holds it. "ok" is also true when nothing was sealed,
  * so read it with "sealed_rows": ok with sealed_rows 0 means nothing was
  * checked. "first_break_at" is the lowest seq of any break, null when ok.
  *
@@ -563,7 +565,10 @@ FastenErrorCode fasten_chain_verify(
  * fasten_store_ingest_replicated(). A row whose id is stored with the same
  * hash is a no-op, even if its unhashed fields differ; another hash under a
  * stored id is FASTEN_ERR_ROW_REJECTED, and so is a (source_node_id,
- * monotonic_seq) clash, which cannot clear on retry.
+ * monotonic_seq) clash, which cannot clear on retry. The row was sealed
+ * elsewhere, so its detail may be nested up to 128 levels, as
+ * fasten_chain_verify() and fasten_store_chain_rows() take it back;
+ * deeper is FASTEN_ERR_BAD_JSON.
  *
  * @param pii_in_detail  The row's flag, which the hash does not cover; a
  *                       pii_in_detail key in row_json is ignored.
@@ -592,7 +597,8 @@ FastenErrorCode fasten_store_insert_replicated(
  * A break is reported in the result, not as an error. The result is a JSON
  * object: {"inserted", "rejected_from_seq", "reason"}; the last two are null
  * when the whole batch was stored. A row that cannot be read (a field of the
- * wrong type, say) is a break at its seq, like a row that does not verify;
+ * wrong type, say, or a detail nested deeper than 128 levels) is a break at
+ * its seq, like a row that does not verify;
  * one whose monotonic_seq cannot be read refuses the batch. An error
  * normally means nothing was stored, but one after a lost connection can
  * leave the batch stored; sending it again is safe.
@@ -948,7 +954,7 @@ FastenErrorCode fasten_mint_id(
  * oversize detail is the truncation marker (with the two PII markers added
  * for a PII code), sized as the compact JSON of the detail (the kept keys
  * for a PII code). A detail nested deeper than 127 levels, past which its
- * row does not seal or verify, is no error in itself: over max_bytes it is
+ * row does not seal, is no error in itself: over max_bytes it is
  * the truncation marker, else with "unredactable_marker" the unredactable
  * marker, else FASTEN_ERR_BAD_JSON; for a PII code only the kept keys
  * count.
@@ -1077,7 +1083,7 @@ FastenErrorCode fasten_redact_full(
  *
  * detail (default false) takes in_json as an audit row's detail, which sits
  * one level down inside its row: input nested deeper than 127 levels, past
- * which its row does not seal or verify, cannot be redacted, so out_json is
+ * which its row does not seal, cannot be redacted, so out_json is
  * always a detail fasten_store_insert and fasten_drainer_enqueue store, and
  * fasten_row_build redacts a detail the same way. Without it the limit is
  * 128, for JSON that is not a row's detail, such as a whole stream row.

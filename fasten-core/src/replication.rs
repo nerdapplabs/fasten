@@ -41,10 +41,11 @@ impl ReplicatedRow {
         Self { row, pii_in_detail }
     }
 
-    /// Parse one wire-format row, as [`ChainRow::from_json`] does, with its
-    /// `pii_in_detail` flag (`true`, `false`, `1` or `0`; missing is false).
+    /// Parse one wire-format row, as [`Json::parse_row`] parses a sealed row,
+    /// with its `pii_in_detail` flag (`true`, `false`, `1` or `0`; missing is
+    /// false).
     pub fn from_json(text: &str) -> Result<Self, ChainError> {
-        Self::from_value(&Json::parse(text)?)
+        Self::from_value(&Json::parse_row(text)?)
     }
 
     /// Build from a parsed wire-format row; see [`ReplicatedRow::from_json`].

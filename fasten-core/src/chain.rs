@@ -41,6 +41,10 @@ pub const GENESIS: &str = "genesis";
 /// Nesting allowed in parsed JSON, the same as `serde_json`'s limit.
 const MAX_DEPTH: usize = 128;
 
+/// Nesting allowed in a sealed row read back: its detail as deep as
+/// [`MAX_DEPTH`] allows on its own.
+const ROW_DEPTH: usize = MAX_DEPTH + 1;
+
 #[derive(Debug, Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ChainError {
@@ -175,7 +179,7 @@ impl Json {
     /// keeps its last value, an unpaired `\u` surrogate escape is kept, and
     /// `NaN`, `Infinity` and `-Infinity` are numbers.
     pub fn parse(text: &str) -> Result<Json, ChainError> {
-        let mut p = Parser { src: text, pos: 0 };
+        let mut p = Parser::new(text, MAX_DEPTH);
         let value = p.value(0)?;
         p.skip_ws();
         if p.pos != text.len() {
@@ -187,7 +191,7 @@ impl Json {
     /// Parse a row's detail as it is parsed inside its row, one level
     /// down: a detail this takes keeps its row within the nesting limit.
     pub fn parse_detail(text: &str) -> Result<Json, ChainError> {
-        let mut p = Parser { src: text, pos: 0 };
+        let mut p = Parser::new(text, MAX_DEPTH);
         let value = p.value(1)?;
         p.skip_ws();
         if p.pos != text.len() {
@@ -196,11 +200,24 @@ impl Json {
         Ok(value)
     }
 
-    /// Parse a JSON array of values, such as a batch of rows, as [`Json::parse`]
-    /// does, with each item nested no deeper than it may be on its own: a row
-    /// that seals on its own then verifies in a batch.
+    /// Parse a sealed row as [`Json::parse`] does, with its detail nested as
+    /// deep as [`Json::parse`] takes on its own: one level more than a row
+    /// [`ChainRow::from_json`] takes, so a stored or shipped row whose detail
+    /// [`ChainRow::from_row`] reads also verifies and ingests.
+    pub fn parse_row(text: &str) -> Result<Json, ChainError> {
+        let mut p = Parser::new(text, ROW_DEPTH);
+        let value = p.value(0)?;
+        p.skip_ws();
+        if p.pos != text.len() {
+            return Err(p.err("trailing characters"));
+        }
+        Ok(value)
+    }
+
+    /// Parse a JSON array of rows, each as [`Json::parse_row`] parses one on
+    /// its own: a row that reads on its own also verifies in a batch.
     pub fn parse_list(text: &str) -> Result<Vec<Json>, ChainError> {
-        let mut p = Parser { src: text, pos: 0 };
+        let mut p = Parser::new(text, ROW_DEPTH);
         p.skip_ws();
         if p.peek() != Some(b'[') {
             return Err(p.err("expected a JSON array"));
@@ -220,7 +237,7 @@ impl Json {
     /// at any depth, so one nested past [`Json::parse`]'s limit is left for
     /// its reader to refuse or not. Text that is not an object is an error.
     pub fn object_members(text: &str) -> Result<BTreeMap<JsonString, (&str, &str)>, ChainError> {
-        let mut p = Parser { src: text, pos: 0 };
+        let mut p = Parser::new(text, MAX_DEPTH);
         p.skip_ws();
         if p.peek() != Some(b'{') {
             return Err(p.err("expected a JSON object"));
@@ -324,9 +341,14 @@ impl From<&serde_json::Value> for Json {
 struct Parser<'a> {
     src: &'a str,
     pos: usize,
+    max_depth: usize,
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
+    fn new(src: &'a str, max_depth: usize) -> Self {
+        Self { src, pos: 0, max_depth }
+    }
+
     fn err(&self, what: &'static str) -> ChainError {
         ChainError::Json { at: self.pos, what }
     }
@@ -342,7 +364,7 @@ impl Parser<'_> {
     }
 
     fn value(&mut self, depth: usize) -> Result<Json, ChainError> {
-        if depth > MAX_DEPTH {
+        if depth > self.max_depth {
             return Err(self.err("nested too deeply"));
         }
         self.skip_ws();
@@ -972,13 +994,14 @@ impl ChainRow {
 
     /// Build from a row as a store read it and the text of its `detail`
     /// column. Every field but `detail` comes from `row`; `detail` is parsed
-    /// from `detail_text` as [`Json::parse_detail`] parses it, so its number
-    /// tokens and strings are the ones that were hashed and the row reads
-    /// back whole. This is how the stores build the rows `chain_rows`
-    /// returns.
+    /// from `detail_text` as [`Json::parse`] parses it, so its number tokens
+    /// and strings are the ones that were hashed. A stored detail one level
+    /// deeper than an insert writes reads back, so a row stored that way,
+    /// sealed elsewhere or by an older writer, ships and verifies. This is
+    /// how the stores build the rows `chain_rows` returns.
     pub fn from_row(row: &Row, detail_text: &str) -> Result<Self, ChainError> {
         let mut out = Self::from(row);
-        out.detail = Json::parse_detail(detail_text)?;
+        out.detail = Json::parse(detail_text)?;
         Ok(out)
     }
 
