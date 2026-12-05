@@ -8,6 +8,7 @@ package fasten
 */
 import "C"
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"unsafe"
@@ -55,6 +56,31 @@ func coreMintID(kind, serviceID string) (string, error) {
 		return "", err
 	}
 	return s, nil
+}
+
+// coreCatalogValidate is fasten_catalog_validate: the codes as
+// fasten_meta_of would return them once registered, keyed by code, or the
+// error fasten_register_codes would return. Nothing is registered.
+func coreCatalogValidate(domain, codesJSON string) (string, error) {
+	if err := noNUL("the domain", domain); err != nil {
+		return "", err
+	}
+	var cs cstrings
+	defer cs.free()
+	var out, cerr *C.char
+	rc := C.fasten_catalog_validate(cs.of(domain), cs.of(codesJSON), &out, &cerr)
+	s := takeString(out)
+	if err := coreResult(rc, cerr); err != nil {
+		return "", err
+	}
+	return s, nil
+}
+
+// coreDuplicateCode reports whether err is fasten-core refusing a code
+// already registered (FASTEN_ERR_DUPLICATE_CODE).
+func coreDuplicateCode(err error) bool {
+	var ce *coreError
+	return errors.As(err, &ce) && ce.code == C.FASTEN_ERR_DUPLICATE_CODE
 }
 
 // coreRegisterCodes registers codes in fasten-core's catalog. Validation
