@@ -482,19 +482,21 @@ void core_event_fields_are_redacted() {
     std::cout << "core event fields are redacted: PASS\n";
 }
 
-// When the core cannot redact the fields (here, nesting deeper than it
-// reads), every value but true, false and null becomes the replacement.
-// When the core fails, the fallback keeps true, false and null; numbers are
-// replaced only when the option checks them, as the core would.
+// When the core fails (here, an extra key too long for its key pattern),
+// the fallback keeps true, false and null; numbers are replaced only when
+// the option checks them, as the core would.
 std::string fallback_fields(int redact_numbers) {
     reset_state();
     auto c = cfg("raise");
     c.redact_numbers = redact_numbers;
+    c.extra_redact_keys = {std::string(200000, 'k')};
     fasten::init(c);
-    const std::string deep = std::string(200, '[') + std::string(200, ']');
+    const std::string deep = std::string(20, '[') + std::string(20, ']');
+    Stderr err; err.start();
     auto f = fasten::detail_::redact_json_fields_({
         {"rows", deep}, {"card", "4111111111111111"}, {"depth", "1"},
         {"flushed", "true"}, {"row_id", "null"}, {"note", "\"x\""}});
+    err.stop();
     std::string line;
     for (auto& x : f) line += x.key + "=" + x.json + ";";
     assert(line.find("flushed=true;") != std::string::npos);
@@ -502,6 +504,19 @@ std::string fallback_fields(int redact_numbers) {
     assert(line.find("note=\"***\";") != std::string::npos);
     assert(line.find("[[") == std::string::npos);
     return line;
+}
+
+// Fields nested deeper than the core reads become its unredactable marker,
+// with its JSON types.
+void core_event_fields_unredactable_marker() {
+    reset_state();
+    fasten::init(cfg("raise"));
+    const std::string deep = std::string(200, '[') + std::string(200, ']');
+    auto f = fasten::detail_::redact_json_fields_({{"rows", deep}, {"flushed", "true"}});
+    std::string line;
+    for (auto& x : f) line += x.key + "=" + x.json + ";";
+    assert(line == "_redact_failed=true;_summary=\"<unredactable>\";");
+    std::cout << "core event fields unredactable marker: PASS\n";
 }
 
 void core_event_fields_fallback_numbers() {
@@ -603,6 +618,7 @@ int main() {
     core_events_keep_json_types();
     core_event_fields_are_redacted();
     core_event_fields_fallback_numbers();
+    core_event_fields_unredactable_marker();
     sync_fallback_error_is_redacted();
     reinit_reports_unstored_rows();
     flush_during_shutdown_waits_for_close();
