@@ -544,10 +544,10 @@ describe('log', () => {
     });
 });
 
-test('emit keeps a null detail as null', () => {
+test('emit stores a null detail as {}', () => {
     initTestSDK();
     const row = emit({ code: 'USER_CREATED', target: 'u', detail: null });
-    assert.equal(row.detail, null);
+    assert.deepEqual(row.detail, {});
 });
 
 test('emit still rejects a detail that is not JSON', () => {

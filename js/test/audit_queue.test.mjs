@@ -4,7 +4,7 @@ import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import {
     init, emit, register, registry as _reg,
-    AuditStoreError, queueStats, flush, close, _clearCoreRegistry, defaultEngine,
+    AuditStoreError, queueStats, flush, close, defaultEngine,
 } from '../src/index.js';
 import { DatabaseSync } from 'node:sqlite';
 import { uninstallDrainer, activeDrainer, rejectsRow } from '../src/audit_queue.js';
@@ -64,7 +64,6 @@ const TEST_META = {
 
 beforeEach(async () => {
     await defaultEngine.resetForTests();
-    _clearCoreRegistry();
     _reg().clear();
     register('user', TEST_META);
 });
