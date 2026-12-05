@@ -28,13 +28,7 @@ import {
 	publishCheckpoints,
 	takeCheckpoints,
 } from "./checkpoints.js";
-import {
-	coreMetaOf,
-	coreRedact,
-	coreRedactFull,
-	coreRegisterCodes,
-	coreRegistryClear,
-} from "./core.js";
+import { catalogValidate, jsonText, redactText, rowBuild } from "./core.js";
 import { CoreError } from "./native.js";
 import { auditStoreFromDsn, streamStoreFromDsn } from "./store/dsn.js";
 import { isSentinel, mintSentinel, Stream } from "./streams.js";
@@ -146,29 +140,111 @@ export class AuditCatalogError extends Error {
 
 // Largest serialised detail or log line that is redacted and kept; the
 // same variable and default as Python and Go.
-const MAX_DETAIL_BYTES_DEFAULT = 64 * 1024;
+const MAX_DETAIL_BYTES_DEFAULT = 64n * 1024n;
+const U64_MAX = 2n ** 64n - 1n;
+// Digits only, as Python's int() and Go's Atoi read it: "64k" is not 64.
+// fasten-core takes 1 to 2^64 - 1; anything else keeps the default, so a
+// bad value never fails an emit or a log line.
 function _maxDetailBytes() {
-	// Digits only, as Python's int() and Go's Atoi read it: "64k" is not 64.
 	const raw = (process.env.FASTEN_MAX_DETAIL_BYTES ?? "").trim();
-	const n = /^[0-9]+$/.test(raw) ? Number(raw) : 0;
-	return n > 0 ? n : MAX_DETAIL_BYTES_DEFAULT;
+	const n = /^[0-9]+$/.test(raw) ? BigInt(raw) : 0n;
+	return n >= 1n && n <= U64_MAX ? n : MAX_DETAIL_BYTES_DEFAULT;
 }
 
 function _metaFromCore(rm) {
 	return {
 		id: rm.id,
 		domain: rm.domain,
-		category: rm.category ?? "",
-		action: rm.action ?? "",
-		severity: rm.severity ?? "info",
-		description: rm.description ?? "",
-		emitter: rm.emitter ?? "",
-		retentionClass: rm.retention_class ?? "medium",
-		highVolume: !!rm.high_volume,
-		piiInDetail: !!rm.pii_in_detail,
-		declaredUnused: !!rm.declared_unused,
-		detailPassthroughKeys: rm.detail_passthrough_keys ?? [],
+		category: rm.category,
+		action: rm.action,
+		severity: rm.severity,
+		description: rm.description,
+		emitter: rm.emitter,
+		retentionClass: rm.retention_class,
+		highVolume: rm.high_volume,
+		piiInDetail: rm.pii_in_detail,
+		declaredUnused: rm.declared_unused,
+		detailPassthroughKeys: rm.detail_passthrough_keys,
 	};
+}
+
+// A registered meta as fasten-core takes it.
+function _metaToCore(m) {
+	return {
+		id: m.id,
+		domain: m.domain,
+		category: m.category,
+		action: m.action,
+		severity: m.severity,
+		description: m.description,
+		emitter: m.emitter,
+		retention_class: m.retentionClass,
+		high_volume: !!m.highVolume,
+		pii_in_detail: !!m.piiInDetail,
+		declared_unused: !!m.declaredUnused,
+		detail_passthrough_keys: m.detailPassthroughKeys ?? [],
+	};
+}
+
+const _META_STRINGS = [
+	"id",
+	"domain",
+	"category",
+	"action",
+	"severity",
+	"description",
+	"emitter",
+	"retention_class",
+];
+
+/**
+ * Check a batch of Meta objects (snake_case, defaults filled) with
+ * fasten-core and return each code's meta as it registers, by key. `where`
+ * starts each error message. A field of the wrong type is named here, since
+ * fasten-core's JSON errors name only a column. Nothing is registered.
+ * @param {string} where
+ * @param {string} domain
+ * @param {Record<string, Record<string, unknown>>} batch
+ * @returns {Map<string, any>}
+ */
+export function _checkCodes(where, domain, batch) {
+	for (const [id, m] of Object.entries(batch)) {
+		for (const f of _META_STRINGS) {
+			if (typeof m[f] !== "string") {
+				throw new AuditCatalogError(
+					`${where}: code "${id}": ${f} must be a string`,
+					CATALOG_ERR.BAD_JSON,
+				);
+			}
+		}
+		const keys = m.detail_passthrough_keys;
+		if (!Array.isArray(keys) || keys.some((k) => typeof k !== "string")) {
+			throw new AuditCatalogError(
+				`${where}: code "${id}": detail_passthrough_keys must be a list of strings`,
+				CATALOG_ERR.BAD_JSON,
+			);
+		}
+	}
+	let checked;
+	try {
+		checked = catalogValidate(domain, batch);
+	} catch (e) {
+		if (!(e instanceof CoreError)) throw e;
+		const msg = e.message.replace(/^fasten: (register: )?/, "");
+		throw new AuditCatalogError(`${where}: ${msg}`, e.code);
+	}
+	// fasten-core forces SHORT for a pii code without saying so.
+	for (const [id, m] of Object.entries(batch)) {
+		if (m.pii_in_detail && m.retention_class !== RetentionClass.SHORT) {
+			console.warn(
+				`fasten: code ${id} has piiInDetail=true; ` +
+					`retentionClass forced to SHORT (was ${String(m.retention_class).toUpperCase()}).`,
+			);
+		}
+	}
+	return new Map(
+		Object.entries(checked).map(([id, m]) => [id, _metaFromCore(m)]),
+	);
 }
 
 /**
@@ -180,28 +256,20 @@ function _metaFromCore(rm) {
  *     });
  *
  * Throws AuditCatalogError (with a numeric .code) on a bad key, id or
- * domain mismatch, or a duplicate.
+ * domain mismatch, a severity or retention class outside the spec's sets,
+ * a field of the wrong type, or a duplicate. A batch with any code refused
+ * registers none.
  */
 export function register(domain, codes) {
-	const codesObj = {};
+	const batch = {};
 	for (const [id, meta] of Object.entries(codes)) {
-		const rc =
-			meta.retentionClass ?? meta.retention_class ?? RetentionClass.MEDIUM;
-		const pii = !!(meta.piiInDetail ?? meta.pii_in_detail);
-		// core.js forces SHORT for pii codes; say so instead of doing it silently.
-		if (pii && rc !== RetentionClass.SHORT) {
-			console.warn(
-				`fasten: code ${id} has piiInDetail=true; ` +
-					`retentionClass forced to SHORT (was ${String(rc).toUpperCase()}).`,
-			);
-		}
 		if (_registry.has(id)) {
 			throw new AuditCatalogError(
 				`register: duplicate code '${id}'`,
 				CATALOG_ERR.DUPLICATE_CODE,
 			);
 		}
-		codesObj[id] = {
+		batch[id] = {
 			id: meta.id || id,
 			domain: meta.domain || domain,
 			category: meta.category ?? "",
@@ -209,24 +277,17 @@ export function register(domain, codes) {
 			severity: meta.severity ?? "info",
 			description: meta.description ?? "",
 			emitter: meta.emitter ?? "",
-			retention_class: rc,
+			retention_class:
+				meta.retentionClass ?? meta.retention_class ?? RetentionClass.MEDIUM,
 			high_volume: !!(meta.highVolume ?? meta.high_volume),
-			pii_in_detail: pii,
+			pii_in_detail: !!(meta.piiInDetail ?? meta.pii_in_detail),
 			declared_unused: !!(meta.declaredUnused ?? meta.declared_unused),
 			detail_passthrough_keys:
 				meta.detailPassthroughKeys ?? meta.detail_passthrough_keys ?? [],
 		};
 	}
-	try {
-		coreRegisterCodes(domain, JSON.stringify(codesObj));
-	} catch (e) {
-		throw new AuditCatalogError(e.message, e.catalogCode ?? 0);
-	}
-	for (const id of Object.keys(codes)) {
-		const metaJson = coreMetaOf(id);
-		if (metaJson && metaJson !== "{}") {
-			_registry.set(id, _metaFromCore(JSON.parse(metaJson)));
-		}
+	for (const [id, meta] of _checkCodes("register", domain, batch)) {
+		_registry.set(id, meta);
 	}
 }
 
@@ -251,11 +312,6 @@ export function dump() {
 		.sort()
 		.map(([i, d, s]) => `${i},${d},${s}`)
 		.join("\n");
-}
-
-// Test teardown only. Clears the core.js registry.
-export function _clearCoreRegistry() {
-	coreRegistryClear();
 }
 
 // --- Retention ------------------------------------------------------------
@@ -403,6 +459,20 @@ function _callOutput(output, line, failed) {
 	}
 	if (typeof result?.then === "function") {
 		result.then(undefined, failed);
+	}
+}
+
+function _optString(v) {
+	return v === undefined || v === null ? null : String(v);
+}
+
+// Whether `fields` has no JSON form at all, as undefined or a function.
+// One JSON cannot write (a cycle) does, and its line is the marker.
+function _noJsonForm(fields) {
+	try {
+		return JSON.stringify(fields, bigintReplacer) === undefined;
+	} catch {
+		return false;
 	}
 }
 
@@ -615,9 +685,12 @@ export class Engine {
 			syslogStore: streamStores.sys,
 			searchEnabled:
 				opts.searchEnabled === true || ["1", "true", "yes"].includes(envSearch),
-			extraRedactKeys: extraKeys ?? [],
-			redactReplacement:
-				opts.redactReplacement ?? process.env.FASTEN_REDACT_REPLACEMENT ?? null,
+			// Strings, as fasten-core takes them: one it refused would fail
+			// every emit and log line.
+			extraRedactKeys: [...(extraKeys ?? [])].map(String),
+			redactReplacement: _optString(
+				opts.redactReplacement ?? process.env.FASTEN_REDACT_REPLACEMENT,
+			),
 			// Numbers with no fractional part get the card rule; off by default.
 			redactNumbers:
 				opts.redactNumbers ?? ["1", "true", "yes", "on"].includes(envNumbers),
@@ -891,7 +964,9 @@ export class Engine {
 		});
 	}
 
-	// Builds the row and writes it to stdout (spec §8 phase 1).
+	// Builds the row with fasten-core and writes it to stdout (spec §8
+	// phase 1). fasten-core refusing the row is ChainError: no store could
+	// take it.
 	_buildRow({
 		code,
 		target,
@@ -899,76 +974,104 @@ export class Engine {
 		actorKind = "service",
 		detail = {},
 		severity,
-		method = "sdk",
+		method,
 	}) {
 		const cfg = this.#config;
 		if (!cfg.serviceId)
 			throw new Error("fasten.init() must be called before emit()");
 		const meta = _registry.get(code);
 		if (!meta) throw new Error(`unknown audit code: ${code}`);
-		if (typeof target !== "string") {
-			throw new ChainError(
-				`emit: target must be a string (got ${typeof target})`,
-			);
-		}
-
-		const id = `evt-${randomUUID().replace(/-/g, "").slice(0, 20)}`;
-		let outDetail;
-		if (meta.piiInDetail) {
-			const passthrough = new Set(meta.detailPassthroughKeys ?? []);
-			const kept = {};
-			for (const [k, v] of Object.entries(detail)) {
-				if (passthrough.has(k)) kept[k] = v;
+		// Named here, since fasten-core's JSON errors name only a column.
+		for (const [field, v] of [
+			["target", target],
+			["actor", actor],
+			["actorKind", actorKind],
+			["method", method ?? ""],
+			["severity", severity ?? ""],
+		]) {
+			if (typeof v !== "string") {
+				throw new ChainError(
+					`emit: ${field} must be a string (got ${typeof v})`,
+				);
 			}
-			// The markers last, so a passthrough key with a marker's name
-			// can't replace it.
-			outDetail = {
-				...this._redact(kept),
-				_redacted: REDACT_REPLACEMENT,
-				_pii_in_detail: true,
-			};
-		} else {
-			outDetail = this._redact(detail);
 		}
-
-		const row = {
-			wire_version: "1",
-			id,
-			origin_id: id,
-			// Spec §8: the store allocates the seq and seals the row on insert.
-			monotonic_seq: 0,
-			timestamp: canonicalTS(),
-			code,
-			action: meta.action,
-			severity: severity ?? meta.severity,
+		const fields = {
+			target,
+			actor,
+			actor_kind: actorKind,
+			// fasten-core's default applies only to an absent method.
+			method: method || Method.SDK,
+			severity: severity ?? null,
+			request_id: currentRequestID(),
 			service_id: cfg.serviceId,
 			source_node_id: cfg.nodeId,
 			tenant_id: cfg.tenantId,
-			actor,
-			actor_kind: actorKind,
-			target,
-			category: meta.category,
-			domain: meta.domain,
-			method,
-			request_id: currentRequestID() ?? mintID(),
-			detail: outDetail,
-			pii_in_detail: !!meta.piiInDetail,
 		};
-		// A row field no store can seal (not a string, or an unpaired
-		// surrogate) fails here, before the row is written anywhere.
-		try {
-			toChainRow(row);
-		} catch (err) {
-			throw new ChainError(`emit: ${err.message}`);
+		for (const [k, v] of Object.entries(fields)) {
+			if (v === null) continue;
+			if (typeof v !== "string") {
+				throw new ChainError(`emit: row field "${k}": not a string`);
+			}
+			if (!v.isWellFormed()) {
+				throw new ChainError(
+					`emit: row field "${k}": has an unpaired surrogate`,
+				);
+			}
 		}
-		// Not sealed yet (spec §8), so the hashes are empty. The
-		// store seals the row on insert and it is written again then.
-		this._writeStdout(
-			`${JSON.stringify({ shape: "audit", ...row, prev_hash: "", hash: "" }, bigintReplacer)}\n`,
-			{ row_id: id, sealed: false },
+		const head = JSON.stringify(
+			{
+				code,
+				...fields,
+				meta: _metaToCore(meta),
+				redact: this._redactOptions(),
+			},
+			bigintReplacer,
 		);
-
+		let text;
+		try {
+			text = rowBuild(
+				`${head.slice(0, -1)},"detail":${this._detailJson(detail, meta)}}`,
+			);
+		} catch (err) {
+			if (err instanceof CoreError && err.code === CATALOG_ERR.BAD_JSON) {
+				throw new ChainError(
+					`emit: ${err.message.replace(/^fasten: (register: |row JSON: )?/, "")}`,
+				);
+			}
+			throw err;
+		}
+		const row = JSON.parse(text, bigintReviver);
+		// Not sealed yet (spec §8), so the hashes are empty. The store seals
+		// the row on insert and it is written again then.
+		this._writeStdout(`{"shape":"audit",${text.slice(1)}\n`, {
+			row_id: row.id,
+			sealed: false,
+		});
 		return row;
+	}
+
+	// The detail as JSON text for fasten_row_build. A detail JSON cannot
+	// write is the unredactable marker; for a pii code only its passthrough
+	// keys are written, since fasten-core keeps no others.
+	_detailJson(detail, meta) {
+		const text = jsonText(detail);
+		if (text !== null) return text;
+		if (
+			detail === null ||
+			typeof detail !== "object" ||
+			Array.isArray(detail)
+		) {
+			throw new ChainError("emit: detail must be a JSON object");
+		}
+		if (meta.piiInDetail) {
+			const kept = {};
+			for (const k of meta.detailPassthroughKeys) {
+				if (Object.hasOwn(detail, k)) kept[k] = detail[k];
+			}
+			const keptText = jsonText(kept);
+			if (keptText !== null) return keptText;
+		}
+		return redactText(null, { unredactable_marker: true, detail: true });
 	}
 
 	/**
@@ -1287,29 +1390,28 @@ export class Engine {
 		return entry;
 	}
 
-	// Redacted copy of obj. A value over FASTEN_MAX_DETAIL_BYTES (default
-	// 64 KiB) is replaced by a truncation marker, as in Python and Go.
-	_redact(obj) {
+	// fasten_redact_opts options from the config: the size cap
+	// (FASTEN_MAX_DETAIL_BYTES, default 64 KiB) and the unredactable marker
+	// on, so a log line or detail is always kept in some form.
+	_redactOptions() {
 		const {
 			extraRedactKeys: extra,
 			redactReplacement: repl,
 			redactNumbers: numbers,
 		} = this.#config;
-		const json = JSON.stringify(obj, bigintReplacer);
-		const cap = _maxDetailBytes();
-		const size = Buffer.byteLength(json, "utf8");
-		if (size > cap) {
-			return {
-				_truncated: true,
-				_truncated_bytes: size,
-				_max_detail_bytes: cap,
-				_summary: `<truncated ${size} bytes; cap ${cap}>`,
-			};
-		}
+		const opts = { max_bytes: _maxDetailBytes(), unredactable_marker: true };
+		if (extra.length) opts.extra_keys = extra;
+		if (repl) opts.replacement = repl;
+		if (numbers) opts.check_numbers = true;
+		return opts;
+	}
+
+	// Redacted copy of obj, through fasten-core. A value over the size cap is
+	// the truncation marker, and one JSON cannot write or fasten-core cannot
+	// redact is the unredactable marker.
+	_redact(obj) {
 		return JSON.parse(
-			extra.length || repl || numbers
-				? coreRedactFull(json, JSON.stringify(extra), repl, numbers)
-				: coreRedact(json),
+			redactText(jsonText(obj), this._redactOptions()),
 			bigintReviver,
 		);
 	}
@@ -1322,11 +1424,13 @@ export class Engine {
 			request_id: currentRequestID(),
 			service_id: this.#config.serviceId || undefined,
 			timestamp: canonicalTS(),
-			// Fields that aren't JSON (none, or a function) log as {}.
-			...(JSON.stringify(fields, bigintReplacer) === undefined ? {} : fields),
+			// Fields with no JSON form (none, or a function) log as {}.
+			...(_noJsonForm(fields) ? {} : fields),
 		};
-		let out = this._redactKeepingEnvelope(line, SYS_ENVELOPE);
-		if (out._truncated) out = { shape: "sys", ...out };
+		const out = {
+			shape: "sys",
+			...this._redactKeepingEnvelope(line, SYS_ENVELOPE),
+		};
 		const text = `${JSON.stringify(out, bigintReplacer)}\n`;
 		const output = stream === process.stdout ? this.#config.output : null;
 		if (output) {
@@ -1373,18 +1477,19 @@ export class Engine {
 	}
 
 	// The whole row redacted, as Go and Python do: a secret can be in the
-	// event. A row over the size cap comes back as the truncation marker;
-	// its envelope fields are then put back beside it, each redacted on its
-	// own (spec persistent-streams §1.3). Only a scalar value is put back,
+	// event. A row over the size cap comes back as the truncation marker (one
+	// that cannot be redacted, as the unredactable marker); its envelope
+	// fields are then put back beside it, each redacted on its own (spec
+	// persistent-streams §1.3). Only a scalar value is put back,
 	// text cut to 256 code points; an event over the cap becomes "<truncated>".
 	_redactKeepingEnvelope(row, envelope) {
 		const out = this._redact(row);
-		if (!out?._truncated) return out;
+		if (!out?._truncated && !out?._redact_failed) return out;
 		const head = {};
 		for (const k of envelope) {
 			if (row[k] === undefined) continue;
 			const r = this._redact({ [k]: row[k] });
-			if (r && !r._truncated && k in r) {
+			if (r && !r._truncated && !r._redact_failed && k in r) {
 				const v = r[k];
 				if (typeof v === "string") {
 					// By code points, as Python and Go cut, so a surrogate pair
