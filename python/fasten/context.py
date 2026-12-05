@@ -26,11 +26,12 @@ def mint_id() -> str:
 SENTINEL_KINDS = ("boot", "sched", "bg", "lib", "orphan")
 
 
-def mint_sentinel(kind: str, service_id: str = "") -> str:
+def mint_sentinel(kind: str, service_id: Optional[str] = "") -> str:
     """Mint a sentinel request_id such as ``orphan-svc-ab12cd34ef56``, in
-    fasten-core.
+    fasten-core. An empty or None ``service_id`` is ``svc``.
 
-    Raises ValueError if ``kind`` is not in SENTINEL_KINDS.
+    Raises ValueError if ``kind`` is not in SENTINEL_KINDS, and OSError when
+    libfasten_core can't be loaded.
     """
     if kind not in SENTINEL_KINDS:
         raise ValueError(f"unknown sentinel kind {kind!r}; expected one of {SENTINEL_KINDS}")

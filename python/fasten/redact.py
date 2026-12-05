@@ -24,7 +24,13 @@ from .codes import _REDACT_REPLACEMENT
 _MAX_DETAIL_BYTES_DEFAULT = 64 * 1024
 
 
+# Go reads the variable as an int64; a value past it is malformed there too.
+_MAX_DETAIL_BYTES_LIMIT = 2**63 - 1
+
+
 def _max_detail_bytes() -> int:
+    """FASTEN_MAX_DETAIL_BYTES. A missing, malformed, non-positive or out
+    of range value gives the default, so there is always a cap."""
     raw = os.environ.get("FASTEN_MAX_DETAIL_BYTES", "").strip()
     if not raw:
         return _MAX_DETAIL_BYTES_DEFAULT
@@ -32,7 +38,7 @@ def _max_detail_bytes() -> int:
         n = int(raw)
     except ValueError:
         return _MAX_DETAIL_BYTES_DEFAULT
-    return n if n > 0 else _MAX_DETAIL_BYTES_DEFAULT
+    return n if 0 < n <= _MAX_DETAIL_BYTES_LIMIT else _MAX_DETAIL_BYTES_DEFAULT
 
 
 _noted_redact_failures: set[str] = set()
@@ -53,8 +59,9 @@ def _note_redact_failure(exc: BaseException) -> None:
 
 
 def _unredactable_marker(value: Any) -> Any:
-    """fasten-core's unredactable marker, for a value core never sees: one
-    that cannot be encoded at all, or any value when core cannot be loaded."""
+    """fasten-core's unredactable marker, for a value core never sees (one
+    that cannot be encoded at all, or any value when core cannot be loaded)
+    and for a value whose redaction failed."""
     marker = {
         "_redact_failed": True,
         "_summary": "<unredactable>",
@@ -131,6 +138,44 @@ def encode_detail(value: Any) -> str:
         except (TypeError, ValueError, RecursionError):
             pass
     return json.dumps(_unredactable_marker(value))
+
+
+def _has_non_str_key(value: Any) -> bool:
+    if isinstance(value, dict):
+        return any(not isinstance(k, str) or _has_non_str_key(v) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(_has_non_str_key(v) for v in value)
+    return False
+
+
+class _EqualKeys(Exception):
+    def __init__(self, key: str) -> None:
+        self.key = key
+
+
+def _no_equal_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise _EqualKeys(k)
+        out[k] = v
+    return out
+
+
+def equal_text_key(value: Any, text: str) -> Optional[str]:
+    """A key of ``text``, ``value`` encoded by encode_detail(), that two
+    keys of one dict in ``value`` both became (``1`` and ``"1"`` are both
+    ``"1"``), or None."""
+    try:
+        if not _has_non_str_key(value):
+            return None
+        json.loads(text, object_pairs_hook=_no_equal_keys)
+    except _EqualKeys as e:
+        return e.key
+    except RecursionError:
+        # Deeper than core takes a detail, so it is the unredactable marker.
+        pass
+    return None
 
 
 _warned_no_core = False

@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 import fasten
+from fasten import core_ffi
 from fasten.codes import AuditCatalogError, Meta, RetentionClass, Severity, register
 from fasten.context import mint_sentinel
 from fasten.redact import Redactor
@@ -29,7 +30,11 @@ def _schema_errors(row: dict) -> list:
     return errors
 
 
-def _pii_code(name: str) -> str:
+_MARKER = {"_redact_failed": True, "_summary": "<unredactable>"}
+
+
+def _pii_code(drop_codes, name: str) -> str:
+    drop_codes(name)
     register("pii", {name: Meta(
         domain="pii", category="profile", action="view", severity=Severity.INFO,
         description="x", emitter="test", pii_in_detail=True,
@@ -73,13 +78,13 @@ def test_a_sealed_row_keeps_its_chain_fields(initialized, capsys):
     assert row.canonical_form_id == "2" and row.prev_hash == "genesis" and row.hash
 
 
-def test_rows_of_a_pii_code_carry_pii_in_detail(initialized, mem_store, capsys):
-    code = _pii_code("CORE_PII_FLAG")
+def test_rows_of_a_pii_code_carry_pii_in_detail(initialized, mem_store, capsys, drop_codes):
+    code = _pii_code(drop_codes, "CORE_PII_FLAG")
     row = fasten.emit(code=code, target="u-1", detail={"plan": "pro", "email": "a@b.c"})
     assert row.pii_in_detail is True
     assert row.detail == {"plan": "pro", "_redacted": "***", "_pii_in_detail": True}
-    printed = _stdout_rows(capsys)
-    assert [r["pii_in_detail"] for r in printed] == [True, True]
+    printed = [r for r in _stdout_rows(capsys) if r["code"] == code]
+    assert len(printed) >= 1 and all(r["pii_in_detail"] is True for r in printed)
     assert mem_store.query(request_id=row.request_id)[0].pii_in_detail is True
     plain = fasten.emit(code="USER_CREATED", target="u-2")
     assert plain.pii_in_detail is False
@@ -100,8 +105,8 @@ def test_the_cap_counts_compact_json_as_utf8(monkeypatch):
     assert fasten.emit(code="USER_CREATED", target="u-1", detail=detail).detail == detail
 
 
-def test_a_capped_pii_detail_keeps_the_pii_markers(monkeypatch):
-    code = _pii_code("CORE_PII_CAP")
+def test_a_capped_pii_detail_keeps_the_pii_markers(monkeypatch, drop_codes):
+    code = _pii_code(drop_codes, "CORE_PII_CAP")
     monkeypatch.setenv("FASTEN_MAX_DETAIL_BYTES", "5")
     fasten.init(service_id="svc", node_id="n")
     row = fasten.emit(code=code, target="u-1", detail={"plan": "abcdefghij", "email": "x"})
@@ -111,16 +116,85 @@ def test_a_capped_pii_detail_keeps_the_pii_markers(monkeypatch):
     }
 
 
+@pytest.mark.parametrize("big", [2**63, 2**64, 10**30])
+def test_a_cap_past_the_int64_range_is_the_default(monkeypatch, caplog, capsys, big):
+    from fasten.redact import _max_detail_bytes
+    monkeypatch.setenv("FASTEN_MAX_DETAIL_BYTES", str(big))
+    assert _max_detail_bytes() == 64 * 1024
+    assert Redactor().redact({"a": 1}) == {"a": 1}
+    fasten.init(service_id="svc", node_id="n")
+    assert fasten.emit(code="USER_CREATED", target="u-1", detail={"a": 1}).detail == {"a": 1}
+    fasten.log.info("capped", a=1)
+    assert any(json.loads(line).get("event") == "capped"
+               for line in capsys.readouterr().out.splitlines())
+    assert not [r for r in caplog.records if r.name == "fasten"]
+
+
+def test_the_largest_int64_cap_is_kept(monkeypatch):
+    from fasten.redact import _max_detail_bytes
+    monkeypatch.setenv("FASTEN_MAX_DETAIL_BYTES", str(2**63 - 1))
+    assert _max_detail_bytes() == 2**63 - 1
+    assert Redactor().redact({"a": 1}) == {"a": 1}
+
+
 def test_a_severity_outside_the_spec_is_refused():
     fasten.init(service_id="svc", node_id="n")
-    with pytest.raises(ValueError, match='severity="warning"'):
+    with pytest.raises(ValueError, match=r'^emit: severity="warning" is not one of'):
         fasten.emit(code="USER_CREATED", target="u-1", severity="warning")
 
 
-def test_a_detail_that_is_not_a_dict_is_refused():
+@pytest.mark.parametrize("detail", [["a"], [], "", 0, "x"])
+def test_a_detail_that_is_not_a_dict_is_refused(detail):
     fasten.init(service_id="svc", node_id="n")
     with pytest.raises(ValueError, match="detail must be a JSON object"):
-        fasten.emit(code="USER_CREATED", target="u-1", detail=["a"])
+        fasten.emit(code="USER_CREATED", target="u-1", detail=detail)
+
+
+def test_an_empty_method_is_stored_as_sdk(initialized, mem_store):
+    row = fasten.emit(code="USER_CREATED", target="u-1", method="")
+    assert row.method == "sdk"
+    stored = [r for r in mem_store.query(request_id=row.request_id) if r.id == row.id]
+    assert [r.method for r in stored] == ["sdk"]
+
+
+@pytest.mark.parametrize("detail", [{1: "a", "1": "b"}, {"n": {True: 1, "true": 2}},
+                                    {"l": [{None: 1, "null": 2}]}])
+def test_a_detail_with_keys_equal_as_text_is_refused(detail):
+    fasten.init(service_id="svc", node_id="n")
+    with pytest.raises(ValueError, match=r"^emit: detail has two keys that are both"):
+        fasten.emit(code="USER_CREATED", target="u-1", detail=detail)
+
+
+def _self_containing():
+    d: dict = {"a": 1}
+    d["self"] = d
+    return d
+
+
+def _deep(n: int):
+    d: dict = {}
+    for _ in range(n):
+        d = {"d": d}
+    return d
+
+
+@pytest.mark.parametrize("make", [_self_containing, lambda: _deep(5000)])
+def test_a_detail_that_cannot_be_encoded_is_stored_as_the_marker(initialized, mem_store, make):
+    row = fasten.emit(code="USER_CREATED", target="u-1", detail=make())
+    assert row.detail == _MARKER
+    stored = [r for r in mem_store.query(request_id=row.request_id) if r.id == row.id]
+    assert [r.detail for r in stored] == [_MARKER]
+
+
+@pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan")])
+def test_a_non_json_float_is_the_marker_without_a_log(caplog, capsys, value):
+    assert Redactor().redact({"x": value}) == _MARKER
+    fasten.init(service_id="svc", node_id="n")
+    capsys.readouterr()
+    fasten.log.info("e", x=value)
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [{k: v for k, v in x.items() if k != "shape"} for x in lines] == [_MARKER]
+    assert not [r for r in caplog.records if r.name == "fasten"]
 
 
 def test_a_detail_core_cannot_redact_is_the_marker_without_a_log(caplog):
@@ -144,16 +218,72 @@ def test_the_returned_detail_is_the_stored_one(mem_store, strategy):
         assert mem_store.query(request_id=row.request_id)[0].detail == row.detail
 
 
+def _core_meta(**kw) -> Meta:
+    base = Meta(domain="core", category="c", action="a", severity=Severity.INFO,
+                description="d", emitter="e")
+    return dataclasses.replace(base, **kw)
+
+
 @pytest.mark.parametrize("field,value", [("severity", "warning"),
                                          ("retention_class", "forever")])
-def test_register_refuses_a_value_outside_the_spec(field, value):
-    meta = Meta(domain="core", category="c", action="a", severity=Severity.INFO,
-                description="d", emitter="e")
-    bad = dataclasses.replace(meta, **{field: value})
+def test_register_refuses_a_value_outside_the_spec(field, value, drop_codes):
+    meta = _core_meta()
+    bad = _core_meta(**{field: value})
     with pytest.raises(AuditCatalogError, match=f'{field}="{value}" is not one of'):
         register("core", {"CORE_OK_IN_BATCH": meta, "CORE_BAD_VALUE": bad})
-    # The batch is refused whole.
+    # The batch is refused whole, in core too: the good code registers after.
     assert fasten.codes.meta_of("CORE_OK_IN_BATCH") is None
+    drop_codes("CORE_OK_IN_BATCH")
+    register("core", {"CORE_OK_IN_BATCH": meta})
+    assert fasten.codes.meta_of("CORE_OK_IN_BATCH") is not None
+
+
+@pytest.mark.parametrize("field,value,message", [
+    ("category", 1, "category must be a string"),
+    ("emitter", None, "emitter must be a string"),
+    ("high_volume", "yes", "high_volume must be a bool"),
+    ("pii_in_detail", 1, "pii_in_detail must be a bool"),
+    ("detail_passthrough_keys", "tenant", "detail_passthrough_keys must be a list of strings"),
+    ("detail_passthrough_keys", ("tenant", 1), "detail_passthrough_keys must be a list of strings"),
+])
+def test_register_names_the_code_and_field_of_a_wrong_type(field, value, message):
+    with pytest.raises(AuditCatalogError, match=f"^CORE_BAD_TYPE: {message}$"):
+        register("core", {"CORE_BAD_TYPE": _core_meta(**{field: value})})
+    assert fasten.codes.meta_of("CORE_BAD_TYPE") is None
+
+
+def test_register_refuses_a_domain_mismatch():
+    with pytest.raises(AuditCatalogError, match="CORE_OTHER_DOMAIN.*domain"):
+        register("core", {"CORE_OTHER_DOMAIN": _core_meta(domain="other")})
+
+
+@pytest.mark.parametrize("entry,message", [
+    ("high_volume: 'no'", "high_volume must be a bool"),
+    ("category: 5", "category must be a string"),
+    ("severity: [info]", "severity must be a string"),
+])
+def test_a_catalog_file_names_the_file_code_and_field_of_a_wrong_type(tmp_path, entry, message):
+    pytest.importorskip("yaml")
+    p = tmp_path / "types.codes.yaml"
+    p.write_text(f"domain: corefile\ncodes:\n  CORE_FILE_TYPE:\n    {entry}\n")
+    with pytest.raises(AuditCatalogError, match=f"types\\.codes\\.yaml:CORE_FILE_TYPE: {message}$"):
+        fasten.codes.load(str(p))
+
+
+def test_a_catalog_file_refuses_a_domain_mismatch(tmp_path):
+    pytest.importorskip("yaml")
+    p = tmp_path / "dom.codes.yaml"
+    p.write_text("domain: corefile\ncodes:\n  CORE_FILE_DOM:\n    domain: other\n")
+    with pytest.raises(AuditCatalogError, match=r"dom\.codes\.yaml: .*CORE_FILE_DOM.*domain"):
+        fasten.codes.load(str(p))
+
+
+def test_a_catalog_file_refuses_an_int_key(tmp_path):
+    pytest.importorskip("yaml")
+    p = tmp_path / "int.codes.yaml"
+    p.write_text("domain: corefile\ncodes:\n  1:\n    severity: info\n")
+    with pytest.raises(AuditCatalogError, match=r'int\.codes\.yaml: .*"1" must be UPPER_SNAKE'):
+        fasten.codes.load(str(p))
 
 
 def test_a_catalog_file_is_checked_by_core(tmp_path):
@@ -172,8 +302,52 @@ def test_a_catalog_file_is_checked_by_core(tmp_path):
     assert fasten.codes.meta_of("CORE_FILE_OK") is None
 
 
-def test_sentinel_ids_come_from_core():
+def _no_core():
+    raise OSError("could not load libfasten_core")
+
+
+def test_sentinel_ids_come_from_core(monkeypatch):
     assert re.fullmatch(r"sched-api-[0-9a-f]{12}", mint_sentinel("sched", "api"))
     assert re.fullmatch(r"orphan-svc-[0-9a-f]{12}", mint_sentinel("orphan"))
+    assert re.fullmatch(r"bg-svc-[0-9a-f]{12}", mint_sentinel("bg", None))
     with pytest.raises(ValueError, match="unknown sentinel kind"):
         mint_sentinel("event")
+    monkeypatch.setattr(core_ffi, "get_lib", _no_core)
+    with pytest.raises(OSError, match="libfasten_core"):
+        mint_sentinel("bg", "api")
+
+
+def test_go_and_background_raise_in_the_caller_without_core(monkeypatch):
+    monkeypatch.setattr(core_ffi, "get_lib", _no_core)
+    ran = []
+    with pytest.raises(OSError, match="libfasten_core"):
+        fasten.go(ran.append, 1)
+    with pytest.raises(OSError, match="libfasten_core"):
+        with fasten.background():
+            ran.append(2)
+    assert ran == []
+    # With a request id to carry, no sentinel is minted and core is not needed.
+    with fasten.with_request_id("req-1"):
+        t = fasten.go(lambda: ran.append(fasten.current_request_id()))
+    t.join(5)
+    assert ran == ["req-1"]
+
+
+@pytest.mark.parametrize("form", [{"canonical_form_id": ""}, {}])
+def test_a_stored_row_without_a_form_reads_as_form_1(form):
+    from fasten.store.core import _row
+    wire = {
+        "id": "evt-abc123", "origin_id": "evt-abc123", "monotonic_seq": 1,
+        "timestamp": "2026-06-15T10:30:45.123456Z", "code": "ORDER_PLACED",
+        "action": "create", "severity": "info", "service_id": "gateway",
+        "source_node_id": "node-1", "tenant_id": "tenant-x", "actor": "alice",
+        "actor_kind": "user", "target": "order/42", "category": "order",
+        "domain": "sales", "method": "http", "request_id": "req-xyz",
+        "detail": {"qty": 3, "sku": "WIDGET"}, "wire_version": "1",
+        "shipped_at": None, "prev_hash": "genesis",
+        "hash": "cbf5a1ee4bb7baeb0b433bedfa60434bdea42627b9671183895970bbff02f9ac",
+        "detail_salt": "", "detail_commitment": "", **form,
+    }
+    row = _row(wire)
+    assert row.canonical_form_id == "1"
+    assert fasten.verify_chain([row]).ok

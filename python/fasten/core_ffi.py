@@ -309,9 +309,9 @@ def catalog_validate(domain: str, codes_json: str) -> str:
     return _call_out_str(get_lib().fasten_catalog_validate, domain.encode(), codes_json.encode())
 
 
-def mint_id(kind: str, service_id: str = "") -> str:
+def mint_id(kind: str, service_id: Optional[str] = "") -> str:
     """An event id (``kind`` "event") or a sentinel request id."""
-    return _call_out_str(get_lib().fasten_mint_id, kind.encode(), service_id.encode())
+    return _call_out_str(get_lib().fasten_mint_id, kind.encode(), (service_id or "").encode())
 
 
 def row_build(input_json: str) -> str:

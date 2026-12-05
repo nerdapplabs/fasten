@@ -33,7 +33,7 @@ from .canonical_ts import canonical_now
 from .chain import ChainInputError, ChainVerifyResult, seal, verify_chain
 from .codes import Meta, Severity, _meta_to_dict, meta_of
 from .context import current_request_id
-from .redact import Redactor, describe_error, encode_detail, redacted_json
+from .redact import Redactor, describe_error, encode_detail, equal_text_key, redacted_json
 from .transport.stdout import StdoutTransport
 
 # The chain helpers live in fasten.chain; re-exported here for existing imports.
@@ -746,8 +746,9 @@ class Engine:
         fails, even in queue mode.
 
         Raises RuntimeError before init(); ValueError for an unknown code, a
-        ``severity`` outside debug, info, warn, error, critical, or a
-        ``detail`` that is not a dict; and TypeError when ``target``,
+        ``severity`` outside debug, info, warn, error, critical, a
+        ``detail`` that is not a dict, or one with two keys that are the same
+        as text (``1`` and ``"1"``); and TypeError when ``target``,
         ``actor``, ``actor_kind`` or ``method`` is not a string.
         """
         if not self._service_id:
@@ -769,9 +770,10 @@ class Engine:
         target = text("target", target)
         actor = text("actor", actor)
         actor_kind = text("actor_kind", actor_kind)
-        method = text("method", "sdk" if method is None else method)
+        method = text("method", "sdk" if method is None else method) or "sdk"
         row = self._build_row(code, meta, target=target, actor=actor, actor_kind=actor_kind,
-                              method=method, severity=severity, detail=detail or {})
+                              method=method, severity=severity,
+                              detail={} if detail is None else detail)
 
         # monotonic_seq, prev_hash and hash are set by the store inside the
         # insert transaction (spec 2.1), so several engines on one node share
@@ -841,7 +843,8 @@ class Engine:
         """The unsealed row for an emit, built by fasten-core: ids, timestamp,
         the PII passthrough and its markers, and the detail redacted with the
         size cap. Raises ValueError for input core refuses: a severity
-        outside the spec's set, or a detail that is not an object."""
+        outside the spec's set, or a detail that is not an object; and for a
+        detail with two keys that are the same as text."""
         fields: dict[str, Any] = {
             "code": code, "target": target, "actor": actor, "actor_kind": actor_kind,
             "method": method, "service_id": self._service_id,
@@ -854,13 +857,19 @@ class Engine:
         request_id = current_request_id()
         if request_id:
             fields["request_id"] = request_id
+        detail_json = encode_detail(detail)
+        key = equal_text_key(detail, detail_json)
+        if key is not None:
+            raise ValueError(f"emit: detail has two keys that are both {key!r} as text")
         # Spliced in as text: core reads the detail as written.
-        built = json.dumps(fields)[:-1] + ',"detail":' + encode_detail(detail) + "}"
+        built = json.dumps(fields)[:-1] + ',"detail":' + detail_json + "}"
         try:
             row_json = _ffi.row_build(built)
         except RuntimeError as e:
             if getattr(e, "rc", None) == _ffi.ERR_BAD_JSON:
-                raise ValueError(f"emit: {e}") from None
+                # Core shares the catalog's message for a bad severity.
+                msg = str(e).removeprefix(f"register: code {json.dumps(code)}: ")
+                raise ValueError(f"emit: {msg}") from None
             raise
         return AuditRow.from_wire(json.loads(row_json))
 
