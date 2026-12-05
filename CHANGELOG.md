@@ -436,6 +436,31 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   than fasten-core redacts is the unredactable marker, and the emit goes
   through.
 
+### Changed: Python builds its rows and checks its catalog through fasten-core
+
+- Python: `emit` builds its rows with `fasten_row_build`, `register` and
+  `fasten.codes.load` check codes with `fasten_catalog_validate`, sentinel
+  request ids come from `fasten_mint_id`, and redaction takes its size cap
+  and markers from `fasten_redact_opts`, so Python writes what Rust writes.
+- Python: rows of a `pii_in_detail` code carry `pii_in_detail: true`, on
+  stdout and in the store. `AuditRow` has a `pii_in_detail` field.
+- Python: `_truncated_bytes` counts the value as compact JSON, with
+  non-ASCII text in UTF-8, and the size cap compares that count.
+- Python: an unsealed row carries empty `prev_hash` and `hash` and no
+  `canonical_form_id`, on stdout and in the row `emit` returns. `AuditRow`
+  defaults both fields to `""`.
+- Python: `register` and `fasten.codes.load` raise `AuditCatalogError` for a
+  `severity` outside `debug`, `info`, `warn`, `error`, `critical` or a
+  `retention_class` outside `short`, `medium`, `long`, and a catalog file's
+  errors carry fasten-core's message.
+- Python: `emit` raises `ValueError` for a `severity` outside that set or a
+  `detail` that is not a dict.
+- Python: the row `emit` returns holds its detail as stored: keys as text,
+  and a value JSON cannot encode as its `str()`.
+- Python: a value fasten-core cannot redact (NaN, Infinity, nesting past the
+  limit) becomes the unredactable marker without an error on the `fasten`
+  logger, which reports failures inside the redaction path only.
+
 ### Fixed: fasten-core redaction keeps number tokens and strings as written
 
 - fasten-core: `fasten_redact`, `fasten_redact_full`, `fasten_redact_opts`
