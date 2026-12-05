@@ -5,13 +5,14 @@ alike; this module keeps a Python copy of the validated metadata for lookups.
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import os
 import threading
 from dataclasses import dataclass
 from enum import Enum
-from typing import Mapping, Optional
+from typing import Any, Mapping, Optional
 
 from . import core_ffi
 
@@ -138,6 +139,26 @@ def _dict_to_meta(d: dict) -> Meta:
     )
 
 
+_STR_FIELDS = ("domain", "category", "action", "severity", "description", "emitter", "id",
+               "retention_class")
+_BOOL_FIELDS = ("high_volume", "pii_in_detail", "declared_unused")
+
+
+def _field_type_error(fields: Mapping[str, Any]) -> Optional[str]:
+    """The first of a code's Meta fields with the wrong type, as a message,
+    or None. Core's own message for one names neither the code nor the field."""
+    for f in _STR_FIELDS:
+        if f in fields and not isinstance(fields[f], str):
+            return f"{f} must be a string"
+    for f in _BOOL_FIELDS:
+        if f in fields and not isinstance(fields[f], bool):
+            return f"{f} must be a bool"
+    keys = fields.get("detail_passthrough_keys", ())
+    if not isinstance(keys, (list, tuple)) or not all(isinstance(k, str) for k in keys):
+        return "detail_passthrough_keys must be a list of strings"
+    return None
+
+
 def _check(domain: Domain, codes: Mapping[str, dict]) -> dict[str, Meta]:
     """``codes``, Meta dicts as fasten_register_codes takes them, checked by
     fasten-core against its registry and returned as they would register,
@@ -169,8 +190,13 @@ def register(domain: Domain, codes: Mapping[str, Meta]) -> None:
     spec's sets. pii_in_detail codes get retention_class SHORT. A batch with
     any code refused registers none.
 
-    Raises AuditCatalogError on any violation.
+    Raises AuditCatalogError on any violation, naming the code and, for a
+    field of the wrong type, the field.
     """
+    for name, meta in codes.items():
+        err = _field_type_error({f.name: getattr(meta, f.name) for f in dataclasses.fields(meta)})
+        if err is not None:
+            raise AuditCatalogError(f"{name}: {err}")
     codes_dict = {name: _meta_to_dict(name, meta) for name, meta in codes.items()}
     from . import codes_yaml
     # Under the lock from the check to the mirror, so a load() of the same

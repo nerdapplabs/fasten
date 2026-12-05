@@ -35,7 +35,7 @@ import threading
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
-from .codes import AuditCatalogError, Meta, _check, _lock, _registry
+from .codes import AuditCatalogError, Meta, _check, _field_type_error, _lock, _registry
 
 # Paths passed to load(); reload() re-reads all of them.
 _loaded_paths: list[Path] = []
@@ -98,25 +98,30 @@ def _entry(
     raw: Any,
 ) -> dict[str, Any]:
     """One yaml entry as the Meta dict fasten-core checks, with the file's
-    defaults filled in."""
+    defaults filled in. Raises AuditCatalogError naming the file, code and
+    field for a field of the wrong type."""
     if not isinstance(raw, dict):
         raise AuditCatalogError(
             f"{file_path}:{code}: entry must be a mapping, got {type(raw).__name__}"
         )
-    return {
+    entry = {
         "domain": raw.get("domain", file_domain),
-        "category": str(raw.get("category", "")),
-        "action": str(raw.get("action", "")),
+        "category": raw.get("category", ""),
+        "action": raw.get("action", ""),
         "severity": raw.get("severity", "info"),
-        "description": str(raw.get("description", "")),
-        "emitter": str(raw.get("emitter", file_emitter)),
+        "description": raw.get("description", ""),
+        "emitter": raw.get("emitter", file_emitter),
         "id": code,
         "retention_class": raw.get("retention_class", "medium"),
-        "high_volume": bool(raw.get("high_volume", False)),
-        "pii_in_detail": bool(raw.get("pii_in_detail", False)),
-        "declared_unused": bool(raw.get("declared_unused", False)),
+        "high_volume": raw.get("high_volume", False),
+        "pii_in_detail": raw.get("pii_in_detail", False),
+        "declared_unused": raw.get("declared_unused", False),
         "detail_passthrough_keys": raw.get("detail_passthrough_keys", []),
     }
+    err = _field_type_error(entry)
+    if err is not None:
+        raise AuditCatalogError(f"{file_path}:{code}: {err}")
+    return entry
 
 
 def _build_registry_from_paths(
