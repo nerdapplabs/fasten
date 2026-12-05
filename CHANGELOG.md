@@ -466,7 +466,7 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - C++: `emit` throws `std::invalid_argument` or `std::runtime_error`
   ("fasten: emit: ...") when fasten-core refuses to build the row.
   Redaction options fasten-core refuses still give a row with every detail
-  value replaced and a `redact_failed` line, as before.
+  value replaced and a `redact_failed` line.
 
 ### Fixed: fasten-core redaction keeps number tokens and strings as written
 
