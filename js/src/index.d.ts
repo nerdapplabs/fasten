@@ -342,8 +342,9 @@ export class CoreError extends Error {
 }
 
 /**
- * A row could not be sealed for a reason other than its content (the random
- * source, a malformed stored prev hash). The drainer retries it.
+ * For a store of your own: a row could not be sealed for a reason other than
+ * its content (the random source, a malformed stored prev hash). The bundled
+ * stores do not throw it. The drainer retries it.
  */
 export class AuditSealError extends Error {
 	constructor(cause: unknown);
@@ -351,9 +352,10 @@ export class AuditSealError extends Error {
 }
 
 /**
- * The store's COMMIT failed and the row could not be read back, so whether
- * it is stored is unknown. Storing it again under the same id is safe; a
- * new emit() could store it twice. The drainer retries it.
+ * For a store of your own: its COMMIT failed and the row could not be read
+ * back, so whether it is stored is unknown. Storing it again under the same
+ * id is safe; a new emit() could store it twice. The bundled stores do not
+ * throw it. The drainer retries it.
  */
 export class AuditOutcomeUnknownError extends Error {
 	constructor(id: string, cause: unknown);

@@ -1,8 +1,9 @@
 # fasten-core
 
 The shared library behind the [fasten](https://github.com/nerdapplabs/fasten)
-SDKs: the audit store (SQLite and PostgreSQL 15+), the background drainer,
-redaction and the audit code catalog, behind a stable C ABI.
+SDKs: the audit and log stores (SQLite and PostgreSQL 15+), hash-chain
+sealing and verification, the background drainer, redaction, row building
+and the audit code catalog, behind a stable C ABI.
 
 You normally don't use it directly. The fasten SDKs load it through the C ABI
 (`libfasten_core.so` / `.dylib` / `.dll`, or the static `.a`), and the Rust

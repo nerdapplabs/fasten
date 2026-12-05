@@ -22,7 +22,8 @@ Rust build. Download the one for your platform and install the file:
 pip install ./fasten_sdk-1.0.0b0-py3-none-manylinux_2_34_x86_64.whl
 ```
 
-Redaction, the code catalog and the audit queue run in `libfasten_core`
+The audit and log stores, chain sealing and verification, the audit queue's
+drainer, redaction and the code catalog run in `libfasten_core`
 (the Rust library in [`fasten-core/`](https://github.com/nerdapplabs/fasten/tree/main/fasten-core)), loaded through
 ctypes. Build it first:
 

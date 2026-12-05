@@ -265,8 +265,8 @@ answering, is left to finish in the background.
 
 `fasten.VerifyChain` checks the hash chain over a set of rows and reports
 the first break: an edited, inserted, deleted or reordered row
-([spec §3](../spec/chain-replication.md#3-verification)). Chains sealed by
-the Go and Python SDKs verify in either.
+([spec §3](../spec/chain-replication.md#3-verification)). A chain sealed by
+any SDK verifies here.
 
 ```go
 rows, err := store.Query(ctx, fasten.Filter{Limit: 10000})

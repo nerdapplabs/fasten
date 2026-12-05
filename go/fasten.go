@@ -471,8 +471,8 @@ type Config struct {
 	AuditStore AuditRepository
 
 	// APIStore and SyslogStore persist the api and sys streams. Use
-	// NewStreamStore (SQLite) or NewPostgresStreamStore; the caller owns
-	// the *sql.DB.
+	// NewStreamStore (SQLite) or NewPostgresStreamStore, and call Close on
+	// a store you opened.
 	APIStore    StreamRepository
 	SyslogStore StreamRepository
 

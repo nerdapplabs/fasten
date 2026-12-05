@@ -183,9 +183,9 @@ its message: a driver message can carry row values, SQL or the database
 host.
 The JS drainer records the error's name (its class name when it has none,
 or when a custom store's driver names it a bare `error`); the Rust SDK records the variant of its error, such as
-`AuditStoreInsert` or `AuditStoreRejected`. Python and Go drain through
-fasten-core over the C ABI, where the insert callback returns only a code,
-so their events carry fasten-core's `insert callback returned non-zero
+`AuditStoreInsert` or `AuditStoreRejected`. Python, Go and C++ drain
+through fasten-core over the C ABI, where the insert callback returns only
+a code, so their events carry fasten-core's `insert callback returned non-zero
 rc=<n>` in place of a type; the exception itself goes to their own logger,
 redacted. The Swift drainer does not follow this yet: it writes
 `"<Type>: <message>"`.

@@ -120,7 +120,7 @@ it waits. An idle drainer does not
 keep the process alive. `queueStats().last_error` and the drainer's sys
 events (`audit_drain_failed`, `audit_drain_degraded`,
 `audit_drain_dead_letter`, `audit_sync_fallback_failed`'s `error_type`)
-record the error type, such as `DatabaseError`, as the other SDKs do.
+record the error type, such as `CoreError`, as the other SDKs do.
 
 **Dropped connections.** `PostgresStore` and `PostgresStreamStore` recover
 when the database drops their connections (a restart, a failover,
@@ -138,11 +138,11 @@ again.
 
 **Chain.** `emit()` returns the row with `monotonic_seq: 0`.
 `PostgresStore` and `SqliteStore` seal it into its node's hash chain in
-the insert transaction, under the same per-node lock as the Python, Go and
-Rust stores: the node's next seq, `prev_hash` from the node's latest sealed row,
+the insert transaction, under the same per-node lock as every SDK's
+store: the node's next seq, `prev_hash` from the node's latest sealed row,
 a detail salt and commitment, and the hash (canonical form "2",
-[spec §1.4](../spec/chain-replication.md)). Python, Go, Rust and JS writers
-can share a node in one table, since every SDK's store is fasten-core's.
+[spec §1.4](../spec/chain-replication.md)). Writers of every SDK can share
+a node in one table, since every SDK's store is fasten-core's.
 
 What `insert()` returns decides the rest. When it returns (or resolves to)
 a row with the same `id` as the row given, raise-mode `emit()` returns that
@@ -243,10 +243,8 @@ different row under a stored id or at a taken seq, and has `insertSealed`,
 `chainRows`, `allChainRows`, `chainTips`, `query` (with `afterSeq`),
 `count`, `search`, `sources`, `chainTail`, `listUnshipped`, `markShipped`,
 `purge`, the redaction methods and replication (below), so the reader
-serves it as it serves `PostgresStore`. `search` lowercases `q` and
-matches it against SQLite's `lower(detail)`, which folds only ASCII
-letters, as the Python and Go SQLite stores do; Postgres's `ILIKE` folds
-all letters. Several processes and threads can write one file and still
+serves it as it serves `PostgresStore`. `search` ignores case for every
+letter, on SQLite as on PostgreSQL: `école` finds `ÉCOLE`. Several processes and threads can write one file and still
 get one chain per node: a writer waits up to 5 s for another's write lock.
 A new file is created owner-only (0600), and so are its WAL and
 shared-memory files. A relative path is resolved when the store is
@@ -379,8 +377,8 @@ who sent it.
 
 `verifyChain` checks the hash chain over a set of rows and reports the
 first break: an edited, inserted, deleted or reordered row
-([spec §3](../spec/chain-replication.md)). Chains sealed by the Python, Go
-and JS SDKs verify in each of them. Read stored rows with `chainRows(node)`
+([spec §3](../spec/chain-replication.md)). A chain sealed by any SDK
+verifies in every SDK that verifies. Read stored rows with `chainRows(node)`
 or `allChainRows()`: they keep each detail number as the text that was
 hashed, which `query()` does not (`JSON.parse` turns `75.0` into `75`).
 Captured stdout lines can be passed as they are, one string per line.
@@ -592,7 +590,8 @@ front of the reader sees the same path the reader matches.
   that option, when `init({ searchEnabled: true })` was passed or
   `FASTEN_SEARCH_ENABLED` is `1`, `true` or `yes` (an init option of
   `false` does not turn the variable off). It needs `since`, matches case-insensitive
-  substrings of the stored JSON (on SQLite, ASCII letters only), and a
+  substrings of the stored JSON, ignoring case for every letter on SQLite
+  as on PostgreSQL, and a
   stream without a store gets an entry in `errors`. `q=` on `/sys` cannot be combined with filters (400), and
   `/api` refuses `q=` (400).
 - Each response has `completeness` per stream, as in the Python and Go

@@ -74,12 +74,12 @@ The runtime layout:
 
 **Mitigations in place:**
 
-- Every filter parameter in the SQLite store (`store/sqlite.py`) and the Postgres store (`store/postgres.py`) is passed as a positional bind parameter (`?` for SQLite, `%s` for Postgres). The `WHERE` clause is built from a list of static predicate strings; only values come from caller input, never column names or operators.
+- Every SDK's stores are fasten-core's (`fasten-core/src/store/`), and every filter parameter in them is passed as a numbered bind parameter (`?1` for SQLite, `$1` for Postgres). The `WHERE` clause is built from a list of static predicate strings; only values come from caller input, never column names or operators.
 - `LIMIT` and `OFFSET` are bound parameters, not interpolated.
 
 **Not mitigated:**
 
-- The table name (with an optional `schema.` prefix on Postgres) is set at `init()` time from trusted configuration, such as the DSN's `?table=` parameter or the store constructor, never from request parameters. It is interpolated into the `CREATE TABLE` / `SELECT` statements as an f-string, because SQLite and Postgres do not support bind parameters for table names. The store constructors reject names that are not plain SQL identifiers, but table and schema names must still be treated as trusted configuration and never built from attacker-controlled data.
+- The table name (with an optional `schema.` prefix on Postgres) is set at `init()` time from trusted configuration, such as the DSN's `?table=` parameter or the store constructor, never from request parameters. fasten-core interpolates it into the `CREATE TABLE` / `SELECT` statements, because SQLite and Postgres do not support bind parameters for table names. Every store open checks it first with `validate_table_name`, which takes only a plain SQL identifier with an optional `schema.` prefix (Swift takes plain names only), but table and schema names must still be treated as trusted configuration and never built from attacker-controlled data.
 
 ---
 
@@ -187,7 +187,7 @@ The runtime layout:
 
 - The ring size is fixed when the transport is created (default 2000 rows per stream). An adversary who can generate high log volume can push older rows out of the ring before they are read.
 - In JS and Rust at most 10,000 writes wait on one api or sys store; past that a row is not written to the store (stdout and the ring still get it) and the stream reads as degraded.
-- The audit queue (`queue_capacity`, default 100) blocks `emit()` callers when full, applying back-pressure rather than dropping rows silently. An adversary who can saturate the audit store can make `emit()` block on the request path, but that requires controlling the store, which is outside the threat model.
+- The audit queue (`queue_capacity`, default 100) blocks `emit()` callers when full, applying back-pressure rather than dropping rows silently, except in JS, where `queueCapacity` is a warning threshold and the queue does not block. An adversary who can saturate the audit store can make `emit()` block on the request path, but that requires controlling the store, which is outside the threat model.
 
 ---
 
@@ -198,7 +198,7 @@ The following are outside fasten's security boundary by design:
 | Scenario | Rationale |
 |----------|-----------|
 | Compromised host OS | If the host is compromised, the process memory, the SQLite file, stdout and the Postgres credentials are all readable. fasten adds no protection above the OS. |
-| Compromised audit store | An attacker who can write to the audit store directly, without going through fasten, can insert or modify rows. On rows Python, Go, Rust or JS sealed, the hash chain detects an edited, removed or reordered row when verification is run, not when rows are read. It does not prevent the change, it can't tell an erased `detail` from a redaction, and it needs external checkpoints to detect rows removed from the start or end of a chain, or removed or rebuilt hashes (section 1). |
+| Compromised audit store | An attacker who can write to the audit store directly, without going through fasten, can insert or modify rows. On rows any SDK's bundled store sealed, the hash chain detects an edited, removed or reordered row when verification is run, not when rows are read. It does not prevent the change, it can't tell an erased `detail` from a redaction, and it needs external checkpoints to detect rows removed from the start or end of a chain, or removed or rebuilt hashes (section 1). |
 | Denial of service against the adopter service | fasten is a library. Traffic against the adopter's HTTP service can saturate fasten's rings, but that is an application-level concern, not a fasten security boundary. |
 | Unauthenticated reader mount | Deploying the reader without authentication on a public interface is a misconfiguration. fasten documents this and provides the hook; enforcement is the deployer's responsibility. |
 | Secrets in adopter-controlled `detail` values that match no known shape | fasten catches what it knows. Custom token formats, encoded secrets or new PII patterns need `extra_redact_keys` / `extra_value_redact_patterns` registered by the adopter. |

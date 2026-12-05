@@ -493,9 +493,9 @@ FastenErrorCode fasten_store_redact_rows(
  * under the same JSON encodings (CPython or stored numbers, DEL escaped or
  * raw); a missing salt is a break.
  *
- * Not accepted: rows an earlier Swift release sealed, form "1" with a hash
- * over a subset of the fields. They report "hash mismatch". The current
- * Swift SDK does not seal.
+ * Not accepted: rows a Swift release sealed before it sealed through
+ * fasten-core, form "1" with a hash over a subset of the fields. They
+ * report "hash mismatch".
  */
 
 /**

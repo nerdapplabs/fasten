@@ -12,8 +12,8 @@ const HW_WARN_PCT = 0.5;
 const HW_ERR_PCT = 0.8;
 const DEGRADED_AFTER = 5;
 
-// Whether a store error means the row itself was refused, so retrying
-// cannot help. `pg` puts the SQLSTATE in `code`: class 22 is a data
+// For a store of your own: whether a store error means the row itself was
+// refused, so retrying cannot help. `pg` puts the SQLSTATE in `code`: class 22 is a data
 // exception, 23 an integrity violation, 54 a program limit (for example a
 // value too long for an index). Class 42 is retried: a revoked grant or a
 // renamed table is the deploy, not the row. Some SQLite drivers put
@@ -62,10 +62,11 @@ export class AuditRowRejectedError extends Error {
 }
 
 /**
- * The store cannot tell whether a row was stored: its commit failed and the
- * row could not be read back. Storing it again under the same id is safe,
- * since the stores take a stored id as stored; a new emit() would store it a
- * second time under a new id. The drainer retries it.
+ * For a store of your own that cannot tell whether a row was stored: its
+ * commit failed and the row could not be read back. Storing it again under
+ * the same id is safe, since a store takes a stored id as stored; a new
+ * emit() would store it a second time under a new id. The bundled stores do
+ * not throw it. The drainer retries it.
  */
 export class AuditOutcomeUnknownError extends Error {
 	constructor(id, cause) {

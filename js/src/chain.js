@@ -54,7 +54,10 @@ export class ChainError extends Error {
 	}
 }
 
-/** A row could not be sealed. The stores throw it with the cause. */
+/**
+ * A row could not be sealed. The bundled stores do not throw it; a store of
+ * your own can, with the cause, and the drainer retries it.
+ */
 export class AuditSealError extends Error {
 	constructor(cause) {
 		super(`seal failed: ${cause?.message ?? cause}`);

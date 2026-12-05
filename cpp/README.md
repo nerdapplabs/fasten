@@ -2,9 +2,10 @@
 
 Audit and correlation SDK for C++14 and later. v1.0.0-beta.
 
-The SDK is header-only. Redaction, the code catalog and the audit queue live
-in `libfasten_core` (the Rust library in [`fasten-core/`](../fasten-core)),
-so programs must link with `-lfasten_core`.
+The SDK is header-only. The audit store, which seals each row into the hash
+chain, the audit queue's drainer, redaction and the code catalog live in
+`libfasten_core` (the Rust library in [`fasten-core/`](../fasten-core)), so
+programs must link with `-lfasten_core`.
 
 ## Install
 
