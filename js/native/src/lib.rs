@@ -10,8 +10,9 @@
 //! `chainVerify`, `rowBuild`, `redactOpts`, `catalogValidate` and `mintId`
 //! touch no store and do no I/O, so they return their `[code, value]` at
 //! once, for JS APIs that are synchronous (`verifyChain`, `emit`, `register`,
-//! the log lines). Their cost is the JSON they are given, which the
-//! redaction size cap bounds for a detail or a log line.
+//! the log lines). Their cost grows with the JSON they are given: the size
+//! cap bounds what a detail or a log line keeps, not the reading of it, so
+//! a large one holds the JS thread for as long as it takes to read.
 
 #![allow(clippy::missing_safety_doc)]
 

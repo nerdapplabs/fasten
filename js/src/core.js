@@ -1,7 +1,7 @@
 // Redaction, row building, catalog checks and ids, done by fasten-core
 // through the native addon. Each call is synchronous: none touches a store
-// or does I/O, and its cost is the JSON it is given, which the size cap
-// bounds for a detail or a log line.
+// or does I/O, and its cost grows with the JSON it is given (the size cap
+// bounds what is kept, not the reading of it).
 import { bigintReplacer } from "./chain.js";
 import { CoreError, native } from "./native.js";
 
