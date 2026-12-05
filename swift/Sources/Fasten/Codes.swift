@@ -86,7 +86,7 @@ final class CodeRegistry: @unchecked Sendable {
             } catch let e as CoreError {
                 throw FastenError(e.message)
             }
-            let metas = try JSONSerialization.jsonObject(with: Data(normalized.utf8)) as? [String: Any] ?? [:]
+            let metas = parseJSON(normalized) as? [String: Any] ?? [:]
             for (code, meta) in codes {
                 cache[code] = (meta, jsonText(metas[code] ?? [:]))
             }

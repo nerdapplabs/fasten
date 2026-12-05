@@ -292,11 +292,19 @@ private struct JSONReader {
         return Double(token)
     }
 
+    // The four hex digits of a \u escape, at i.
+    mutating func hex4() -> UInt32? {
+        guard i + 4 <= b.count,
+              b[i..<i + 4].allSatisfy({ (0x30...0x39).contains($0) || (0x41...0x46).contains($0 & 0xDF) })
+        else { return nil }
+        defer { i += 4 }
+        return UInt32(String(decoding: b[i..<i + 4], as: UTF8.self), radix: 16)
+    }
+
     mutating func string() -> String? {
         guard i < b.count, b[i] == UInt8(ascii: "\"") else { return nil }
         i += 1
         var out: [UInt8] = []
-        var pendingHigh: UInt32?
         while i < b.count {
             let c = b[i]
             if c == UInt8(ascii: "\"") {
@@ -318,19 +326,17 @@ private struct JSONReader {
             case UInt8(ascii: "b"): out.append(0x08)
             case UInt8(ascii: "f"): out.append(0x0C)
             case UInt8(ascii: "u"):
-                guard i + 4 <= b.count,
-                      let v = UInt32(String(decoding: b[i..<i + 4], as: UTF8.self), radix: 16)
-                else { return nil }
-                i += 4
-                var scalar: UInt32 = v
-                if (0xD800...0xDBFF).contains(v) {
-                    pendingHigh = v
-                    continue
+                guard var scalar = hex4() else { return nil }
+                if (0xD800...0xDBFF).contains(scalar), i + 1 < b.count,
+                   b[i] == UInt8(ascii: "\\"), b[i + 1] == UInt8(ascii: "u") {
+                    let mark = i
+                    i += 2
+                    if let low = hex4(), (0xDC00...0xDFFF).contains(low) {
+                        scalar = 0x10000 + ((scalar - 0xD800) << 10) + (low - 0xDC00)
+                    } else {
+                        i = mark
+                    }
                 }
-                if (0xDC00...0xDFFF).contains(v), let high = pendingHigh {
-                    scalar = 0x10000 + ((high - 0xD800) << 10) + (v - 0xDC00)
-                }
-                pendingHigh = nil
                 // A lone surrogate has no text form; U+FFFD stands in.
                 let u = Unicode.Scalar(scalar) ?? "\u{FFFD}"
                 out.append(contentsOf: Array(String(u).utf8))

@@ -1485,4 +1485,38 @@ final class CoreRowTests: FastenTestCase {
             XCTAssertTrue(line.contains(token), "\(token) in \(line)")
         }
     }
+
+    func testJSONWriterAndReaderKeepStringsAndNumbers() throws {
+        let tricky = "q\"b\\s/\n\r\t\u{01}\u{1F}\u{7F} é 😀 \u{2028}"
+        let key = "k\"\n😀"
+        let text = jsonText([key: tricky, "n": [1, -2, 1.5, UInt64.max, NSNull(), true] as [Any]] as [String: Any])
+        let standard = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
+        XCTAssertEqual(standard[key] as? String, tricky, text)
+        let back = try XCTUnwrap(parseJSON(text) as? [String: Any], text)
+        XCTAssertEqual(back[key] as? String, tricky)
+        let n = try XCTUnwrap(back["n"] as? [Any])
+        XCTAssertEqual(n[0] as? Int, 1)
+        XCTAssertEqual(n[1] as? Int, -2)
+        XCTAssertEqual(n[2] as? Double, 1.5)
+        XCTAssertEqual(n[3] as? UInt64, UInt64.max)
+        XCTAssertTrue(n[4] is NSNull)
+        XCTAssertEqual(n[5] as? Bool, true)
+        XCTAssertEqual(Redactor().redact([key: tricky])[key] as? String, tricky)
+
+        XCTAssertEqual(parseJSON(#""é😀\/\b\f""#) as? String, "é😀/\u{8}\u{C}")
+        XCTAssertEqual(parseJSON(#""\ud800a\udc00""#) as? String, "\u{FFFD}a\u{FFFD}")
+        XCTAssertEqual(parseJSON(#""\ud800A""#) as? String, "\u{FFFD}A")
+        XCTAssertEqual(parseJSON(#""x\ud800""#) as? String, "x\u{FFFD}")
+        XCTAssertNil(parseJSON(#""\u12""#))
+        XCTAssertEqual(parseJSON("123456789012345678901234567890") as? Double,
+                       Double("123456789012345678901234567890"))
+        XCTAssertEqual(parseJSON("-9223372036854775809") as? Double, -9223372036854775809.0)
+        for bad in ["NaN", "Infinity", "-Infinity", "{\"a\":1} x", "[1,]"] {
+            XCTAssertNil(parseJSON(bad), bad)
+        }
+
+        XCTAssertEqual(jsonText([Double.nan, Double.infinity, -Double.infinity, Float.nan] as [Any]),
+                       "[NaN,Infinity,-Infinity,NaN]")
+        XCTAssertEqual(jsonText(Int64.min), "-9223372036854775808")
+    }
 }
