@@ -38,34 +38,6 @@ inline std::set<std::string>& yaml_codes() {
     static std::set<std::string> s; return s;
 }
 
-inline bool is_upper_snake(const std::string& s) {
-    if (s.empty() || !(s[0] >= 'A' && s[0] <= 'Z')) return false;
-    for (size_t i = 1; i < s.size(); ++i) {
-        char c = s[i];
-        if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'))
-            return false;
-    }
-    return true;
-}
-
-inline Sev parse_severity(const std::string& s) {
-    if (s.empty() || s == "info") return Sev::Info;
-    if (s == "debug")    return Sev::Debug;
-    if (s == "warn")     return Sev::Warn;
-    if (s == "error")    return Sev::Error;
-    if (s == "critical") return Sev::Critical;
-    throw AuditCatalogError(
-        "severity='" + s + "' is not one of {debug,info,warn,error,critical}");
-}
-
-inline Retention parse_retention(const std::string& s) {
-    if (s.empty() || s == "medium") return Retention::Medium;
-    if (s == "short") return Retention::Short;
-    if (s == "long")  return Retention::Long;
-    throw AuditCatalogError(
-        "retention_class='" + s + "' is not one of {short,medium,long}");
-}
-
 // Parse and validate every file into a new map. Throws on the first error
 // and never touches the live registry.
 namespace detail_ {
@@ -86,15 +58,39 @@ inline bool yaml_string(const YAML::Node& n) {
 
 }  // namespace detail_
 
+// fasten_catalog_validate's message for a file: "register: " dropped, as
+// these codes are not registered yet.
+inline void validate_with_core(const std::string& path, const std::string& domain,
+                               const std::string& codes_json,
+                               std::unordered_map<std::string, Meta>& into) {
+    char* out = nullptr;
+    char* err = nullptr;
+    const int32_t rc = fasten_catalog_validate(domain.c_str(), codes_json.c_str(), &out, &err);
+    const std::string normalized = ::fasten::detail_::take_core_str_(out);
+    std::string msg = ::fasten::detail_::take_core_str_(err);
+    if (rc != 0) {
+        if (msg.compare(0, 10, "register: ") == 0) msg.erase(0, 10);
+        throw AuditCatalogError(path + ": " + (msg.empty() ? "catalog check failed" : msg));
+    }
+    for (const auto& kv : ::fasten::detail_::split_json_object_(normalized)) {
+        into.emplace(kv.first, ::fasten::detail_::parse_meta_json(kv.second));
+    }
+}
+
+// Parse every file into a new map. The yaml shape and field types are
+// checked here; key, severity, retention and the rest by fasten-core.
+// Throws on the first error and never touches the live registry.
 inline std::unordered_map<std::string, Meta> build_from_paths(
     const std::vector<std::string>& paths)
 {
+    using ::fasten::detail_::json_str;
     std::unordered_map<std::string, Meta> fresh;
+    std::set<std::string> seen;
 
     for (const auto& path : paths) {
         std::ifstream in(path);
         if (!in) {
-            throw AuditCatalogError("fasten: reading " + path + ": cannot open");
+            throw AuditCatalogError("reading " + path + ": cannot open");
         }
         std::stringstream ss;
         ss << in.rdbuf();
@@ -104,97 +100,107 @@ inline std::unordered_map<std::string, Meta> build_from_paths(
         try {
             doc = YAML::Load(text);
         } catch (const YAML::Exception& e) {
-            throw AuditCatalogError(
-                "fasten: parsing " + path + ": " + e.what());
+            throw AuditCatalogError("parsing " + path + ": " + e.what());
         }
         if (!doc.IsMap()) {
-            throw AuditCatalogError(
-                "fasten: " + path + ": top-level must be a mapping");
+            throw AuditCatalogError(path + ": top-level must be a mapping");
         }
 
-        const auto file_domain = doc["domain"].as<std::string>("");
-        if (file_domain.empty()) {
-            throw AuditCatalogError(
-                "fasten: " + path + ": top-level 'domain' is required");
+        std::string file_domain, file_emitter;
+        try {
+            file_domain  = doc["domain"].as<std::string>("");
+            file_emitter = doc["emitter"].as<std::string>("");
+        } catch (const YAML::Exception&) {
+            throw AuditCatalogError(path + ": top-level 'domain' and 'emitter' must be strings");
         }
-        const auto file_emitter = doc["emitter"].as<std::string>("");
+        if (file_domain.empty()) {
+            throw AuditCatalogError(path + ": top-level 'domain' is required");
+        }
 
         const auto codes_node = doc["codes"];
         if (codes_node && !codes_node.IsMap()) {
-            throw AuditCatalogError(
-                "fasten: " + path + ": 'codes' must be a mapping");
+            throw AuditCatalogError(path + ": 'codes' must be a mapping");
         }
 
+        std::string codes_json = "{";
         for (const auto& kv : codes_node) {
-            const auto code = kv.first.as<std::string>();
-            if (!is_upper_snake(code)) {
-                throw AuditCatalogError(
-                    "fasten: " + path + ":" + code +
-                    ": code key must be UPPER_SNAKE_CASE");
+            if (!kv.first.IsScalar()) {
+                throw AuditCatalogError(path + ": a code key must be a string");
             }
-            if (fresh.count(code)) {
-                throw AuditCatalogError(
-                    "fasten: " + path + ":" + code + ": duplicate code in yaml");
+            const auto code = kv.first.Scalar();
+            const std::string where = path + ":" + code + ": ";
+            if (!seen.insert(code).second) {
+                throw AuditCatalogError(where + "duplicate code in yaml");
             }
             const auto& raw = kv.second;
             if (!raw.IsMap()) {
-                throw AuditCatalogError(
-                    "fasten: " + path + ":" + code + ": entry must be a mapping");
+                throw AuditCatalogError(where + "entry must be a mapping");
             }
+            const auto str = [&](const char* field, const std::string& dflt) {
+                const auto n = raw[field];
+                if (!n.IsDefined() || n.IsNull()) return dflt;
+                if (!n.IsScalar()) {
+                    throw AuditCatalogError(where + field + " must be a string");
+                }
+                return n.Scalar().empty() ? dflt : n.Scalar();
+            };
+            const auto boolean = [&](const char* field) {
+                const auto n = raw[field];
+                if (!n.IsDefined() || n.IsNull()) return false;
+                try {
+                    return n.as<bool>();
+                } catch (const YAML::Exception&) {
+                    throw AuditCatalogError(where + field + " must be a boolean");
+                }
+            };
 
-            const auto code_domain = raw["domain"].as<std::string>("");
+            const auto code_domain = str("domain", "");
             if (!code_domain.empty() && code_domain != file_domain) {
-                throw AuditCatalogError(
-                    "fasten: " + path + ":" + code +
-                    ": domain='" + code_domain +
+                throw AuditCatalogError(where + "domain='" + code_domain +
                     "' disagrees with file-level domain='" + file_domain + "'");
             }
-            Meta meta;
-            try {
-                meta.id              = code;
-                meta.domain          = file_domain;
-                meta.category        = raw["category"].as<std::string>("");
-                meta.action          = raw["action"].as<std::string>("");
-                meta.severity        = parse_severity(raw["severity"].as<std::string>(""));
-                meta.description     = raw["description"].as<std::string>("");
-                meta.emitter         = raw["emitter"].as<std::string>(file_emitter);
-                meta.retention_class = parse_retention(raw["retention_class"].as<std::string>(""));
-                meta.high_volume     = raw["high_volume"].as<bool>(false);
-                meta.pii_in_detail   = raw["pii_in_detail"].as<bool>(false);
-                // As in register_codes(): a pii_in_detail code is always
-                // short retention.
-                if (meta.pii_in_detail && meta.retention_class != Retention::Short) {
-                    std::cerr << "fasten: code " << code
-                              << " has pii_in_detail=true; retention_class forced to short (was "
-                              << fasten::to_string(meta.retention_class) << ").\n";
-                    meta.retention_class = Retention::Short;
-                }
-                // Absent means no keys; null or an empty value is an error,
-                // as in the other SDKs.
-                const auto passthrough = raw["detail_passthrough_keys"];
-                if (passthrough.IsDefined()) {
-                    if (!passthrough.IsSequence()) {
-                        throw AuditCatalogError(
-                            "fasten: detail_passthrough_keys must be a list of strings");
-                    }
-                    for (const auto& k : passthrough) {
-                        if (!detail_::yaml_string(k)) {
-                            throw AuditCatalogError(
-                                "fasten: detail_passthrough_keys must be a list of strings");
-                        }
-                        meta.detail_passthrough_keys.push_back(k.as<std::string>());
-                    }
-                }
-            } catch (const AuditCatalogError& e) {
-                // AuditCatalogError adds "fasten: "; drop the copies already
-                // on the message so it reads "fasten: <path>:<code>: <why>".
-                std::string why = e.what();
-                while (why.compare(0, 8, "fasten: ") == 0) why.erase(0, 8);
-                throw AuditCatalogError(path + ":" + code + ": " + why);
+            const bool pii = boolean("pii_in_detail");
+            const std::string retention = str("retention_class", "medium");
+            // As in register_codes(): core makes a pii_in_detail code short
+            // retention, and the SDK says so.
+            if (pii && retention != "short") {
+                std::cerr << "fasten: code " << code
+                          << " has pii_in_detail=true; retention_class forced to short (was "
+                          << retention << ").\n";
             }
+            // Absent means no keys; null or an empty value is an error, as in
+            // the other SDKs.
+            std::string keys = "[";
+            const auto passthrough = raw["detail_passthrough_keys"];
+            if (passthrough.IsDefined()) {
+                if (!passthrough.IsSequence()) {
+                    throw AuditCatalogError(where + "detail_passthrough_keys must be a list of strings");
+                }
+                for (const auto& k : passthrough) {
+                    if (!detail_::yaml_string(k)) {
+                        throw AuditCatalogError(where + "detail_passthrough_keys must be a list of strings");
+                    }
+                    if (keys.size() > 1) keys += ',';
+                    keys += json_str(k.Scalar());
+                }
+            }
+            keys += ']';
 
-            fresh.emplace(code, std::move(meta));
+            if (codes_json.size() > 1) codes_json += ',';
+            codes_json += json_str(code) + ":{";
+            codes_json += "\"domain\":" + json_str(file_domain);
+            codes_json += ",\"category\":" + json_str(str("category", ""));
+            codes_json += ",\"action\":" + json_str(str("action", ""));
+            codes_json += ",\"severity\":" + json_str(str("severity", "info"));
+            codes_json += ",\"description\":" + json_str(str("description", ""));
+            codes_json += ",\"emitter\":" + json_str(str("emitter", file_emitter));
+            codes_json += ",\"retention_class\":" + json_str(retention);
+            codes_json += ",\"high_volume\":" + std::string(boolean("high_volume") ? "true" : "false");
+            codes_json += ",\"pii_in_detail\":" + std::string(pii ? "true" : "false");
+            codes_json += ",\"detail_passthrough_keys\":" + keys + "}";
         }
+        codes_json += '}';
+        validate_with_core(path, file_domain, codes_json, fresh);
     }
     return fresh;
 }
@@ -211,13 +217,6 @@ inline void load(const std::string& path) {
     std::lock_guard<std::mutex> rlk(g.reg_mu);
 
     auto& yc = detail_yaml::yaml_codes();
-    for (const auto& kv : fresh) {
-        if (g.registry.count(kv.first) && !yc.count(kv.first)) {
-            throw AuditCatalogError(
-                "fasten.load: " + path + ":" + kv.first +
-                ": duplicate code (already registered programmatically)");
-        }
-    }
     for (auto& kv : fresh) {
         g.registry[kv.first] = std::move(kv.second);
         yc.insert(kv.first);

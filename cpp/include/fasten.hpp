@@ -37,7 +37,6 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
-#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -49,28 +48,24 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
-#ifdef _WIN32
-#include <process.h>
-#else
-#include <unistd.h>
-#endif
 
 // libfasten_core C ABI, declared here so no extra header is needed.
 extern "C" {
     // Functions returning int32_t return 0 on success.
     int32_t fasten_redact(
         const char* in_json, char** out_json, char** out_err);
-    int32_t fasten_redact_full(
-        const char* in_json,
-        const char* extra_keys_json,
-        const char* replacement,
-        const char* extra_value_patterns_json,
-        char** out_json, char** out_err);
     int32_t fasten_redact_opts(
         const char* in_json, const char* options_json,
         char** out_json, char** out_err);
     int32_t fasten_register_codes(
         const char* domain, const char* codes_json, char** out_err);
+    int32_t fasten_catalog_validate(
+        const char* domain, const char* codes_json,
+        char** out_normalized_json, char** out_err);
+    int32_t fasten_mint_id(
+        const char* kind, const char* service_id, char** out_id, char** out_err);
+    int32_t fasten_row_build(
+        const char* input_json, char** out_row_json, char** out_err);
     int32_t fasten_meta_of(
         const char* code, char** out_json, char** out_err);
     void fasten_registry_clear(void);
@@ -159,6 +154,10 @@ constexpr const char* kRedactReplacement = "***";
 // ── END FASTEN GENERATED ──────────────────────────────────────────────────
 
 constexpr const char* kAuditRowRedacted = "AUDIT_ROW_REDACTED";
+
+// The size cap on a detail or log line's fields when FASTEN_MAX_DETAIL_BYTES
+// is unset. At 64 KiB, 2000 ring slots stay under 128 MiB.
+constexpr uint64_t kMaxDetailBytesDefault = 64 * 1024;
 
 using Fields = std::unordered_map<std::string, std::string>;
 
@@ -298,35 +297,62 @@ inline std::string json_str(const std::string& s) {
 }
 
 // Fields as a JSON object with sorted keys. Fields holds only strings, but
-// two keys other SDKs write as JSON scalars are written the same way:
-// `_pii_in_detail` (a boolean) and, in the detail of an AUDIT_ROW_REDACTED
-// row (`code`), `redacted_seq` (a number, spec §7.2) when it is a canonical
-// JSON integer (no leading zero, fits int64). Anything else stays a string,
-// so the line is always valid JSON, and the redactor's value-shape checks,
-// which only look at strings, see every other value.
-inline bool is_redacted_seq_number_(const std::string& key, const std::string& val,
-                                    const std::string& code) {
-    return key == "redacted_seq" && code == kAuditRowRedacted &&
-        !val.empty() && val.size() <= 18 &&
+// keys other SDKs write as JSON scalars are written the same way:
+// `_pii_in_detail` (a boolean); in the detail of an AUDIT_ROW_REDACTED row
+// (`code`), `redacted_seq` (a number, spec §7.2) when it is a canonical JSON
+// integer (no leading zero, fits int64); and the booleans and byte counts of
+// fasten-core's truncation and unredactable markers, in a detail that is one.
+// Anything else stays a string, so the line is always valid JSON, and the
+// redactor's value-shape checks, which only look at strings, see every other
+// value.
+inline bool is_canonical_uint_(const std::string& val) {
+    return !val.empty() && val.size() <= 18 &&
         (val == "0" || val[0] != '0') &&
         std::all_of(val.begin(), val.end(), [](char c) { return c >= '0' && c <= '9'; });
 }
 
+inline bool is_redacted_seq_number_(const std::string& key, const std::string& val,
+                                    const std::string& code) {
+    return key == "redacted_seq" && code == kAuditRowRedacted && is_canonical_uint_(val);
+}
+
+// Whether `f` holds fasten-core's truncation or unredactable marker.
+inline bool is_core_marker_(const Fields& f) {
+    const auto has = [&f](const char* k, const char* v) {
+        auto it = f.find(k);
+        return it != f.end() && (!v || it->second == v);
+    };
+    const auto uint = [&f](const char* k) {
+        auto it = f.find(k);
+        return it != f.end() && is_canonical_uint_(it->second);
+    };
+    if (!has("_summary", nullptr)) return false;
+    return (has("_truncated", "true") && uint("_truncated_bytes") && uint("_max_detail_bytes")) ||
+           has("_redact_failed", "true");
+}
+
 inline std::string field_json_value_(const std::string& key, const std::string& val,
-                                     const std::string& code = "") {
+                                     const std::string& code = "", bool marker = false) {
     if (key == "_pii_in_detail") return val == "true" ? "true" : "false";
     if (is_redacted_seq_number_(key, val, code)) return val;
+    if (marker) {
+        if ((key == "_truncated" || key == "_redact_failed") && val == "true") return val;
+        if ((key == "_truncated_bytes" || key == "_max_detail_bytes") && is_canonical_uint_(val)) {
+            return val;
+        }
+    }
     return json_str(val);
 }
 
 inline std::string fields_to_json(const Fields& f, const std::string& code = "") {
     std::vector<std::pair<std::string, std::string>> pairs(f.begin(), f.end());
     std::sort(pairs.begin(), pairs.end());
+    const bool marker = is_core_marker_(f);
     std::string out = "{";
     bool first = true;
     for (auto& kv : pairs) {
         if (!first) out += ',';
-        out += json_str(kv.first) + ':' + field_json_value_(kv.first, kv.second, code);
+        out += json_str(kv.first) + ':' + field_json_value_(kv.first, kv.second, code, marker);
         first = false;
     }
     out += '}';
@@ -357,46 +383,26 @@ inline std::string iso8601(std::chrono::system_clock::time_point tp) {
 
 inline std::string now_iso8601() { return iso8601(std::chrono::system_clock::now()); }
 
-inline long process_id_() {
-#ifdef _WIN32
-    return static_cast<long>(_getpid());
-#else
-    return static_cast<long>(getpid());
-#endif
+// The string a libfasten_core call returned, freed.
+inline std::string take_core_str_(char* s) {
+    if (!s) return "";
+    std::string out(s);
+    fasten_store_free_str(s);
+    return out;
 }
 
-// A generator seeded with 256 bits from random_device, the clock and the
-// process id: one 32-bit random_device value let two processes draw the
-// same ids.
-inline std::mt19937_64 seeded_rng_() {
-    std::random_device rd;
-    const auto now = static_cast<uint64_t>(
-        std::chrono::high_resolution_clock::now().time_since_epoch().count());
-    std::seed_seq seed{rd(), rd(), rd(), rd(), rd(), rd(), rd(), rd(),
-                       static_cast<unsigned>(now), static_cast<unsigned>(now >> 32),
-                       static_cast<unsigned>(process_id_())};
-    return std::mt19937_64(seed);
-}
-
-// `bytes` random bytes as lowercase hex. The generator is reseeded in a
-// forked child: a prefork server that calls init() and then forks would
-// otherwise give every child the same ids.
-inline std::string mint_id_bytes(size_t bytes) {
-    static std::mutex mu;
-    static std::mt19937_64 rng = seeded_rng_();
-    static long rng_pid = process_id_();
-    static const char hex[] = "0123456789abcdef";
-    std::lock_guard<std::mutex> lk(mu);
-    if (process_id_() != rng_pid) {
-        rng = seeded_rng_();
-        rng_pid = process_id_();
-    }
-    std::string out;
-    out.reserve(bytes * 2);
-    for (size_t i = 0; i < bytes; ++i) {
-        auto b = static_cast<uint8_t>(rng());
-        out += hex[b >> 4];
-        out += hex[b & 0x0F];
+// An id from fasten_mint_id: kind "event" gives "evt-" and 20 hex digits,
+// a sentinel kind ("boot", "sched", "bg", "lib", "orphan") gives
+// "<kind>-<svc>-<12 hex>". Throws when the random source fails, so a caller
+// never goes on without its id.
+inline std::string mint_core_id_(const char* kind, const std::string& svc = "") {
+    char* id = nullptr;
+    char* err = nullptr;
+    const int32_t rc = fasten_mint_id(kind, svc.c_str(), &id, &err);
+    const std::string out = take_core_str_(id);
+    const std::string msg = take_core_str_(err);
+    if (rc != 0 || out.empty()) {
+        throw std::runtime_error("fasten: mint_id: " + (msg.empty() ? "failed" : msg));
     }
     return out;
 }
@@ -406,7 +412,48 @@ struct RedactConfig {
     std::vector<std::string> extra_keys;
     std::string              replacement { fasten::kRedactReplacement };
     bool                     check_numbers = false;
+    uint64_t                 max_bytes = kMaxDetailBytesDefault;
 };
+
+// FASTEN_MAX_DETAIL_BYTES, read as Go and Python read it: a missing,
+// malformed, non-positive or past-int64 value gives the default, so there is
+// always a cap and a bad value never fails an emit or a log line.
+inline uint64_t max_detail_bytes_from_env_() {
+    std::string v = env_or("FASTEN_MAX_DETAIL_BYTES", "");
+    const size_t a = v.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos) return kMaxDetailBytesDefault;
+    v = v.substr(a, v.find_last_not_of(" \t\r\n") - a + 1);
+    size_t i = (v[0] == '+' || v[0] == '-') ? 1 : 0;
+    if (i == v.size() || v[0] == '-') return kMaxDetailBytesDefault;
+    uint64_t n = 0;
+    const uint64_t limit = static_cast<uint64_t>(INT64_MAX);
+    for (; i < v.size(); ++i) {
+        if (v[i] < '0' || v[i] > '9') return kMaxDetailBytesDefault;
+        const uint64_t d = static_cast<uint64_t>(v[i] - '0');
+        if (n > (limit - d) / 10) return kMaxDetailBytesDefault;
+        n = n * 10 + d;
+    }
+    return n > 0 ? n : kMaxDetailBytesDefault;
+}
+
+// fasten_redact_opts options for `cfg`. Input core cannot redact becomes the
+// unredactable marker instead of an error. `detail` applies an audit row
+// detail's depth limit.
+inline std::string redact_options_json_(const RedactConfig& cfg, bool detail) {
+    std::string o = "{\"replacement\":" + json_str(
+        cfg.replacement.empty() ? std::string(fasten::kRedactReplacement) : cfg.replacement);
+    o += ",\"extra_keys\":[";
+    for (size_t i = 0; i < cfg.extra_keys.size(); ++i) {
+        if (i) o += ',';
+        o += json_str(cfg.extra_keys[i]);
+    }
+    o += "],\"check_numbers\":";
+    o += cfg.check_numbers ? "true" : "false";
+    o += ",\"max_bytes\":" + std::to_string(cfg.max_bytes);
+    o += ",\"unredactable_marker\":true";
+    if (detail) o += ",\"detail\":true";
+    return o + "}";
+}
 
 // Minimal JSON readers for the flat objects libfasten_core returns. They
 // look keys up by text search and are not general JSON parsers.
@@ -620,43 +667,43 @@ inline std::string meta_to_codes_json_entry(
     return out;
 }
 
-// Parse a Meta JSON object returned by fasten_meta_of.
+inline Sev sev_from_str_(const std::string& s) {
+    if (s == "debug")    return Sev::Debug;
+    if (s == "warn")     return Sev::Warn;
+    if (s == "error")    return Sev::Error;
+    if (s == "critical") return Sev::Critical;
+    return Sev::Info;
+}
+
+inline Retention retention_from_str_(const std::string& s) {
+    if (s == "short") return Retention::Short;
+    if (s == "long")  return Retention::Long;
+    return Retention::Medium;
+}
+
+// Parse a Meta JSON object as fasten_meta_of and fasten_catalog_validate
+// return it.
 inline Meta parse_meta_json(const std::string& json) {
     Meta m;
-    auto extract_str = [&](const std::string& k) { return json_extract_str_(json, k); };
-    auto extract_bool = [&](const std::string& k) -> bool {
-        return json.find("\"" + k + "\":true") != std::string::npos;
-    };
-    m.id          = extract_str("id");
-    m.domain      = extract_str("domain");
-    m.category    = extract_str("category");
-    m.action      = extract_str("action");
-    m.description = extract_str("description");
-    m.emitter     = extract_str("emitter");
-    const auto sev = extract_str("severity");
-    if      (sev == "debug")    m.severity = Sev::Debug;
-    else if (sev == "info")     m.severity = Sev::Info;
-    else if (sev == "warn")     m.severity = Sev::Warn;
-    else if (sev == "error")    m.severity = Sev::Error;
-    else if (sev == "critical") m.severity = Sev::Critical;
-    const auto ret = extract_str("retention_class");
-    if      (ret == "short")    m.retention_class = Retention::Short;
-    else if (ret == "long")     m.retention_class = Retention::Long;
-    else                        m.retention_class = Retention::Medium;
-    m.high_volume   = extract_bool("high_volume");
-    m.pii_in_detail = extract_bool("pii_in_detail");
-    const std::string ak = "\"detail_passthrough_keys\":[";
-    auto pos = json.find(ak);
-    if (pos != std::string::npos) {
-        pos += ak.size();
-        while (pos < json.size() && json[pos] != ']') {
-            if (json[pos] == '"') {
-                ++pos;
-                std::string k;
-                while (pos < json.size() && json[pos] != '"') k += json[pos++];
-                if (!k.empty()) m.detail_passthrough_keys.push_back(k);
-                if (pos < json.size()) ++pos;
-            } else { ++pos; }
+    for (const auto& kv : split_json_object_(json)) {
+        const std::string& k = kv.first;
+        const std::string v = json_value_text_(kv.second);
+        if      (k == "id")              m.id = v;
+        else if (k == "domain")          m.domain = v;
+        else if (k == "category")        m.category = v;
+        else if (k == "action")          m.action = v;
+        else if (k == "description")     m.description = v;
+        else if (k == "emitter")         m.emitter = v;
+        else if (k == "severity")        m.severity = sev_from_str_(v);
+        else if (k == "retention_class") m.retention_class = retention_from_str_(v);
+        else if (k == "high_volume")     m.high_volume = v == "true";
+        else if (k == "pii_in_detail")   m.pii_in_detail = v == "true";
+        else if (k == "detail_passthrough_keys") {
+            for (size_t i = 0; i < kv.second.size(); ++i) {
+                if (kv.second[i] != '"') continue;
+                ++i;
+                m.detail_passthrough_keys.push_back(read_json_str(kv.second, i));
+            }
         }
     }
     return m;
@@ -1276,7 +1323,7 @@ inline bool is_sentinel(const std::string& rid) {
 }
 
 inline std::string mint_sentinel(const std::string& kind, const std::string& svc) {
-    return kind + "-" + (svc.empty() ? "svc" : svc) + "-" + mint_id_bytes(6);
+    return mint_core_id_(kind.c_str(), svc);
 }
 
 // The request_id for a sys row: the one in scope, else the boot sentinel until
@@ -1365,50 +1412,28 @@ inline Fields redact_all_values_(const Fields& f, const std::string& replacement
     return out;
 }
 
-// Runs a JSON object through libfasten_core's redactor. Returns the core's
-// error code; `out` is set only on success.
+// Runs a JSON object through libfasten_core's redactor, with the size cap
+// and the unredactable marker. Returns the core's error code; `out` is set
+// only on success.
 inline int32_t core_redact_json_(const std::string& in_json, const RedactConfig& cfg,
                                  std::string& out) {
     char* out_json = nullptr;
     char* out_err  = nullptr;
-    int32_t rc;
-    if (cfg.check_numbers) {
-        std::string opts = "{\"check_numbers\":true,\"replacement\":" + json_str(cfg.replacement)
-            + ",\"extra_keys\":[";
-        bool first = true;
-        for (const auto& k : cfg.extra_keys) {
-            if (!first) opts += ',';
-            opts += json_str(k); first = false;
-        }
-        opts += "]}";
-        rc = fasten_redact_opts(in_json.c_str(), opts.c_str(), &out_json, &out_err);
-    } else if (cfg.extra_keys.empty() &&
-        (cfg.replacement.empty() || cfg.replacement == fasten::kRedactReplacement)) {
-        rc = fasten_redact(in_json.c_str(), &out_json, &out_err);
-    } else {
-        std::string ek = "[";
-        bool first = true;
-        for (const auto& k : cfg.extra_keys) {
-            if (!first) ek += ',';
-            ek += json_str(k); first = false;
-        }
-        ek += ']';
-        const char* repl = cfg.replacement.empty()
-            ? nullptr : cfg.replacement.c_str();
-        rc = fasten_redact_full(in_json.c_str(),
-                                cfg.extra_keys.empty() ? nullptr : ek.c_str(),
-                                repl, nullptr,
-                                &out_json, &out_err);
-    }
-    if (out_err) { fasten_store_free_str(out_err); }
+    int32_t rc = fasten_redact_opts(in_json.c_str(), redact_options_json_(cfg, false).c_str(),
+                                    &out_json, &out_err);
+    take_core_str_(out_err);
     if (rc == 0 && !out_json) rc = kErrUnknown;
-    if (rc != 0) {
-        if (out_json) fasten_store_free_str(out_json);
-        return rc;
-    }
-    out = out_json;
-    fasten_store_free_str(out_json);
-    return 0;
+    const std::string result = take_core_str_(out_json);
+    if (rc == 0) out = result;
+    return rc;
+}
+
+// The options left when core refuses `cfg`'s: the size cap alone, so a
+// detail or log line whose values are all replaced is still capped.
+inline RedactConfig cap_only_(const RedactConfig& cfg) {
+    RedactConfig c;
+    c.max_bytes = cfg.max_bytes;
+    return c;
 }
 
 // Redact detail fields through libfasten_core. `code` is the row's code.
@@ -1419,6 +1444,15 @@ inline Fields redact(const Fields& f, const std::string& code) {
     const int32_t rc = core_redact_json_(fields_to_json(f, code), cfg, result);
     if (rc != 0) return redact_all_values_(f, redact_replacement_(cfg), rc, code);
     return parse_flat_json_fields(result);
+}
+
+// A log message redacted as an "event" field. Over the size cap it is
+// "<truncated>", as spec persistent-streams §1.3 has an oversize event.
+inline std::string redact_event_(const std::string& event) {
+    Fields out = redact(Fields{{"event", event}});
+    auto it = out.find("event");
+    if (it != out.end()) return it->second;
+    return out.count("_redact_failed") ? "<unredactable>" : "<truncated>";
 }
 
 // Redacts fields whose values are JSON text, keeping each value's type. If
@@ -1439,6 +1473,7 @@ inline std::vector<SysField> redact_json_fields_(
     const int32_t rc = core_redact_json_(in, cfg, result);
     if (rc != 0) {
         const std::string repl = redact_replacement_(cfg);
+        std::string masked = "{";
         for (const auto& kv : fields) {
             // Numbers are kept unless the option checks them; literals always are.
             const std::string& v = kv.second;
@@ -1449,9 +1484,12 @@ inline std::vector<SysField> redact_json_fields_(
             } else {
                 out.push_back({kv.first, v, v});
             }
+            if (masked.size() > 1) masked += ',';
+            masked += json_str(kv.first) + ':' + out.back().json;
         }
         log_redact_failed_(rc);
-        return out;
+        if (core_redact_json_(masked + '}', cap_only_(cfg), result) != 0) return out;
+        out.clear();
     }
     for (auto& kv : split_json_object_(result)) {
         out.push_back({kv.first, kv.second, json_value_text_(kv.second)});
@@ -1496,10 +1534,11 @@ inline std::string Row::to_cloud_event_json() const {
     // method, request_id and pii_in_detail.
     std::string data = "{";
     bool first = true;
+    const bool marker = detail_::is_core_marker_(detail);
     for (auto& kv : detail) {
         if (!first) data += ',';
         data += detail_::json_str(kv.first) + ':' +
-                detail_::field_json_value_(kv.first, kv.second, code);
+                detail_::field_json_value_(kv.first, kv.second, code, marker);
         first = false;
     }
     if (!first) data += ',';
@@ -1699,6 +1738,7 @@ inline void init(Config cfg = {}) {
         for (auto& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         redact_cfg.check_numbers = v == "1" || v == "true" || v == "yes" || v == "on";
     }
+    redact_cfg.max_bytes = detail_::max_detail_bytes_from_env_();
 
     std::string strategy = cfg.audit_store_failure_strategy;
     if (strategy.empty()) strategy = env_or("FASTEN_AUDIT_STORE_FAILURE_STRATEGY", "queue");
@@ -1706,7 +1746,14 @@ inline void init(Config cfg = {}) {
         throw InitError("init: audit_store_failure_strategy must be \"queue\" or \"raise\"");
     }
 
-    std::string boot_id = detail_::mint_sentinel("boot", service_id);
+    std::string boot_id;
+    try {
+        boot_id = detail_::mint_sentinel("boot", service_id);
+    } catch (const std::exception& e) {
+        std::string why = e.what();
+        if (why.compare(0, 8, "fasten: ") == 0) why.erase(0, 8);
+        throw InitError("init: " + why);
+    }
     {
         std::lock_guard<std::mutex> lk(g.cfg_mu);
         g.service_id       = std::move(service_id);
@@ -2129,9 +2176,10 @@ public:
     }
 };
 
-// New 12-char hex request id.
+// New 12-char hex request id: the first 12 random hex digits of a
+// fasten-core event id.
 inline std::string mint_id() {
-    return detail_::mint_id_bytes(6);
+    return detail_::mint_core_id_("event").substr(4, 12);
 }
 
 // Set the request id for the current thread. RequestScope also restores
@@ -2196,7 +2244,9 @@ inline std::function<void(EmitOpts&)> method(const std::string& m) {
 
 namespace detail_ {
 
-// Builds the row for `code` and writes its NDJSON line to stdout.
+// Builds the row for `code` with fasten_row_build and writes its NDJSON
+// line to stdout. Core sets the ids, the timestamp, the PII markers and the
+// redacted, size-capped detail.
 inline Row make_row_(const std::string& code, const EmitOpts& o) {
     auto& g = globals();
     const auto id = g.identity();
@@ -2204,60 +2254,67 @@ inline Row make_row_(const std::string& code, const EmitOpts& o) {
         throw InitError("emit: fasten::init() must be called first");
     }
 
-    Meta meta;
+    std::string meta_json;
     {
         std::lock_guard<std::mutex> lk(g.reg_mu);
         auto it = g.registry.find(code);
         if (it == g.registry.end()) {
             throw std::invalid_argument("fasten: unknown audit code: " + code);
         }
-        meta = it->second;
+        meta_json = meta_to_codes_json_entry(code, it->second);
     }
 
-    std::string rid = detail_::tl_request_id();
-    if (rid.empty()) rid = mint_id();
-    else if (!detail_::is_sentinel(rid)) g.boot_over = true;
+    const std::string& rid = detail_::tl_request_id();
+    if (!rid.empty() && !detail_::is_sentinel(rid)) g.boot_over = true;
 
-    Row row;
-    row.id             = "evt-" + detail_::mint_id_bytes(10);
-    row.origin_id      = row.id;
-    // Spec §2.1 / §8: the store allocates seq; emit() never makes one up.
-    row.monotonic_seq  = 0;
-    row.timestamp      = detail_::now_iso8601();
-    row.code           = code;
-    row.action         = meta.action;
-    row.severity       = detail_::sev_str(meta.severity);
-    row.service_id     = id.service_id;
-    row.source_node_id = id.node_id;
-    row.tenant_id      = id.tenant_id;
-    row.actor          = o.actor;
-    row.actor_kind     = o.actor_kind;
-    row.target         = o.target;
-    row.category       = meta.category;
-    row.domain         = meta.domain;
-    row.method         = o.method_val;
-    row.request_id     = rid;
-    row.pii_in_detail  = meta.pii_in_detail;
+    // An empty request_id is minted by core; an empty method is left out so
+    // core's "sdk" applies.
+    std::string head = "{\"code\":" + json_str(code);
+    head += ",\"target\":" + json_str(o.target);
+    head += ",\"actor\":" + json_str(o.actor);
+    head += ",\"actor_kind\":" + json_str(o.actor_kind);
+    if (!o.method_val.empty()) head += ",\"method\":" + json_str(o.method_val);
+    if (!rid.empty()) head += ",\"request_id\":" + json_str(rid);
+    head += ",\"service_id\":" + json_str(id.service_id);
+    head += ",\"source_node_id\":" + json_str(id.node_id);
+    if (!id.tenant_id.empty()) head += ",\"tenant_id\":" + json_str(id.tenant_id);
+    head += ",\"meta\":" + meta_json;
 
-    // For pii_in_detail codes only detail_passthrough_keys are kept, and
-    // those still go through the redactor.
-    if (meta.pii_in_detail) {
-        Fields kept;
-        for (const auto& k : meta.detail_passthrough_keys) {
-            auto it = o.fields.find(k);
-            if (it != o.fields.end()) kept[k] = it->second;
+    std::string row_json, msg;
+    const auto build = [&](const std::string& tail) {
+        char* out = nullptr;
+        char* err = nullptr;
+        const int32_t rc = fasten_row_build((head + tail).c_str(), &out, &err);
+        row_json = take_core_str_(out);
+        msg = take_core_str_(err);
+        return row_json.empty() && rc == 0 ? kErrUnknown : rc;
+    };
+    const RedactConfig cfg = g.redaction();
+    int32_t rc = build(",\"redact\":" + redact_options_json_(cfg, true) +
+                       ",\"detail\":" + fields_to_json(o.fields, code) + "}");
+    if (rc != 0) {
+        // Options core refuses fail every redaction: the row is still
+        // written, with every detail value replaced, as a log line is.
+        std::string probe;
+        const int32_t redact_rc = core_redact_json_("{}", cfg, probe);
+        if (redact_rc != 0) {
+            const Fields masked =
+                redact_all_values_(o.fields, redact_replacement_(cfg), redact_rc, code);
+            rc = build(",\"redact\":" + redact_options_json_(cap_only_(cfg), true) +
+                       ",\"detail\":" + fields_to_json(masked, code) + "}");
         }
-        row.detail = detail_::redact(kept, code);
-        row.detail["_redacted"]      = kRedactReplacement;
-        row.detail["_pii_in_detail"] = "true";
-    } else {
-        row.detail = detail_::redact(o.fields, code);
+    }
+    if (rc != 0) {
+        if (msg.compare(0, 10, "register: ") == 0) msg.erase(0, 10);
+        if (msg.empty()) msg = "fasten_row_build failed";
+        if (rc == kErrBadJson) throw std::invalid_argument("fasten: emit: " + msg);
+        throw std::runtime_error("fasten: emit: " + msg);
     }
 
     // NDJSON audit line on stdout, or Config::output: the row's JSON with
     // "shape" first.
-    write_stdout_line_("{\"shape\":\"audit\"," + row.to_json().substr(1));
-    return row;
+    write_stdout_line_("{\"shape\":\"audit\"," + row_json.substr(1));
+    return row_from_json_(row_json);
 }
 
 }  // namespace detail_
@@ -2442,10 +2499,16 @@ inline std::vector<Fields> query_api(
 // for query_syslog().
 namespace log {
 
+// The fields go to the redactor as one object, so the size cap counts them
+// together and its marker keeps its JSON types. The message is redacted and
+// capped on its own, as a shim's is.
 inline void _write(const std::string& level, const std::string& event,
                    const Fields& fields)
 {
-    detail_::write_sys_line(std::cout, level, event, detail_::redact(fields));
+    std::vector<std::pair<std::string, std::string>> kv;
+    for (const auto& f : fields) kv.push_back({f.first, detail_::json_str(f.second)});
+    detail_::write_sys_fields_(std::cout, level, detail_::redact_event_(event),
+                               detail_::redact_json_fields_(kv));
 }
 
 inline void debug(const std::string& event, const Fields& f = {}) { _write("debug",    event, f); }
@@ -2458,13 +2521,13 @@ inline void error(const std::string& event, const Fields& f = {}) { _write("erro
 namespace scheduler {
 
 // Scope for one scheduled job run, with request id run_id or a new
-// "sched-<hex>" id (spec §7).
+// "sched-<service_id>-<12 hex>" sentinel (spec persistent-streams §7).
 //
 //   auto scope = fasten::scheduler::job_run();
 //   fasten::emit("JOB_STARTED", ...);
 inline RequestScope job_run(const std::string& run_id = "") {
     std::string rid = run_id.empty()
-        ? "sched-" + detail_::mint_id_bytes(6)
+        ? detail_::mint_sentinel("sched", detail_::globals().identity().service_id)
         : run_id;
     return RequestScope(std::move(rid));
 }
