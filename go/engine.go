@@ -544,62 +544,28 @@ func (e *Engine) emitRow(ctx context.Context, code Code, durable bool, opts ...E
 		return Row{}, fmt.Errorf("fasten: unknown audit code %q: call Register() first", code)
 	}
 
-	rid := RequestIDFromContext(ctx)
-	if rid == "" {
-		rid = MintID()
-	}
-
-	id := "evt-" + mintLong()
-
 	var tid *string
 	if c.tenantID != "" {
 		t := c.tenantID
 		tid = &t
 	}
-	row := Row{
-		WireVersion:  "1",
-		ID:           id,
-		OriginID:     id,
-		MonotonicSeq: 0, // allocated by the store
-		Timestamp:    time.Now().UTC(),
+	// The fields an EmitOption may set; fasten-core fills in the rest.
+	in := Row{
 		Code:         code,
-		Action:       m.Action,
-		Severity:     m.Severity,
 		ServiceID:    c.serviceID,
 		SourceNodeID: c.nodeID,
 		TenantID:     tid,
 		Actor:        "system",
 		ActorKind:    "service",
-		Target:       "",
-		Category:     m.Category,
-		Domain:       m.Domain,
-		Method:       "sdk",
-		RequestID:    rid,
-		Detail:       map[string]any{},
-		PiiInDetail:  m.PiiInDetail,
+		Method:       MethodSDK,
+		RequestID:    RequestIDFromContext(ctx),
 	}
 	for _, opt := range opts {
-		opt(&row)
+		opt(&in)
 	}
-
-	// Redact before sealing so the hash covers the detail that is stored.
-	if m.PiiInDetail {
-		passthrough := make(map[string]bool, len(m.DetailPassthroughKeys))
-		for _, k := range m.DetailPassthroughKeys {
-			passthrough[k] = true
-		}
-		kept := map[string]any{}
-		for k, v := range row.Detail {
-			if passthrough[k] {
-				kept[k] = v
-			}
-		}
-		kept = e.redactAuditDetail(kept)
-		kept["_redacted"] = "***"
-		kept["_pii_in_detail"] = true
-		row.Detail = kept
-	} else {
-		row.Detail = e.redactAuditDetail(row.Detail)
+	row, line, err := e.buildRow(in, m)
+	if err != nil {
+		return Row{}, err
 	}
 
 	// monotonic_seq, prev_hash and hash are not set here. The store
@@ -614,9 +580,90 @@ func (e *Engine) emitRow(ctx context.Context, code Code, durable bool, opts ...E
 	// appearance only.
 
 	if x := e.xport.Load(); x != nil {
-		x.WriteAudit(rowToMap(row))
+		x.WriteAudit(line)
 	}
 	return e.storeAudit(ctx, c.failureStrategy, row, durable)
+}
+
+// buildRow builds the unsealed row for an emit with fasten_row_build: ids,
+// timestamp, the PII passthrough and its markers, and the detail redacted
+// with the size cap. It returns the row and its stdout line.
+func (e *Engine) buildRow(in Row, m Meta) (Row, map[string]any, error) {
+	meta := toRustMeta(m)
+	detail := detailForCore(in.Detail, &meta)
+	fields := map[string]any{
+		"code":           string(in.Code),
+		"target":         in.Target,
+		"actor":          in.Actor,
+		"actor_kind":     in.ActorKind,
+		"service_id":     in.ServiceID,
+		"source_node_id": in.SourceNodeID,
+		"meta":           meta,
+		"redact":         e.redactOptions(true),
+	}
+	// Core's defaults apply only to an absent field, and the spec has no
+	// empty method.
+	if in.Method != "" {
+		fields["method"] = in.Method
+	}
+	if in.Severity != "" {
+		fields["severity"] = string(in.Severity)
+	}
+	if in.RequestID != "" {
+		fields["request_id"] = in.RequestID
+	}
+	if in.TenantID != nil {
+		fields["tenant_id"] = *in.TenantID
+	}
+	b, err := encodeJSON(fields)
+	if err != nil {
+		return Row{}, nil, fmt.Errorf("fasten: emit: %w", err)
+	}
+	// Spliced in as text, so core reads the detail's number tokens as written.
+	input := string(b[:len(b)-1]) + `,"detail":` + detail + "}"
+	out, err := coreRowBuild(input)
+	if err != nil {
+		var ce *coreError
+		if errors.As(err, &ce) {
+			// Core shares the catalog's message for a bad severity.
+			return Row{}, nil, &coreError{code: ce.code, msg: "emit: " + strings.TrimPrefix(ce.msg, "register: ")}
+		}
+		return Row{}, nil, err
+	}
+	var row Row
+	if err := json.Unmarshal([]byte(out), &row); err != nil {
+		return Row{}, nil, fmt.Errorf("fasten: emit: %w", err)
+	}
+	line, err := decodeDetail([]byte(out))
+	if err != nil {
+		return Row{}, nil, fmt.Errorf("fasten: emit: %w", err)
+	}
+	return row, line, nil
+}
+
+// detailForCore is d as JSON text for fasten_row_build. For a PII code
+// only the kept keys are encoded, so a value Go cannot encode outside them
+// does not cost them. A detail Go cannot encode is the unredactable marker.
+func detailForCore(d map[string]any, meta *rustMeta) string {
+	if meta.PiiInDetail {
+		kept := make(map[string]any, len(meta.DetailPassthroughKeys))
+		for _, k := range meta.DetailPassthroughKeys {
+			if v, ok := d[k]; ok {
+				kept[k] = v
+			}
+		}
+		d = kept
+	}
+	if b, err := encodeJSON(d); err == nil {
+		return string(b)
+	}
+	if meta.PiiInDetail {
+		// Core keeps only the passthrough keys of a PII detail; these let the
+		// marker through beside the PII markers.
+		meta.DetailPassthroughKeys = append(slices.Clone(meta.DetailPassthroughKeys), "_redact_failed", "_summary")
+	}
+	b, _ := json.Marshal(unredactableMarker())
+	return string(b)
 }
 
 // storeAudit stores an emitted row in the audit store, if there is one.
