@@ -4,7 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 
@@ -31,9 +34,10 @@ var (
 )
 
 type yamlFile struct {
-	Domain  string                   `yaml:"domain"`
-	Emitter string                   `yaml:"emitter"`
-	Codes   map[string]yamlCodeEntry `yaml:"codes"`
+	Domain  string `yaml:"domain"`
+	Emitter string `yaml:"emitter"`
+	// Nodes, so a field of the wrong type is reported with its code.
+	Codes map[string]yaml.Node `yaml:"codes"`
 }
 
 type yamlCodeEntry struct {
@@ -151,7 +155,8 @@ func buildFromYAMLPaths(paths []string) (map[Code]Meta, error) {
 			return nil, fmt.Errorf("fasten: reading %s: %w", path, err)
 		}
 		// The typed decode is the per-field type check: its errors name the
-		// line, which core's errors for JSON it cannot read would not.
+		// code, field and line, which core's errors for JSON it cannot read
+		// would not.
 		var f yamlFile
 		if err := yaml.Unmarshal(data, &f); err != nil {
 			return nil, fmt.Errorf("fasten: parsing %s: %w", path, err)
@@ -160,9 +165,14 @@ func buildFromYAMLPaths(paths []string) (map[Code]Meta, error) {
 			return nil, fmt.Errorf("fasten: %s: top-level 'domain' is required", path)
 		}
 		batch := make(map[string]rustMeta, len(f.Codes))
-		for codeStr, raw := range f.Codes {
+		for _, codeStr := range slices.Sorted(maps.Keys(f.Codes)) {
 			if _, ok := fresh[Code(codeStr)]; ok {
 				return nil, fmt.Errorf("fasten: %s:%s: duplicate code in yaml", path, codeStr)
+			}
+			node := f.Codes[codeStr]
+			var raw yamlCodeEntry
+			if err := decodeNamingField(&node, &raw); err != nil {
+				return nil, fmt.Errorf("fasten: parsing %s:%s: %w", path, codeStr, err)
 			}
 			passthrough, err := yamlStrings(&raw.DetailPassthroughKeys)
 			if err != nil {
@@ -206,6 +216,29 @@ func buildFromYAMLPaths(paths []string) (map[Code]Meta, error) {
 		}
 	}
 	return fresh, nil
+}
+
+// decodeNamingField decodes node into out, a pointer to a struct. On a
+// type error it decodes each field of the mapping on its own, so the error
+// names the field as well as the line.
+func decodeNamingField(node *yaml.Node, out any) error {
+	err := node.Decode(out)
+	if err == nil {
+		return nil
+	}
+	if node.Kind == yaml.AliasNode && node.Alias != nil {
+		node = node.Alias
+	}
+	if node.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			one := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map", Content: node.Content[i : i+2]}
+			fresh := reflect.New(reflect.TypeOf(out).Elem()).Interface()
+			if ferr := one.Decode(fresh); ferr != nil {
+				return fmt.Errorf("%s: %w", node.Content[i].Value, ferr)
+			}
+		}
+	}
+	return err
 }
 
 // yamlStrings reads a yaml list of strings; a missing node is none. Nodes,

@@ -442,7 +442,9 @@ func TestLoadErrorsNameFileCodeAndField(t *testing.T) {
 		{"retention", "domain: d\ncodes:\n  D_ONE:\n    retention_class: forever\n", `"D_ONE": retention_class="forever"`},
 		{"key", "domain: d\ncodes:\n  d_one:\n    severity: info\n", `"d_one" must be UPPER_SNAKE_CASE`},
 		{"domain", "domain: d\ncodes:\n  D_ONE:\n    domain: other\n", `"D_ONE" declares domain="other"`},
-		{"type", "domain: d\ncodes:\n  D_ONE:\n    high_volume: maybe\n", "line 4"},
+		{"type", "domain: d\ncodes:\n  D_ONE:\n    high_volume: maybe\n", "D_ONE: high_volume: yaml: unmarshal errors:\n  line 4:"},
+		{"later field", "domain: d\ncodes:\n  D_TWO:\n    category: [a]\n  D_ONE:\n    severity: info\n    pii_in_detail: often\n",
+			"D_ONE: pii_in_detail: yaml: unmarshal errors:\n  line 7:"},
 		{"passthrough", "domain: d\ncodes:\n  D_ONE:\n    detail_passthrough_keys: [1]\n", "D_ONE: detail_passthrough_keys must be a list of strings"},
 	}
 	for _, c := range cases {
@@ -491,7 +493,7 @@ func TestReloadRefusesARegisteredCode(t *testing.T) {
 		t.Fatal(err)
 	}
 	err := Reload()
-	if err == nil || !strings.Contains(err.Error(), `duplicate code "FLEET_EXTRA"`) {
+	if err == nil || !strings.Contains(err.Error(), `duplicate code "FLEET_EXTRA" (already registered with Register)`) {
 		t.Fatalf("Reload = %v, want a duplicate-code error", err)
 	}
 	if m, _ := metaOf("FLEET_EXTRA"); m.Severity != SevInfo {

@@ -457,8 +457,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   field it sets is not used, and a severity it sets outside `debug`,
   `info`, `warn`, `error`, `critical` fails the emit.
 - Go: a catalog file's errors carry fasten-core's message with the file
-  and code, and `Reload` refuses a file that now holds a code added with
-  `Register`, as `Load` does.
+  and code, a field of the wrong type names its code, field and line, and
+  `Reload` refuses a file that now holds a code added with `Register`, as
+  `Load` does.
 
 ### Fixed: fasten-core redaction keeps number tokens and strings as written
 
