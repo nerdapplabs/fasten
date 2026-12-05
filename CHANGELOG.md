@@ -419,8 +419,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   set, rather than failing the build. For a PII code only the passthrough
   keys count. `fasten_store_insert`, `fasten_store_insert_returning` and
   `fasten_drainer_enqueue` refuse a row holding such a detail with
-  `FASTEN_ERR_BAD_JSON`; Rust's `Store::insert`, `insert_stored` and
-  `insert_text` refuse it as `RowRejected`. A sealed row whose detail is
+  `FASTEN_ERR_BAD_JSON`; Rust's `Store::insert`, `insert_stored`,
+  `insert_text` and `insert_stored_text` refuse it as `RowRejected`. A sealed row whose detail is
   one level deeper, as a row sealed on another node or stored by an older
   writer can be, still reads back through `chain_rows`,
   `list_unshipped_sealed` and a retried insert, verifies, and is stored by

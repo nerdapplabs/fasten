@@ -174,12 +174,14 @@ fn redact_with_options(input: &str, options_json: Option<&str>) -> Result<String
 
 /// Redact a JSON value with options given as one JSON object:
 /// `{"extra_keys":[...],"replacement":"...","extra_value_patterns":[...],
-/// "check_numbers":true,"max_bytes":65536,"unredactable_marker":true}`.
+/// "check_numbers":true,"max_bytes":65536,"unredactable_marker":true,
+/// "detail":true}`.
 /// Every field is optional; the defaults are those of `fasten_redact`.
 /// `check_numbers` turns on the card rule for numbers with no fractional
 /// part. `max_bytes` replaces an input longer than that many bytes with the
 /// truncation marker; `unredactable_marker` replaces an input that cannot be
-/// redacted with the unredactable marker instead of failing.
+/// redacted with the unredactable marker instead of failing. `detail`
+/// parses the input as a row's detail, one level down inside its row.
 ///
 /// `in_json`:      UTF-8 JSON string.
 /// `options_json`: nullable: the options object. NULL = defaults.
