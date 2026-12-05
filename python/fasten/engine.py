@@ -31,9 +31,9 @@ from . import core_ffi as _ffi
 from .attrs import AuditRow
 from .canonical_ts import canonical_now
 from .chain import ChainInputError, ChainVerifyResult, seal, verify_chain
-from .codes import Severity, meta_of
-from .context import current_request_id, mint_id
-from .redact import Redactor, describe_error, redacted_json
+from .codes import Meta, Severity, _meta_to_dict, meta_of
+from .context import current_request_id
+from .redact import Redactor, describe_error, encode_detail, redacted_json
 from .transport.stdout import StdoutTransport
 
 # The chain helpers live in fasten.chain; re-exported here for existing imports.
@@ -745,9 +745,10 @@ class Engine:
         ``_durable=True`` stores the row synchronously and raises if that
         fails, even in queue mode.
 
-        Raises RuntimeError before init(), ValueError for an unknown code and
-        TypeError when ``target``, ``actor``, ``actor_kind`` or ``method`` is
-        not a string.
+        Raises RuntimeError before init(); ValueError for an unknown code, a
+        ``severity`` outside debug, info, warn, error, critical, or a
+        ``detail`` that is not a dict; and TypeError when ``target``,
+        ``actor``, ``actor_kind`` or ``method`` is not a string.
         """
         if not self._service_id:
             raise RuntimeError("fasten.init() must be called before emit()")
@@ -769,46 +770,8 @@ class Engine:
         actor = text("actor", actor)
         actor_kind = text("actor_kind", actor_kind)
         method = text("method", "sdk" if method is None else method)
-
-        request_id = current_request_id() or mint_id()
-        detail = detail or {}
-
-        if meta.pii_in_detail:
-            passthrough = set(meta.detail_passthrough_keys)
-            kept = {k: v for k, v in detail.items() if k in passthrough}
-            # The markers last, so a passthrough key with a marker's name
-            # can't replace it.
-            detail = {
-                **self._redactor.redact(kept, detail=True),
-                "_redacted": "***",
-                "_pii_in_detail": True,
-            }
-        else:
-            detail = self._redactor.redact(detail, detail=True)
-
-        # Build the row with a placeholder seq; the store seals it at insert
-        # (see below).
-        row = AuditRow(
-            id=f"evt-{uuid.uuid4().hex[:20]}",
-            origin_id="",
-            monotonic_seq=0,  # allocated by the store
-            timestamp=datetime.now(timezone.utc),
-            code=code,
-            action=meta.action,
-            severity=str(severity) if severity is not None else str(meta.severity),
-            service_id=self._service_id,
-            source_node_id=self._node_id,
-            tenant_id=self._tenant_id,
-            actor=actor,
-            actor_kind=actor_kind,
-            target=target,
-            category=meta.category,
-            domain=meta.domain,
-            method=method or "sdk",
-            request_id=request_id,
-            detail=detail,
-        )
-        row = dataclasses.replace(row, origin_id=row.id)
+        row = self._build_row(code, meta, target=target, actor=actor, actor_kind=actor_kind,
+                              method=method, severity=severity, detail=detail or {})
 
         # monotonic_seq, prev_hash and hash are set by the store inside the
         # insert transaction (spec 2.1), so several engines on one node share
@@ -871,6 +834,35 @@ class Engine:
                 except Exception as e:  # noqa: BLE001
                     raise AuditStoreError(f"{type(e).__name__}: {e}") from e
         return row
+
+    def _build_row(self, code: str, meta: Meta, *, target: str, actor: str, actor_kind: str,
+                   method: str, severity: Optional[str | Severity],
+                   detail: Any) -> AuditRow:
+        """The unsealed row for an emit, built by fasten-core: ids, timestamp,
+        the PII passthrough and its markers, and the detail redacted with the
+        size cap. Raises ValueError for input core refuses: a severity
+        outside the spec's set, or a detail that is not an object."""
+        fields: dict[str, Any] = {
+            "code": code, "target": target, "actor": actor, "actor_kind": actor_kind,
+            "method": method, "service_id": self._service_id,
+            "source_node_id": self._node_id, "tenant_id": self._tenant_id,
+            "meta": _meta_to_dict(code, meta),
+            "redact": self._redactor.core_options(detail=True),
+        }
+        if severity is not None:
+            fields["severity"] = str(severity)
+        request_id = current_request_id()
+        if request_id:
+            fields["request_id"] = request_id
+        # Spliced in as text: core reads the detail as written.
+        built = json.dumps(fields)[:-1] + ',"detail":' + encode_detail(detail) + "}"
+        try:
+            row_json = _ffi.row_build(built)
+        except RuntimeError as e:
+            if getattr(e, "rc", None) == _ffi.ERR_BAD_JSON:
+                raise ValueError(f"emit: {e}") from None
+            raise
+        return AuditRow.from_wire(json.loads(row_json))
 
     def flush(self, timeout: float = 5.0) -> bool:
         """Block until pending audit rows drain (or timeout), including the
