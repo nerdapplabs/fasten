@@ -151,7 +151,7 @@ final class Engine: @unchecked Sendable {
         detail: [String: Any], method: Method, severity: Severity?
     ) throws -> AuditRow {
         guard let meta = CodeRegistry.shared.metaJSON(code) else {
-            throw FastenError("unknown code \(code) — call Fasten.register() first")
+            throw FastenError("unknown code \(code); call Fasten.register() first")
         }
         let (serviceID, nodeID, tenantID, redactor) =
             lock.withLock { (self.serviceID, self.nodeID, self.tenantID, self.redactor) }
