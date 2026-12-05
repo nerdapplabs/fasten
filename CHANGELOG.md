@@ -436,6 +436,30 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   than fasten-core redacts is the unredactable marker, and the emit goes
   through.
 
+### Changed: Go builds its rows and checks its catalog through fasten-core
+
+- Go: `Emit` builds its rows with `fasten_row_build`, `Load` and `Reload`
+  check a catalog file with `fasten_catalog_validate`, `MintSentinel` (and
+  so `Background`, `Go` and the boot and orphan request ids) mints through
+  `fasten_mint_id`, and redaction takes its size cap and markers from
+  `fasten_redact_opts`, so Go writes what Rust writes.
+- Go: an unsealed row's stdout line carries empty `prev_hash` and `hash`,
+  `shipped_at: null` and no `canonical_form_id`.
+- Go: the timestamp of the row `Emit` returns comes from fasten-core's
+  clock, in whole microseconds.
+- Go: `_truncated_bytes` counts the value as compact JSON with `<`, `>` and
+  `&` as one byte each, and the size cap compares that count.
+  `RedactDetail` returns the marker's sizes as `float64`.
+- Go: `WithMethod("")` stores `sdk`, and `WithDetail(nil)` stores `{}`.
+- Go: an `EmitOption` sets only the fields an emit takes: target, actor,
+  actor kind, method, severity, request id, service id, node id, tenant id
+  and detail. An id, timestamp, sequence, action, category, domain or chain
+  field it sets is not used, and a severity it sets outside `debug`,
+  `info`, `warn`, `error`, `critical` fails the emit.
+- Go: a catalog file's errors carry fasten-core's message with the file
+  and code, and `Reload` refuses a file that now holds a code added with
+  `Register`, as `Load` does.
+
 ### Fixed: fasten-core redaction keeps number tokens and strings as written
 
 - fasten-core: `fasten_redact`, `fasten_redact_full`, `fasten_redact_opts`
