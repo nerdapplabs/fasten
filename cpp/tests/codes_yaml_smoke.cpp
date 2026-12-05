@@ -13,6 +13,7 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -124,7 +125,9 @@ void test_load_invalid_severity() {
         assert(false && "expected throw");
     } catch (const fasten::AuditCatalogError& e) {
         std::string msg = e.what();
-        assert(msg.find("severity='huge'") != std::string::npos);
+        assert(msg.find("BAD_CODE") != std::string::npos);
+        assert(msg.find("severity=\"huge\" is not one of") != std::string::npos);
+        assert(msg.find("register:") == std::string::npos);
         std::cout << "load_invalid_severity: PASS\n";
     }
 }
@@ -216,6 +219,47 @@ void test_reload_no_op_without_load() {
     std::cout << "reload_no_op_without_load: PASS\n";
 }
 
+
+// fasten-core checks the codes: its message names the file and code, a
+// field of the wrong type names the field, and a refused file adds nothing.
+void test_load_checked_by_core() {
+    reset_state();
+    const auto refused = [](const std::string& yaml, const std::string& name,
+                            std::vector<std::string> needles) {
+        auto path = write_yaml(yaml, name);
+        try {
+            fasten::codes::load(path);
+        } catch (const fasten::AuditCatalogError& e) {
+            const std::string msg = e.what();
+            needles.push_back(path);
+            for (const auto& n : needles) {
+                if (msg.find(n) == std::string::npos) {
+                    std::cerr << "message " << msg << " lacks " << n << "\n";
+                    assert(false);
+                }
+            }
+            assert(msg.find("register:") == std::string::npos);
+            return;
+        }
+        assert(false && "expected AuditCatalogError");
+    };
+    refused("domain: x\ncodes:\n  X_OK:\n    severity: info\n  X_BAD:\n    retention_class: forever\n",
+            "badret.yaml", {"X_BAD", "retention_class=\"forever\""});
+    assert(fasten::registry().empty());
+    refused("domain: x\ncodes:\n  X_HV:\n    high_volume: sometimes\n",
+            "badbool.yaml", {"X_HV", "high_volume must be a boolean"});
+    refused("domain: x\ncodes:\n  X_CAT:\n    category: [a, b]\n",
+            "badstr.yaml", {"X_CAT", "category must be a string"});
+    assert(fasten::registry().empty());
+
+    fasten::Meta m;
+    m.domain = "x"; m.category = "c"; m.action = "a"; m.description = "d"; m.emitter = "t";
+    fasten::register_codes("x", {{"X_PROG", m}});
+    refused("domain: x\ncodes:\n  X_PROG:\n    severity: info\n",
+            "dupprog.yaml", {"X_PROG", "duplicate code"});
+    std::cout << "load_checked_by_core: PASS\n";
+}
+
 }  // anonymous namespace
 
 int main() {
@@ -227,6 +271,7 @@ int main() {
     test_reload_fault_tolerant();
     test_reload_preserves_programmatic();
     test_reload_no_op_without_load();
+    test_load_checked_by_core();
     std::cout << "\nALL CPP CODES_YAML TESTS PASSED\n";
     return 0;
 }
