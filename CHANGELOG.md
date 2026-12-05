@@ -454,9 +454,20 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `retention_class` outside `short`, `medium`, `long`, and a catalog file's
   errors carry fasten-core's message.
 - Python: `emit` raises `ValueError` for a `severity` outside that set or a
-  `detail` that is not a dict.
+  `detail` other than a dict or `None` (`[]`, `""` and `0` included).
 - Python: the row `emit` returns holds its detail as stored: keys as text,
-  and a value JSON cannot encode as its `str()`.
+  and a value JSON cannot encode as its `str()`. A detail with two keys
+  that are the same as text (`1` and `"1"`) raises `ValueError`.
+- Python: the audit row timestamp comes from fasten-core's clock, so
+  libraries that freeze or fake Python's time do not change it.
+- Python: a `register` or catalog file field of the wrong type, such as a
+  `detail_passthrough_keys` that is not a list of strings, raises
+  `AuditCatalogError` naming the code and field (and the file).
+- Python: a `FASTEN_MAX_DETAIL_BYTES` past the 64-bit signed range gives
+  the default cap, as in Go.
+- Python: `fasten.go()` raises `OSError` in the caller, and starts no
+  thread, when it needs a sentinel request id and libfasten_core can't be
+  loaded.
 - Python: a value fasten-core cannot redact (NaN, Infinity, nesting past the
   limit) becomes the unredactable marker without an error on the `fasten`
   logger, which reports failures inside the redaction path only.
