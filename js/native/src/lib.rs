@@ -5,8 +5,13 @@
 //! loop nor libuv's thread pool waits on the database, and resolves to
 //! `[code, value]`: 0 and the value,
 //! or a `FastenErrorCode` and the error text, which the JS layer throws with
-//! the code. A handle crosses as a BigInt. `chainVerify` does no I/O and
-//! returns its `[code, value]` at once, for JS's synchronous `verifyChain`.
+//! the code. A handle crosses as a BigInt.
+//!
+//! `chainVerify`, `rowBuild`, `redactOpts`, `catalogValidate` and `mintId`
+//! touch no store and do no I/O, so they return their `[code, value]` at
+//! once, for JS APIs that are synchronous (`verifyChain`, `emit`, `register`,
+//! the log lines). Their cost is the JSON they are given, which the
+//! redaction size cap bounds for a detail or a log line.
 
 #![allow(clippy::missing_safety_doc)]
 
@@ -30,6 +35,10 @@ type Out = *mut *mut c_char;
 extern "C" {
     fn fasten_store_free_str(s: *mut c_char);
     fn fasten_chain_verify(rows: *const c_char, checkpoints: *const c_char, partial: c_int, out: Out, err: Out) -> Code;
+    fn fasten_row_build(input: *const c_char, out: Out, err: Out) -> Code;
+    fn fasten_redact_opts(input: *const c_char, options: *const c_char, out: Out, err: Out) -> Code;
+    fn fasten_catalog_validate(domain: *const c_char, codes: *const c_char, out: Out, err: Out) -> Code;
+    fn fasten_mint_id(kind: *const c_char, service_id: *const c_char, out: Out, err: Out) -> Code;
 
     fn fasten_store_connect(
         backend: *const c_char,
@@ -434,6 +443,41 @@ pub fn chain_verify(env: Env, rows: String, checkpoints: Option<String>, partial
     let outcome = cs(&rows).and_then(|r| {
         let c = opt_cs(checkpoints.as_deref())?;
         text(|o, e| unsafe { fasten_chain_verify(r.as_ptr(), ptr(&c), c_int::from(partial), o, e) })
+    });
+    pair(env, outcome)
+}
+
+// Rows, redaction, catalog and ids
+
+#[napi]
+pub fn row_build(env: Env, input: String) -> napi::Result<JsUnknown> {
+    let outcome = cs(&input).and_then(|i| text(|o, e| unsafe { fasten_row_build(i.as_ptr(), o, e) }));
+    pair(env, outcome)
+}
+
+#[napi]
+pub fn redact_opts(env: Env, input: String, options: Option<String>) -> napi::Result<JsUnknown> {
+    let outcome = cs(&input).and_then(|i| {
+        let o = opt_cs(options.as_deref())?;
+        text(|out, e| unsafe { fasten_redact_opts(i.as_ptr(), ptr(&o), out, e) })
+    });
+    pair(env, outcome)
+}
+
+#[napi]
+pub fn catalog_validate(env: Env, domain: String, codes: String) -> napi::Result<JsUnknown> {
+    let outcome = cs(&domain).and_then(|d| {
+        let c = cs(&codes)?;
+        text(|o, e| unsafe { fasten_catalog_validate(d.as_ptr(), c.as_ptr(), o, e) })
+    });
+    pair(env, outcome)
+}
+
+#[napi]
+pub fn mint_id(env: Env, kind: String, service_id: Option<String>) -> napi::Result<JsUnknown> {
+    let outcome = cs(&kind).and_then(|k| {
+        let s = opt_cs(service_id.as_deref())?;
+        text(|o, e| unsafe { fasten_mint_id(k.as_ptr(), ptr(&s), o, e) })
     });
     pair(env, outcome)
 }
