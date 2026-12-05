@@ -449,9 +449,11 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   marker (`_truncated`, `_truncated_bytes`, `_max_detail_bytes`,
   `_summary`), with its JSON types in the row `emit` returns and in
   `Row::to_json()`. A log line keeps its envelope beside the marker, and a
-  message over the cap through the spdlog, glog or Boost.Log shim is
-  `"<truncated>"`. A missing, malformed, non-positive or past-int64 value
-  gives the default.
+  message over the cap through `fasten::log` or the spdlog, glog or
+  Boost.Log shim is `"<truncated>"`. A missing, malformed, non-positive or
+  past-int64 value gives the default. The cap holds when fasten-core
+  refuses the redaction options.
+- C++: the message of a `fasten::log` line is redacted, as a shim's is.
 - C++: log line fields fasten-core cannot redact (nesting past its limit)
   are the unredactable marker (`_redact_failed`, `_summary`).
 - C++: the stdout audit line carries empty `prev_hash` and `hash` and a

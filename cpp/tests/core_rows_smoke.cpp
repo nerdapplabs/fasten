@@ -177,6 +177,53 @@ void oversize_log_line_keeps_its_envelope() {
     std::cout << "oversize log line keeps its envelope: PASS\n";
 }
 
+// A fasten::log message is redacted and capped as a shim's message is.
+void log_message_is_redacted_and_capped() {
+    setup("64");
+    fasten::log::info(std::string(200, 'e'), {{"k", "v"}});
+    assert(member(last_line(), "event") == "\"<truncated>\"");
+    assert(member(last_line(), "k") == "\"v\"");
+    assert(fasten::query_syslog(1)[0]["event"] == "<truncated>");
+    setup();
+    const std::string jwt =
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+    fasten::log::info("token " + jwt);
+    assert(last_line().find(jwt) == std::string::npos);
+    assert(fasten::query_syslog(1)[0]["event"].find(jwt) == std::string::npos);
+    std::cout << "log message is redacted and capped: PASS\n";
+}
+
+// When core refuses the redaction options every value is replaced, and the
+// size cap still holds, on emit and on log lines.
+void refused_options_keep_the_cap() {
+    setup();
+    fasten::detail_::globals().reset_for_tests();
+    setenv("FASTEN_MAX_DETAIL_BYTES", "64", 1);
+    g_lines.clear();
+    fasten::Config c{"svc", "node", ""};
+    c.audit_store_failure_strategy = "raise";
+    c.output = [](const std::string& line) { g_lines.push_back(line); };
+    // Too long for core's key pattern, so core refuses every redaction.
+    c.extra_redact_keys = {std::string(200000, 'k')};
+    fasten::init(c);
+    const std::string big(200, 'K');
+
+    auto row = fasten::emit("USER_CREATED", fasten::target("u-1"), fasten::detail({{big, "v"}}));
+    assert(row.detail["_truncated"] == "true");
+    assert(last_line().find(big) == std::string::npos);
+    row = fasten::emit("USER_CREATED", fasten::target("u-1"), fasten::detail({{"plan", "pro"}}));
+    assert(row.detail["plan"] == fasten::kRedactReplacement);
+
+    fasten::log::info("tick", {{big, "v"}});
+    assert(member(last_line(), "_truncated") == "true");
+    assert(last_line().find(big) == std::string::npos);
+
+    // Replaced, the message is under the cap.
+    assert(fasten::detail_::redact_event_(big) == fasten::kRedactReplacement);
+    unsetenv("FASTEN_MAX_DETAIL_BYTES");
+    std::cout << "refused options keep the cap: PASS\n";
+}
+
 // Audit details are redacted with core's detail depth, one level stricter
 // than other JSON, since a detail sits one level down inside its row.
 void detail_depth_limit() {
@@ -264,6 +311,8 @@ int main() {
     oversize_pii_detail_keeps_pii_markers();
     bad_cap_values_give_the_default();
     oversize_log_line_keeps_its_envelope();
+    log_message_is_redacted_and_capped();
+    refused_options_keep_the_cap();
     detail_depth_limit();
     ids_come_from_core();
     catalog_refusals();

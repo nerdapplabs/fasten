@@ -1428,6 +1428,14 @@ inline int32_t core_redact_json_(const std::string& in_json, const RedactConfig&
     return rc;
 }
 
+// The options left when core refuses `cfg`'s: the size cap alone, so a
+// detail or log line whose values are all replaced is still capped.
+inline RedactConfig cap_only_(const RedactConfig& cfg) {
+    RedactConfig c;
+    c.max_bytes = cfg.max_bytes;
+    return c;
+}
+
 // Redact detail fields through libfasten_core. `code` is the row's code.
 inline Fields redact(const Fields& f, const std::string& code) {
     if (f.empty()) return f;
@@ -1465,6 +1473,7 @@ inline std::vector<SysField> redact_json_fields_(
     const int32_t rc = core_redact_json_(in, cfg, result);
     if (rc != 0) {
         const std::string repl = redact_replacement_(cfg);
+        std::string masked = "{";
         for (const auto& kv : fields) {
             // Numbers are kept unless the option checks them; literals always are.
             const std::string& v = kv.second;
@@ -1475,9 +1484,12 @@ inline std::vector<SysField> redact_json_fields_(
             } else {
                 out.push_back({kv.first, v, v});
             }
+            if (masked.size() > 1) masked += ',';
+            masked += json_str(kv.first) + ':' + out.back().json;
         }
         log_redact_failed_(rc);
-        return out;
+        if (core_redact_json_(masked + '}', cap_only_(cfg), result) != 0) return out;
+        out.clear();
     }
     for (auto& kv : split_json_object_(result)) {
         out.push_back({kv.first, kv.second, json_value_text_(kv.second)});
@@ -2288,7 +2300,8 @@ inline Row make_row_(const std::string& code, const EmitOpts& o) {
         if (redact_rc != 0) {
             const Fields masked =
                 redact_all_values_(o.fields, redact_replacement_(cfg), redact_rc, code);
-            rc = build(",\"detail\":" + fields_to_json(masked, code) + "}");
+            rc = build(",\"redact\":" + redact_options_json_(cap_only_(cfg), true) +
+                       ",\"detail\":" + fields_to_json(masked, code) + "}");
         }
     }
     if (rc != 0) {
@@ -2487,13 +2500,15 @@ inline std::vector<Fields> query_api(
 namespace log {
 
 // The fields go to the redactor as one object, so the size cap counts them
-// together and its marker keeps its JSON types.
+// together and its marker keeps its JSON types. The message is redacted and
+// capped on its own, as a shim's is.
 inline void _write(const std::string& level, const std::string& event,
                    const Fields& fields)
 {
     std::vector<std::pair<std::string, std::string>> kv;
     for (const auto& f : fields) kv.push_back({f.first, detail_::json_str(f.second)});
-    detail_::write_sys_fields_(std::cout, level, event, detail_::redact_json_fields_(kv));
+    detail_::write_sys_fields_(std::cout, level, detail_::redact_event_(event),
+                               detail_::redact_json_fields_(kv));
 }
 
 inline void debug(const std::string& event, const Fields& f = {}) { _write("debug",    event, f); }
