@@ -8,108 +8,53 @@ package fasten
 */
 import "C"
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 	"unsafe"
 )
 
-// coreRedactJSON redacts inJSON with fasten-core's default rules.
-func coreRedactJSON(inJSON string) (string, error) {
-	cs := C.CString(inJSON)
-	defer C.free(unsafe.Pointer(cs))
-	var outJSON, outErr *C.char
-	rc := C.fasten_redact(cs, &outJSON, &outErr)
-	if outErr != nil {
-		defer C.fasten_store_free_str(outErr)
+// coreRedactOpts redacts inJSON with fasten_redact_opts and optsJSON, the
+// options object.
+func coreRedactOpts(inJSON, optsJSON string) (string, error) {
+	var cs cstrings
+	defer cs.free()
+	var out, cerr *C.char
+	rc := C.fasten_redact_opts(cs.of(inJSON), cs.of(optsJSON), &out, &cerr)
+	s := takeString(out)
+	if err := coreResult(rc, cerr); err != nil {
+		return "", err
 	}
-	if outJSON != nil {
-		defer C.fasten_store_free_str(outJSON)
-	}
-	if rc != C.FASTEN_OK {
-		msg := "redact failed"
-		if outErr != nil {
-			msg = C.GoString(outErr)
-		}
-		return "", fmt.Errorf("fasten: %s", msg)
-	}
-	if outJSON == nil {
-		return inJSON, nil
-	}
-	return C.GoString(outJSON), nil
+	return s, nil
 }
 
-// coreRedactJSONFull redacts with extra key patterns added to the built-in
-// ones. extraKeysJSON is a JSON array of patterns ("" for none); replacement
-// is used for key matches ("" means the core default "***").
-func coreRedactJSONFull(inJSON, extraKeysJSON, replacement string) (string, error) {
-	cIn := C.CString(inJSON)
-	defer C.free(unsafe.Pointer(cIn))
-	var cKeys, cRepl *C.char
-	if extraKeysJSON != "" {
-		cKeys = C.CString(extraKeysJSON)
-		defer C.free(unsafe.Pointer(cKeys))
+// coreRowBuild is fasten_row_build: the unsealed row JSON for an emit.
+func coreRowBuild(inputJSON string) (string, error) {
+	var cs cstrings
+	defer cs.free()
+	var out, cerr *C.char
+	rc := C.fasten_row_build(cs.of(inputJSON), &out, &cerr)
+	s := takeString(out)
+	if err := coreResult(rc, cerr); err != nil {
+		return "", err
 	}
-	if replacement != "" {
-		cRepl = C.CString(replacement)
-		defer C.free(unsafe.Pointer(cRepl))
-	}
-	var outJSON, outErr *C.char
-	rc := C.fasten_redact_full(cIn, cKeys, cRepl, nil, &outJSON, &outErr)
-	if outErr != nil {
-		defer C.fasten_store_free_str(outErr)
-	}
-	if outJSON != nil {
-		defer C.fasten_store_free_str(outJSON)
-	}
-	if rc != C.FASTEN_OK {
-		msg := "redact failed"
-		if outErr != nil {
-			msg = C.GoString(outErr)
-		}
-		return "", fmt.Errorf("fasten: %s", msg)
-	}
-	if outJSON == nil {
-		return inJSON, nil
-	}
-	return C.GoString(outJSON), nil
+	return s, nil
 }
 
-// coreRedactJSONOpts is coreRedactJSONFull with numbers with no fractional
-// part checked against the card rule when numbers is set, and inJSON taken
-// as a row's detail, nested no deeper than a row holds, when detail is set.
-func coreRedactJSONOpts(inJSON, extraKeysJSON, replacement string, numbers, detail bool) (string, error) {
-	opts := map[string]any{"check_numbers": numbers, "detail": detail, "replacement": replacement}
-	if extraKeysJSON != "" {
-		opts["extra_keys"] = json.RawMessage(extraKeysJSON)
+// coreMintID is fasten_mint_id: an event id for kind "event", else a
+// sentinel request id.
+func coreMintID(kind, serviceID string) (string, error) {
+	if err := noNUL("the service id", serviceID); err != nil {
+		return "", err
 	}
-	optsJSON, err := json.Marshal(opts)
-	if err != nil {
-		return "", fmt.Errorf("fasten: %w", err)
+	var cs cstrings
+	defer cs.free()
+	var out, cerr *C.char
+	rc := C.fasten_mint_id(cs.of(kind), cs.orNil(serviceID), &out, &cerr)
+	s := takeString(out)
+	if err := coreResult(rc, cerr); err != nil {
+		return "", err
 	}
-	cIn := C.CString(inJSON)
-	defer C.free(unsafe.Pointer(cIn))
-	cOpts := C.CString(string(optsJSON))
-	defer C.free(unsafe.Pointer(cOpts))
-	var outJSON, outErr *C.char
-	rc := C.fasten_redact_opts(cIn, cOpts, &outJSON, &outErr)
-	if outErr != nil {
-		defer C.fasten_store_free_str(outErr)
-	}
-	if outJSON != nil {
-		defer C.fasten_store_free_str(outJSON)
-	}
-	if rc != C.FASTEN_OK {
-		msg := "redact failed"
-		if outErr != nil {
-			msg = C.GoString(outErr)
-		}
-		return "", fmt.Errorf("fasten: %s", msg)
-	}
-	if outJSON == nil {
-		return inJSON, nil
-	}
-	return C.GoString(outJSON), nil
+	return s, nil
 }
 
 // coreRegisterCodes registers codes in fasten-core's catalog. Validation
