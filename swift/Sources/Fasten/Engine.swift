@@ -1,4 +1,5 @@
 import Foundation
+import CFastenCore
 
 /// Holds all SDK state. The Fasten enum forwards to a shared instance.
 final class Engine: @unchecked Sendable {
@@ -102,14 +103,9 @@ final class Engine: @unchecked Sendable {
         method: Method = .sdk,
         severity: Severity? = nil
     ) throws {
-        let meta = CodeRegistry.shared.lookup(code)
-        guard let meta else {
-            throw FastenError("unknown code \(code) — call Fasten.register() first")
-        }
-
-        let row = makeRow(code: code, meta: meta, target: target, actor: actor,
-                          actorKind: actorKind, detail: detail, method: method,
-                          severity: severity)
+        let row = try makeRow(code: code, target: target, actor: actor,
+                              actorKind: actorKind, detail: detail, method: method,
+                              severity: severity)
 
         let (d, strategy, store) = lock.withLock { (drainer, self.strategy, self.store) }
         if let d {
@@ -146,50 +142,33 @@ final class Engine: @unchecked Sendable {
         }
     }
 
-    // seq and the chain fields come from the store (spec 2.1), so the row
-    // is built with seq 0 and no hash.
+    // fasten-core builds the row: ids, timestamp, defaults from the meta,
+    // the PII passthrough and markers, and the redacted detail under the
+    // size cap. seq and the chain fields come from the store (spec 2.1), so
+    // the row has seq 0 and no hash.
     private func makeRow(
-        code: Code, meta: Meta, target: String, actor: String,
-        actorKind: ActorKind, detail: [String: Any], method: Method,
-        severity: Severity?
-    ) -> AuditRow {
-        let rowID = _mintEventID()
+        code: Code, target: String, actor: String, actorKind: ActorKind,
+        detail: [String: Any], method: Method, severity: Severity?
+    ) throws -> AuditRow {
+        guard let meta = CodeRegistry.shared.metaJSON(code) else {
+            throw FastenError("unknown code \(code) — call Fasten.register() first")
+        }
         let (serviceID, nodeID, tenantID, redactor) =
             lock.withLock { (self.serviceID, self.nodeID, self.tenantID, self.redactor) }
-        // A PII code keeps only its passthrough keys, plus the two markers.
-        var stored = detail
-        if meta.piiInDetail {
-            let passthrough = Set(meta.detailPassthroughKeys)
-            stored = redactor.redact(detail.filter { passthrough.contains($0.key) })
-            stored["_redacted"] = "***"
-            stored["_pii_in_detail"] = true
-        } else {
-            stored = redactor.redact(detail)
+        var fields: [String: Any] = [
+            "code": code, "target": target, "actor": actor, "actor_kind": actorKind.rawValue,
+            "method": method.rawValue, "service_id": serviceID, "source_node_id": nodeID,
+        ]
+        if let severity { fields["severity"] = severity.rawValue }
+        if let tenantID { fields["tenant_id"] = tenantID }
+        if let requestID = _currentRequestID() { fields["request_id"] = requestID }
+        let input = jsonText(fields).dropLast() + ",\"meta\":" + meta
+            + ",\"redact\":" + redactor.rowOptions() + ",\"detail\":" + jsonText(detail) + "}"
+        do {
+            return try AuditRow.fromCore(coreText { out, err in fasten_row_build(input, out, err) })
+        } catch let e as CoreError {
+            throw FastenError(e.message)
         }
-        return AuditRow(
-            wireVersion:  "1",
-            id:           rowID,
-            originID:     rowID,
-            monotonicSeq: 0,
-            timestamp:    isoNow(),
-            code:         code,
-            action:       meta.action,
-            severity:     (severity ?? meta.severity).rawValue,
-            serviceID:    serviceID,
-            sourceNodeID: nodeID,
-            tenantID:     tenantID,
-            actor:        actor,
-            actorKind:    actorKind.rawValue,
-            target:       target,
-            category:     meta.category,
-            domain:       meta.domain,
-            method:       method.rawValue,
-            requestID:    _currentRequestID() ?? _mintID(),
-            detail:       stored.toAnyCodable(),
-            shippedAt:    nil,
-            prevHash:     "",
-            hash:         ""
-        )
     }
 
     static let redactionCode: Code = "AUDIT_ROW_REDACTED"
@@ -202,14 +181,15 @@ final class Engine: @unchecked Sendable {
         guard let store = lock.withLock({ self.store }) else {
             throw FastenError("redactExpired needs an audit store")
         }
-        if CodeRegistry.shared.lookup(Self.redactionCode) == nil {
-            CodeRegistry.shared.register("fasten", [Self.redactionCode: Meta(
+        if CodeRegistry.shared.metaJSON(Self.redactionCode) == nil {
+            // Another thread may register it first; the lookup below decides.
+            try? CodeRegistry.shared.register("fasten", [Self.redactionCode: Meta(
                 id: Self.redactionCode, domain: "fasten", category: "retention",
                 action: "redact", severity: .warn,
                 description: "Audit row detail destroyed under a retention policy",
                 emitter: "fasten", retentionClass: .long_)])
         }
-        guard let meta = CodeRegistry.shared.lookup(Self.redactionCode) else {
+        guard CodeRegistry.shared.metaJSON(Self.redactionCode) != nil else {
             throw FastenError("cannot register \(Self.redactionCode)")
         }
         let codes = codes ?? CodeRegistry.shared.piiCodes()
@@ -230,8 +210,8 @@ final class Engine: @unchecked Sendable {
         let candidates = try store.listRedactionCandidates(before: before, codes: codes)
         var redacted: [String] = []
         for c in candidates {
-            let record = makeRow(
-                code: Self.redactionCode, meta: meta, target: c.id, actor: "system",
+            let record = try makeRow(
+                code: Self.redactionCode, target: c.id, actor: "system",
                 actorKind: .service,
                 detail: ["redacted_seq": c.monotonicSeq, "reason": reason, "redacted_id": c.id],
                 method: .sdk, severity: nil)
@@ -250,7 +230,7 @@ final class Engine: @unchecked Sendable {
                       nodeID: nodeID.isEmpty ? nil : nodeID,
                       requestID: requestID, fields: fields,
                       // The whole line, as Go and Python do: a secret can be in the event.
-                      redact: redactor.redact)
+                      redact: redactor.redactLine)
     }
 
     /// Also waits for old drainers a concurrent re-init is still flushing.
@@ -286,11 +266,13 @@ final class Engine: @unchecked Sendable {
         }
         // A drainer already retired during the flush is checked too.
         let checked = seen + all.filter { d in !seen.contains { $0 === d } }
-        // Stop them all first so they drain in parallel.
-        for d in all { d.requestStop() }
+        // Closed side by side, so they drain in parallel.
+        let remaining = max(0, deadline.timeIntervalSinceNow)
+        let results = Lock()
         var ok = true
-        for d in all {
-            ok = d.close(timeout: max(0, deadline.timeIntervalSinceNow)) && ok
+        DispatchQueue.concurrentPerform(iterations: all.count) { i in
+            let closed = all[i].close(timeout: remaining)
+            results.withLock { ok = ok && closed }
         }
         for d in checked where d.lostCount > lostBefore[ObjectIdentifier(d)] ?? 0 {
             ok = false
@@ -299,10 +281,12 @@ final class Engine: @unchecked Sendable {
     }
 
     // Without this, an engine dropped before close() would leave its drain
-    // thread waiting forever. It does not wait for the rows.
+    // thread running. It does not wait for the rows.
     deinit {
-        drainer?.requestStop()
-        for d in retiring { d.requestStop() }
+        let timeout = stopTimeout
+        for d in retiring + (drainer.map { [$0] } ?? []) {
+            DispatchQueue.global().async { _ = d.close(timeout: timeout) }
+        }
     }
 
     func reset() {
@@ -320,10 +304,10 @@ final class Engine: @unchecked Sendable {
 /// The engine behind the static Fasten API.
 let _defaultEngine = Engine()
 
-/// Error thrown by fasten itself (unknown code, bad table name, a closed
-/// store). fasten-core failures throw `CoreError` or `RowRejectedError`.
-/// Its localizedDescription is the message; the drainer's last_error is
-/// "FastenError: <message>".
+/// Error thrown by fasten itself (unknown code, a refused code batch, an
+/// emit fasten-core cannot build a row from, bad table name, a closed
+/// store). fasten-core store failures throw `CoreError` or
+/// `RowRejectedError`. Its localizedDescription is the message.
 public struct FastenError: Error, LocalizedError, CustomStringConvertible {
     public let message: String
     public init(_ message: String) { self.message = message }
