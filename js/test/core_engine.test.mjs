@@ -9,6 +9,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { Worker } from 'node:worker_threads';
 
 import {
     AuditCatalogError, CATALOG_ERR, ChainError, Engine, codes, metaOf, mintSentinel, register, registry,
@@ -134,6 +135,23 @@ describe('core engine', () => {
             err instanceof ChainError && /^emit: code "CORE_SEEN": severity="loud"/.test(err.message)
             && !err.message.includes('register'));
         assert.equal(e.emit({ code: 'CORE_SEEN', target: 'u', severity: 'critical' }).severity, 'critical');
+    });
+
+    test('a row field fasten-core cannot take is named in the ChainError', () => {
+        const { e, lines } = engine();
+        for (const [input, field] of [[{ target: 'doc/\ud83d' }, 'target'], [{ actor: 'a\udc00' }, 'actor'], [{ actorKind: '\ud800' }, 'actor_kind']]) {
+            assert.throws(() => e.emit({ code: 'CORE_SEEN', target: 'u', ...input }),
+                (err) => err instanceof ChainError && err.message === `emit: row field "${field}": has an unpaired surrogate`, field);
+        }
+        const node = new Engine();
+        node.init({ serviceId: 'svc', nodeId: 'n\udfff', output: (l) => lines.push(l) });
+        assert.throws(() => node.emit({ code: 'CORE_SEEN', target: 'u' }),
+            (err) => err instanceof ChainError && err.message === 'emit: row field "source_node_id": has an unpaired surrogate');
+        const tenant = new Engine();
+        tenant.init({ serviceId: 'svc', nodeId: 'n', tenantId: 7, output: (l) => lines.push(l) });
+        assert.throws(() => tenant.emit({ code: 'CORE_SEEN', target: 'u' }),
+            (err) => err instanceof ChainError && err.message === 'emit: row field "tenant_id": not a string');
+        assert.equal(lines.filter((l) => l.includes('"shape":"audit"')).length, 0);
     });
 
     test('an empty method stores sdk', () => {
@@ -263,4 +281,30 @@ describe('core catalog checks', () => {
             await fs.rm(dir, { recursive: true });
         }
     });
+});
+
+// The addon, and so fasten-core's registry, is one per process; each isolate
+// keeps its own catalog, so a code one thread registers never refuses another.
+const REGISTER_IN_WORKER = `
+import { parentPort, workerData } from 'node:worker_threads';
+const { register, metaOf } = await import(workerData.index);
+register('iso', { ISO_SHARED: { domain: 'iso', category: 'c', action: 'a', severity: workerData.severity, description: 'd', emitter: 't' } });
+parentPort.postMessage(metaOf('ISO_SHARED').severity);
+`;
+
+test('each worker thread keeps its own catalog', async () => {
+    const index = new URL('../src/index.js', import.meta.url).href;
+    const inWorker = (severity) => new Promise((resolve, reject) => {
+        const w = new Worker(REGISTER_IN_WORKER, { eval: true, workerData: { index, severity } });
+        w.once('message', resolve);
+        w.once('error', reject);
+    });
+    assert.equal(await inWorker('warn'), 'warn');
+    assert.equal(await inWorker('error'), 'error');
+    try {
+        register('iso', { ISO_SHARED: { domain: 'iso', category: 'c', action: 'a', severity: 'info', description: 'd', emitter: 't' } });
+        assert.equal(metaOf('ISO_SHARED').severity, 'info');
+    } finally {
+        registry().delete('ISO_SHARED');
+    }
 });

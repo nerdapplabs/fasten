@@ -995,19 +995,33 @@ export class Engine {
 				);
 			}
 		}
+		const fields = {
+			target,
+			actor,
+			actor_kind: actorKind,
+			// fasten-core's default applies only to an absent method.
+			method: method || Method.SDK,
+			severity: severity ?? null,
+			request_id: currentRequestID(),
+			service_id: cfg.serviceId,
+			source_node_id: cfg.nodeId,
+			tenant_id: cfg.tenantId,
+		};
+		for (const [k, v] of Object.entries(fields)) {
+			if (v === null) continue;
+			if (typeof v !== "string") {
+				throw new ChainError(`emit: row field "${k}": not a string`);
+			}
+			if (!v.isWellFormed()) {
+				throw new ChainError(
+					`emit: row field "${k}": has an unpaired surrogate`,
+				);
+			}
+		}
 		const head = JSON.stringify(
 			{
 				code,
-				target,
-				actor,
-				actor_kind: actorKind,
-				// fasten-core's default applies only to an absent method.
-				method: method || Method.SDK,
-				severity: severity ?? null,
-				request_id: currentRequestID(),
-				service_id: cfg.serviceId,
-				source_node_id: cfg.nodeId,
-				tenant_id: cfg.tenantId,
+				...fields,
 				meta: _metaToCore(meta),
 				redact: this._redactOptions(),
 			},
