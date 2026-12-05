@@ -436,6 +436,38 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   than fasten-core redacts is the unredactable marker, and the emit goes
   through.
 
+### Changed: C++ builds its rows and checks its catalog through fasten-core
+
+- C++: `emit` builds its rows with `fasten_row_build`, `codes::load` and
+  `codes::reload` check yaml codes with `fasten_catalog_validate`, request
+  and sentinel ids come from `fasten_mint_id`, and log lines and details are
+  redacted by `fasten_redact_opts` with its size cap and markers, so C++
+  writes what Rust writes. The audit timestamp comes from fasten-core's
+  clock.
+- C++: a `detail`, or the fields of a log line, over
+  `FASTEN_MAX_DETAIL_BYTES` (default 64 KiB) is written as the truncation
+  marker (`_truncated`, `_truncated_bytes`, `_max_detail_bytes`,
+  `_summary`), with its JSON types in the row `emit` returns and in
+  `Row::to_json()`. A log line keeps its envelope beside the marker, and a
+  message over the cap through the spdlog, glog or Boost.Log shim is
+  `"<truncated>"`. A missing, malformed, non-positive or past-int64 value
+  gives the default.
+- C++: log line fields fasten-core cannot redact (nesting past its limit)
+  are the unredactable marker (`_redact_failed`, `_summary`).
+- C++: the stdout audit line carries empty `prev_hash` and `hash` and a
+  null `shipped_at`, with its keys sorted and `detail` last.
+- C++: `method("")` stores `"sdk"`.
+- C++: `scheduler::job_run()` mints `sched-<service_id>-<12 hex>`, the form
+  spec/persistent-streams.md section 7 gives.
+- C++: `codes::load` and `codes::reload` errors carry fasten-core's message
+  after the file name (for example `severity="huge" is not one of
+  {debug,info,warn,error,critical}`), and a yaml field of the wrong type is
+  an `AuditCatalogError` naming the file, code and field.
+- C++: `emit` throws `std::invalid_argument` or `std::runtime_error`
+  ("fasten: emit: ...") when fasten-core refuses to build the row.
+  Redaction options fasten-core refuses still give a row with every detail
+  value replaced and a `redact_failed` line, as before.
+
 ### Fixed: fasten-core redaction keeps number tokens and strings as written
 
 - fasten-core: `fasten_redact`, `fasten_redact_full`, `fasten_redact_opts`
