@@ -1044,7 +1044,8 @@ FastenErrorCode fasten_redact_full(
  *     "extra_value_patterns": [{"pattern":"<regex>","replacement":"***X***"}],
  *     "check_numbers":        true,
  *     "max_bytes":            65536,
- *     "unredactable_marker":  true
+ *     "unredactable_marker":  true,
+ *     "detail":               true
  *   }
  *
  * check_numbers (default false) checks numbers with no fractional part
@@ -1073,6 +1074,13 @@ FastenErrorCode fasten_redact_full(
  * for input starting with '{', the string "<unredactable>" otherwise. Bad
  * options (an unknown field, a pattern that does not compile) are still
  * errors. Neither marker holds anything of the input but its size.
+ *
+ * detail (default false) takes in_json as an audit row's detail, which sits
+ * one level down inside its row: input nested deeper than 127 levels, past
+ * which its row does not seal or verify, cannot be redacted, so out_json is
+ * always a detail fasten_store_insert and fasten_drainer_enqueue store, and
+ * fasten_row_build redacts a detail the same way. Without it the limit is
+ * 128, for JSON that is not a row's detail, such as a whole stream row.
  *
  * An unknown field is an error.
  *

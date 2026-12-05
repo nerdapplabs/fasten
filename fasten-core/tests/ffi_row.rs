@@ -1,7 +1,7 @@
 //! Row helpers over the C ABI: `fasten_mint_id` and `fasten_row_build`.
 
 use std::ffi::{CStr, CString};
-use std::os::raw::c_char;
+use std::os::raw::{c_char, c_int, c_void};
 use std::ptr::{null, null_mut};
 
 use fasten_core::FastenErrorCode;
@@ -19,8 +19,15 @@ extern "C" {
     fn fasten_store_close(store: *mut FastenStore);
     fn fasten_chain_seal(prev_hash: *const c_char, row_json: *const c_char, out_row_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_chain_verify(rows_json: *const c_char, checkpoints_json: *const c_char, partial: i32, out_result_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_redact_opts(in_json: *const c_char, options_json: *const c_char, out_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_drainer_start(store: *mut FastenStore, config_json: *const c_char, sys_log: Option<RowFn>, sys_log_userdata: *mut c_void, on_stored: Option<RowFn>, on_stored_userdata: *mut c_void, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_drainer_enqueue(store: *mut FastenStore, row_json: *const c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_drainer_flush(store: *mut FastenStore, timeout_ms: u64, out_fully_drained: *mut c_int, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_drainer_close(store: *mut FastenStore);
     fn fasten_mint_id(kind: *const c_char, service_id: *const c_char, out_id: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
 }
+
+type RowFn = unsafe extern "C" fn(*const c_char, *mut c_void);
 
 fn take(p: *mut c_char) -> String {
     if p.is_null() {
@@ -174,4 +181,63 @@ fn built_detail_is_no_deeper_than_a_row_holds() {
     unsafe { fasten_store_close(store) };
     assert_eq!(code, FastenErrorCode::ErrBadJson, "{msg}");
     assert!(msg.contains("nested too deeply"), "{msg}");
+}
+
+fn redact_opts(input: &str, options: &str) -> (FastenErrorCode, String) {
+    let (input, options) = (CString::new(input).unwrap(), CString::new(options).unwrap());
+    let (mut out, mut err) = (null_mut(), null_mut());
+    let code = unsafe { fasten_redact_opts(input.as_ptr(), options.as_ptr(), &mut out, &mut err) };
+    let (out, err) = (take(out), take(err));
+    (code, if code == FastenErrorCode::Ok { out } else { err })
+}
+
+/// A detail redacted with `"detail":true` is one its row holds: as deep as a
+/// row's detail may be it comes back as given, one level deeper it is the
+/// marker, and either way the row stores through insert and the drainer.
+/// Without the option the limit is that of any JSON value.
+#[test]
+fn detail_redaction_keeps_the_row_storable() {
+    let deep = |n: usize| format!("{}1{}", r#"{"a":"#.repeat(n), "}".repeat(n));
+    let marker = r#"{"_redact_failed":true,"_summary":"<unredactable>"}"#;
+    let opts = r#"{"unredactable_marker":true,"detail":true}"#;
+    assert_eq!(redact_opts(&deep(127), opts), (FastenErrorCode::Ok, deep(127)));
+    assert_eq!(redact_opts(&deep(128), opts), (FastenErrorCode::Ok, marker.to_owned()));
+    let (code, msg) = redact_opts(&deep(128), r#"{"detail":true}"#);
+    assert_eq!(code, FastenErrorCode::ErrBadJson, "{msg}");
+    assert_eq!(redact_opts(&deep(128), r#"{"unredactable_marker":true}"#), (FastenErrorCode::Ok, deep(128)));
+
+    let (code, built) = call2(fasten_row_build, &build_input("{}", ""));
+    assert_eq!(code, FastenErrorCode::Ok, "{built}");
+    let (backend, conn, table) = (CString::new("sqlite").unwrap(), CString::new(":memory:").unwrap(), CString::new("audit_log").unwrap());
+    let mut store = null_mut();
+    assert_eq!(unsafe { fasten_store_connect(backend.as_ptr(), conn.as_ptr(), table.as_ptr(), null(), &mut store, null_mut()) }, FastenErrorCode::Ok);
+    assert_eq!(unsafe { fasten_drainer_start(store, null(), None, null_mut(), None, null_mut(), null_mut()) }, FastenErrorCode::Ok);
+    for (i, n) in [127, 128].into_iter().enumerate() {
+        let (_, detail) = redact_opts(&deep(n), opts);
+        let row = built.replacen(r#""detail":{}"#, &format!(r#""detail":{detail}"#), 1);
+        for (j, path) in ["insert_returning", "enqueue"].into_iter().enumerate() {
+            let id = format!("evt-deep{i}{j}0000000000000000");
+            let row = CString::new(row.replacen(&detail_id(&built), &id, 2)).unwrap();
+            let (mut out, mut err) = (null_mut(), null_mut());
+            let code = if j == 0 {
+                unsafe { fasten_store_insert_returning(store, row.as_ptr(), &mut out, &mut err) }
+            } else {
+                unsafe { fasten_drainer_enqueue(store, row.as_ptr(), &mut err) }
+            };
+            let (out, msg) = (take(out), take(err));
+            assert_eq!(code, FastenErrorCode::Ok, "{n} {path}: {msg}");
+            if j == 0 {
+                assert_eq!(detail_of(&out), detail, "{n}");
+            }
+        }
+    }
+    let mut drained: c_int = 0;
+    assert_eq!(unsafe { fasten_drainer_flush(store, 10_000, &mut drained, null_mut()) }, FastenErrorCode::Ok);
+    assert_eq!(drained, 1);
+    unsafe { fasten_drainer_close(store) };
+    unsafe { fasten_store_close(store) };
+}
+
+fn detail_id(row: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(row).unwrap()["id"].as_str().unwrap().to_owned()
 }

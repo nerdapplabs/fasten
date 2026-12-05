@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -109,6 +110,50 @@ func TestEmit_SurvivesDeepNesting(t *testing.T) {
 	}
 	if row.Detail["_redact_failed"] != true {
 		t.Fatalf("row.Detail must carry fail-closed marker, got %v", row.Detail)
+	}
+}
+
+// A detail is redacted as its row holds it: nested(126), 127 objects, is
+// kept, and one level deeper is the marker, stored in raise and queue mode.
+// redactDetail, for stream rows, keeps the limit of any JSON value.
+func TestEmit_DetailAtTheRowLimitIsStored(t *testing.T) {
+	for _, strategy := range []string{"raise", "queue"} {
+		t.Run(strategy, func(t *testing.T) {
+			registerTestCodes(t)
+			resetGlobals(t)
+			store := memSQLiteStore(t, "audit_limit")
+			if err := Init(Config{ServiceID: "svc", NodeID: "n", AuditStore: store,
+				AuditStoreFailureStrategy: strategy}); err != nil {
+				t.Fatalf("Init: %v", err)
+			}
+			if out := Default.redactDetail(nested(127)); out["_redact_failed"] == true {
+				t.Fatalf("stream redaction took the detail limit: %v", out)
+			}
+			for target, depth := range map[string]int{"u-kept": 126, "u-marked": 127} {
+				row, err := Emit(context.Background(), "USER_CREATED",
+					Target(target), Actor("op", "user"), WithDetail(nested(depth)))
+				if err != nil {
+					t.Fatalf("emit %d: %v", depth, err)
+				}
+				if marked := row.Detail["_redact_failed"] == true; marked != (depth == 127) {
+					t.Fatalf("emit %d: detail %v", depth, row.Detail)
+				}
+			}
+			if !Flush(5 * time.Second) {
+				t.Fatal("flush timed out")
+			}
+			rows, err := store.Query(context.Background(), Filter{Limit: 10})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := map[string]bool{}
+			for _, r := range rows {
+				got[r.Target] = r.Detail["_redact_failed"] == true
+			}
+			if len(got) != 2 || got["u-kept"] || !got["u-marked"] {
+				t.Fatalf("stored rows: %v", got)
+			}
+		})
 	}
 }
 

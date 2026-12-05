@@ -419,7 +419,16 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   set, rather than failing the build. For a PII code only the passthrough
   keys count. `fasten_store_insert`, `fasten_store_insert_returning` and
   `fasten_drainer_enqueue` refuse a row holding such a detail with
-  `FASTEN_ERR_BAD_JSON`.
+  `FASTEN_ERR_BAD_JSON`; Rust's `Store::insert`, `insert_stored`,
+  `insert_text` and `insert_sealed` refuse it as `RowRejected`, and
+  `chain_rows` reports a stored one as an error.
+- fasten-core: `fasten_redact_opts` takes `"detail": true` to redact its
+  input as a row's detail, with the same 127-level limit, so with
+  `unredactable_marker` the result is always a detail a row stores. Rust:
+  `RedactOptions::detail`.
+- Python, Go: `emit` redacts its detail with that limit. A detail nested
+  deeper than 127 levels is the unredactable marker and the row is stored,
+  in both raise and queue mode.
 - Rust: `emit` builds its rows through fasten-core. A detail nested deeper
   than fasten-core redacts is the unredactable marker, and the emit goes
   through.

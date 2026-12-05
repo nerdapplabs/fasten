@@ -519,6 +519,9 @@ pub struct RedactOptions {
     pub check_numbers:        bool,
     pub max_bytes:            Option<NonZeroU64>,
     pub unredactable_marker:  bool,
+    /// Parse the input as a row's detail, one level down inside its row, so
+    /// a detail this redacts is one a row holds and stores.
+    pub detail:               bool,
 }
 
 /// What an input over `max_bytes` becomes, in the SDKs' shape and field
@@ -549,13 +552,13 @@ fn unredactable_marker(object: bool) -> String {
 /// Redact JSON text with `opts`, as `fasten_redact_opts` does: input over
 /// `max_bytes` is the truncation marker, and with `unredactable_marker`
 /// input that cannot be redacted is that marker instead of an error. The
-/// redactor built for a set of options is kept for the next call.
+/// redactor built for a set of options is kept for the next call. With
+/// `detail` the input is parsed as [`Json::parse_detail`] parses it.
 pub fn redact_with(input: &str, opts: &RedactOptions) -> Result<String, Error> {
-    redact_opts(input, opts, Json::parse)
+    redact_opts(input, opts, if opts.detail { Json::parse_detail } else { Json::parse })
 }
 
-/// [`redact_with`] for a row's detail, parsed as [`Json::parse_detail`]
-/// parses it.
+/// [`redact_with`] for a row's detail, whatever `opts.detail` says.
 pub(crate) fn redact_detail_with(input: &str, opts: &RedactOptions) -> Result<String, Error> {
     redact_opts(input, opts, Json::parse_detail)
 }

@@ -16,7 +16,7 @@ use crate::{
 
 use super::{
     at_seq_sql, chain_row, chain_tips_sql, check_originated, column_seq, non_empty, purge_cutoff, purge_sql,
-    sealed_at, sealed_columns, seq_taken, tip_sql, where_of, detail_column, wire_row, AuditQuery, AuditSearch, Outcome, RedactGate, RedactionCandidates,
+    sealed_at, sealed_columns, seq_taken, tip_sql, where_of, detail_column, rendered_detail, wire_row, AuditQuery, AuditSearch, Outcome, RedactGate, RedactionCandidates,
     added_columns, audit_indexes, audit_table_sql, missing_required, select_list, Source, Store, SELECT_COLUMNS,
 };
 
@@ -443,7 +443,7 @@ impl SqliteStore {
         let detail = if let Some(text) = detail {
             text
         } else {
-            rendered = serde_json::to_string(&row.detail)?;
+            rendered = rendered_detail(row)?;
             &rendered
         };
         let mut guard = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
