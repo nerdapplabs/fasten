@@ -5,8 +5,8 @@
 //! already holds, and stores the verified prefix exactly as it was sealed,
 //! in one transaction. It stops at the first break and reports it, so the
 //! sender can resync from there. The steps are those of the Python
-//! (`store/repo.py`), Go (`ingest.go`) and JS (`replication.js`) SDKs, and
-//! the result has the same fields.
+//! (`store/repo.py`) and Go (`ingest.go`) SDKs, and the result has the same
+//! fields.
 //!
 //! The stores run the steps on their own transactions through `IngestTx`
 //! and `ingest`, which are for the stores of this crate and the SDK, not a
@@ -41,10 +41,11 @@ impl ReplicatedRow {
         Self { row, pii_in_detail }
     }
 
-    /// Parse one wire-format row, as [`ChainRow::from_json`] does, with its
-    /// `pii_in_detail` flag (`true`, `false`, `1` or `0`; missing is false).
+    /// Parse one wire-format row, as [`Json::parse_row`] parses a sealed row,
+    /// with its `pii_in_detail` flag (`true`, `false`, `1` or `0`; missing is
+    /// false).
     pub fn from_json(text: &str) -> Result<Self, ChainError> {
-        Self::from_value(&Json::parse(text)?)
+        Self::from_value(&Json::parse_row(text)?)
     }
 
     /// Build from a parsed wire-format row; see [`ReplicatedRow::from_json`].

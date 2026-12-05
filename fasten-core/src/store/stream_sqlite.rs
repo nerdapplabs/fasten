@@ -8,21 +8,21 @@ use rusqlite::types::ToSqlOutput;
 use rusqlite::Connection;
 
 use super::stream::{
-    ddl, insert_sql, lifted_values, like_pattern, parse_payload, payload_text, StreamFilter, StreamParam,
-    StreamRow,
+    count_sql, ddl, insert_sql, lifted_values, purge_sql, search_sql, select_sql, StreamFilter, StreamParam,
+    StreamPayload, StreamStore,
 };
 use crate::error::Error;
 
-/// One stream's table in a `SQLite` file. Rows come back newest first,
-/// decoded from the stored JSON.
+/// One stream's table in a `SQLite` file.
 ///
-/// A file database uses WAL with `synchronous=NORMAL`, so a commit is a WAL
-/// append without an fsync. A writer waits up to 5 s for another
+/// A file database opened with `wal` uses WAL with `synchronous=NORMAL`, so a
+/// commit is a WAL append without an fsync. A writer waits up to 5 s for another
 /// connection's write lock.
 pub struct SqliteStreamStore {
     conn: Mutex<Connection>,
     table: String,
     insert_sql: String,
+    readonly: bool,
 }
 
 impl std::fmt::Debug for SqliteStreamStore {
@@ -40,99 +40,103 @@ impl rusqlite::ToSql for StreamParam {
     }
 }
 
-fn is_identifier(s: &str) -> bool {
-    let mut chars = s.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
 impl SqliteStreamStore {
     /// Open the database at `path` (a file path, a `file:` URI or
     /// `":memory:"`) and create the table and its indexes if absent. A new
     /// file is created owner-only on Unix. `table` must match
-    /// `^[A-Za-z_][A-Za-z0-9_]*$`.
+    /// `^[A-Za-z_][A-Za-z0-9_]*$`: `SQLite` takes no schema here.
     pub fn open(path: &str, table: &str, wal: bool) -> Result<Self, Error> {
-        if !is_identifier(table) {
+        if table.contains('.') {
             return Err(Error::InvalidTableName(table.to_owned()));
         }
+        let ddl = ddl(table, table, false)?;
         super::sqlite::create_owner_only(path);
-        let conn = Connection::open(path)?;
+        let conn = super::sqlite::opened(Connection::open(path))?;
+        super::sqlite::register_fold(&conn)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         if wal && path != ":memory:" {
             conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
         }
-        for stmt in ddl(table, table, false)? {
+        for stmt in ddl {
             conn.execute_batch(&stmt)?;
         }
-        Ok(Self { conn: Mutex::new(conn), table: table.to_owned(), insert_sql: insert_sql(table, |n| format!("?{n}"))? })
+        Ok(Self {
+            conn: Mutex::new(conn),
+            table: table.to_owned(),
+            insert_sql: insert_sql(table, |n| format!("?{n}"))?,
+            readonly: false,
+        })
+    }
+
+    /// Open an existing stream table read-only: nothing is created or
+    /// altered, and inserts and purges are refused. A missing file or table
+    /// is an error, and so is a table without the stream columns. Locking,
+    /// hot journals and `file:<path>?immutable=1` are as for
+    /// [`super::sqlite::SqliteStore::open_readonly`].
+    pub fn open_readonly(path: &str, table: &str) -> Result<Self, Error> {
+        if table.contains('.') {
+            return Err(Error::InvalidTableName(table.to_owned()));
+        }
+        let insert_sql = insert_sql(table, |n| format!("?{n}"))?;
+        let (conn, have) = super::sqlite::open_readonly_table(path, table)?;
+        let missing = super::stream::missing_columns(|c| have.iter().any(|h| h.eq_ignore_ascii_case(c)));
+        if !missing.is_empty() {
+            return Err(Error::Store(format!("{table} is not a log table: no {}", missing.join(", "))));
+        }
+        Ok(Self { conn: Mutex::new(conn), table: table.to_owned(), insert_sql, readonly: true })
+    }
+
+    fn writable(&self) -> Result<(), Error> {
+        if self.readonly { Err(super::stream::read_only(&self.table)) } else { Ok(()) }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Store one row: the whole row as JSON in `payload`, the lifted fields
-    /// in their columns.
-    pub fn insert(&self, row: &StreamRow) -> Result<(), Error> {
-        let mut values: Vec<Option<StreamParam>> = lifted_values(row);
-        values.push(Some(StreamParam::Text(payload_text(row))));
+    fn texts(&self, sql: &str, params: &[StreamParam]) -> Result<Vec<String>, Error> {
+        let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+        let guard = self.lock();
+        let mut stmt = guard.prepare(sql)?;
+        let texts = stmt.query_map(refs.as_slice(), |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(texts)
+    }
+}
+
+impl StreamStore for SqliteStreamStore {
+    fn insert(&self, payload: &StreamPayload) -> Result<(), Error> {
+        self.writable()?;
+        let mut values: Vec<Option<StreamParam>> = lifted_values(payload.row());
+        values.push(Some(StreamParam::Text(payload.text().to_owned())));
         let refs: Vec<&dyn rusqlite::ToSql> = values.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
         self.lock().prepare_cached(&self.insert_sql)?.execute(refs.as_slice())?;
         Ok(())
     }
 
-    fn rows(&self, sql: &str, params: &[StreamParam]) -> Result<Vec<StreamRow>, Error> {
-        let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
-        let guard = self.lock();
-        let mut stmt = guard.prepare(sql)?;
-        let texts = stmt
-            .query_map(refs.as_slice(), |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(stmt);
-        drop(guard);
-        texts.iter().map(|t| parse_payload(t).map_err(Error::from)).collect()
+    fn payloads(&self, filter: &StreamFilter, limit: u32) -> Result<Vec<String>, Error> {
+        let (clause, params) = filter.where_clause(|n| format!("?{n}"));
+        self.texts(&select_sql(&self.table, &clause, limit), &params)
     }
 
-    /// Up to `limit` rows matching `filter`, newest first; 0 means no limit.
-    pub fn query(&self, filter: &StreamFilter, limit: u32) -> Result<Vec<StreamRow>, Error> {
-        let (clause, params) = filter.where_clause(|n| format!("?{n}"));
-        // LIMIT is an integer, so writing it into the SQL is safe.
-        let limit = super::sql_limit(limit);
-        self.rows(&format!("SELECT payload FROM {}{clause} ORDER BY seq DESC LIMIT {limit}", self.table), &params)
-    }
-
-    /// How many rows match `filter`, with no limit.
-    pub fn count_matching(&self, filter: &StreamFilter) -> Result<u64, Error> {
+    fn count_matching(&self, filter: &StreamFilter) -> Result<u64, Error> {
         let (clause, params) = filter.where_clause(|n| format!("?{n}"));
         let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
-        let n: i64 = self
-            .lock()
-            .prepare(&format!("SELECT COUNT(*) FROM {}{clause}", self.table))?
-            .query_row(refs.as_slice(), |r| r.get(0))?;
+        let n: i64 = self.lock().prepare(&count_sql(&self.table, &clause))?.query_row(refs.as_slice(), |r| r.get(0))?;
         Ok(n.unsigned_abs())
     }
 
-    /// Case-insensitive substring search of the stored JSON within
-    /// `[since, until]`, newest first, at most `limit` rows (0 for all). A
-    /// linear `LIKE` scan; `%`, `_` and `\` in `q` match literally.
-    pub fn search(&self, q: &str, since: &str, until: Option<&str>, limit: u32) -> Result<Vec<StreamRow>, Error> {
-        let mut conds = vec!["COALESCE(timestamp, '') >= ?1", "lower(payload) LIKE ?2 ESCAPE '\\'"];
-        let mut params = vec![StreamParam::Text(since.to_string()), StreamParam::Text(like_pattern(&q.to_lowercase()))];
-        if let Some(u) = until.filter(|u| !u.is_empty()) {
-            conds.push("COALESCE(timestamp, '') <= ?3");
-            params.push(StreamParam::Text(u.to_string()));
+    fn search_payloads(&self, q: &str, since: &str, until: Option<&str>, limit: u32) -> Result<Vec<String>, Error> {
+        if super::term_matches_nothing(q) {
+            return Ok(Vec::new());
         }
-        let limit = super::sql_limit(limit);
-        let sql = format!("SELECT payload FROM {} WHERE {} ORDER BY seq DESC LIMIT {limit}", self.table, conds.join(" AND "));
-        self.rows(&sql, &params)
+        let (sql, params) = search_sql(&self.table, q, since, until, limit, false);
+        self.texts(&sql, &params)
     }
 
-    /// Delete rows with a timestamp before `before` and return how many.
-    /// `before` is an RFC 3339 timestamp or a date, compared in the
-    /// canonical form. Rows without a timestamp are kept.
-    pub fn purge(&self, before: &str) -> Result<u64, Error> {
-        let cutoff = super::purge_cutoff(before)?;
-        let n = self.lock().execute(&format!("DELETE FROM {} WHERE timestamp < ?1", self.table), [cutoff])?;
-        Ok(n as u64)
+    fn purge(&self, before: &str) -> Result<u64, Error> {
+        self.writable()?;
+        let (sql, cutoff) = purge_sql(&self.table, before, "?1")?;
+        Ok(self.lock().execute(&sql, [cutoff])? as u64)
     }
 }
 
@@ -141,9 +145,9 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn row(v: serde_json::Value) -> StreamRow {
+    fn row(v: serde_json::Value) -> StreamPayload {
         match v {
-            serde_json::Value::Object(m) => m,
+            serde_json::Value::Object(m) => StreamPayload::from_row(m),
             _ => unreachable!(),
         }
     }

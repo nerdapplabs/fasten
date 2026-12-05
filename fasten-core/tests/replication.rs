@@ -93,7 +93,8 @@ impl Drop for TempDb {
 }
 
 /// Each SDK's sealed rows are stored as they were sealed: they verify with
-/// their hashes, and the detail column holds the sender's text.
+/// their hashes, and the detail column holds the sender's detail, its
+/// number tokens as sent and its text unescaped.
 fn check_vectors(store: &dyn Store, raw: &dyn Fn() -> HashMap<String, String>, clear: &dyn Fn()) {
     for batch in vector_batches() {
         clear();
@@ -106,7 +107,7 @@ fn check_vectors(store: &dyn Store, raw: &dyn Fn() -> HashMap<String, String>, c
         for sent in &batch {
             let stored = back.iter().find(|b| b.id == sent.row.id).unwrap();
             assert_eq!(stored.hash, sent.row.hash);
-            assert_eq!(raw[&sent.row.id], sent.row.detail.to_string(), "{}", sent.row.id);
+            assert_eq!(raw[&sent.row.id], fasten_core::chain::stored_json(&sent.row.detail), "{}", sent.row.id);
             assert_eq!(Json::parse(&raw[&sent.row.id]).unwrap(), sent.row.detail);
         }
         // Delivered again: nothing new, nothing refused.
@@ -294,7 +295,9 @@ mod postgres {
         /// A store on this table whose connection is named after it.
         fn store(&self) -> PostgresStore {
             let sep = if self.dsn.contains('?') { '&' } else { '?' };
-            PostgresStore::connect(&format!("{}{sep}application_name={}", self.dsn, self.name), &self.name).unwrap()
+            // One connection: these tests end it and count it.
+            PostgresStore::connect_pooled(&format!("{}{sep}application_name={}", self.dsn, self.name), &self.name, 1)
+                .unwrap()
         }
 
         /// End the store's connection, as a server restart would.
@@ -410,7 +413,8 @@ mod postgres {
         // The table is created without the timeout: on a busy runner its DDL
         // can take longer than 300ms, and only the insert below is under test.
         drop(PostgresStore::connect(&dsn, &t.name).unwrap());
-        let store = PostgresStore::connect(&timed, &t.name).unwrap();
+        // One connection, so the same one is checked before and after.
+        let store = PostgresStore::connect_pooled(&timed, &t.name, 1).unwrap();
         // Advisory locks are shared by the whole database, so this test locks a
         // node no other test uses: under its timeout, another test's lock on the
         // same node would fail an insert that should succeed.

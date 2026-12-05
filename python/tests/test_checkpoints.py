@@ -25,6 +25,7 @@ from fasten.checkpoints import (
     take_checkpoints,
 )
 from fasten.store.sqlite import SQLiteStore
+from ._sqlite_tool import sqlite_exec
 
 DSN = os.environ.get("FASTEN_TEST_POSTGRES_DSN")
 VECTORS = Path(__file__).resolve().parents[2] / "spec" / "checkpoint-vectors.json"
@@ -417,12 +418,11 @@ def test_http_sink_refuses_other_schemes():
 # stores
 
 def _sqlite(tmp_path):
-    store = SQLiteStore(str(tmp_path / "audit.db"))
+    path = str(tmp_path / "audit.db")
+    store = SQLiteStore(path)
 
     def run(sql, params):
-        conn = store._connect()
-        conn.execute(sql.replace("%s", "?"), params)
-        conn.commit()
+        sqlite_exec(path, sql.replace("%s", "?"), params)
     return store, run, lambda: None
 
 
@@ -434,10 +434,9 @@ def _postgres():
     store = PostgresStore(DSN, table=table)
 
     def run(sql, params):
-        def _go(conn):
+        import psycopg
+        with psycopg.connect(DSN) as conn:
             conn.execute(sql, params)
-            conn.commit()
-        store._execute_with_retry(_go)
     return store, run, lambda: run(f"DROP TABLE IF EXISTS {table}", ())
 
 

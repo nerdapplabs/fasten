@@ -14,7 +14,9 @@ mod util;
 pub(crate) mod catalog;
 pub(crate) mod chain;
 pub(crate) mod drainer;
+pub(crate) mod reader;
 pub(crate) mod redact;
+pub(crate) mod stream;
 
 use std::ffi::CString;
 use std::os::raw::{c_char, c_int};
@@ -57,7 +59,33 @@ pub struct FastenStoreHandle {
     retiring: Mutex<Vec<Arc<Drainer>>>,
     // Signalled when a drainer leaves `retiring`.
     retired: Condvar,
-    // Calls running on this handle, and whether close has started.
+    // Drainers a timed-out close left running in a store call; a new one
+    // does not start until they finish.
+    detached: Mutex<Vec<Arc<Drainer>>>,
+    gate: Gate,
+    // A host callback store, which holds no rows to read or return.
+    callback: bool,
+}
+
+impl FastenStoreHandle {
+    fn new(store: Arc<dyn Store>, callback: bool) -> Self {
+        Self {
+            store,
+            drainer: Mutex::new(None),
+            retiring: Mutex::new(Vec::new()),
+            retired: Condvar::new(),
+            detached: Mutex::new(Vec::new()),
+            gate: Gate::default(),
+            callback,
+        }
+    }
+}
+
+/// The calls running on a handle, and whether close has started: close
+/// refuses new calls, then waits for the running ones before it frees the
+/// handle.
+#[derive(Default)]
+pub(crate) struct Gate {
     calls: Mutex<Calls>,
     // Signalled when the last running call returns.
     idle: Condvar,
@@ -69,39 +97,61 @@ struct Calls {
     closing: bool,
 }
 
-impl FastenStoreHandle {
-    fn new(store: Arc<dyn Store>) -> Self {
-        Self {
-            store,
-            drainer: Mutex::new(None),
-            retiring: Mutex::new(Vec::new()),
-            retired: Condvar::new(),
-            calls: Mutex::new(Calls::default()),
-            idle: Condvar::new(),
-        }
-    }
-
+impl Gate {
     fn calls(&self) -> std::sync::MutexGuard<'_, Calls> {
         self.calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Refuse new calls, and own the close: `None` when another close
+    /// already started.
+    pub(crate) fn start_close(&self) -> Option<Closing<'_>> {
+        let mut c = self.calls();
+        (!std::mem::replace(&mut c.closing, true)).then_some(Closing(self))
+    }
+}
+
+/// The close of a [`Gate`], owned by one caller.
+pub(crate) struct Closing<'a>(&'a Gate);
+
+impl Closing<'_> {
+    /// Wait until no call is running.
+    pub(crate) fn wait_idle(self) {
+        let gate = self.0;
+        let mut c = gate.calls();
+        while c.running > 0 {
+            c = gate.idle.wait(c).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+/// A handle with a [`Gate`].
+pub(crate) trait Gated {
+    fn gate(&self) -> &Gate;
+}
+
+impl Gated for FastenStoreHandle {
+    fn gate(&self) -> &Gate {
+        &self.gate
     }
 }
 
 /// A call running on a handle. Close waits until every one is dropped.
-pub(crate) struct CallGuard<'a>(&'a FastenStoreHandle);
+pub(crate) struct Entered<'a, H: Gated>(&'a H);
 
-impl std::ops::Deref for CallGuard<'_> {
-    type Target = FastenStoreHandle;
-    fn deref(&self) -> &FastenStoreHandle {
+impl<H: Gated> std::ops::Deref for Entered<'_, H> {
+    type Target = H;
+    fn deref(&self) -> &H {
         self.0
     }
 }
 
-impl Drop for CallGuard<'_> {
+impl<H: Gated> Drop for Entered<'_, H> {
     fn drop(&mut self) {
-        let mut c = self.0.calls();
+        let gate = self.0.gate();
+        let mut c = gate.calls();
         c.running -= 1;
         if c.running == 0 {
-            self.0.idle.notify_all();
+            gate.idle.notify_all();
         }
     }
 }
@@ -109,19 +159,18 @@ impl Drop for CallGuard<'_> {
 /// Start a call on `handle`: an error for NULL, or once close has started.
 ///
 /// # Safety
-/// `handle` must be null or a handle from `fasten_store_open` /
-/// `fasten_store_from_callback` whose close has not returned.
-pub(crate) unsafe fn enter<'a>(handle: *mut FastenStoreHandle) -> Result<CallGuard<'a>, Error> {
+/// `handle` must be null or a live handle whose close has not returned.
+pub(crate) unsafe fn enter<'a, H: Gated>(handle: *mut H) -> Result<Entered<'a, H>, Error> {
     if handle.is_null() {
         return Err(Error::NullArg);
     }
     let h = &*handle;
-    let mut c = h.calls();
+    let mut c = h.gate().calls();
     if c.closing {
         return Err(Error::StoreClosed);
     }
     c.running += 1;
-    Ok(CallGuard(h))
+    Ok(Entered(h))
 }
 
 /// Write the error string and return the error code.
@@ -141,89 +190,180 @@ unsafe fn result_to_rc(
     }
 }
 
-/// Open a store and return an opaque handle.
-///
-/// `backend`:   `"sqlite"` or `"postgres"`.
-/// `connstr`:   filesystem path (sqlite) or connection DSN (postgres).
-/// `table`:     table name, optionally schema-qualified (`"schema.table"`).
-/// `out_err`:   set to a heap-allocated error string on failure (free with
-///              `fasten_store_free_str`); may be NULL if the caller ignores
-///              error detail.
-///
-/// Returns a non-null handle on success, NULL on failure.
-#[no_mangle]
-pub unsafe extern "C" fn fasten_store_open(
-    backend: *const c_char,
-    connstr: *const c_char,
-    table: *const c_char,
-    out_err: *mut *mut c_char,
-) -> *mut FastenStoreHandle {
-    let result = guarded(|| {
-        let backend = read_req(backend)?;
-        let connstr = read_req(connstr)?;
-        let table = read_req(table)?;
+/// Options for opening a store, as JSON: `{"wal": false}` turns off
+/// `SQLite`'s WAL, which is on by default; `{"pool_size": n}` lets a Postgres
+/// store hold up to n connections (default 4, at most 64).
+/// Each backend ignores the other's option; any other key is an error.
+#[derive(serde::Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct OpenOptions {
+    #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+    pub(crate) wal: Option<bool>,
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    pub(crate) pool_size: Option<u32>,
+}
 
-        let store: Arc<dyn Store> = match backend {
-            #[cfg(feature = "sqlite")]
-            "sqlite" => Arc::new(crate::store::sqlite::SqliteStore::open(
-                connstr, table, true,
-            )?),
-
-            #[cfg(feature = "postgres")]
-            "postgres" => Arc::new(crate::store::postgres::PostgresStore::connect(
-                connstr, table,
-            )?),
-
-            other => return Err(Error::UnknownBackend(other.to_owned())),
-        };
-
-        Ok(Box::into_raw(Box::new(FastenStoreHandle::new(store))))
-    });
-
-    match result {
-        Ok(ptr) => ptr,
-        Err((_code, msg)) => {
-            set_error(out_err, &msg);
-            std::ptr::null_mut()
+impl OpenOptions {
+    /// The pool size: the default when not given, refused when 0 or above
+    /// [`MAX_POOL_SIZE`](crate::store::postgres::MAX_POOL_SIZE).
+    #[cfg(feature = "postgres")]
+    pub(crate) fn pool_size(&self) -> Result<usize, Error> {
+        use crate::store::postgres::{check_pool_size, DEFAULT_POOL_SIZE};
+        match self.pool_size.map(|n| usize::try_from(n).unwrap_or(usize::MAX)) {
+            None => Ok(DEFAULT_POOL_SIZE),
+            Some(n) => {
+                check_pool_size(n)?;
+                Ok(n)
+            }
         }
     }
 }
 
-/// Open an existing audit table read-only: nothing is created or altered,
-/// and every write is refused. A missing table is an error. Arguments and
-/// result as for `fasten_store_open`.
-#[no_mangle]
-pub unsafe extern "C" fn fasten_store_open_readonly(
+/// The options in `json`, or the defaults when it is NULL.
+pub(crate) unsafe fn open_options(json: *const c_char) -> Result<OpenOptions, Error> {
+    Ok(match read_opt(json)? {
+        Some(j) => serde_json::from_str(j).map_err(|e| Error::BadOption(e.to_string()))?,
+        None => OpenOptions::default(),
+    })
+}
+
+/// Open an audit store on `backend`, read-only or not, and box its handle.
+unsafe fn open_handle(
     backend: *const c_char,
     connstr: *const c_char,
     table: *const c_char,
+    options: &OpenOptions,
+    readonly: bool,
+) -> Result<*mut FastenStoreHandle, Error> {
+    let backend = read_req(backend)?;
+    let connstr = read_req(connstr)?;
+    let table = read_req(table)?;
+    // Built without a backend, every name is unknown.
+    #[cfg(not(any(feature = "sqlite", feature = "postgres")))]
+    let _ = (connstr, table, options, readonly);
+    let store: Arc<dyn Store> = match backend {
+        #[cfg(feature = "sqlite")]
+        "sqlite" if readonly => Ok(Arc::new(crate::store::sqlite::SqliteStore::open_readonly(connstr, table)?) as Arc<dyn Store>),
+        #[cfg(feature = "sqlite")]
+        "sqlite" => Ok(Arc::new(crate::store::sqlite::SqliteStore::open(connstr, table, options.wal.unwrap_or(true))?) as Arc<dyn Store>),
+        #[cfg(feature = "postgres")]
+        "postgres" if readonly => {
+            Ok(Arc::new(crate::store::postgres::PostgresStore::connect_readonly(connstr, table)?) as Arc<dyn Store>)
+        }
+        #[cfg(feature = "postgres")]
+        "postgres" => {
+            Ok(Arc::new(crate::store::postgres::PostgresStore::connect_pooled(connstr, table, options.pool_size()?)?)
+                as Arc<dyn Store>)
+        }
+        other => Err(Error::UnknownBackend(other.to_owned())),
+    }?;
+    Ok(Box::into_raw(Box::new(FastenStoreHandle::new(store, false))))
+}
+
+/// Set `*out_store` to the handle `open` makes, or to NULL and `out_err` to
+/// the error, for an audit or a stream store.
+pub(crate) unsafe fn open_into<T>(
+    out_store: *mut *mut T,
     out_err: *mut *mut c_char,
-) -> *mut FastenStoreHandle {
-    let result = guarded(|| {
-        let backend = read_req(backend)?;
-        let connstr = read_req(connstr)?;
-        let table = read_req(table)?;
-
-        let store: Arc<dyn Store> = match backend {
-            #[cfg(feature = "sqlite")]
-            "sqlite" => Arc::new(crate::store::sqlite::SqliteStore::open_readonly(connstr, table)?),
-
-            #[cfg(feature = "postgres")]
-            "postgres" => Arc::new(crate::store::postgres::PostgresStore::connect_readonly(connstr, table)?),
-
-            other => return Err(Error::UnknownBackend(other.to_owned())),
-        };
-
-        Ok(Box::into_raw(Box::new(FastenStoreHandle::new(store))))
+    open: impl FnOnce() -> Result<*mut T, Error>,
+) -> FastenErrorCode {
+    let r = guarded(|| {
+        if out_store.is_null() {
+            return Err(Error::NullArg);
+        }
+        *out_store = std::ptr::null_mut();
+        open()
     });
-
-    match result {
-        Ok(ptr) => ptr,
-        Err((_code, msg)) => {
+    match r {
+        Ok(h) => {
+            *out_store = h;
+            FastenErrorCode::Ok
+        }
+        Err((code, msg)) => {
             set_error(out_err, &msg);
-            std::ptr::null_mut()
+            code
         }
     }
+}
+
+/// Open an audit store, creating its schema, table and indexes if absent,
+/// and set `*out_store` to its handle. `options_json` is NULL or
+/// [`OpenOptions`] as JSON.
+#[no_mangle]
+pub unsafe extern "C" fn fasten_store_connect(
+    backend: *const c_char,
+    connstr: *const c_char,
+    table: *const c_char,
+    options_json: *const c_char,
+    out_store: *mut *mut FastenStoreHandle,
+    out_err: *mut *mut c_char,
+) -> FastenErrorCode {
+    open_into(out_store, out_err, || open_handle(backend, connstr, table, &open_options(options_json)?, false))
+}
+
+/// Open an existing audit table read-only: nothing is created or altered,
+/// and every write is refused. A missing table is an error.
+#[no_mangle]
+pub unsafe extern "C" fn fasten_store_connect_readonly(
+    backend: *const c_char,
+    connstr: *const c_char,
+    table: *const c_char,
+    out_store: *mut *mut FastenStoreHandle,
+    out_err: *mut *mut c_char,
+) -> FastenErrorCode {
+    open_into(out_store, out_err, || open_handle(backend, connstr, table, &OpenOptions::default(), true))
+}
+
+/// A seq clash on a row with a seq of its own can never clear, so it is a
+/// refused row, as the drainer treats it; on an allocated row (seq 0) a
+/// retry takes the next seq.
+fn refused_for(e: Error, row: &Row) -> Error {
+    if row.monotonic_seq == 0 { e } else { clash_refused(e) }
+}
+
+/// [`refused_for`] for a row that has its own seq.
+pub(crate) fn clash_refused(e: Error) -> Error {
+    match e {
+        Error::SeqClash(msg) => Error::RowRejected(format!("seq clash: {msg}")),
+        e => e,
+    }
+}
+
+/// A wire row and its `detail` as written in `json`. The store seals and
+/// stores that text, since a `Row`'s `serde_json::Value` cannot hold every
+/// detail its writer hashed (an integer past 64 bits, an unpaired
+/// surrogate). The row's own `detail` is left null.
+///
+/// Refused as `serde` refuses them, so this accepts no row it would not: a
+/// repeated key, a missing `detail`, and a number `serde` cannot read
+/// (`NaN`, `Infinity`, or one past the f64 range).
+pub(crate) fn row_and_detail(json: &str) -> Result<(Row, &str), Error> {
+    let members = crate::chain::Json::object_members(json)?;
+    let detail = members.get("detail".as_bytes()).map(|(_, value)| *value);
+    let mut fields: Vec<&str> =
+        members.iter().filter(|(k, _)| **k != *"detail").map(|(_, (member, _))| *member).collect();
+    // Left out when absent, so serde names the missing field.
+    if detail.is_some() {
+        fields.push("\"detail\":null");
+    }
+    let row: Row = serde_json::from_str(&format!("{{{}}}", fields.join(",")))?;
+    let detail = detail.ok_or_else(|| Error::BadRow("missing field `detail`".into()))?;
+    if !crate::chain::Json::parse_detail(detail)?.is_finite() {
+        return Err(Error::BadRow(format!("row {}: detail holds NaN, Infinity or a number out of range", row.id)));
+    }
+    Ok((row, detail))
+}
+
+/// `row` as wire JSON with `detail`, JSON text, as its detail in place of
+/// `row.detail`, so its number tokens and strings reach the reader as
+/// written.
+pub(crate) fn row_with_detail(row: &Row, detail: &str) -> Result<String, Error> {
+    let serde_json::Value::Object(mut fields) = serde_json::to_value(row)? else {
+        unreachable!("a Row serialises to an object")
+    };
+    fields.remove("detail");
+    let head = serde_json::to_string(&fields)?;
+    Ok(format!("{},\"detail\":{detail}}}", &head[..head.len() - 1]))
 }
 
 /// Insert a JSON-encoded audit row.
@@ -231,7 +371,7 @@ pub unsafe extern "C" fn fasten_store_open_readonly(
 /// `monotonic_seq` 0 means the store allocates the next seq for the node and
 /// seals the row into the node's hash chain.
 ///
-/// `handle`:    handle returned by `fasten_store_open`; must be non-null.
+/// `handle`:    handle returned by `fasten_store_connect`; must be non-null.
 /// `row_json`:  UTF-8 JSON object matching the fasten wire schema.
 /// `out_err`:   set on error; may be NULL.
 ///
@@ -244,10 +384,9 @@ pub unsafe extern "C" fn fasten_store_insert(
 ) -> FastenErrorCode {
     let r = guarded(|| {
         let h = enter(handle)?;
-        let json_str = read_req(row_json)?;
-        let row: Row = serde_json::from_str(json_str)?;
+        let (row, detail) = row_and_detail(read_req(row_json)?)?;
         // `h` keeps close from freeing the handle until this returns.
-        h.store.insert(&row)?;
+        h.store.insert_text(&row, detail).map_err(|e| refused_for(e, &row))?;
         Ok(())
     });
     result_to_rc(r, out_err)
@@ -273,9 +412,9 @@ pub unsafe extern "C" fn fasten_store_insert_returning(
         if out_row_json.is_null() {
             return Err(Error::NullArg);
         }
-        let json_str = read_req(row_json)?;
-        let row: Row = serde_json::from_str(json_str)?;
-        Ok(serde_json::to_string(&h.store.insert_stored(&row)?)?)
+        let (row, detail) = row_and_detail(read_req(row_json)?)?;
+        let (stored, text) = h.store.insert_stored_text(&row, detail).map_err(|e| refused_for(e, &row))?;
+        row_with_detail(&stored, &text)
     });
     match r {
         Ok(json) => {
@@ -599,14 +738,23 @@ struct CallbackStore {
     lock: Mutex<()>,
 }
 
-impl Store for CallbackStore {
-    fn insert(&self, row: &Row) -> Result<(), Error> {
-        let json = serde_json::to_string(row)?;
+impl CallbackStore {
+    fn call(&self, json: String) -> Result<(), Error> {
         let cs = CString::new(json).map_err(|_| Error::NullArg)?;
         let _serial = self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let rc = unsafe { (self.fn_ptr)(cs.as_ptr(), self.ud.0) };
         if rc != 0 { Err(Error::CallbackFailed(rc)) }
         else { Ok(()) }
+    }
+}
+
+impl Store for CallbackStore {
+    fn insert(&self, row: &Row) -> Result<(), Error> {
+        self.call(serde_json::to_string(row)?)
+    }
+    // The host stores the row itself, so it gets the detail as written.
+    fn insert_text(&self, row: &Row, detail: &str) -> Result<(), Error> {
+        self.call(row_with_detail(row, detail)?)
     }
     fn ping(&self) -> Result<(), Error> { Ok(()) }
     fn query(&self, _: &Filter) -> Result<Vec<Row>, Error> { Ok(vec![]) }
@@ -638,7 +786,7 @@ pub unsafe extern "C" fn fasten_store_from_callback(
             ud: SendRawPtr(userdata),
             lock: Mutex::new(()),
         });
-        Ok(Box::into_raw(Box::new(FastenStoreHandle::new(store))))
+        Ok(Box::into_raw(Box::new(FastenStoreHandle::new(store, true))))
     });
     match result {
         Ok(ptr) => ptr,
@@ -661,20 +809,12 @@ pub unsafe extern "C" fn fasten_store_close(handle: *mut FastenStoreHandle) {
     }
     let closed = panic::catch_unwind(panic::AssertUnwindSafe(|| {
         let h = &*handle;
-        {
-            let mut c = h.calls();
-            if c.closing {
-                return; // another close owns the handle
-            }
-            c.closing = true;
-        }
+        let Some(closing) = h.gate.start_close() else {
+            return; // another close owns the handle
+        };
         // Stopping the drainer releases an enqueue waiting on a full queue.
         stop_drainers(h);
-        let mut c = h.calls();
-        while c.running > 0 {
-            c = h.idle.wait(c).unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-        drop(c);
+        closing.wait_idle();
         // An install that was running may have added a drainer.
         stop_drainers(h);
         drop(Box::from_raw(handle));
@@ -705,6 +845,56 @@ pub unsafe extern "C" fn fasten_store_free_str(s: *mut c_char) {
     }
 }
 
+/// Mint an id: `kind` `"event"` gives `evt-` and 20 hex digits; a sentinel
+/// kind (`"boot"`, `"sched"`, `"bg"`, `"lib"`, `"orphan"`) gives
+/// `<kind>-<service_id>-<12 hex>`, `service_id` NULL or empty meaning `svc`.
+#[no_mangle]
+pub unsafe extern "C" fn fasten_mint_id(
+    kind: *const c_char,
+    service_id: *const c_char,
+    out_id: *mut *mut c_char,
+    out_err: *mut *mut c_char,
+) -> FastenErrorCode {
+    let r = guarded(|| {
+        let kind = read_req(kind)?;
+        let service = read_opt(service_id)?.unwrap_or("");
+        match kind {
+            "event" => crate::row::mint_event_id(),
+            k => crate::row::mint_sentinel(k, service),
+        }
+    });
+    match r {
+        Ok(id) => {
+            set_error(out_id, &id);
+            FastenErrorCode::Ok
+        }
+        Err((code, msg)) => {
+            set_error(out_err, &msg);
+            code
+        }
+    }
+}
+
+/// Build an unsealed audit row from an emit; see [`crate::row::build`].
+#[no_mangle]
+pub unsafe extern "C" fn fasten_row_build(
+    input_json: *const c_char,
+    out_row_json: *mut *mut c_char,
+    out_err: *mut *mut c_char,
+) -> FastenErrorCode {
+    let r = guarded(|| crate::row::build(read_req(input_json)?));
+    match r {
+        Ok(row) => {
+            set_error(out_row_json, &row);
+            FastenErrorCode::Ok
+        }
+        Err((code, msg)) => {
+            set_error(out_err, &msg);
+            code
+        }
+    }
+}
+
 /// Return a NUL-terminated version string (e.g. `"0.1.0"`).
 ///
 /// The returned pointer is valid for the lifetime of the process.
@@ -725,6 +915,49 @@ mod tests {
     use super::*;
     use crate::row::Row;
     use crate::store::Store;
+
+    const FIELDS: &str = r#""wire_version":"1","id":"e","origin_id":"e","monotonic_seq":0,"timestamp":"t","code":"C","action":"a","severity":"info","service_id":"s","source_node_id":"n","actor":"u","actor_kind":"user","target":"t","category":"c","domain":"d","method":"sdk","request_id":"r""#;
+
+    /// The detail comes back as its text in the row, whatever its type, the
+    /// spelling of its key or the whitespace around it.
+    #[test]
+    fn row_and_detail_slices_the_detail_as_written() {
+        let cases = [
+            (format!(r#"{{{FIELDS},"detail":{{"n":1e2,"z":-0}}}}"#), r#"{"n":1e2,"z":-0}"#),
+            (format!(r#"{{{FIELDS},"detail":[1,2.50]}}"#), "[1,2.50]"),
+            (format!("{{ \"detail\" :\n\t7 ,\n{FIELDS} }}"), "7"),
+            (format!(r#"{{{FIELDS},"detail":"s"}}"#), r#""s""#),
+            (format!(r#"{{{FIELDS},"detail":null}}"#), "null"),
+            (format!(r#"{{{FIELDS},"detail":{{"tiny":1e-400,"huge":123456789012345678901234567890}}}}"#),
+             r#"{"tiny":1e-400,"huge":123456789012345678901234567890}"#),
+        ];
+        for (json, want) in &cases {
+            let (row, detail) = row_and_detail(json).unwrap_or_else(|e| panic!("{json}: {e}"));
+            assert_eq!(detail, *want);
+            assert_eq!((row.id.as_str(), &row.detail), ("e", &serde_json::Value::Null));
+        }
+    }
+
+    /// What `serde` refuses in a row is refused, as bad JSON.
+    #[test]
+    fn row_and_detail_refuses_what_serde_refuses() {
+        let cases = [
+            (format!(r#"{{{FIELDS},"detail":{{"v":NaN}}}}"#), "NaN"),
+            (format!(r#"{{{FIELDS},"detail":[Infinity]}}"#), "NaN"),
+            (format!(r#"{{{FIELDS},"detail":-Infinity}}"#), "NaN"),
+            (format!(r#"{{{FIELDS},"detail":{{"v":1e400}}}}"#), "NaN"),
+            (format!("{{{FIELDS}}}"), "missing field `detail`"),
+            (format!(r#"{{{FIELDS},"detail":{{}},"detail":{{}}}}"#), "duplicate object key"),
+            (format!(r#"{{{FIELDS},"id":"f","detail":{{}}}}"#), "duplicate object key"),
+            ("{}".to_owned(), "missing field `wire_version`"),
+            (r#"{"detail":{}}"#.to_owned(), "missing field `wire_version`"),
+        ];
+        for (json, want) in &cases {
+            let err = row_and_detail(json).map(|_| ()).unwrap_err();
+            assert_eq!(FastenErrorCode::from(&err), FastenErrorCode::ErrBadJson, "{json}");
+            assert!(err.to_string().contains(want), "{json}: {err}");
+        }
+    }
 
     /// A non-zero rc from the host callback is reported as
     /// `CallbackFailed(rc)` (issue #36).
@@ -778,10 +1011,11 @@ mod tests {
         let cs = |s: &str| CString::new(s).unwrap();
         unsafe {
             let mut err: *mut c_char = std::ptr::null_mut();
-            let h = fasten_store_open(
-                cs("sqlite").as_ptr(), cs(":memory:").as_ptr(), cs("audit_log").as_ptr(), &mut err,
+            let mut h: *mut FastenStoreHandle = std::ptr::null_mut();
+            let rc = fasten_store_connect(
+                cs("sqlite").as_ptr(), cs(":memory:").as_ptr(), cs("audit_log").as_ptr(), std::ptr::null(), &mut h, &mut err,
             );
-            assert!(!h.is_null());
+            assert_eq!(rc, FastenErrorCode::Ok);
             let row = serde_json::json!({
                 "wire_version": "1", "id": "evt-1", "origin_id": "evt-1", "monotonic_seq": 0,
                 "timestamp": "2020-01-01T00:00:00.000000Z", "code": "USER_LOGIN",
@@ -825,10 +1059,11 @@ mod tests {
         let cs = |s: &str| CString::new(s).unwrap();
         unsafe {
             let mut err: *mut c_char = std::ptr::null_mut();
-            let h = fasten_store_open(
-                cs("sqlite").as_ptr(), cs(":memory:").as_ptr(), cs("audit_log").as_ptr(), &mut err,
+            let mut h: *mut FastenStoreHandle = std::ptr::null_mut();
+            let rc = fasten_store_connect(
+                cs("sqlite").as_ptr(), cs(":memory:").as_ptr(), cs("audit_log").as_ptr(), std::ptr::null(), &mut h, &mut err,
             );
-            assert!(!h.is_null());
+            assert_eq!(rc, FastenErrorCode::Ok);
             let chain = serde_json::json!({
                 "prev_hash": "genesis", "hash": "h1", "canonical_form_id": "2",
                 "detail_salt": "salt", "detail_commitment": "commit",
@@ -920,7 +1155,7 @@ mod tests {
             }
             let close = std::thread::spawn(move || fasten_store_close(addr as *mut FastenStoreHandle));
             // The insert holds the handle open until the gate opens.
-            while !(*h).calls().closing {
+            while !(*h).gate.calls().closing {
                 std::thread::yield_now();
             }
             let mut err: *mut c_char = std::ptr::null_mut();

@@ -58,36 +58,7 @@ fn subjects() -> Vec<Subject> {
 pub(crate) mod pg {
     use std::sync::Arc;
 
-    /// The DSN of the test database. Without one the Postgres tests return
-    /// early, unless FASTEN_REQUIRE_POSTGRES=1 says they must run.
-    pub(crate) fn dsn() -> Option<String> {
-        let dsn = std::env::var("FASTEN_TEST_POSTGRES_DSN").ok().filter(|d| !d.is_empty());
-        assert!(
-            dsn.is_some() || std::env::var("FASTEN_REQUIRE_POSTGRES").as_deref() != Ok("1"),
-            "FASTEN_REQUIRE_POSTGRES=1 but FASTEN_TEST_POSTGRES_DSN is not set"
-        );
-        dsn
-    }
-
-    pub(crate) fn client(dsn: &str) -> ::pg::Client {
-        ::pg::Client::connect(dsn, ::pg::NoTls).expect("connect")
-    }
-
-    /// A table name no other test uses.
-    pub(crate) fn table(prefix: &str) -> String {
-        format!("{prefix}_{}", &uuid::Uuid::new_v4().simple().to_string()[..10])
-    }
-
-    /// Drops its table when the test ends.
-    pub(crate) struct DropTable(pub(crate) String, pub(crate) String);
-
-    impl Drop for DropTable {
-        fn drop(&mut self) {
-            if let Ok(mut c) = ::pg::Client::connect(&self.0, ::pg::NoTls) {
-                let _ = c.batch_execute(&format!("DROP TABLE IF EXISTS {}", self.1));
-            }
-        }
-    }
+    pub(crate) use crate::pg_test_support::*;
 
     pub(super) fn subject() -> Option<super::Subject> {
         let dsn = dsn()?;
@@ -100,16 +71,6 @@ pub(crate) mod pg {
             rows: Box::new(move || reader.all_chain_rows().unwrap()),
             _table: Some(DropTable(dsn, table)),
         })
-    }
-
-    /// The detail column text of every row, by id.
-    pub(crate) fn raw_details(dsn: &str, table: &str) -> std::collections::HashMap<String, String> {
-        client(dsn)
-            .query(&format!("SELECT id, detail FROM {table}") as &str, &[])
-            .unwrap()
-            .iter()
-            .map(|r| (r.get(0), r.get(1)))
-            .collect()
     }
 }
 
@@ -656,7 +617,8 @@ fn rows_every_sdk_sealed_are_ingested_as_they_were_sealed() {
     }
 }
 
-// On Postgres the detail column holds the sender's detail text.
+// On Postgres the detail column holds the sender's detail: its number
+// tokens as sent and its text unescaped.
 #[cfg(feature = "store-postgres")]
 #[test]
 fn postgres_stores_the_detail_text_as_sent() {
@@ -669,7 +631,7 @@ fn postgres_stores_the_detail_text_as_sent() {
         assert_eq!(store.ingest_replicated(&rows, None).unwrap().inserted, rows.len());
         let raw = pg::raw_details(&dsn, &table);
         for r in &rows {
-            assert_eq!(raw[&r.row.id], r.row.detail.to_string(), "{file} {}", r.row.id);
+            assert_eq!(raw[&r.row.id], fasten_core::chain::stored_json(&r.row.detail), "{file} {}", r.row.id);
         }
     }
 }

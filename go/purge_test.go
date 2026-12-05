@@ -26,7 +26,7 @@ func purgeChain(node string, minutesAgo []int, now time.Time) []Row {
 		r.ID = fmt.Sprintf("evt-%s-%d", node, i+1)
 		r.OriginID = r.ID
 		r.Timestamp = now.Add(-time.Duration(mins) * time.Minute)
-		r = Seal(prev, r)
+		r = mustSeal(prev, r)
 		rows = append(rows, r)
 		prev = r.Hash
 	}

@@ -790,3 +790,22 @@ fn a_limit_of_zero_means_no_limit() {
     assert_eq!(ring.query(&StreamFilter::default(), 0).unwrap().len(), 3);
     assert_eq!(ring.query(&StreamFilter::default(), 2).unwrap().len(), 2);
 }
+
+// Search ignores case over all of Unicode on every backend, audit and
+// stream alike.
+#[test]
+fn search_ignores_case_beyond_ascii() {
+    for b in backends() {
+        let env = setup(&b, None);
+        let rid = uniq("r-fold");
+        emit(env.engine, "t", &rid, json!({ "fold_name": "ÉCOLE" }));
+        emit(env.engine, "t", &rid, json!({ "fold_name": "école" }));
+        env.flush();
+        let s = AuditSearch { q: "École".into(), since: "2000-01-01T00:00:00.000000Z".into(), ..Default::default() };
+        assert_eq!(env.store.search(&s).unwrap().len(), 2, "{}", b.label());
+        for text in ["ÜBER", "über"] {
+            env.sys.insert(&serde_json::from_value(json!({ "request_id": rid, "note": text })).unwrap()).unwrap();
+        }
+        assert_eq!(env.sys.search("Über", "", None, 0).unwrap().len(), 2, "{}", b.label());
+    }
+}

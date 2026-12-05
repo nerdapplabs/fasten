@@ -13,45 +13,45 @@ import type {
 	Row,
 } from "../index.js";
 
+export { CoreError } from "./sqlite.js";
+
 /**
- * AuditRepository on PostgreSQL (node-postgres, a peer dependency). Seals
- * rows with seq 0 into their node's hash chain on insert (spec §2.1).
+ * AuditRepository on PostgreSQL: fasten-core's store, through the native
+ * addon. Seals rows with seq 0 into their node's hash chain on insert
+ * (spec §2.1). Calls run off the event loop.
  */
 export class PostgresStore
 	implements AuditRepository, ChainStore, ReplicationStore
 {
 	/**
-	 * Nothing connects until init() or the first call.
-	 * @param connection A postgres:// connection URL (pg does not read
-	 *   libpq's keyword form), or a pg Pool to use, for example one shared
-	 *   with PostgresStreamStore; close() leaves a pool it was given open.
-	 *   A pool given gets an "error" listener, so an idle client lost does
-	 *   not end the process; the app's own listeners stay.
+	 * Nothing connects until init() or the first call. Throws TypeError for
+	 * anything but a string, such as a pg Pool.
+	 * @param dsn A connection URL or key=value string; set sslmode in it.
 	 * @param opts.table Table name, optionally schema-qualified. Defaults to
 	 *   "audit_log".
+	 * @param opts.poolSize Most connections held, opened as calls overlap.
+	 *   Defaults to fasten-core's, 4.
 	 */
-	constructor(
-		connection:
-			| string
-			| {
-					query: (...args: unknown[]) => unknown;
-					connect: (...args: unknown[]) => unknown;
-			  },
-		opts?: { table?: string },
-	);
+	constructor(dsn: string, opts?: { table?: string; poolSize?: number });
 	/**
-	 * Create the table, its indexes and any column it lacks. Idempotent;
-	 * the first call runs it otherwise.
+	 * Connect and create the table, its indexes and any column it lacks;
+	 * the first call does it otherwise.
 	 */
 	init(): Promise<void>;
 	/**
 	 * Insert one row and return it as stored. A row with monotonic_seq 0 is
 	 * sealed; a row whose id is already stored returns the stored row.
-	 * Throws AuditRowRejectedError for a row it refuses, AuditSealError when
-	 * sealing fails for another reason, and AuditOutcomeUnknownError when
-	 * the COMMIT failed and the row could not be read back.
+	 * Throws AuditRowRejectedError for a row it can never take, and
+	 * CoreError, with fasten-core's error code, for any other failure.
 	 */
 	insert(row: Row | Record<string, unknown>): Promise<Row>;
+	/**
+	 * Store a row sealed elsewhere as it was sealed. `detailText`, JSON
+	 * text, is the detail in place of the row's. The detail is stored with
+	 * each number token and string as it was hashed, its keys sorted and no
+	 * spaces. Throws AuditRowRejectedError for a row or detail it cannot
+	 * read, or another hash under a stored id.
+	 */
 	insertSealed(
 		row: Parameters<ChainStore["insertSealed"]>[0],
 		opts?: { detailText?: string },
@@ -140,6 +140,8 @@ export class PostgresStore
 		candidates: { id: string; monotonicSeq: number }[];
 		skipped: number;
 	}>;
+	/** Returns ids as given. */
 	redactRows(opts: { ids: string[] }): Promise<string[]>;
+	/** Close the store once the calls running return; a later call rejects. */
 	close(): Promise<void>;
 }

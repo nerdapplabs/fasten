@@ -9,7 +9,7 @@ pub enum Error {
     )]
     InvalidTableName(String),
 
-    /// The `backend` string passed to `fasten_store_open` is not recognised.
+    /// The `backend` string passed to `fasten_store_connect` is not recognised.
     #[error("unknown backend {0:?}: expected \"sqlite\" or \"postgres\"")]
     UnknownBackend(String),
 
@@ -34,9 +34,10 @@ pub enum Error {
     #[error("sqlite: {0}")]
     Sqlite(#[from] rusqlite::Error),
 
-    /// `PostgreSQL` backend error.
+    /// `PostgreSQL` backend error, with the server's message when it sent
+    /// one: the driver's own text for a server error is only "db error".
     #[cfg(feature = "postgres")]
-    #[error("postgres: {0}")]
+    #[error("postgres: {}", postgres_text(.0))]
     Postgres(#[from] pg::Error),
 
     // Catalog errors
@@ -66,13 +67,27 @@ pub enum Error {
     #[error("register: duplicate code {0:?}")]
     DuplicateCode(String),
 
+    /// A code key given twice in one batch.
+    #[error("register: code {0:?} appears twice in the batch")]
+    DuplicateInBatch(String),
+
+    /// A code's `severity` or `retention_class` is outside the spec's set
+    /// (spec/row-schema.json): the key, the field, the value, the set.
+    #[error("register: code {0:?}: {1}={2:?} is not one of {{{3}}}")]
+    InvalidMetaValue(String, &'static str, String, &'static str),
+
     /// `fasten_drainer_enqueue` called with no drainer installed.
-    #[error("no drainer installed; call fasten_drainer_install first")]
+    #[error("no drainer installed; call fasten_drainer_start first")]
     DrainerNotInstalled,
 
     /// The drainer is stopping, so the row was not queued.
     #[error("drainer stopped; row not queued")]
     DrainerStopped,
+
+    /// A drain thread a timed-out close left inside a store call is still
+    /// running on this store, so no new drainer starts.
+    #[error("a drainer closed with fasten_drainer_close_within is still in a store call; start again once it returns")]
+    DrainerStillRunning,
 
     /// The DSN requested TLS (`sslmode=require|verify-*`) but this binary
     /// was built without the `postgres-tls` feature, so we refuse rather
@@ -131,10 +146,23 @@ pub enum Error {
     #[error("seal: {0}")]
     Seal(String),
 
+    /// The system random source failed, so no id could be minted.
+    #[error("random source unavailable: {0}")]
+    Random(String),
+
+    /// `fasten_mint_id` was asked for a kind it does not mint.
+    #[error("unknown id kind {0:?}: expected \"event\", \"boot\", \"sched\", \"bg\", \"lib\" or \"orphan\"")]
+    UnknownIdKind(String),
+
     /// A row, checkpoint or batch argument is not the JSON the call takes.
     /// Read with the chain's own parser, so number tokens stay exact.
     #[error("row JSON: {0}")]
     BadRow(String),
+
+    /// The options JSON passed when opening a store is not the object the
+    /// open takes.
+    #[error("open options: {0}")]
+    BadOption(String),
 }
 
 impl From<crate::chain::ChainError> for Error {
@@ -192,8 +220,12 @@ impl From<&Error> for FastenErrorCode {
             Error::IdMismatch { .. }   => FastenErrorCode::ErrIdMismatch,
             Error::DomainMismatch { .. } => FastenErrorCode::ErrDomainMismatch,
             Error::DuplicateCode(_)    => FastenErrorCode::ErrDuplicateCode,
+            Error::DuplicateInBatch(_) => FastenErrorCode::ErrDuplicateCode,
+            // A field value the catalog's schema refuses.
+            Error::InvalidMetaValue(..) => FastenErrorCode::ErrBadJson,
             Error::DrainerNotInstalled => FastenErrorCode::ErrNullArg,
             Error::DrainerStopped      => FastenErrorCode::ErrDrainerStopped,
+            Error::DrainerStillRunning => FastenErrorCode::ErrDrainerStopped,
             // A negative rc is the host saying the row itself was refused.
             Error::CallbackFailed(rc) if *rc < 0 => FastenErrorCode::ErrRowRejected,
             Error::CallbackFailed(_)   => FastenErrorCode::ErrBackend,
@@ -209,8 +241,21 @@ impl From<&Error> for FastenErrorCode {
             Error::RowRejected(_)      => FastenErrorCode::ErrRowRejected,
             Error::Seal(_)             => FastenErrorCode::ErrBackend,
             Error::BadRow(_)           => FastenErrorCode::ErrBadJson,
+            Error::BadOption(_)        => FastenErrorCode::ErrBadJson,
+            Error::Random(_)           => FastenErrorCode::ErrBackend,
+            // An invalid argument, like a NULL or non-UTF-8 one.
+            Error::UnknownIdKind(_)    => FastenErrorCode::ErrNullArg,
+            // A row the database can never take (a constraint, a data
+            // error, a size limit): refused, not retried, as the drainer
+            // treats it.
+            #[cfg(feature = "sqlite")]
+            Error::Sqlite(e) if crate::drainer::sqlite_rejects_row(e) => FastenErrorCode::ErrRowRejected,
             #[cfg(feature = "sqlite")]
             Error::Sqlite(_)           => FastenErrorCode::ErrBackend,
+            #[cfg(feature = "postgres")]
+            Error::Postgres(pg) if pg.code().is_some_and(|c| crate::drainer::sqlstate_rejects_row(c.code())) => {
+                FastenErrorCode::ErrRowRejected
+            }
             #[cfg(feature = "postgres")]
             Error::Postgres(_)         => FastenErrorCode::ErrBackend,
         }
@@ -245,5 +290,13 @@ mod tests {
         assert_eq!(code(Error::CallbackFailed(-7)), FastenErrorCode::ErrRowRejected);
         assert_eq!(code(Error::CallbackFailed(1)), FastenErrorCode::ErrBackend);
         assert_eq!(code(Error::SeqClash("s".into())), FastenErrorCode::ErrBackend);
+    }
+}
+
+#[cfg(feature = "postgres")]
+fn postgres_text(e: &pg::Error) -> String {
+    match e.as_db_error() {
+        Some(db) => format!("{e}: {} (SQLSTATE {})", db.message(), db.code().code()),
+        None => e.to_string(),
     }
 }

@@ -131,10 +131,9 @@ Go's encoder writes `0.00005`, `1e-7` and `-0`; Go hashes them as `5e-05`,
 `1e-07` and `0`. A token past float64's range is hashed as `Infinity` or
 `-Infinity`, as CPython writes it.
 
-Go releases before this rule hashed numbers as Go's encoder writes them. The
-Go verifier retries a miss that way, so those rows verify in Go; other
-verifiers are not required to, and Python rejects such a row when its detail
-holds a number the two renderings write differently.
+Go releases before this rule hashed numbers as Go's encoder writes them.
+fasten-core's verifier, which every SDK uses, retries a miss that way, so
+those rows verify in every SDK.
 
 ### §1.4 Canonical form `"2"`: committed detail
 
@@ -300,8 +299,8 @@ break. A prefix leaves a purged head, which verifies (§3).
 ## §3 Verification
 
 The SDKs that verify name it `verify_chain(rows)` (Python),
-`VerifyChain(rows)` (Go) and `verifyChain(rows)` (JS); this spec uses the
-Python name. All follow these steps and give the same result for the same
+`VerifyChain(rows)` (Go), `verifyChain(rows)` (JS) and `fasten::verify_chain`
+(Rust); this spec uses the Python name. All follow these steps and give the same result for the same
 rows.
 
 `verify_chain(rows)`:
@@ -513,7 +512,7 @@ keep an in-memory sequence in this mode; that is exactly what §2.1 forbids.
 ### §8.2 Allocation without sealing
 
 A store MAY allocate `monotonic_seq` (§2.1) for a writer that cannot seal, for
-example the C++ or Swift SDK. Such rows have an empty `hash`;
+example a custom store that does not seal. Such rows have an empty `hash`;
 `verify_chain` treats them as unsealed (§2). The writer MUST log
 `audit_chain_unavailable` once per init, as in §8.1.
 

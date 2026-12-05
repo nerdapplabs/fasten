@@ -805,16 +805,16 @@ mod init_tests {
     #[cfg(feature = "store-postgres")]
     #[test]
     fn a_postgres_dsn_opens_a_postgres_store_on_its_table() {
-        let Some(dsn) = crate::replication_tests::pg::dsn() else { return };
-        let table = crate::replication_tests::pg::table("envdsn");
-        let _drop = crate::replication_tests::pg::DropTable(dsn.clone(), table.clone());
+        let Some(dsn) = crate::pg_test_support::dsn() else { return };
+        let table = crate::pg_test_support::table("envdsn");
+        let _drop = crate::pg_test_support::DropTable(dsn.clone(), table.clone());
         // The scheme in another case, and the table parameter among others.
         let url = dsn.replacen("postgres://", "PostgreSQL://", 1);
         let url = format!("{url}{}table={table}", if url.contains('?') { '&' } else { '?' });
         let e = Engine::new();
         e.init_with_env(config("dsn-c"), &env(&[("FASTEN_AUDIT_DSN", &url)])).unwrap();
         assert!(store_of(&e).unwrap().seals());
-        let n = crate::replication_tests::pg::client(&dsn)
+        let n = crate::pg_test_support::client(&dsn)
             .query("SELECT 1 FROM information_schema.tables WHERE table_name = $1", &[&table])
             .unwrap()
             .len();

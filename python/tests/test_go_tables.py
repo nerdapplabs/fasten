@@ -13,7 +13,6 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
-import sqlite3
 import uuid
 from datetime import datetime, timezone
 
@@ -23,6 +22,7 @@ from fasten.attrs import AuditRow
 from fasten.chain import seal, verify_chain
 from fasten.context import mint_id
 from fasten.store.sqlite import SQLiteStore
+from ._sqlite_tool import sqlite_exec, sqlite_script
 
 _GO_COLUMNS = """
     id             TEXT PRIMARY KEY,
@@ -95,13 +95,11 @@ def go_table(request, tmp_path):
     table = f"go_{uuid.uuid4().hex[:12]}"
     if request.param == "sqlite":
         path = str(tmp_path / "go.db")
-        with sqlite3.connect(path) as conn:
-            conn.executescript(_go_ddl(table, postgres=False))
+        sqlite_script(path, _go_ddl(table, postgres=False))
 
         def insert_as_go(row: AuditRow) -> None:
-            with sqlite3.connect(path) as conn:
-                conn.execute(_GO_INSERT.format(t=table).replace("%s", "?"),
-                             _go_params(row, row.timestamp.strftime("%Y-%m-%dT%H:%M:%S.%fZ")))
+            sqlite_exec(path, _GO_INSERT.format(t=table).replace("%s", "?"),
+                        _go_params(row, row.timestamp.strftime("%Y-%m-%dT%H:%M:%S.%fZ")))
 
         yield SQLiteStore(path, table=table), insert_as_go
         return
@@ -146,8 +144,8 @@ def _go_params(row: AuditRow, ts) -> tuple:
 
 def test_unsealed_row_inserts(go_table):
     store, _ = go_table
-    row = _row()
-    store.insert(row)
+    row = _row(monotonic_seq=1)
+    store.insert_originated(row)
     [got] = store.query(request_id=row.request_id)
     assert got.id == row.id
     assert got.detail_salt is None

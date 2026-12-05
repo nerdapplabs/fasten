@@ -16,15 +16,12 @@ use crate::{
 
 use super::{
     at_seq_sql, chain_row, chain_tips_sql, check_originated, column_seq, non_empty, purge_cutoff, purge_sql,
-    sealed_at, sealed_columns, seq_taken, tip_sql, AuditQuery, AuditSearch, Outcome, RedactGate, RedactionCandidates,
-    missing_required, select_list, Source, Store, CHAIN_COLUMNS, SELECT_COLUMNS,
+    sealed_at, sealed_columns, seq_taken, tip_sql, where_of, detail_column, rendered_detail, wire_row, AuditQuery, AuditSearch, Outcome, RedactGate, RedactionCandidates,
+    added_columns, audit_indexes, audit_table_sql, missing_required, select_list, Source, Store, SELECT_COLUMNS,
 };
 
 /// Row columns a table the Python store created lacks. `migrate` adds them
 /// with the chain columns.
-const ROW_COLUMNS: [(&str, &str); 2] =
-    [("wire_version", "TEXT NOT NULL DEFAULT '1'"), ("pii_in_detail", "INTEGER NOT NULL DEFAULT 0")];
-
 pub struct SqliteStore {
     conn: Mutex<Connection>,
     table: String,
@@ -49,6 +46,83 @@ const SQLITE_READONLY_ROLLBACK: std::os::raw::c_int = 776;
 /// `:memory:`, which are opened as given.
 fn is_plain_path(path: &str) -> bool {
     !(path.starts_with("file:") || path == ":memory:" || path.is_empty())
+}
+
+/// A read-only connection to the database at `path` and the columns of
+/// `table` in it, for a read-only store. A missing file or table is an
+/// error, as is a hot journal a read-only connection cannot roll back.
+pub(crate) fn open_readonly_table(path: &str, table: &str) -> Result<(Connection, Vec<String>), Error> {
+    // Only a file that is not there is missing; a directory this user may
+    // not search is SQLite's permission error.
+    if is_plain_path(path) {
+        if let Err(e) = std::fs::metadata(path) {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                return Err(Error::Store(format!("{path}: no such database file")));
+            }
+        }
+    }
+    let open = || -> Result<(Connection, Vec<String>), Error> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = opened(Connection::open_with_flags(path, flags))?;
+        register_fold(&conn)?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        let have = SqliteStore::table_columns(&conn, table)?;
+        Ok((conn, have))
+    };
+    let (conn, have) = match open() {
+        Err(Error::Sqlite(rusqlite::Error::SqliteFailure(f, _))) if f.extended_code == SQLITE_READONLY_ROLLBACK => {
+            return Err(Error::Store(format!(
+                "{path}: a crashed writer left a hot journal that a read-only open cannot roll back; \
+                 open the database read-write once to recover it"
+            )));
+        }
+        other => other?,
+    };
+    if have.is_empty() {
+        return Err(Error::Store(format!("table {table} does not exist")));
+    }
+    Ok((conn, have))
+}
+
+/// Registers `fasten_fold(text)`, the text lowercased over all of Unicode,
+/// for case-insensitive search: `SQLite`'s own `lower()` folds only ASCII
+/// letters. Anything but text folds to NULL.
+pub(crate) fn register_fold(conn: &Connection) -> rusqlite::Result<()> {
+    use rusqlite::functions::FunctionFlags;
+    use rusqlite::types::ValueRef;
+    conn.create_scalar_function(
+        "fasten_fold",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            Ok(match ctx.get_raw(0) {
+                ValueRef::Text(t) => Some(String::from_utf8_lossy(t).to_lowercase()),
+                _ => None,
+            })
+        },
+    )
+}
+
+/// How long a connection waits for another's lock.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Switch to WAL. The switch takes an exclusive lock, and `SQLite` answers a
+/// connection that already holds a shared lock with `SQLITE_BUSY` at once
+/// rather than through the busy handler (to avoid deadlock), so a handle
+/// opening the file at the same moment can fail it. Retry for as long as
+/// the busy handler would wait.
+fn enable_wal(conn: &Connection) -> Result<(), Error> {
+    let deadline = std::time::Instant::now() + BUSY_TIMEOUT;
+    loop {
+        match conn.execute_batch("PRAGMA journal_mode=WAL;") {
+            Err(rusqlite::Error::SqliteFailure(f, _))
+                if f.code == rusqlite::ErrorCode::DatabaseBusy && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            r => return Ok(r?),
+        }
+    }
 }
 
 /// Create a missing database file with mode 0600, so `SQLite` does not create
@@ -160,14 +234,15 @@ impl SqliteStore {
         validate_table_name(table)?;
 
         create_owner_only(path);
-        let conn = Connection::open(path)?;
+        let conn = opened(Connection::open(path))?;
+        register_fold(&conn)?;
         // Another handle on the same file may hold the write lock while it
         // allocates a seq; wait for it instead of failing with SQLITE_BUSY.
         // rusqlite's default is also 5 s; set here so we don't rely on it.
-        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
 
         if wal && path != ":memory:" {
-            conn.execute_batch("PRAGMA journal_mode=WAL;")?;
+            enable_wal(&conn)?;
         }
 
         let insert_sql = build_insert_sql(table);
@@ -201,36 +276,9 @@ impl SqliteStore {
     /// open, through any mount: the handle would keep returning old pages.
     pub fn open_readonly(path: &str, table: &str) -> Result<Self, Error> {
         validate_table_name(table)?;
-        // Only a file that is not there is missing; a directory this user may
-        // not search is SQLite's permission error.
-        if is_plain_path(path) {
-            if let Err(e) = std::fs::metadata(path) {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    return Err(Error::Store(format!("{path}: no such database file")));
-                }
-            }
-        }
-        let open = |target: &str| -> Result<(Connection, Vec<String>), Error> {
-            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-            let conn = Connection::open_with_flags(target, flags)?;
-            conn.busy_timeout(Duration::from_secs(5))?;
-            let have = Self::table_columns(&conn, table)?;
-            Ok((conn, have))
-        };
-        let (conn, have) = match open(path) {
-            Err(Error::Sqlite(rusqlite::Error::SqliteFailure(f, _))) if f.extended_code == SQLITE_READONLY_ROLLBACK => {
-                return Err(Error::Store(format!(
-                    "{path}: a crashed writer left a hot journal that a read-only open cannot roll back; \
-                     open the database read-write once to recover it"
-                )));
-            }
-            other => other?,
-        };
-        if have.is_empty() {
-            return Err(Error::Store(format!("table {table} does not exist")));
-        }
+        let (conn, have) = open_readonly_table(path, table)?;
         let has = |c: &str| have.iter().any(|h| h.eq_ignore_ascii_case(c));
-        let addable: Vec<_> = ROW_COLUMNS.into_iter().chain(CHAIN_COLUMNS).collect();
+        let addable = added_columns(false);
         let missing = missing_required(&addable, has);
         if !missing.is_empty() {
             return Err(Error::Store(format!("{table} is not an audit table: no {}", missing.join(", "))));
@@ -251,41 +299,6 @@ impl SqliteStore {
 
     fn migrate(&self) -> Result<(), Error> {
         let t = &self.table;
-        let chain = CHAIN_COLUMNS.iter().fold(String::new(), |mut s, (name, def)| {
-            let _ = write!(s, "{name} {def},\n                ");
-            s
-        });
-        let ddl = format!(
-            "CREATE TABLE IF NOT EXISTS {t} (
-                id              TEXT    PRIMARY KEY,
-                wire_version    TEXT    NOT NULL DEFAULT '1',
-                origin_id       TEXT    NOT NULL,
-                monotonic_seq   INTEGER NOT NULL DEFAULT 0,
-                timestamp       TEXT    NOT NULL,
-                code            TEXT    NOT NULL,
-                action          TEXT    NOT NULL DEFAULT '',
-                severity        TEXT    NOT NULL DEFAULT 'info',
-                service_id      TEXT    NOT NULL DEFAULT '',
-                source_node_id  TEXT    NOT NULL DEFAULT '',
-                tenant_id       TEXT,
-                actor           TEXT    NOT NULL DEFAULT '',
-                actor_kind      TEXT    NOT NULL DEFAULT '',
-                target          TEXT    NOT NULL DEFAULT '',
-                category        TEXT    NOT NULL DEFAULT '',
-                domain          TEXT    NOT NULL DEFAULT '',
-                method          TEXT    NOT NULL DEFAULT '',
-                request_id      TEXT    NOT NULL DEFAULT '',
-                detail          TEXT    NOT NULL DEFAULT '{{}}',
-                pii_in_detail   INTEGER NOT NULL DEFAULT 0,
-                shipped_at      TEXT,
-                {chain}UNIQUE (source_node_id, monotonic_seq)
-            );
-            CREATE INDEX IF NOT EXISTS idx_{t}_req  ON {t}(request_id);
-            CREATE INDEX IF NOT EXISTS idx_{t}_code ON {t}(code);
-            CREATE INDEX IF NOT EXISTS idx_{t}_ts   ON {t}(timestamp);
-            CREATE INDEX IF NOT EXISTS idx_{t}_svc  ON {t}(service_id);"
-        );
-
         // Probe first, so opening an up-to-date table takes no write lock.
         let mut guard = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if Self::schema_missing(&guard, t)?.is_nothing() {
@@ -294,10 +307,14 @@ impl SqliteStore {
         // One write transaction, so a second process opening the same old
         // table waits here, then sees what this one added.
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(&ddl)?;
+        tx.execute_batch(&audit_table_sql(t, t, false))?;
         let missing = Self::schema_missing(&tx, t)?;
         for (name, def) in missing.columns {
             tx.execute_batch(&format!("ALTER TABLE {t} ADD COLUMN {name} {def}"))?;
+        }
+        // After the columns: an index may be on one just added.
+        for (_, index) in audit_indexes(t, t, true, false) {
+            tx.execute_batch(&index)?;
         }
         // A table created before the UNIQUE constraint has no index here and
         // may already repeat seqs on a node, so this one is not unique.
@@ -330,17 +347,16 @@ impl SqliteStore {
             node_seq |= first.as_deref() == Some("source_node_id")
                 && second.as_deref() == Some("monotonic_seq");
         }
-        let indexes = ["req", "code", "ts", "svc"]
+        let indexes = audit_indexes(table, bare, true, false)
             .iter()
-            .all(|s| names.iter().any(|n| n.eq_ignore_ascii_case(&format!("idx_{bare}_{s}"))));
+            .all(|(name, _)| names.iter().any(|n| n.eq_ignore_ascii_case(name)));
 
         let mut stmt = conn.prepare("SELECT name FROM pragma_table_info(?1, ?2)")?;
         let have: Vec<String> = stmt
             .query_map([bare, schema], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        let columns = ROW_COLUMNS
+        let columns = added_columns(false)
             .into_iter()
-            .chain(CHAIN_COLUMNS)
             .filter(|(name, _)| !have.iter().any(|h| h.eq_ignore_ascii_case(name)))
             .collect();
         Ok(Missing { table_or_indexes: have.is_empty() || !indexes, node_seq_index: !node_seq, columns })
@@ -405,7 +421,7 @@ impl SqliteStore {
 
     /// Rows read as stored, each with the text of its `detail` column, so
     /// detail numbers are the tokens that were hashed.
-    fn chain_select(&self, sql: &str, params: &[&dyn rusqlite::ToSql]) -> Result<Vec<ChainRow>, Error> {
+    fn chain_select(&self, sql: &str, params: &[&dyn rusqlite::ToSql]) -> Result<Vec<ReplicatedRow>, Error> {
         let guard = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = guard.prepare(sql)?;
         let rows = stmt
@@ -413,123 +429,21 @@ impl SqliteStore {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(stmt);
         drop(guard);
-        rows.iter().map(|(row, detail)| chain_row(row, detail)).collect()
-    }
-
-    /// Rows matching `q`, newest first (timestamp, then seq), at most
-    /// `q.limit` (0 for all) after skipping `q.offset`. Read as stored, so
-    /// detail numbers are exact.
-    pub fn read_rows(&self, q: &AuditQuery) -> Result<Vec<ChainRow>, Error> {
-        let cols = &self.columns;
-        // Unary +: without statistics SQLite would pick the node/seq index
-        // and sort the node's whole history instead of walking idx_ts.
-        let (mut conds, params) = q.conditions("+source_node_id", |n| format!("?{n}"), |n| format!("?{n}"));
-        let mut values: Vec<Box<dyn rusqlite::ToSql>> = params.into_iter().map(|p| Box::new(p) as Box<dyn rusqlite::ToSql>).collect();
-        if q.after_seq > 0 {
-            values.push(Box::new(i64::try_from(q.after_seq).unwrap_or(i64::MAX)));
-            conds.push(format!("monotonic_seq < ?{}", values.len()));
-        }
-        values.push(Box::new(q.sql_limit()));
-        let limit = values.len();
-        values.push(Box::new(i64::try_from(q.offset).unwrap_or(i64::MAX)));
-        let sql = format!(
-            "SELECT {cols} FROM {} {} ORDER BY timestamp DESC, monotonic_seq DESC LIMIT ?{limit} OFFSET ?{}",
-            self.table,
-            where_of(&conds),
-            limit + 1
-        );
-        let refs: Vec<&dyn rusqlite::ToSql> = values.iter().map(AsRef::as_ref).collect();
-        self.chain_select(&sql, &refs)
-    }
-
-    /// How many rows match `q`, ignoring `limit`, `offset` and `after_seq`.
-    pub fn count_rows(&self, q: &AuditQuery) -> Result<u64, Error> {
-        let (conds, params) = q.conditions("+source_node_id", |n| format!("?{n}"), |n| format!("?{n}"));
-        let sql = format!("SELECT COUNT(*) FROM {} {}", self.table, where_of(&conds));
-        let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p as &dyn rusqlite::ToSql).collect();
-        let guard = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let n: i64 = guard.prepare(&sql)?.query_row(refs.as_slice(), |r| r.get(0))?;
-        Ok(n.unsigned_abs())
-    }
-
-    /// Case-insensitive substring search of the `detail` text, newest first.
-    pub fn search_rows(&self, s: &AuditSearch) -> Result<Vec<ChainRow>, Error> {
-        let cols = &self.columns;
-        let mut conds = vec!["COALESCE(timestamp, '') >= ?1".to_string(), "lower(detail) LIKE ?2 ESCAPE '\\'".to_string()];
-        let mut values: Vec<Box<dyn rusqlite::ToSql>> =
-            vec![Box::new(s.since.clone()), Box::new(super::stream::like_pattern(&s.q.to_lowercase()))];
-        if let Some(u) = s.until.as_deref().filter(|u| !u.is_empty()) {
-            values.push(Box::new(u.to_string()));
-            conds.push(format!("COALESCE(timestamp, '') <= ?{}", values.len()));
-        }
-        if let Some(t) = &s.tenant_id {
-            values.push(Box::new(t.clone()));
-            conds.push(format!("tenant_id = ?{}", values.len()));
-        }
-        values.push(Box::new(s.sql_limit()));
-        let sql = format!(
-            "SELECT {cols} FROM {} {} ORDER BY timestamp DESC, monotonic_seq DESC LIMIT ?{}",
-            self.table,
-            where_of(&conds),
-            values.len()
-        );
-        let refs: Vec<&dyn rusqlite::ToSql> = values.iter().map(AsRef::as_ref).collect();
-        self.chain_select(&sql, &refs)
-    }
-
-    /// Row count and first and last timestamp per `(source_node_id,
-    /// service_id, tenant_id)` within `[since, until]`, busiest first.
-    pub fn sources(&self, since: Option<&str>, until: Option<&str>) -> Result<Vec<Source>, Error> {
-        let q = AuditQuery { since: since.map(str::to_string), until: until.map(str::to_string), ..Default::default() };
-        let (conds, params) = q.conditions("source_node_id", |n| format!("?{n}"), |n| format!("?{n}"));
-        let sql = format!(
-            "SELECT source_node_id, service_id, tenant_id, COUNT(*) AS n, MIN(timestamp), MAX(timestamp) \
-             FROM {} {} GROUP BY source_node_id, service_id, tenant_id ORDER BY n DESC, source_node_id, service_id",
-            self.table,
-            where_of(&conds)
-        );
-        let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p as &dyn rusqlite::ToSql).collect();
-        let guard = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut stmt = guard.prepare(&sql)?;
-        let out = stmt
-            .query_map(refs.as_slice(), |r| {
-                Ok(Source {
-                    source_node_id: r.get(0)?,
-                    service_id: r.get(1)?,
-                    tenant_id: r.get(2)?,
-                    rows: r.get::<_, i64>(3)?.unsigned_abs(),
-                    first_seen: r.get(4)?,
-                    last_seen: r.get(5)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(out)
-    }
-
-    /// The node's newest `limit` rows by `monotonic_seq`, oldest first, read
-    /// as stored: the doctor's chain sample. Ordering by seq, not time, so a
-    /// clock step back does not read as a break.
-    pub fn chain_tail(&self, source_node_id: &str, limit: u32) -> Result<Vec<ChainRow>, Error> {
-        let cols = &self.columns;
-        let sql = format!(
-            "SELECT {cols} FROM {} WHERE source_node_id = ?1 ORDER BY monotonic_seq DESC LIMIT ?2",
-            self.table
-        );
-        let mut rows = self.chain_select(&sql, &[&source_node_id, &i64::from(limit)])?;
-        rows.reverse();
-        Ok(rows)
+        rows.iter().map(|(row, detail)| flagged(row, detail)).collect()
     }
 
     /// Write `row`, with `detail` as the text of its detail column or, when
     /// `None`, `row.detail` as `serde_json` renders it. A stored id is left
     /// as it is.
     fn put(&self, row: &Row, detail: Option<&str>) -> Result<Outcome, Error> {
+        let row = &wire_row(row)?;
+        let given = detail;
         let cols = &self.columns;
         let rendered;
         let detail = if let Some(text) = detail {
             text
         } else {
-            rendered = serde_json::to_string(&row.detail)?;
+            rendered = rendered_detail(row)?;
             &rendered
         };
         let mut guard = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -555,7 +469,7 @@ impl SqliteStore {
             if let Some(other) = other {
                 return Err(seq_taken(row, &other));
             }
-            insert_row(&tx, &self.insert_sql, row, seq, detail)?;
+            written(insert_row(&tx, &self.insert_sql, row, seq, detail)?, row)?;
             Outcome::Inserted(row.clone())
         } else {
             check_originated(row)?;
@@ -574,8 +488,8 @@ impl SqliteStore {
                 .query_row(&tip_sql(&self.table, "?1"), rusqlite::params![row.source_node_id], |r| r.get(0))
                 .optional()?;
             let prev_hash = tip.as_deref().unwrap_or(crate::chain::GENESIS);
-            let sealed = sealed_at(row, seq, prev_hash)?;
-            insert_row(&tx, &self.insert_sql, &sealed, seq, detail)?;
+            let sealed = sealed_at(row, seq, prev_hash, given)?;
+            written(insert_row(&tx, &self.insert_sql, &sealed, seq, detail)?, row)?;
             Outcome::Inserted(sealed)
         };
         tx.commit()?;
@@ -615,12 +529,128 @@ fn placeholders(from: usize, n: usize) -> String {
 }
 
 impl Store for SqliteStore {
+    /// Rows matching `q`, newest first (timestamp, then seq), at most
+    /// `q.limit` (0 for all) after skipping `q.offset`. Read as stored, so
+    /// detail numbers are exact.
+    fn read_rows(&self, q: &AuditQuery) -> Result<Vec<ReplicatedRow>, Error> {
+        let cols = &self.columns;
+        // Unary +: without statistics SQLite would pick the node/seq index
+        // and sort the node's whole history instead of walking idx_ts.
+        let (mut conds, params) = q.conditions("+source_node_id", |n| format!("?{n}"), |n| format!("?{n}"));
+        let mut values: Vec<Box<dyn rusqlite::ToSql>> = params.into_iter().map(|p| Box::new(p) as Box<dyn rusqlite::ToSql>).collect();
+        if q.after_seq > 0 {
+            values.push(Box::new(i64::try_from(q.after_seq).unwrap_or(i64::MAX)));
+            conds.push(format!("monotonic_seq < ?{}", values.len()));
+        }
+        values.push(Box::new(q.sql_limit()));
+        let limit = values.len();
+        values.push(Box::new(i64::try_from(q.offset).unwrap_or(i64::MAX)));
+        let sql = format!(
+            "SELECT {cols} FROM {} {} ORDER BY timestamp DESC, monotonic_seq DESC LIMIT ?{limit} OFFSET ?{}",
+            self.table,
+            where_of(&conds),
+            limit + 1
+        );
+        let refs: Vec<&dyn rusqlite::ToSql> = values.iter().map(AsRef::as_ref).collect();
+        self.chain_select(&sql, &refs)
+    }
+
+    /// How many rows match `q`, ignoring `limit`, `offset` and `after_seq`.
+    fn count_rows(&self, q: &AuditQuery) -> Result<u64, Error> {
+        let (conds, params) = q.conditions("+source_node_id", |n| format!("?{n}"), |n| format!("?{n}"));
+        let sql = format!("SELECT COUNT(*) FROM {} {}", self.table, where_of(&conds));
+        let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p as &dyn rusqlite::ToSql).collect();
+        let guard = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let n: i64 = guard.prepare(&sql)?.query_row(refs.as_slice(), |r| r.get(0))?;
+        Ok(n.unsigned_abs())
+    }
+
+    /// Case-insensitive substring search of the `detail` text, newest first.
+    fn search_rows(&self, s: &AuditSearch) -> Result<Vec<ReplicatedRow>, Error> {
+        if super::term_matches_nothing(&s.q) {
+            return Ok(Vec::new());
+        }
+        let cols = &self.columns;
+        let mut conds = vec!["COALESCE(timestamp, '') >= ?1".to_string(), "fasten_fold(detail) LIKE ?2 ESCAPE '\\'".to_string()];
+        let mut values: Vec<Box<dyn rusqlite::ToSql>> =
+            vec![Box::new(s.since.clone()), Box::new(super::stream::like_pattern(&s.q.to_lowercase()))];
+        if let Some(u) = s.until.as_deref().filter(|u| !u.is_empty()) {
+            values.push(Box::new(u.to_string()));
+            conds.push(format!("COALESCE(timestamp, '') <= ?{}", values.len()));
+        }
+        if let Some(t) = &s.tenant_id {
+            values.push(Box::new(t.clone()));
+            conds.push(format!("tenant_id = ?{}", values.len()));
+        }
+        values.push(Box::new(s.sql_limit()));
+        let sql = format!(
+            "SELECT {cols} FROM {} {} ORDER BY timestamp DESC, monotonic_seq DESC LIMIT ?{}",
+            self.table,
+            where_of(&conds),
+            values.len()
+        );
+        let refs: Vec<&dyn rusqlite::ToSql> = values.iter().map(AsRef::as_ref).collect();
+        self.chain_select(&sql, &refs)
+    }
+
+    /// Row count and first and last timestamp per `(source_node_id,
+    /// service_id, tenant_id)` within `[since, until]`, busiest first.
+    fn sources(&self, since: Option<&str>, until: Option<&str>) -> Result<Vec<Source>, Error> {
+        let q = AuditQuery { since: since.map(str::to_string), until: until.map(str::to_string), ..Default::default() };
+        let (conds, params) = q.conditions("source_node_id", |n| format!("?{n}"), |n| format!("?{n}"));
+        let sql = format!(
+            "SELECT source_node_id, service_id, tenant_id, COUNT(*) AS n, MIN(timestamp), MAX(timestamp) \
+             FROM {} {} GROUP BY source_node_id, service_id, tenant_id ORDER BY n DESC, source_node_id, service_id",
+            self.table,
+            where_of(&conds)
+        );
+        let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p as &dyn rusqlite::ToSql).collect();
+        let guard = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = guard.prepare(&sql)?;
+        let out = stmt
+            .query_map(refs.as_slice(), |r| {
+                Ok(Source {
+                    source_node_id: r.get(0)?,
+                    service_id: r.get(1)?,
+                    tenant_id: r.get(2)?,
+                    rows: r.get::<_, i64>(3)?.unsigned_abs(),
+                    first_seen: r.get(4)?,
+                    last_seen: r.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(out)
+    }
+
+    /// The node's newest `limit` rows by `monotonic_seq`, oldest first, read
+    /// as stored: the doctor's chain sample. Ordering by seq, not time, so a
+    /// clock step back does not read as a break.
+    fn chain_tail(&self, source_node_id: &str, limit: u32) -> Result<Vec<ReplicatedRow>, Error> {
+        let cols = &self.columns;
+        let sql = format!(
+            "SELECT {cols} FROM {} WHERE source_node_id = ?1 ORDER BY monotonic_seq DESC LIMIT ?2",
+            self.table
+        );
+        let mut rows = self.chain_select(&sql, &[&source_node_id, &i64::from(limit)])?;
+        rows.reverse();
+        Ok(rows)
+    }
+
     fn insert(&self, row: &Row) -> Result<(), Error> {
         self.put(row, None).map(|_| ())
     }
 
+    fn insert_text(&self, row: &Row, detail: &str) -> Result<(), Error> {
+        self.put(row, Some(&detail_column(row, detail)?)).map(|_| ())
+    }
+
     fn insert_stored(&self, row: &Row) -> Result<Row, Error> {
-        self.put(row, None)?.stored(row)
+        self.put(row, None)?.stored(&wire_row(row)?)
+    }
+
+    fn insert_stored_text(&self, row: &Row, detail: &str) -> Result<(Row, String), Error> {
+        let detail = detail_column(row, detail)?;
+        self.put(row, Some(&detail))?.stored_text(&wire_row(row)?, &detail)
     }
 
     fn insert_sealed(&self, row: &ChainRow, pii_in_detail: bool) -> Result<(), Error> {
@@ -735,11 +765,12 @@ impl Store for SqliteStore {
         let guard = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let map = |r: &rusqlite::Row| Ok((row_from_sqlite(r)?, r.get::<_, String>(18)?));
         let rows = match origin {
-            // Unary + keeps SQLite off the (node, seq) index, which would walk
-            // the node's whole history, as the Python store does.
+            // Unary + keeps SQLite off the (node, seq) and service indexes,
+            // which would walk everything the node or service ever wrote;
+            // the partial unshipped index holds only the rows to ship.
             Some((service_id, node)) => guard
                 .prepare_cached(&format!(
-                    "SELECT {cols} FROM {t} WHERE shipped_at IS NULL AND service_id = ?1 \
+                    "SELECT {cols} FROM {t} WHERE shipped_at IS NULL AND +service_id = ?1 \
                      AND +source_node_id = ?2 AND origin_id = id ORDER BY monotonic_seq ASC LIMIT ?3"
                 ))?
                 .query_map(rusqlite::params![service_id, node, limit], map)?
@@ -752,9 +783,7 @@ impl Store for SqliteStore {
                 .collect::<rusqlite::Result<Vec<_>>>()?,
         };
         drop(guard);
-        rows.iter()
-            .map(|(row, detail)| Ok(ReplicatedRow { row: chain_row(row, detail)?, pii_in_detail: row.pii_in_detail }))
-            .collect()
+        rows.iter().map(|(row, detail)| flagged(row, detail)).collect()
     }
 
     fn ingest_replicated(&self, rows: &[ReplicatedRow], local_node_id: Option<&str>) -> Result<IngestResult, Error> {
@@ -953,6 +982,25 @@ impl IngestTx for Ingest<'_> {
 }
 
 /// Insert `row` at `seq`, with `detail` as the text of its detail column.
+/// `put` holds the write lock and found no row with the id, so an insert
+/// that wrote nothing was dropped by the database (a trigger, say). Returning
+/// the row as stored would lose it, and sending it again is dropped too.
+fn written(n: usize, row: &Row) -> Result<(), Error> {
+    if n == 0 {
+        return Err(Error::RowRejected(format!("row {}: not inserted and not stored", row.id)));
+    }
+    Ok(())
+}
+
+/// The connection, or the open error without the message rusqlite adds,
+/// which ends in the path: a DSN taken for a path can carry a password.
+pub(crate) fn opened(conn: rusqlite::Result<Connection>) -> Result<Connection, Error> {
+    conn.map_err(|e| match e {
+        rusqlite::Error::SqliteFailure(code, _) => Error::Sqlite(rusqlite::Error::SqliteFailure(code, None)),
+        e => Error::Sqlite(e),
+    })
+}
+
 fn insert_row(conn: &Connection, insert_sql: &str, row: &Row, seq: i64, detail: &str) -> Result<usize, Error> {
     let pii: i64 = i64::from(row.pii_in_detail);
     let mut stmt = conn.prepare_cached(insert_sql)?;
@@ -1077,18 +1125,15 @@ fn seq_column(r: &rusqlite::Row, idx: usize, owner: &str) -> rusqlite::Result<u6
     })
 }
 
-fn where_of(conds: &[String]) -> String {
-    if conds.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {}", conds.join(" AND "))
-    }
+/// A stored row as hashed, with its `pii_in_detail`, which the hash leaves out.
+fn flagged(row: &Row, detail: &str) -> Result<ReplicatedRow, Error> {
+    Ok(ReplicatedRow { row: chain_row(row, detail)?, pii_in_detail: row.pii_in_detail })
 }
 
 /// Map a rusqlite `Row` (column order from our SELECT) to a `Row` struct.
 fn row_from_sqlite(r: &rusqlite::Row) -> rusqlite::Result<Row> {
     let detail_str: String = r.get(18)?;
-    let detail = serde_json::from_str(&detail_str).unwrap_or(serde_json::Value::Null);
+    let detail = super::detail_value(&detail_str);
     let pii: i64 = r.get(19)?;
     let id: String = r.get(0)?;
     let seq = seq_column(r, 3, &format!("row {id}"))?;
@@ -1155,6 +1200,63 @@ mod tests {
         }
     }
 
+    /// A database that cannot be opened is reported without its path: a DSN
+    /// taken for a path can carry a password.
+    #[test]
+    fn a_failed_open_leaves_out_the_path() {
+        let path = "/no-such-dir/postgres:/u:pw@h/db";
+        let audit = SqliteStore::open(path, "audit_log", false).err().unwrap().to_string();
+        let stream = crate::store::stream_sqlite::SqliteStreamStore::open(path, "api_log", false)
+            .err()
+            .unwrap()
+            .to_string();
+        let readonly = SqliteStore::open_readonly("file:/no-such-dir/u:pw@h/db?mode=ro", "audit_log")
+            .err()
+            .unwrap()
+            .to_string();
+        for e in [audit, stream, readonly] {
+            assert!(!e.contains("pw@h"), "{e}");
+            assert!(e.to_lowercase().contains("unable to open the database file"), "{e}");
+        }
+    }
+
+    static TRACED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    fn traced(sql: &str) {
+        TRACED.lock().unwrap().push(sql.to_string());
+    }
+
+    /// Node-filtered reads keep their own indexes: the scoped unshipped list
+    /// walks `unshipped`, a read by node walks `ts` rather than sorting the
+    /// node's whole history off the node/seq index (hence the unary `+`),
+    /// and the chain tail and seq allocation use the node/seq index.
+    #[test]
+    fn node_filtered_reads_keep_their_own_indexes() {
+        let store = SqliteStore::open(":memory:", "audit_log", false).unwrap();
+        store.conn.lock().unwrap().trace(Some(traced));
+        store.list_unshipped_sealed(50, Some(("svc", "node-1"))).unwrap();
+        store.read_rows(&AuditQuery { source_node_id: Some("node-1".into()), ..Default::default() }).unwrap();
+        store.chain_tail("node-1", 50).unwrap();
+        store.insert(&make_row("evt-plan", "TEST")).unwrap();
+        store.conn.lock().unwrap().trace(None);
+        let sql = TRACED.lock().unwrap().clone();
+        let plan = |needle: &str| -> String {
+            let stmt = sql.iter().find(|s| s.contains(needle)).unwrap_or_else(|| panic!("no SQL with {needle}: {sql:?}"));
+            let c = store.conn.lock().unwrap();
+            let mut q = c.prepare(&format!("EXPLAIN QUERY PLAN {stmt}")).unwrap();
+            q.query_map([], |r| r.get::<_, String>(3)).unwrap().map(Result::unwrap).collect::<Vec<_>>().join(" ")
+        };
+        let node_seq = |p: &str| p.contains("sqlite_autoindex_audit_log") || p.contains("node_seq");
+        let unshipped = plan("shipped_at IS NULL");
+        assert!(unshipped.contains("idx_audit_log_unshipped"), "{unshipped}");
+        let read = plan("ORDER BY timestamp DESC");
+        assert!(read.contains("idx_audit_log_ts") && !node_seq(&read), "{read}");
+        let tail = plan("ORDER BY monotonic_seq DESC LIMIT");
+        assert!(node_seq(&tail), "{tail}");
+        let alloc = plan("COALESCE(MAX(monotonic_seq), 0) + 1");
+        assert!(node_seq(&alloc), "{alloc}");
+    }
+
     #[test]
     fn open_memory_and_insert() {
         let store = SqliteStore::open(":memory:", "audit_log", false).unwrap();
@@ -1178,6 +1280,25 @@ mod tests {
         let row = make_row("evt-idem-001", "TEST");
         store.insert(&row).unwrap();
         store.insert(&row).unwrap(); // ON CONFLICT (id) DO NOTHING, no error
+    }
+
+    /// An insert the database drops without an error, here by a trigger,
+    /// writes nothing; returning the row as stored would lose it.
+    #[test]
+    fn an_insert_that_writes_nothing_fails() {
+        let store = SqliteStore::open(":memory:", "audit_log", false).unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("CREATE TRIGGER drop_all BEFORE INSERT ON audit_log BEGIN SELECT RAISE(IGNORE); END")
+            .unwrap();
+        for seq in [0, 7] {
+            let row = Row { monotonic_seq: seq, ..make_row(&format!("evt-dropped-{seq}"), "TEST") };
+            let err = store.insert_stored(&row).unwrap_err().to_string();
+            assert!(err.contains("not inserted and not stored"), "{err}");
+        }
+        assert!(store.chain_rows(&Filter::default()).unwrap().is_empty());
     }
 
     #[test]
@@ -1914,6 +2035,47 @@ mod tests {
     }
 
     #[cfg(unix)]
+    /// Many handles opening one file at once, new or in rollback-journal
+    /// mode, all open: the switch to WAL must wait for the others.
+    #[test]
+    fn concurrent_opens_of_one_file_all_succeed() {
+        for legacy in [false, true] {
+            for round in 0..20 {
+                let db = TempDb::new(&format!("conc_open_{legacy}_{round}"));
+                if legacy {
+                    Connection::open(&db.0)
+                        .unwrap()
+                        .execute_batch(
+                            "CREATE TABLE audit_log (id TEXT PRIMARY KEY, origin_id TEXT NOT NULL,
+                             monotonic_seq INTEGER NOT NULL DEFAULT 0, timestamp TEXT NOT NULL,
+                             code TEXT NOT NULL, action TEXT NOT NULL DEFAULT '',
+                             severity TEXT NOT NULL DEFAULT 'info', service_id TEXT NOT NULL DEFAULT '',
+                             source_node_id TEXT NOT NULL DEFAULT '', tenant_id TEXT,
+                             actor TEXT NOT NULL DEFAULT '', actor_kind TEXT NOT NULL DEFAULT '',
+                             target TEXT NOT NULL DEFAULT '', category TEXT NOT NULL DEFAULT '',
+                             domain TEXT NOT NULL DEFAULT '', method TEXT NOT NULL DEFAULT '',
+                             request_id TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '{}',
+                             shipped_at TEXT)",
+                        )
+                        .unwrap();
+                }
+                let go = std::sync::Barrier::new(16);
+                let failed: Vec<String> = std::thread::scope(|s| {
+                    let handles: Vec<_> = (0..16)
+                        .map(|_| {
+                            s.spawn(|| {
+                                go.wait();
+                                SqliteStore::open(&db.0, "audit_log", true).err().map(|e| e.to_string())
+                            })
+                        })
+                        .collect();
+                    handles.into_iter().filter_map(|h| h.join().unwrap()).collect()
+                });
+                assert!(failed.is_empty(), "legacy={legacy} round {round}: {failed:?}");
+            }
+        }
+    }
+
     #[test]
     fn file_uri_immutable_forms() {
         for (value, creates) in [("TRUE", false), ("7", false), ("0", true), ("off", true)] {

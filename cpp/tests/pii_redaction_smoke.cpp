@@ -2,6 +2,11 @@
 #include "fasten.hpp"
 #include "fasten_store_sqlite.hpp"
 
+// The tests read the file directly, from a forked child (see Db).
+#include <sqlite3.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -35,25 +40,50 @@ fasten::Row make_row(const std::string& id, const std::string& code, const std::
     return r;
 }
 
+// Reads and writes the file through the system libsqlite3, each from a
+// forked child: fasten-core carries its own SQLite, and two SQLite libraries
+// in one process do not see each other's locks.
 struct Db {
-    sqlite3* db = nullptr;
-    explicit Db(const std::string& path) { sqlite3_open(path.c_str(), &db); }
-    ~Db() { sqlite3_close(db); }
+    std::string path;
+    explicit Db(std::string p) : path(std::move(p)) {}
 
-    std::string text(const std::string& sql) {
-        sqlite3_stmt* q = nullptr;
-        sqlite3_prepare_v2(db, sql.c_str(), -1, &q, nullptr);
+    // Runs `sql` in a child; returns the first column of the first row, and
+    // fails the test if it does not succeed.
+    std::string run(const std::string& sql, bool want_row) {
+        int fds[2];
+        { int rc = pipe(fds); assert(rc == 0); (void)rc; }
+        const pid_t pid = fork();
+        if (pid == 0) {
+            close(fds[0]);
+            sqlite3* db = nullptr;
+            int rc = sqlite3_open(path.c_str(), &db);
+            std::string out;
+            if (rc == SQLITE_OK && want_row) {
+                sqlite3_stmt* q = nullptr;
+                rc = sqlite3_prepare_v2(db, sql.c_str(), -1, &q, nullptr);
+                if (rc == SQLITE_OK && sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0))
+                    out = reinterpret_cast<const char*>(sqlite3_column_text(q, 0));
+                sqlite3_finalize(q);
+            } else if (rc == SQLITE_OK) {
+                rc = sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr);
+            }
+            sqlite3_close(db);
+            (void)!write(fds[1], out.data(), out.size());
+            _exit(rc == SQLITE_OK ? 0 : 1);
+        }
+        close(fds[1]);
         std::string out;
-        if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0))
-            out = reinterpret_cast<const char*>(sqlite3_column_text(q, 0));
-        sqlite3_finalize(q);
+        char buf[4096];
+        ssize_t n;
+        while ((n = read(fds[0], buf, sizeof buf)) > 0) out.append(buf, static_cast<size_t>(n));
+        close(fds[0]);
+        int status = 0;
+        waitpid(pid, &status, 0);
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
         return out;
     }
-    void exec(const std::string& sql) {
-        int rc = sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr);
-        assert(rc == SQLITE_OK);
-        (void)rc;
-    }
+    std::string text(const std::string& sql) { return run(sql, true); }
+    void exec(const std::string& sql) { run(sql, false); }
     std::string detail(const std::string& id) {
         return text("SELECT detail FROM audit_log WHERE id = '" + id + "'");
     }
@@ -125,7 +155,7 @@ void test_redacts_expired_pii_rows() {
         assert(reported);
 
         // Again: nothing left to redact, no new records.
-        assert(fasten::redact_expired(store, clock_type::now() - days(30)).empty());
+        { auto redacted = fasten::redact_expired(store, clock_type::now() - days(30)); assert(redacted.empty()); (void)redacted; }
         assert(db.text("SELECT COUNT(*) FROM audit_log") == "7");
 
         // redact_rows is idempotent and never touches a form-"1" row.

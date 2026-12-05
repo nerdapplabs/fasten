@@ -13,6 +13,7 @@ import pytest
 from fasten.attrs import AuditRow
 from fasten.chain import verify_chain
 from fasten.store.sqlite import SQLiteStore
+from ._sqlite_tool import sqlite_exec
 
 
 def _unsealed(i: int, *, service_id: str = "svc-a", node: str = "node-1") -> AuditRow:
@@ -63,7 +64,7 @@ def test_two_services_share_one_node_sequence(store):
 
 def test_distinct_nodes_keep_independent_sequences(store):
     a = store.allocate_and_insert_originated(_unsealed(1, node="node-1"))
-    b = store.allocate_and_insert_originated(_unsealed(1, node="node-2"))
+    b = store.allocate_and_insert_originated(_unsealed(2, node="node-2"))
     assert a.monotonic_seq == b.monotonic_seq == 1
     assert verify_chain(store.query(limit=10)).ok
 
@@ -130,7 +131,7 @@ def test_unsealed_rows_still_occupy_their_sequence(store):
     import dataclasses
     unsealed = dataclasses.replace(_unsealed(99), monotonic_seq=42)
     assert unsealed.hash == ""
-    store._insert_row(unsealed)                       # no sealing
+    store.insert_originated(unsealed)                 # no sealing
 
     nxt = store.allocate_and_insert_originated(_unsealed(1))
     assert nxt.monotonic_seq == 43, (
@@ -146,7 +147,7 @@ def test_prev_hash_skips_unsealed_tip(store):
     """prev_hash must chain from the last SEALED row, not the last row."""
     import dataclasses
     first = store.allocate_and_insert_originated(_unsealed(1))
-    store._insert_row(dataclasses.replace(_unsealed(98), monotonic_seq=500))
+    store.insert_originated(dataclasses.replace(_unsealed(98), monotonic_seq=500))
     third = store.allocate_and_insert_originated(_unsealed(2))
     assert third.monotonic_seq == 501, "seq ignored the unsealed row"
     assert third.prev_hash == first.hash, "chained from an unsealed row"
@@ -206,16 +207,16 @@ def test_redact_expired_redacts_unsealed_rows_and_skips_sealed_form_1(store, cap
         _unsealed(5), code="USER_EXPORTED", timestamp=old,
         detail={"email": "l@m.n"}, monotonic_seq=8,
         canonical_form_id="1", prev_hash="genesis", hash="f" * 64)
-    store._insert_row(unsealed)
-    store._insert_row(legacy)
+    store.insert_originated(unsealed)
+    store.insert_replicated(legacy)
 
-    with caplog.at_level(logging.WARNING, logger="fasten.store.sqlite"):
+    with caplog.at_level(logging.WARNING, logger="fasten.store.core"):
         redacted = store.redact_expired(
             before=datetime.now(timezone.utc) - timedelta(days=30),
             codes=["USER_EXPORTED"])
     assert redacted == [unsealed.id]
     warnings = [r.getMessage() for r in caplog.records
-                if r.name == "fasten.store.sqlite"]
+                if r.name == "fasten.store.core"]
     assert len(warnings) == 1 and " 1 row(s) " in warnings[0], warnings
 
     rows = {r.id: r for r in store.query(limit=10)}
@@ -234,14 +235,14 @@ def test_redact_expired_unsealed_rows_only_logs_no_warning(store, caplog):
     unsealed = dataclasses.replace(
         _unsealed(4), code="USER_EXPORTED", timestamp=old,
         detail={"email": "u@v.w"}, monotonic_seq=7)
-    store._insert_row(unsealed)
+    store.insert_originated(unsealed)
 
-    with caplog.at_level(logging.WARNING, logger="fasten.store.sqlite"):
+    with caplog.at_level(logging.WARNING, logger="fasten.store.core"):
         redacted = store.redact_expired(
             before=datetime.now(timezone.utc) - timedelta(days=30),
             codes=["USER_EXPORTED"])
     assert redacted == [unsealed.id]
-    assert [r for r in caplog.records if r.name == "fasten.store.sqlite"] == []
+    assert [r for r in caplog.records if r.name == "fasten.store.core"] == []
 
 
 # The table go/store.go creates: detail_salt and detail_commitment are
@@ -265,15 +266,19 @@ CREATE TABLE fasten_audit (
 """
 
 
-@pytest.fixture()
-def go_table_store():
+def _go_table() -> str:
     import sqlite3
     path = os.path.join(tempfile.mkdtemp(), "audit.db")
     conn = sqlite3.connect(path)
     conn.execute(_GO_SQLITE_DDL)
     conn.commit()
     conn.close()
-    return SQLiteStore(path=path, table="fasten_audit")
+    return path
+
+
+@pytest.fixture()
+def go_table_store():
+    return SQLiteStore(path=_go_table(), table="fasten_audit")
 
 
 def test_redact_rows_on_a_go_created_table(go_table_store):
@@ -285,7 +290,7 @@ def test_redact_rows_on_a_go_created_table(go_table_store):
     # An unsealed row as the core-backed SDKs write it: no salt, no commitment.
     unsealed = dataclasses.replace(
         _unsealed(2), monotonic_seq=2, detail_salt="", detail_commitment="")
-    store._insert_row(unsealed)
+    store.insert_originated(unsealed)
 
     assert store.redact_rows(ids=[sealed.id, unsealed.id]) == [sealed.id, unsealed.id]
 
@@ -299,26 +304,18 @@ def test_redact_rows_on_a_go_created_table(go_table_store):
         codes=["USER_CREATED"]) == []
 
 
-def test_failed_redact_update_leaves_no_open_transaction(go_table_store):
-    """A failed UPDATE must not leave the connection holding SQLite's write
-    lock, or every other writer gets "database is locked"."""
-    import sqlite3
-    store = go_table_store
+def test_failed_redact_update_leaves_no_open_transaction():
+    """A failed UPDATE must not leave the store holding SQLite's write lock,
+    or every other writer gets "database is locked"."""
+    path = _go_table()
+    store = SQLiteStore(path=path, table="fasten_audit")
     sealed = store.allocate_and_insert_originated(_unsealed(1))
-    conn = store._connect()
-    conn.execute(
-        "CREATE TRIGGER fail_redact BEFORE UPDATE ON fasten_audit "
-        "BEGIN SELECT RAISE(ABORT, 'forced'); END")
-    conn.commit()
+    sqlite_exec(path, "CREATE TRIGGER fail_redact BEFORE UPDATE ON fasten_audit "
+                      "BEGIN SELECT RAISE(ABORT, 'forced'); END")
 
-    with pytest.raises(sqlite3.DatabaseError, match="forced"):
+    with pytest.raises(Exception, match="forced"):
         store.redact_rows(ids=[sealed.id])
-    assert not conn.in_transaction
 
-    other = sqlite3.connect(store._path, timeout=0)
-    try:
-        other.execute("DROP TRIGGER fail_redact")
-        other.commit()
-    finally:
-        other.close()
+    # Another writer gets the lock: the failed UPDATE left none held.
+    sqlite_exec(path, "DROP TRIGGER fail_redact")
     assert {r.id: r for r in store.query(limit=10)}[sealed.id].detail == {"n": 1}

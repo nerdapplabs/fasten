@@ -2,13 +2,7 @@
 // Row shapes and SQL shared by the bundled stores.
 import { AuditRowRejectedError } from "../audit_queue.js";
 import { canonicalTS } from "../canonical_ts.js";
-import {
-	bigintReviver,
-	ChainError,
-	parseJson,
-	toChainRow,
-	wireTimestamp,
-} from "../chain.js";
+import { bigintReviver, parseJson, wireTimestamp } from "../chain.js";
 
 /**
  * A purge or redaction cutoff as the canonical timestamp text the stored
@@ -75,50 +69,6 @@ export function mapRow(r) {
 	};
 }
 
-// The columns a chain row is read from.
-export const CHAIN_COLUMNS =
-	"id, wire_version, origin_id, monotonic_seq, timestamp, code, action, severity, service_id, source_node_id, tenant_id, actor, actor_kind, target, category, domain, method, request_id, detail, shipped_at, canonical_form_id, prev_hash, hash, detail_salt, detail_commitment, pii_in_detail";
-
-/**
- * A row selected as CHAIN_COLUMNS, with detail parsed from the column text,
- * so its numbers are the tokens that were hashed. Throws ChainError naming
- * the store and the row when it cannot be read.
- * @param {string} store
- * @param {Record<string,unknown>} r
- */
-export function chainRow(store, r) {
-	try {
-		return toChainRow({
-			...r,
-			monotonic_seq: Number(r.monotonic_seq),
-			detail: parseJson(r.detail),
-			pii_in_detail: Number(r.pii_in_detail) === 1,
-		});
-	} catch (err) {
-		throw new ChainError(`fasten ${store}: row ${r.id}: ${err.message}`);
-	}
-}
-
-/**
- * Each node's latest sealed row, one walk of the (source_node_id,
- * monotonic_seq) index per node. The same query as the Rust and Python
- * stores, in Postgres and SQLite.
- * @param {string} t
- */
-export function chainTipsSQL(t) {
-	return (
-		`SELECT source_node_id, monotonic_seq, hash FROM ${t} JOIN (` +
-		`WITH RECURSIVE nodes(node) AS (SELECT MIN(source_node_id) FROM ${t} UNION ALL ` +
-		`SELECT (SELECT MIN(source_node_id) FROM ${t} WHERE source_node_id > node) ` +
-		`FROM nodes WHERE node IS NOT NULL) ` +
-		`SELECT node, (SELECT monotonic_seq FROM ${t} WHERE source_node_id = node ` +
-		`AND hash <> '' ORDER BY monotonic_seq DESC LIMIT 1) AS seq ` +
-		`FROM nodes WHERE node IS NOT NULL) AS tip ` +
-		`ON source_node_id = tip.node AND monotonic_seq = tip.seq ` +
-		`WHERE hash <> '' ORDER BY source_node_id, id`
-	);
-}
-
 // A row's detail: an object as it is, a string read as JSON text (it must
 // be an object), a missing one {}.
 function _detail(row) {
@@ -177,20 +127,6 @@ export function snakeRow(row) {
 		detail_salt: row.detail_salt ?? row.detailSalt ?? null,
 		detail_commitment: row.detail_commitment ?? row.detailCommitment ?? null,
 	};
-}
-
-/** @param {string} id */
-export function differs(id) {
-	return new AuditRowRejectedError(
-		`row ${id}: differs from the stored row with that id`,
-	);
-}
-
-/** @param {{ id: string, monotonic_seq: number, source_node_id: string }} r @param {string} holder */
-export function seqHeld(r, holder) {
-	return new AuditRowRejectedError(
-		`row ${r.id}: seq ${r.monotonic_seq} on node ${JSON.stringify(r.source_node_id)} is held by row ${holder}`,
-	);
 }
 
 /**

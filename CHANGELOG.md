@@ -37,11 +37,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   the first schema of a non-default `search_path` now open. Before, the
   first open failed with "column already exists".
 - Go: a Postgres audit table whose `timestamp` and `shipped_at` columns are
-  text, as the Python SDK and fasten-core create them, keeps those columns.
-  Go used to convert them to `TIMESTAMPTZ` when it opened the table, after
-  which fasten-core could no longer read or write it. Go now reads and writes
-  text timestamps in the same form the other SDKs use. Tables Go creates
-  still use `TIMESTAMPTZ`.
+  text, as every SDK creates them, keeps those columns, and Go reads and
+  writes them in the same form the other SDKs use.
 - Go: a timestamp outside the years 1 to 9999 is refused when it would be
   written as text (SQLite, or a PostgreSQL text column): it has no
   canonical text form, and once stored, every later read of the table
@@ -231,7 +228,7 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ### Added: opening an audit table read-only in fasten-core
 
-- fasten-core: `fasten_store_open_readonly` opens an existing table without
+- fasten-core: `fasten_store_connect_readonly` opens an existing table without
   creating or altering anything, and every write through it fails, so a
   verifier or an auditor can run with read-only credentials. A missing file
   or table is an error rather than a new empty table, and so is a table
@@ -259,6 +256,458 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   times are stored as the instants they name, and the row is sealed and
   read back in the wire form, so its chain verifies whatever the session's
   time zone. On such a table a time that is not RFC 3339 is refused.
+
+### Changed: opening a fasten-core store and installing its drainer (breaking for C callers)
+
+- fasten-core: `fasten_store_connect` replaces `fasten_store_open`. It takes
+  an options JSON (`{"wal": false}` turns off SQLite's WAL) and, like
+  `fasten_store_connect_readonly`, sets the handle through an out pointer
+  and returns an error code:
+  `FASTEN_ERR_BAD_TABLE`, `FASTEN_ERR_BAD_BACKEND` or `FASTEN_ERR_BACKEND`
+  tell a refused table name, an unknown backend and a database that cannot
+  be opened apart. The Java binding follows.
+- fasten-core: one `fasten_drainer_start(store, config_json, sys_log,
+  sys_log_userdata, on_stored, on_stored_userdata, out_err)` replaces
+  `fasten_drainer_install` and `fasten_drainer_install_with_sys_log`. The
+  settings are a JSON object (`capacity`, `retry_initial_ms`,
+  `retry_max_ms`, `retry_jitter`, `max_attempts`), each above 0 when
+  given; an unknown key is an error. `on_stored` receives each row as the
+  store sealed it.
+- fasten-core: a PostgreSQL store, audit or log, holds up to 4 connections
+  (`{"pool_size": n}` when opening sets another, 1 to 64), so overlapping
+  reads do not wait for each other or for a write. Connections open as
+  calls overlap; when the server refuses another, the call waits for one
+  the store already has. Writes on one node still make one chain.
+- fasten-core: a bad options JSON when opening a store, such as a
+  `pool_size` outside 1 to 64 or an unknown key, is `FASTEN_ERR_BAD_JSON`
+  with a message starting `open options: `, as
+  `open options: pool_size must be 1 to 64`. Rust's `connect_pooled` on
+  either store refuses the same sizes with the same message.
+
+### Changed: fasten-core's tables are declared in `spec/store-schema.json`
+
+- fasten-core: the audit and log tables are declared once, in
+  `spec/store-schema.json`, and generated into fasten-core. A new audit
+  table also gets
+  `idx_<table>_unshipped` (rows not yet shipped) and `idx_<table>_pii`
+  (rows with personal data), as the Python, Go and JS tables have.
+  Opening an existing SQLite table adds whichever it lacks. Opening an
+  existing PostgreSQL table adds them only when it adds a missing column
+  or another index too, so a table that lacks only these two opens
+  without DDL; its owner creates them with
+  `CREATE INDEX idx_<table>_unshipped ON <table>(shipped_at) WHERE shipped_at IS NULL`
+  and
+  `CREATE INDEX idx_<table>_pii ON <table>(pii_in_detail) WHERE pii_in_detail = 1`.
+  A PostgreSQL table whose `pii_in_detail` is a boolean keeps working
+  without the `pii` index.
+
+### Fixed: fasten-core stores a row's detail as written
+
+- fasten-core: `fasten_store_insert`, `fasten_store_insert_returning` and
+  the drainer's `fasten_drainer_enqueue` seal and store a row's `detail` as
+  it is written in the row JSON: an integer past 64 bits and an unpaired
+  surrogate are kept. So does the row `fasten_store_insert_returning`
+  returns, an insert callback receives and `on_stored` receives.
+- fasten-core: `fasten_store_query` and `fasten_store_list_unshipped`
+  return such a detail with only what their row JSON cannot hold changed:
+  an unpaired surrogate reads as U+FFFD and a number past a double
+  (`NaN`, `1e400`) as null; the rest of the detail is kept.
+  `fasten_store_read` and `fasten_store_chain_rows` return it as stored.
+- fasten-core: the `detail` column holds non-ASCII text as it is, however
+  the writer escaped it, for rows inserted and replicated alike, so search
+  finds it.
+- fasten-core: an insert stores `timestamp`, and `shipped_at` when set, in
+  the wire form (UTC, six fractional digits) on every table, and refuses
+  one that is not RFC 3339 with `FASTEN_ERR_ROW_REJECTED`.
+- fasten-core: several handles opening one SQLite file at once all open,
+  without "database is locked".
+
+### Added: Rust stores take a detail as JSON text
+
+- Rust: `Store::insert_text` and `Store::insert_stored_text` take the
+  detail as JSON text, sealed and stored with each number token and string
+  as written.
+
+### Removed: fasten-core's Python, Go, Node and Swift bindings
+
+- fasten-core: `fasten-core/bindings/python`, `go`, `node` and `swift` are
+  removed: use the Python, Go, JS or Swift SDK, which call the store's C
+  ABI themselves. The Java binding stays.
+
+### Added: fasten-core caps the size of a value it redacts
+
+- fasten-core: `fasten_redact_opts` takes `max_bytes`: input longer than
+  that many bytes comes back as the truncation marker the SDKs write
+  (`_truncated`, `_truncated_bytes`, `_max_detail_bytes`, `_summary`), or
+  its summary string for a value that is not an object.
+- fasten-core: `fasten_redact_opts` takes `unredactable_marker`: input it
+  cannot redact comes back as `{"_redact_failed":true,"_summary":"<unredactable>"}`
+  (or `"<unredactable>"` for a value that is not an object) instead of an
+  error.
+- fasten-core: `fasten_redact_opts` and `fasten_redact_full` keep the
+  patterns they build for up to 16 sets of options, so redacting every
+  event with the same options compiles them once.
+
+### Added: fasten-core checks a code catalog without registering it
+
+- fasten-core: `fasten_catalog_validate(domain, codes_json,
+  out_normalized_json, out_err)` returns the verdict and error code
+  `fasten_register_codes` would, and on success the codes as
+  `fasten_meta_of` would return them. The registry is not changed. Rust:
+  `catalog::check_codes` and `CodeRegistry::validate` do the same.
+- fasten-core: `fasten_register_codes` registers a batch whole or not at
+  all, and a batch with several faults always reports the same one.
+- fasten-core: `fasten_register_codes` and `fasten_catalog_validate` refuse
+  a severity outside `debug`, `info`, `warn`, `error`, `critical` and a
+  `retention_class` outside `short`, `medium`, `long` with
+  `FASTEN_ERR_BAD_JSON`, and a code key given twice in the codes JSON with
+  `FASTEN_ERR_DUPLICATE_CODE`.
+- Go: `fasten.Register` refuses a `Severity` outside `debug`, `info`,
+  `warn`, `error`, `critical`, such as `"warning"`. An unset `Severity` is
+  `info`, as in a catalog file.
+
+### Added: fasten-core's drainer can take rows past capacity
+
+- fasten-core: `fasten_drainer_start` takes `"on_full": "warn_only"`: an
+  enqueue never waits, the queue grows past `capacity`, and capacity only
+  sets the `audit_queue_high_water` and `audit_queue_near_full` thresholds,
+  as in the JS drainer. Stats report `"capacity_semantics": "warn_only"`.
+  `"block"`, the default, waits for a slot. Rust: `DrainerConfig::on_full`.
+
+### Added: fasten-core closes its drainer within a deadline
+
+- fasten-core: `fasten_drainer_close_within(store, timeout_ms,
+  out_report_json, out_err)` closes the drainer as `fasten_drainer_close`
+  does but returns by the deadline even when the store is stuck in an
+  insert. The rows still queued and the one in that insert are reported
+  with `audit_drain_lost_at_stop` (`error_type` `stop_timeout`) and in the
+  report's `lost_row_ids`; the thread left behind finishes its insert
+  without calling the host again. Until it does, `fasten_drainer_start` on
+  that store returns `FASTEN_ERR_DRAINER_STOPPED`. Rust:
+  `Drainer::stop_within`.
+- fasten-core: a row the drain thread has taken but not begun to insert,
+  or is waiting out a retry backoff for, when `fasten_drainer_close_within`
+  gives up is not tried, so the only insert after the close has returned
+  is the one already begun.
+- fasten-core: `fasten_drainer_start` on another thread while
+  `fasten_drainer_close_within` is still waiting on a stuck insert returns
+  `FASTEN_ERR_DRAINER_STOPPED`, as it does once the close has returned.
+
+### Added: fasten-core mints event ids and sentinel request ids
+
+- fasten-core: `fasten_mint_id(kind, service_id, out_id, out_err)` mints an
+  event id (`evt-` and 20 hex digits) or a sentinel request id
+  (`boot-`, `sched-`, `bg-`, `lib-` or `orphan-`, then the service id and 12
+  hex digits) from the system's cryptographic random source. Rust:
+  `row::mint_event_id` and `row::mint_sentinel`.
+
+### Added: fasten-core builds the audit row for an emit
+
+- fasten-core: `fasten_row_build(input_json, out_row_json, out_err)` builds
+  the unsealed row an emit produces from the emit's fields, the service's
+  identity, the code's meta and the redaction options: ids, timestamp,
+  defaults, the PII passthrough and its markers, and redaction with the size
+  cap, with the detail's number tokens and strings kept as written. Rust:
+  `row::build`, and `redact::redact_with` for the `fasten_redact_opts` path.
+- fasten-core: a detail nested deeper than 127 levels, past which its row
+  does not seal, gets the truncation marker when over
+  `max_bytes`, else the unredactable marker when `unredactable_marker` is
+  set, rather than failing the build. For a PII code only the passthrough
+  keys count. `fasten_store_insert`, `fasten_store_insert_returning` and
+  `fasten_drainer_enqueue` refuse a row holding such a detail with
+  `FASTEN_ERR_BAD_JSON`; Rust's `Store::insert`, `insert_stored`,
+  `insert_text` and `insert_stored_text` refuse it as `RowRejected`. A sealed row whose detail is
+  one level deeper, as a row sealed on another node or stored by an older
+  writer can be, still reads back through `chain_rows`,
+  `list_unshipped_sealed` and a retried insert, verifies, and is stored by
+  `insert_sealed`, `fasten_store_insert_sealed` and
+  `fasten_store_ingest_replicated`.
+- fasten-core: `fasten_redact_opts` takes `"detail": true` to redact its
+  input as a row's detail, with the same 127-level limit, so with
+  `unredactable_marker` the result is always a detail a row stores. Rust:
+  `RedactOptions::detail`.
+- Python, Go: `emit` redacts its detail with that limit. A detail nested
+  deeper than 127 levels is the unredactable marker and the row is stored,
+  in both raise and queue mode.
+
+### Changed: Rust builds its rows through fasten-core
+
+- Rust: `emit` builds its rows through fasten-core. A detail nested deeper
+  than fasten-core redacts is the unredactable marker, and the emit goes
+  through.
+
+### Fixed: fasten-core redaction keeps number tokens and strings as written
+
+- fasten-core: `fasten_redact`, `fasten_redact_full`, `fasten_redact_opts`
+  and their `_buf` variants write every number and string they do not
+  redact as it is in the input: an integer past 64 bits keeps its digits,
+  `75.0` stays `75.0`, `-0` and `1E+2` are kept, and an unpaired surrogate
+  such as `"\udcff"` is kept instead of failing the call. Keys stay sorted
+  and non-ASCII text stays unescaped.
+
+### Changed: fasten-core's Java binding is named fasten-core
+
+- Java binding (`fasten-core/bindings/java`): the artifact is
+  `sh.fasten:fasten-core`, it loads `libfasten_core`, and
+  `FASTEN_CORE_LIB` gives the library's path.
+
+### Changed: Swift's audit store is fasten-core's, and seals rows
+
+- Swift: `SQLiteStore` is fasten-core's SQLite store, linked in as a static
+  library. On Linux, build `libfasten_core.a` with Rust and pass its
+  directory to the linker; on macOS, for macOS and iOS, build
+  `swift/CFastenCore.xcframework` with `swift/scripts/build-xcframework.sh`
+  (the README shows both). The package does not link the system
+  `libsqlite3`.
+- Swift: `SQLiteStore` seals each row into its node's hash chain as it
+  stores it, and the sealed row is written to stdout a second time, as in
+  the other SDKs (spec §8). `audit_chain_unavailable` is logged only without
+  a store, or with a store that does not seal (`AuditStore.seals`). In raise
+  mode the first line is written before the store is called.
+- Swift: `AuditStore.insert(_:)` returns the row as stored. A custom store
+  must return it with its seq: `row.withMonotonicSeq(seq)` when the store
+  assigned the seq (`withMonotonicSeq(_:)` is public). A store that
+  seals returns the sealed row.
+  `AuditRow` has `canonicalFormID`, `detailSalt` and `detailCommitment`,
+  set on a sealed row.
+- Swift: a row the store refuses (a different row under a stored id, a row
+  with its own seq at a taken seq, a timestamp that is not RFC 3339) throws
+  `RowRejectedError`, and the drainer dead-letters it without retrying.
+  Other fasten-core failures throw `CoreError`. A custom store throws
+  `RowRejectedError("...")` from `insert(_:)` for a row it can never store,
+  and the drainer dead-letters that row the same way.
+- Swift: `SQLiteStore(path:table:wal:)` replaces `busyTimeoutMs` with
+  `wal`; a writer waits up to 5 s for another's lock. The table name is a
+  plain name: a `schema.table` name is refused. `close()` waits for
+  running calls, and a call after it throws.
+- Swift: `SQLiteStore.clearLegacySwiftHashes()` is removed. To make rows an
+  old Swift release sealed redactable, on a table only Swift wrote, run
+  `UPDATE audit_log SET hash = '', prev_hash = '' WHERE canonical_form_id = '1' AND hash <> ''`
+  with the `sqlite3` tool before the first run of this release, with the
+  store closed, replacing `audit_log` with the store's `table:` name; run
+  later, it breaks the node's chain.
+- Swift: fasten-core carries its own SQLite. Do not open the store's
+  database file through another SQLite library in the same process while
+  the store is open: the two do not see each other's file locks.
+
+### Changed: C++'s audit stores are fasten-core's (breaking for C++ callers)
+
+- C++: `SqliteStore` and `PostgresStore` are fasten-core's stores, with the
+  same constructors and calls: link `-lfasten_core -pthread` only, without
+  sqlite3 or libpq.
+- C++: rows are sealed into each node's hash chain as they are stored, so
+  `fasten verify` checks a C++ table. They are sealed under form "2", so
+  redaction keeps them verifiable.
+- C++: a new table enforces one row per node and seq and gets the
+  `unshipped` and `pii` indexes; the PostgreSQL store holds up to 4
+  connections. A row that can never be stored (a different row under its
+  id, a row with its own seq at a taken seq, text the database refuses)
+  is `InsertRejected`.
+- C++: fasten-core carries its own SQLite. Do not open the audit database
+  file with another SQLite library in the same process, such as the system
+  libsqlite3: the two do not see each other's file locks.
+- C++: `PostgresStore` does not use libpq. It does not read
+  `PGHOST`, `PGUSER`, `PGPASSWORD` or the other `PG*` variables, `.pgpass`
+  or `service=`, and refuses libpq-only parameters such as `sslrootcert`:
+  put everything in the connection string. `sslmode=require` checks the
+  server certificate and host name, as `verify-full` does.
+
+### Changed: JS's stores are fasten-core's
+
+- JS: `SqliteStore`, `PostgresStore`, `SqliteStreamStore` and
+  `PostgresStreamStore` are fasten-core's stores, through a native addon
+  the npm package carries for Linux x64 and arm64 (glibc 2.34 or later,
+  and musl) and macOS x64 and arm64. Their calls run on the addon's own
+  threads, off the event loop and libuv's thread pool, so a SQLite write
+  waiting for another's lock or a stalled Postgres holds up neither
+  requests nor `fs`, `dns` or `crypto` work. A store runs as many calls at
+  once as it has connections (one for SQLite) and queues the rest. A
+  worker thread that ends with store calls in flight drops their results.
+  On a glibc older than 2.34 the addon is refused with an error naming the
+  version. The package does not use `node:sqlite` or `pg`.
+- JS: `PostgresStore` and `PostgresStreamStore` take a connection string
+  only; a pg `Pool` is refused with a `TypeError`. They hold up to 4
+  connections; `poolSize` sets another number, up to 64. `SqliteStore`
+  and `SqliteStreamStore` do not take `busyTimeoutMs`: a write waits up
+  to 5 s for another's lock.
+- JS: a different row under a stored id, or a row with its own seq at a
+  seq another row on its node holds, is refused with
+  `AuditRowRejectedError`, and the drainer dead-letters it.
+  `query({ tenantId: "" })` matches only rows stored with an empty tenant;
+  leave `tenantId` out for every tenant. `redactRows` returns the ids it
+  was given. A call after a store's `close()` rejects; one made before it
+  runs. A `limit` below 1 throws `RangeError`, and a stream store's `query`
+  or `search` returns at most 1000 rows.
+- JS: any other failure is a `CoreError` carrying fasten-core's error code
+  as `code`. The drainer retries a CoreError. `CoreError` is exported from `fasten-sdk` too, since `verifyChain` can
+  throw it.
+- JS: a store opened from `FASTEN_AUDIT_DSN`, `FASTEN_API_DSN` or
+  `FASTEN_SYSLOG_DSN` opens on its first call, so a SQLite path that cannot
+  be opened surfaces there, as a Postgres DSN that cannot connect does,
+  rather than making `init()` throw.
+- JS: the Postgres stores do not read `PGHOST`, `PGUSER`, `PGPASSWORD`
+  or the other `PG*` variables: put everything in the DSN.
+- JS: fasten-core carries its own SQLite. Do not open a store's database
+  file with `node:sqlite` in the same process while the store is open: the
+  two do not see each other's file locks.
+- JS: `verifyChain` verifies in fasten-core, through the same addon, so it
+  needs the addon even with no store open. A checkpoint fasten-core cannot
+  read, such as one with a negative seq, throws `ChainError`.
+
+### Changed: Python's stores are fasten-core's
+
+- Python: `SQLiteStore`, `PostgresStore`, `StreamStore` and
+  `PostgresStreamStore` are fasten-core's stores, with the same
+  constructors and calls except as listed here. Nothing needs psycopg and
+  there is no `postgres` extra: `fasten doctor` probes a Postgres
+  `FASTEN_API_DSN` read-only through fasten-core, as `fasten.init` opens
+  it.
+  `PostgresStore` and `PostgresStreamStore` hold up to 4 connections;
+  `pool_size=` sets another number.
+- Python: a row the store can never take raises
+  `fasten.store.RowRejectedError`, a `ValueError`, and the drainer
+  dead-letters it. A different row under a
+  stored id, or a row with its own seq at a seq another row on its node
+  holds, is refused.
+- Python: `max_monotonic_seq()` takes no arguments and covers every node;
+  `chain_tail(node, 1)` gives a node's newest row. A store's `close()`
+  waits for calls running on other threads, and a call after it raises
+  `RuntimeError`. A forked child that has not used a store neither
+  closes nor waits on the parent's connections, whether it closes the
+  store, drops it or exits.
+- Python: `chain_tips()` returns `fasten.store.ChainTip` (node id, seq
+  and hash) for each node, not the row; `CheckpointStore.chain_tips` may
+  return either.
+- Python: `insert(row)` and `insert_originated(row)` with
+  `monotonic_seq=0` number and seal the row, as
+  `allocate_and_insert_originated` does.
+- Python: the Postgres stores do not use libpq, so a DSN that leans on
+  libpq fails with `postgres: invalid configuration` or an invalid
+  connection string. Put in the DSN what libpq read from elsewhere:
+  the user, host, port and database for `PGUSER`, `PGHOST` and the
+  other `PG*` variables; the password, URL-encoded, for `PGPASSWORD`
+  and `~/.pgpass`; the parameters of the `service=` entry, written out.
+  `sslrootcert` is refused: add a private CA to the system's trusted
+  roots. `sslmode=require` checks the server certificate and host
+  name, as `verify-full` does: for a self-signed server, trust its
+  certificate the same way. `sslmode=prefer` skips the check but
+  connects unencrypted when the server offers no TLS; only `require`,
+  with the server's certificate trusted, guarantees encryption.
+- Python: `fasten doctor` probes a Postgres `FASTEN_AUDIT_DSN` through
+  fasten-core's read-only open, so it fails on a DSN `fasten.init`
+  fails on.
+- Python: fasten-core carries its own SQLite. Do not open a store's
+  database file with the `sqlite3` module in the same process while the
+  store is open: the two do not see each other's file locks.
+
+### Changed: Rust's PostgreSQL audit store runs on fasten-core's
+
+- Rust: `PostgresStore` is fasten-core's PostgreSQL store, as `SqliteStore`
+  is SQLite's; the SDK does not depend on the `postgres` crate. It holds up
+  to 4 connections; `PostgresStore::with_pool_size`
+  sets another number, 1 to 64.
+- Rust: a new PostgreSQL table enforces one row per node and seq with
+  `uq_<table>_node_seq`, and gets the `unshipped` and `pii` indexes.
+- Rust: a write whose connection ends during COMMIT runs once more on a
+  new connection, reading first what is stored under its id, so a COMMIT
+  that took effect is returned rather than written twice.
+- Rust: `PostgresStore::redact_rows` returns the ids it was given, as
+  `SqliteStore::redact_rows` does.
+- Rust: a failed reconnect reads `audit store: cannot connect again
+  (postgres <SQLSTATE>)`, and a failed read `audit store read: ...`.
+
+### Changed: Go's stores are fasten-core's (breaking)
+
+- Go: `SQLiteStore`, `PostgresStore`, `StreamStore` and
+  `PostgresStreamStore` are fasten-core's stores, and take a path or a DSN
+  instead of a `*sql.DB`: `NewSQLiteStore(path, table, opts...)`,
+  `NewPostgresStore(dsn, table, opts...)`, `NewStreamStore(path, table,
+  opts...)` and `NewPostgresStreamStore(dsn, table, opts...)`.
+  `OpenStreamStore` is unchanged. No `database/sql` driver is needed for
+  them, and each has a `Close`; a call after it returns an error.
+- Go: a SQLite DSN that is a bare path takes only the `table` and `wal`
+  parameters. Any other, such as `_pragma=busy_timeout(100)`, is an error
+  that names it.
+- Go: a NUL byte in a store path, table name, node or time bound is an
+  error.
+- Go: an audit store call checks its context's deadline and cancellation
+  before it starts, not while it runs.
+- Go: `WithoutWAL()` turns off SQLite's WAL; the Postgres stores hold up to
+  4 connections, and `WithPoolSize(n)` sets another number from 1 to 64.
+- Go: a row the store can never take, such as a different row under a
+  stored id, a row with its own seq at a seq another row on its node holds,
+  or a value too long for an index, is refused and dead-lettered.
+- Go: a new Postgres table keeps `timestamp` and `shipped_at` as text in
+  the canonical form, as every SDK's does; a table Go created with
+  `TIMESTAMPTZ` columns keeps working.
+- Go: `Seal`, `VerifyChain` and `VerifyChainWithCheckpoints` are
+  fasten-core's. `Seal` returns `(Row, error)`: a row it cannot seal is an
+  error. That is an empty prev hash, a kept
+  `DetailSalt` that is not 64 lowercase hex digits, a negative
+  `MonotonicSeq`, a timestamp year outside 1 to 9999, or a `Detail` that
+  does not encode as JSON. A row `VerifyChain` cannot read, such as one
+  with a negative `MonotonicSeq`, is a break.
+- Go: `MaxMonotonicSeq` is per node, whatever service wrote the rows, and
+  rows from `ChainTips` carry only the node, seq and hash.
+- Go: the Postgres stores do not read `PGHOST`, `PGUSER`, `PGPASSWORD`
+  or the other `PG*` variables, or `.pgpass`: put everything in the DSN.
+  `sslmode=require` checks the server certificate and host name, as
+  `verify-full` does.
+- Go: fasten-core carries its own SQLite. Do not open a store's database
+  file through another SQLite library in the same process, such as
+  `modernc.org/sqlite`, while the store is open: the two do not see each
+  other's file locks.
+
+### Added: the reader's audit reads in fasten-core
+
+- fasten-core: the reader's audit reads over the C ABI on SQLite and
+  PostgreSQL: `fasten_store_read`, `_read_count`, `_search`, `_sources`
+  and `_chain_tail`, newest first with the reader's filters and paging.
+  On a table the Go SDK created, a time bound compares as a UTC instant
+  whatever the session's time zone.
+
+### Added: api and sys log stores in fasten-core
+
+- fasten-core: `fasten_stream_open`, `_insert`, `_query`, `_count`,
+  `_search`, `_purge` and `_close` store api and sys rows in SQLite or
+  PostgreSQL, in the same table every SDK's log store uses, so a row
+  written through one reads back through any other. A row is stored as the
+  JSON text given and read back unchanged, so a large integer or a float
+  written `1.0` comes back as written. `{"wal": false}` turns off SQLite's
+  WAL.
+- Every SDK's stores: search on SQLite, audit and log stores alike,
+  ignores case for every letter, as on PostgreSQL: `école` finds `ÉCOLE`.
+- Every SDK's stores: a search term holding a NUL matches no row, on
+  SQLite and PostgreSQL, audit and log stores alike.
+- fasten-core: `fasten_stream_search_json` takes a log search's terms as a
+  JSON object, so a term can hold a NUL, which the C string
+  `fasten_stream_search` takes cannot.
+- fasten-core: `fasten_stream_open_readonly` opens an existing log table
+  without creating or altering anything, and refuses inserts and purges, so
+  a health check can probe a log table with read-only credentials. A
+  missing file or table is an error rather than a new empty table, and so
+  is a table without the log columns.
+- fasten-core: a PostgreSQL store that loses its connection and cannot
+  connect again reports `cannot connect again (postgres <SQLSTATE>)` (or
+  `(tls)`), such as `(postgres 53300)` for too many clients, leaving out
+  the driver's message, which can name the role. The first connect, when a
+  store opens, still says what is wrong.
+- fasten-core: a database error a row will always meet (on PostgreSQL a
+  data error, a constraint or a size limit, SQLSTATE class 22, 23 or 54;
+  on SQLite a constraint or type mismatch) is `FASTEN_ERR_ROW_REJECTED`, so
+  a caller drops the row rather than retrying it. So are a row with a seq
+  of its own at a seq another row holds, through any insert including
+  `fasten_store_insert_sealed`, and, on PostgreSQL, text with a NUL byte, which the
+  error names by field. A PostgreSQL error's text ends with its SQLSTATE,
+  as `(SQLSTATE 54000)`.
+- fasten-core: a PostgreSQL error from the server carries its message, as
+  `postgres: db error: <message>`.
+- Rust: `PostgresStreamStore` runs on fasten-core's store and holds up to
+  4 connections. Its errors read as fasten-core's: a database error as
+  `stream store: postgres: db error: <message>`, a failed reconnect as
+  `stream store: cannot connect again (postgres <SQLSTATE>)` (or `(tls)`). A purge
+  that loses its connection fails rather than running again, so its count
+  is never a second run's.
 
 ### Added: an option to redact card numbers sent as numbers
 
@@ -385,11 +834,8 @@ A DSN's scheme is read only at its start, as JS, Go and Rust read it:
   `Config.AuditStore` is nil, as Python, JS and Rust do: `postgres://` or
   `postgresql://`, `sqlite:///rel.db`, `sqlite:////abs.db` or a bare path,
   with `?table=` and `?wal=false`. `FASTEN_API_DSN` and `FASTEN_SYSLOG_DSN`
-  take the same forms, now including Postgres. A Postgres DSN needs a
-  `database/sql` driver registered as `postgres` (for example
-  `import _ "github.com/lib/pq"`, or pgx's driver registered under that
-  name); without one, `Init` says so. A store passed in `Config` still
-  wins.
+  take the same forms, now including Postgres. A store passed in `Config`
+  still wins.
 - `Init` checks every DSN, and everything else it can refuse, before
   opening any store. An unknown scheme, libpq's keyword form, a missing
   path or directory, or an invalid table name is an `Init` error naming the
@@ -474,12 +920,9 @@ A DSN's scheme is read only at its start, as JS, Go and Rust read it:
 
 ### Added: JS SQLite store, replication, reader and stored logs
 
-- `SqliteStore` (`fasten-sdk/store/sqlite`), on Node's built-in
-  `node:sqlite` with no new dependency, seals rows into the per-node hash
-  chain as `PostgresStore` does, and shares one file with the Python, Go and
-  Rust SQLite stores, adding the columns their tables lack. Its calls are
-  synchronous and block the event loop while they run. `node:sqlite` is a
-  release candidate from Node 24.15.0 and experimental before it.
+- `SqliteStore` (`fasten-sdk/store/sqlite`) seals rows into the per-node
+  hash chain as `PostgresStore` does, and shares one file with every SDK's
+  SQLite store, adding the columns their tables lack.
 - Replication on both stores: `ingestReplicated(rows, { localNodeId })`
   verifies a replicated batch, checks it against the stored rows, stores the
   verified prefix as it was sealed, and returns `{ inserted,
@@ -504,8 +947,7 @@ A DSN's scheme is read only at its start, as JS, Go and Rust read it:
   `isSentinel`. `SqliteStreamStore` methods return promises, and it creates
   its table on `init()` or first use.
 - Both audit stores gain `search`, `sources`, `chainTail` and
-  `query({ afterSeq })`. On SQLite, search folds ASCII letters only, as the
-  Python and Go SQLite stores do.
+  `query({ afterSeq })`.
 - `init()` opens the audit, api and sys stores from `FASTEN_AUDIT_DSN`,
   `FASTEN_API_DSN` and `FASTEN_SYSLOG_DSN` when none is passed, with
   Python's DSN forms (`postgres://`, `postgresql://`, `sqlite:///rel.db`,
@@ -515,8 +957,6 @@ A DSN's scheme is read only at its start, as JS, Go and Rust read it:
   a read or transaction that meets one runs again on a new connection. A
   stream INSERT is not run again, so a lost connection cannot store a
   stream row twice; it counts as a failed write.
-- `PostgresStore` takes a pg `Pool` as well as a DSN, so it can share one
-  with `PostgresStreamStore`.
 - `apiLogger({ path })` can rewrite the stored path. A request aborted
   before its response finished is recorded with status 499 and
   `aborted: true`. A request id that looks like a sentinel is not taken
@@ -529,7 +969,6 @@ A DSN's scheme is read only at its start, as JS, Go and Rust read it:
   when no sealed row was checked.
 - `purge({ before })` on both audit stores takes a `Date` or a timestamp in
   any offset.
-- `SqliteStreamStore` takes `busyTimeoutMs` (default 5000).
 - A set `FASTEN_*` variable named like a DSN variable but not read is
   reported once at init (`env_dsn_not_read`).
 
@@ -807,7 +1246,7 @@ A DSN's scheme is read only at its start, as JS, Go and Rust read it:
 ### Changed: fasten-core Postgres store under `sslmode=prefer`
 
 - With `sslmode` unset or `prefer`, the fasten-core store
-  (`fasten_store_open`) now connects to a server whose certificate it can't
+  (`fasten_store_connect`) now connects to a server whose certificate it can't
   verify, as libpq does, instead of refusing it. Use `sslmode=verify-full`
   (or `require`) to check the certificate and host name; `verify-full` is
   the value that is strict in every SDK.
@@ -1433,7 +1872,7 @@ be replaced now.
   `detail_salt` and `detail_commitment` columns. They are added to existing
   tables, with `pii_in_detail` for a table the Python store made; `SqliteStore`
   adds them under one write lock, so stores opening an old file at once don't
-  fail. C++ rows are unsealed; a sealed form-"1" row is never redacted.
+  fail. A sealed form-"1" row is never redacted.
 - `redacted_seq` is a JSON number only in an `AUDIT_ROW_REDACTED` row's
   `detail`. In any other code's `detail` it stays a string, so the redactor's
   value checks still see it.

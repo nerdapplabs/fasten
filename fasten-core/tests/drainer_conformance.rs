@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use fasten_core::drainer::{Drainer, DrainerConfig};
+use fasten_core::drainer::{Drainer, DrainerConfig, DrainerHooks, OnFull};
 use fasten_core::error::Error;
 use fasten_core::row::Row;
 use fasten_core::store::{Filter, Store};
@@ -113,6 +113,7 @@ fn fast_cfg() -> DrainerConfig {
         retry_max: Duration::from_millis(50),
         retry_jitter: false,
         max_attempts: 50,
+        ..DrainerConfig::default()
     }
 }
 
@@ -179,6 +180,7 @@ fn queue_full_blocks_emit_does_not_drop() {
         retry_max: Duration::from_secs(60),
         retry_jitter: false,
         max_attempts: 50,
+        ..DrainerConfig::default()
     }));
     d.enqueue(make_row("r-1"));
     d.enqueue(make_row("r-2"));
@@ -264,6 +266,7 @@ fn dead_letter_after_max_attempts() {
         retry_jitter: false,
         max_attempts: 3,
         capacity: 100,
+        ..DrainerConfig::default()
     });
     d.enqueue(make_row("r-dlq"));
 
@@ -302,6 +305,7 @@ fn seq_clash_dead_letters_without_retry() {
         retry_jitter: false,
         max_attempts: 50,
         capacity: 100,
+        ..DrainerConfig::default()
     });
     d.enqueue(make_row("r-clash"));
     assert!(d.flush(Duration::from_secs(5)), "clash must not wait out a backoff");
@@ -472,4 +476,126 @@ fn backoff_jitter_does_not_panic_and_drains() {
     d.enqueue(make_row("r-jitter"));
     assert!(d.flush(Duration::from_secs(5)));
     assert_eq!(*succ.lock().unwrap(), 1);
+}
+
+/// A store whose inserts wait until the gate opens, so rows hold their slots.
+#[derive(Clone, Default)]
+struct GatedStore {
+    gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    rows: RecordingStore,
+}
+
+impl GatedStore {
+    fn open(&self) {
+        *self.gate.0.lock().unwrap() = true;
+        self.gate.1.notify_all();
+    }
+}
+
+impl Store for GatedStore {
+    fn insert(&self, row: &Row) -> Result<(), Error> {
+        let mut open = self.gate.0.lock().unwrap();
+        while !*open {
+            open = self.gate.1.wait(open).unwrap();
+        }
+        drop(open);
+        self.rows.insert(row)
+    }
+    fn ping(&self) -> Result<(), Error> { Ok(()) }
+    fn query(&self, _: &Filter) -> Result<Vec<Row>, Error> { Ok(vec![]) }
+    fn count(&self, _: &Filter) -> Result<u64, Error> { Ok(0) }
+    fn list_unshipped(&self, _: u32) -> Result<Vec<Row>, Error> { Ok(vec![]) }
+    fn mark_shipped(&self, _: &[String]) -> Result<(), Error> { Ok(()) }
+    fn purge(&self, _: &str, _: bool) -> Result<u64, Error> { Ok(0) }
+    fn max_monotonic_seq(&self) -> Result<u64, Error> { Ok(0) }
+}
+
+fn gated_drainer(capacity: usize, on_full: OnFull) -> (Arc<Drainer>, GatedStore, Arc<Mutex<Vec<serde_json::Value>>>) {
+    let store = GatedStore::default();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&events);
+    let d = Drainer::with_hooks(
+        Box::new(store.clone()),
+        DrainerConfig { capacity, on_full, ..fast_cfg() },
+        DrainerHooks {
+            sys_log: Some(Arc::new(move |line: &str| sink.lock().unwrap().push(serde_json::from_str(line).unwrap()))),
+            ..DrainerHooks::default()
+        },
+    );
+    (d, store, events)
+}
+
+fn threshold_events(events: &Mutex<Vec<serde_json::Value>>) -> Vec<(String, u64)> {
+    events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e["event"].as_str().is_some_and(|n| n.starts_with("audit_queue_")))
+        .map(|e| (e["event"].as_str().unwrap().to_owned(), e["depth"].as_u64().unwrap()))
+        .collect()
+}
+
+/// With on_full warn_only, an enqueue at capacity returns at once and the
+/// row is taken: depth passes capacity, each threshold event fires once, and
+/// stats report capacity_semantics "warn_only", as in the JS drainer.
+#[test]
+fn warn_only_never_blocks_and_warns() {
+    let (d, store, events) = gated_drainer(4, OnFull::WarnOnly);
+    let d2 = Arc::clone(&d);
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        for i in 0..10 {
+            assert!(d2.enqueue(make_row(&format!("w-{i}"))));
+        }
+        tx.send(()).unwrap();
+    });
+    rx.recv_timeout(Duration::from_secs(2)).expect("enqueue blocked at capacity");
+    let s = d.stats();
+    assert_eq!((s.depth, s.high_water, s.capacity, s.capacity_semantics), (10, 10, 4, "warn_only"));
+    assert_eq!(
+        threshold_events(&events),
+        vec![("audit_queue_high_water".to_owned(), 2), ("audit_queue_near_full".to_owned(), 4)]
+    );
+    store.open();
+    assert!(d.flush(Duration::from_secs(5)));
+    assert_eq!(store.rows.rows.lock().unwrap().len(), 10);
+    assert_eq!(d.stats().depth, 0);
+
+    // Below half, both thresholds re-arm for the next surge.
+    let (d, store, events) = gated_drainer(4, OnFull::WarnOnly);
+    for i in 0..6 {
+        d.enqueue(make_row(&format!("x-{i}")));
+    }
+    store.open();
+    assert!(d.flush(Duration::from_secs(5)));
+    *store.gate.0.lock().unwrap() = false;
+    for i in 0..6 {
+        d.enqueue(make_row(&format!("y-{i}")));
+    }
+    assert_eq!(threshold_events(&events).len(), 4, "{:?}", threshold_events(&events));
+    store.open();
+    assert!(d.flush(Duration::from_secs(5)));
+}
+
+/// The default on_full blocks an enqueue at capacity until a slot frees,
+/// and stats report capacity_semantics "block".
+#[test]
+fn block_waits_at_capacity() {
+    let (d, store, _events) = gated_drainer(2, OnFull::Block);
+    assert_eq!(DrainerConfig::default().on_full, OnFull::Block);
+    d.enqueue(make_row("b-0"));
+    d.enqueue(make_row("b-1"));
+    let d2 = Arc::clone(&d);
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        d2.enqueue(make_row("b-2"));
+        tx.send(()).unwrap();
+    });
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "enqueue at capacity did not block");
+    let s = d.stats();
+    assert_eq!((s.depth, s.capacity_semantics), (2, "block"));
+    store.open();
+    rx.recv_timeout(Duration::from_secs(2)).expect("enqueue stayed blocked after slots freed");
+    assert!(d.flush(Duration::from_secs(5)));
+    assert_eq!(store.rows.rows.lock().unwrap().len(), 3);
 }

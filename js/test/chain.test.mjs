@@ -4,6 +4,7 @@ import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import {
     canonicalJSON, detailCommitment, detailText, JsonNumber, parseJson,
     pyFloatRepr, rowHash, sameEvent, seal, toChainRow, verifyChain,
@@ -369,6 +370,34 @@ describe('checkpointsChecked', () => {
         // A mismatch was still checked.
         const bad = verifyChain(rows, { checkpoints: [{ ...checkpoints[0], hash: rows[0].hash }], partial: true });
         assert.deepEqual([bad.ok, bad.checkpointsChecked], [false, 1]);
+    });
+});
+
+describe('verifying in fasten-core', () => {
+    test('a checkpoint core cannot read throws ChainError', () => {
+        const rows = chain(2);
+        const cp = { source_node_id: 'node-1', monotonic_seq: -1, hash: rows[0].hash, anchored_at: '2026-06-15T10:30:41.000000Z' };
+        assert.throws(() => verifyChain(rows, { checkpoints: [cp] }), (err) => err instanceof ChainError && /monotonic_seq|invalid value/.test(err.message));
+    });
+
+    // In another process, so the addon it loads is its own.
+    test('verifyChain needs the addon; sealing and importing do not', () => {
+        const out = execFileSync(process.execPath, ['--input-type=module', '-e', `
+            const { seal, verifyChain, GENESIS } = await import(${JSON.stringify(new URL('../src/chain.js', import.meta.url).href)});
+            const row = seal(GENESIS, { id: 'a', monotonic_seq: 1, timestamp: '2026-06-15T10:30:41.000000Z' });
+            try { verifyChain([row]); process.stdout.write('verified'); } catch (err) { process.stdout.write('threw: ' + err.message); }
+        `], { env: { ...process.env, FASTEN_NATIVE_ADDON: '/nonexistent/fasten.node' }, encoding: 'utf8' });
+        assert.match(out, /^threw: .*nonexistent/);
+    });
+
+    test('a glibc older than the prebuild needs is named, not a dlopen error', { skip: process.platform !== 'linux' }, () => {
+        const out = execFileSync(process.execPath, ['--input-type=module', '-e', `
+            const real = process.report.getReport.bind(process.report);
+            process.report.getReport = () => { const r = real(); r.header.glibcVersionRuntime = '2.31'; return r; };
+            const { native } = await import(${JSON.stringify(new URL('../src/native.js', import.meta.url).href)});
+            try { native(); process.stdout.write('loaded'); } catch (err) { process.stdout.write('threw: ' + err.message); }
+        `], { encoding: 'utf8' });
+        assert.match(out, /^threw: fasten: the native addon for linux-\w+-gnu needs glibc 2\.34 or later; this system has 2\.31/);
     });
 });
 

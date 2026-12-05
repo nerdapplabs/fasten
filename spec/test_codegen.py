@@ -330,5 +330,28 @@ class RepoErrorCodes(unittest.TestCase):
                 self.assertEqual(codegen.check_error_codes(), 1)
 
 
+class StoreSchema(unittest.TestCase):
+    """fasten-core's tables, generated from spec/store-schema.json."""
+
+    def test_declarations_per_backend(self) -> None:
+        out = codegen.gen_store_schema({})
+        self.assertIn('name: "monotonic_seq", sqlite: "INTEGER NOT NULL DEFAULT 0", '
+                      'postgres: "BIGINT NOT NULL DEFAULT 0", added: false', out)
+        self.assertIn('name: "pii_in_detail", sqlite: "INTEGER NOT NULL DEFAULT 0", '
+                      'postgres: "SMALLINT NOT NULL DEFAULT 0", added: true', out)
+        self.assertIn('name: "seq", sqlite: "INTEGER PRIMARY KEY AUTOINCREMENT", '
+                      'postgres: "BIGSERIAL PRIMARY KEY", added: false', out)
+        self.assertIn('suffix: "unshipped", columns: "shipped_at", filter: Some("shipped_at IS NULL")', out)
+
+    def test_select_columns_follow_table_order(self) -> None:
+        out = codegen.gen_store_schema({})
+        self.assertIn('SELECT_COLUMNS: &str = "id,wire_version,origin_id,monotonic_seq,', out)
+        self.assertIn(',prev_hash,hash,canonical_form_id,detail_salt,detail_commitment";', out)
+
+    def test_an_unknown_type_is_refused(self) -> None:
+        with self.assertRaises(KeyError):
+            codegen._store_column({"name": "x", "type": "uuid", "null": True})
+
+
 if __name__ == "__main__":
     unittest.main()

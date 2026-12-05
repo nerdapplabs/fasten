@@ -333,8 +333,18 @@ export class AuditRowRejectedError extends Error {
 }
 
 /**
- * A row could not be sealed for a reason other than its content (the random
- * source, a malformed stored prev hash). The drainer retries it.
+ * An error fasten-core returned, with its FastenErrorCode as `code`: the
+ * bundled stores throw it where no other error class fits, and verifyChain
+ * for a failure in fasten-core.
+ */
+export class CoreError extends Error {
+	readonly code: number;
+}
+
+/**
+ * For a store of your own: a row could not be sealed for a reason other than
+ * its content (the random source, a malformed stored prev hash). The bundled
+ * stores do not throw it. The drainer retries it.
  */
 export class AuditSealError extends Error {
 	constructor(cause: unknown);
@@ -342,9 +352,10 @@ export class AuditSealError extends Error {
 }
 
 /**
- * The store's COMMIT failed and the row could not be read back, so whether
- * it is stored is unknown. Storing it again under the same id is safe; a
- * new emit() could store it twice. The drainer retries it.
+ * For a store of your own: its COMMIT failed and the row could not be read
+ * back, so whether it is stored is unknown. Storing it again under the same
+ * id is safe; a new emit() could store it twice. The bundled stores do not
+ * throw it. The drainer retries it.
  */
 export class AuditOutcomeUnknownError extends Error {
 	constructor(id: string, cause: unknown);
@@ -715,7 +726,10 @@ export function toChainRow(input: ChainRowInput): ChainRow;
  * node's chain, the start of a chain deleted (it looks like a purge), or a
  * whole chain sealed again from genesis.
  *
- * Throws ChainError for a row toChainRow cannot read, naming its index.
+ * Verification runs in fasten-core, through the native addon, which it
+ * loads on first use. Throws ChainError for a row toChainRow cannot read,
+ * naming its index, or a checkpoint fasten-core cannot read, CoreError for
+ * another failure in fasten-core, and an Error when the addon is missing.
  */
 export function verifyChain(
 	rows: Iterable<ChainRowInput>,
@@ -835,6 +849,7 @@ declare const _default: {
 	AuditRowRejectedError: typeof AuditRowRejectedError;
 	AuditSealError: typeof AuditSealError;
 	ChainError: typeof ChainError;
+	CoreError: typeof CoreError;
 	CURRENT_CANONICAL_FORM_ID: typeof CURRENT_CANONICAL_FORM_ID;
 	GENESIS: typeof GENESIS;
 	JsonNumber: typeof JsonNumber;

@@ -39,7 +39,7 @@ The runtime layout:
 
 **Trust boundary 4, replication senders:** Replication ingest stores each row under the `source_node_id` the row carries. It verifies the row's chain, but it does not authenticate who delivered it. Only trusted senders may deliver rows to an aggregator: authenticate the transport, and accept a node's rows only from that node.
 
-**What the hash chain covers:** Python, Go, Rust and JS seal audit rows into a per-node hash chain when they write to a bundled audit store (SQLite or Postgres); C++ and Swift write unsealed rows, which the chain does not cover. A Rust or JS service with its own audit store gets sealed rows only if that store seals them, and the SDK logs `audit_chain_unavailable` at init when it does not. On sealed rows, verification detects an edited, removed or reordered row inside the chain. Verification runs only when it is called (`verify_chain` in Python, `VerifyChain` in Go, `fasten::verify_chain` in Rust, `verifyChain` in JS): reading rows through `/audit` does not check them, and `/audit/doctor` checks only the latest 50 rows. A row whose `detail` and `detail_salt` were both cleared still verifies, because that is what redaction writes, so an erased `detail` can't be told apart from a redaction. Detecting rows removed from the start or end of a chain, or a chain whose hashes were removed or rebuilt by someone who can write to the store, needs checkpoints published outside the store (`spec/chain-replication.md` §9), which Python, Go, Rust and JS publish and verify against (`verify_chain(rows, checkpoints=...)`, `VerifyChainWithCheckpoints`, `fasten::verify_chain_with_checkpoints`, `verifyChain(rows, { checkpoints })`).
+**What the hash chain covers:** Python, Go, Rust, JS, C++ and Swift seal audit rows into a per-node hash chain when they write to a bundled audit store (SQLite or Postgres; Swift has SQLite only). A service with its own audit store gets sealed rows only if that store seals them, and the SDK logs `audit_chain_unavailable` at init when it does not. On sealed rows, verification detects an edited, removed or reordered row inside the chain. Verification runs only when it is called (`verify_chain` in Python, `VerifyChain` in Go, `fasten::verify_chain` in Rust, `verifyChain` in JS): reading rows through `/audit` does not check them, and `/audit/doctor` checks only the latest 50 rows. A row whose `detail` and `detail_salt` were both cleared still verifies, because that is what redaction writes, so an erased `detail` can't be told apart from a redaction. Detecting rows removed from the start or end of a chain, or a chain whose hashes were removed or rebuilt by someone who can write to the store, needs checkpoints published outside the store (`spec/chain-replication.md` §9), which Python, Go, Rust and JS publish and verify against (`verify_chain(rows, checkpoints=...)`, `VerifyChainWithCheckpoints`, `fasten::verify_chain_with_checkpoints`, `verifyChain(rows, { checkpoints })`).
 
 ---
 
@@ -74,12 +74,12 @@ The runtime layout:
 
 **Mitigations in place:**
 
-- Every filter parameter in the SQLite store (`store/sqlite.py`) and the Postgres store (`store/postgres.py`) is passed as a positional bind parameter (`?` for SQLite, `%s` for Postgres). The `WHERE` clause is built from a list of static predicate strings; only values come from caller input, never column names or operators.
+- Every SDK's stores are fasten-core's (`fasten-core/src/store/`), and every filter parameter in them is passed as a numbered bind parameter (`?1` for SQLite, `$1` for Postgres). The `WHERE` clause is built from a list of static predicate strings; only values come from caller input, never column names or operators.
 - `LIMIT` and `OFFSET` are bound parameters, not interpolated.
 
 **Not mitigated:**
 
-- The table name (with an optional `schema.` prefix on Postgres) is set at `init()` time from trusted configuration, such as the DSN's `?table=` parameter or the store constructor, never from request parameters. It is interpolated into the `CREATE TABLE` / `SELECT` statements as an f-string, because SQLite and Postgres do not support bind parameters for table names. The store constructors reject names that are not plain SQL identifiers, but table and schema names must still be treated as trusted configuration and never built from attacker-controlled data.
+- The table name (with an optional `schema.` prefix on Postgres) is set at `init()` time from trusted configuration, such as the DSN's `?table=` parameter or the store constructor, never from request parameters. fasten-core interpolates it into the `CREATE TABLE` / `SELECT` statements, because SQLite and Postgres do not support bind parameters for table names. Every store open checks it first with `validate_table_name`, which takes only a plain SQL identifier with an optional `schema.` prefix (Swift takes plain names only), but table and schema names must still be treated as trusted configuration and never built from attacker-controlled data.
 
 ---
 
@@ -133,14 +133,14 @@ The runtime layout:
 - `fasten.shim.structlog.configure()` installs the redactor processor into structlog's chain, which applies the key-pattern and value-shape passes to the event dict's payload fields and the value-shape pass to `event` itself. Its `extra_redact_keys` apply to the stdlib bridge it installs too.
 - JS and Swift log helpers, and JS drainer lines on stderr, redact the whole line, message included, as Go and Python do.
 - `fasten doctor` does not print the store DSN; `--json` reports `detail.backend`.
-- Errors about a store DSN (unsupported scheme, no path, a Postgres connection string that can't be parsed) name no part of the DSN. Python and the C++ Postgres store check the string with libpq's parser before connecting. In JS, Python and Go an audit DSN with an unknown scheme is an error, as a stream DSN is, and so is libpq's keyword form: the error names a scheme only when the DSN has one, and no file is created. Go's error for a store from a DSN that cannot be opened names the variable, scheme and error type, not the driver's message.
+- Errors about a store DSN (unsupported scheme, no path, a Postgres connection string that can't be parsed) name no part of the DSN. The fasten-core stores (Python, Go, JS, Rust and C++) parse the string before connecting, and a SQLite file that cannot be opened is reported without its path. In JS, Python and Go an audit DSN with an unknown scheme is an error, as a stream DSN is, and so is libpq's keyword form: the error names a scheme only when the DSN has one, and no file is created. Go's error for a store from a DSN that cannot be opened names the variable, scheme and error type, not the store's message.
 - JS `apiLogger` stores the request path as sent, without the query string. Path segments can carry ids or tokens; apiLogger can rewrite the stored path (`path: (req) => string`). A client-supplied `X-Request-ID` is stored as sent and is not authenticated, in Python, Go and JS; in JS a request id that looks like a sentinel is not taken from the client.
 - The C++ fallback that calls the audit sink directly logs the first line of a store error.
 
-**Postgres connections and TLS:** set `sslmode` in the DSN. Where the default is `prefer` (libpq, so Python and the C++ store; pgx; the Rust SDK and fasten-core), it uses TLS when the server offers it, without checking the server certificate, and otherwise connects in plaintext; it does not protect against an active attacker on the network.
+**Postgres connections and TLS:** set `sslmode` in the DSN. Where the default is `prefer` (the Rust SDK and fasten-core, so the Python, Go, JS and C++ stores), it uses TLS when the server offers it, without checking the server certificate, and otherwise connects in plaintext; it does not protect against an active attacker on the network.
 
-- Use `sslmode=verify-full` in every SDK: it encrypts and checks the server certificate and host name in Python (psycopg), Go (the `database/sql` driver you pass in, such as lib/pq or pgx), the C++ Postgres store (libpq), the Rust SDK and the fasten-core store (`fasten_store_open`).
-- `sslmode=require` differs: libpq (Python, C++) encrypts without checking the certificate, while the Rust SDK and fasten-core check the certificate and host name. `verify-ca` checks the certificate but not the host name.
+- Use `sslmode=verify-full` in every SDK: it encrypts and checks the server certificate and host name in the Rust SDK and the fasten-core store (`fasten_store_connect`), which the Python, Go, JS and C++ Postgres stores are.
+- `sslmode=require` checks the certificate and host name in the Rust SDK and fasten-core (so Python, Go, JS and C++). `verify-ca` checks the certificate but not the host name.
 - A DSN with only `hostaddr` uses TLS as libpq does: the Rust SDK and fasten-core check the certificate against that address.
 
 **Not mitigated:**
@@ -187,7 +187,7 @@ The runtime layout:
 
 - The ring size is fixed when the transport is created (default 2000 rows per stream). An adversary who can generate high log volume can push older rows out of the ring before they are read.
 - In JS and Rust at most 10,000 writes wait on one api or sys store; past that a row is not written to the store (stdout and the ring still get it) and the stream reads as degraded.
-- The audit queue (`queue_capacity`, default 100) blocks `emit()` callers when full, applying back-pressure rather than dropping rows silently. An adversary who can saturate the audit store can make `emit()` block on the request path, but that requires controlling the store, which is outside the threat model.
+- The audit queue (`queue_capacity`, default 100) blocks `emit()` callers when full, applying back-pressure rather than dropping rows silently, except in JS, where `queueCapacity` is a warning threshold and the queue does not block. An adversary who can saturate the audit store can make `emit()` block on the request path, but that requires controlling the store, which is outside the threat model.
 
 ---
 
@@ -198,7 +198,7 @@ The following are outside fasten's security boundary by design:
 | Scenario | Rationale |
 |----------|-----------|
 | Compromised host OS | If the host is compromised, the process memory, the SQLite file, stdout and the Postgres credentials are all readable. fasten adds no protection above the OS. |
-| Compromised audit store | An attacker who can write to the audit store directly, without going through fasten, can insert or modify rows. On rows Python, Go, Rust or JS sealed, the hash chain detects an edited, removed or reordered row when verification is run, not when rows are read. It does not prevent the change, it can't tell an erased `detail` from a redaction, and it needs external checkpoints to detect rows removed from the start or end of a chain, or removed or rebuilt hashes (section 1). |
+| Compromised audit store | An attacker who can write to the audit store directly, without going through fasten, can insert or modify rows. On rows any SDK's bundled store sealed, the hash chain detects an edited, removed or reordered row when verification is run, not when rows are read. It does not prevent the change, it can't tell an erased `detail` from a redaction, and it needs external checkpoints to detect rows removed from the start or end of a chain, or removed or rebuilt hashes (section 1). |
 | Denial of service against the adopter service | fasten is a library. Traffic against the adopter's HTTP service can saturate fasten's rings, but that is an application-level concern, not a fasten security boundary. |
 | Unauthenticated reader mount | Deploying the reader without authentication on a public interface is a misconfiguration. fasten documents this and provides the hook; enforcement is the deployer's responsibility. |
 | Secrets in adopter-controlled `detail` values that match no known shape | fasten catches what it knows. Custom token formats, encoded secrets or new PII patterns need `extra_redact_keys` / `extra_value_redact_patterns` registered by the adopter. |

@@ -10,13 +10,13 @@ import java.nio.file.Path;
 import java.util.Map;
 
 /**
- * JNA mapping of the libfasten_store_core symbols.
+ * JNA mapping of the libfasten_core symbols.
  *
  * <p>Internal; use {@link FastenStore} instead of this interface directly.
  *
  * <p>Library loading order:
  * <ol>
- *   <li>{@code FASTEN_STORE_CORE_LIB} env var: full path to the .so/.dylib/.dll</li>
+ *   <li>{@code FASTEN_CORE_LIB} env var: full path to the .so/.dylib/.dll</li>
  *   <li>{@code jna.library.path} / {@code LD_LIBRARY_PATH} / system paths</li>
  * </ol>
  */
@@ -26,10 +26,12 @@ interface FastenStoreLib extends Library {
 
     // C ABI
 
-    Pointer fasten_store_open(
+    int fasten_store_connect(
         String backend,
         String connstr,
         String table,
+        String optionsJson,
+        PointerByReference outStore,
         PointerByReference outErr
     );
 
@@ -46,17 +48,17 @@ interface FastenStoreLib extends Library {
     // Loading
 
     private static FastenStoreLib load() {
-        String explicit = System.getenv("FASTEN_STORE_CORE_LIB");
+        String explicit = System.getenv("FASTEN_CORE_LIB");
         if (explicit != null && !explicit.isBlank()) {
             Path p = Path.of(explicit);
             if (!Files.exists(p)) {
                 throw new UnsatisfiedLinkError(
-                    "FASTEN_STORE_CORE_LIB points to a file that does not exist: " + explicit);
+                    "FASTEN_CORE_LIB points to a file that does not exist: " + explicit);
             }
             // JNA accepts absolute paths as library names when the path is absolute.
             return Native.load(explicit, FastenStoreLib.class);
         }
         // Fall back to JNA's standard search (jna.library.path, LD_LIBRARY_PATH, etc.)
-        return Native.load("fasten_store_core", FastenStoreLib.class);
+        return Native.load("fasten_core", FastenStoreLib.class);
     }
 }

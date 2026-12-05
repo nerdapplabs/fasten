@@ -2,7 +2,6 @@ package fasten
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -15,23 +14,13 @@ import (
 
 func ingestStore(t *testing.T) *SQLiteStore {
 	t.Helper()
-	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "agg.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
-	db.SetMaxOpenConns(1)
-	s, err := NewSQLiteStore(db, "fasten_audit")
-	if err != nil {
-		t.Fatal(err)
-	}
-	return s
+	return fileSQLiteStore(t, filepath.Join(t.TempDir(), "agg.db"), "fasten_audit")
 }
 
 func resealFrom(prev string, rows []Row) []Row {
 	out := make([]Row, len(rows))
 	for i, r := range rows {
-		out[i] = Seal(prev, r)
+		out[i] = mustSeal(prev, r)
 		prev = out[i].Hash
 	}
 	return out
@@ -136,19 +125,10 @@ func TestIngestAKeptRowIsCheckedAgainstTheStoredRowAfterIt(t *testing.T) {
 	}
 }
 
-func TestIngestAndEmitOnSeveralConnectionsDoNotFailBusy(t *testing.T) {
-	// A pooled *sql.DB: ingests and allocations on separate connections must
-	// wait for the write lock, not fail with SQLITE_BUSY.
-	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "agg.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
-	db.SetMaxOpenConns(8)
-	s, err := NewSQLiteStore(db, "fasten_audit")
-	if err != nil {
-		t.Fatal(err)
-	}
+func TestConcurrentIngestAndEmitDoNotFailBusy(t *testing.T) {
+	// Ingests and allocations running at once must wait for the write lock,
+	// not fail with SQLITE_BUSY.
+	s := ingestStore(t)
 	ctx := context.Background()
 	var wg sync.WaitGroup
 	errs := make(chan error, 64)
@@ -192,82 +172,14 @@ func TestIngestAndEmitOnSeveralConnectionsDoNotFailBusy(t *testing.T) {
 	}
 }
 
-func TestBeginImmediateRaisesBusyTimeoutOnlyForTheTransaction(t *testing.T) {
-	ctx := context.Background()
-	for _, tc := range []struct{ set, during int }{
-		{0, sqliteBusyTimeoutMs}, {100, sqliteBusyTimeoutMs}, {30000, 30000},
-	} {
-		db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "t.db"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		conn, err := db.Conn(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		busy := func() int {
-			var v int
-			if err := conn.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&v); err != nil {
-				t.Fatal(err)
-			}
-			return v
-		}
-		if _, err := conn.ExecContext(ctx, "PRAGMA busy_timeout = "+itoa(tc.set)); err != nil {
-			t.Fatal(err)
-		}
-		restore, err := beginImmediate(ctx, conn)
-		if err != nil {
-			t.Fatal(err)
-		}
-		during := busy()
-		_, _ = conn.ExecContext(ctx, "ROLLBACK")
-		restore()
-		after := busy()
-		conn.Close()
-		db.Close()
-		if during != tc.during || after != tc.set {
-			t.Fatalf("busy_timeout %d: %d during, %d after; want %d, %d", tc.set, during, after, tc.during, tc.set)
-		}
-	}
-}
-
-func TestAllocationLeavesThePoolsBusyTimeoutAsSet(t *testing.T) {
-	ctx := context.Background()
-	db, err := sql.Open("sqlite", "file:"+filepath.Join(t.TempDir(), "t.db")+"?_pragma=busy_timeout(100)")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	db.SetMaxOpenConns(1)
-	s, err := NewSQLiteStore(db, "fasten_audit")
-	if err != nil {
-		t.Fatal(err)
-	}
-	row := makeRemoteChain(1, "svc", "node-1")[0]
-	row.Hash, row.PrevHash = "", ""
-	if _, err := s.AllocateAndInsertOriginated(ctx, row); err != nil {
-		t.Fatal(err)
-	}
-	var v int
-	if err := db.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&v); err != nil {
-		t.Fatal(err)
-	}
-	if v != 100 {
-		t.Fatalf("busy_timeout = %d after allocation, want the pool's 100", v)
-	}
-}
-
 func TestIngestOneIDOnTwoNodesInABatchIsRejected(t *testing.T) {
 	// id is unique across nodes, so the store could keep only one of them.
 	s := ingestStore(t)
 	a := makeRemoteChain(1, "svc", "node-a")[0]
 	b := a
 	b.SourceNodeID = "node-b"
-	b = Seal("genesis", b)
-	res, err := ingestPrefix(context.Background(), s.db, []Row{a, b}, nil, 0, "", s.insertReplicatedTx, s.lookup())
-	if err != nil {
-		t.Fatal(err)
-	}
+	b = mustSeal("genesis", b)
+	res := ingestOK(t, s, []Row{a, b})
 	if res.RejectedFromSeq != 1 || res.Inserted != 0 || !strings.Contains(res.Reason, "also in this batch") {
 		t.Fatalf("want a rejection at 1, got %+v", res)
 	}
@@ -399,26 +311,5 @@ func TestIngestARowAfterAStoredUnsealedRowLinksToGenesis(t *testing.T) {
 	}
 	if res := ingestOK(t, s, resealFrom("genesis", rows[1:])); res.RejectedFromSeq != 0 || res.Inserted != 1 {
 		t.Fatalf("want row 2 stored, got %+v", res)
-	}
-}
-
-func TestIngestASkippedInsertIsCheckedAgain(t *testing.T) {
-	// An insert skipped for a row stored meanwhile must not count as stored:
-	// the ingest checks the stored rows again.
-	s, rows := ingestStore(t), makeRemoteChain(2, "svc", "node-1")
-	calls := 0
-	insertTx := func(ctx context.Context, exec execContext, row Row) (int64, error) {
-		calls++
-		if calls == 1 {
-			return 0, nil
-		}
-		return s.insertReplicatedTx(ctx, exec, row)
-	}
-	res, err := ingestReplicatedTx(context.Background(), s.db, rows, insertTx, s.lookup())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.Inserted != 2 || calls != 3 || storedCount(t, s) != 2 {
-		t.Fatalf("got %+v after %d inserts", res, calls)
 	}
 }

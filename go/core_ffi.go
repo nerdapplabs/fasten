@@ -10,6 +10,7 @@ import "C"
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"unsafe"
 )
 
@@ -75,9 +76,10 @@ func coreRedactJSONFull(inJSON, extraKeysJSON, replacement string) (string, erro
 }
 
 // coreRedactJSONOpts is coreRedactJSONFull with numbers with no fractional
-// part checked against the card rule too.
-func coreRedactJSONOpts(inJSON, extraKeysJSON, replacement string) (string, error) {
-	opts := map[string]any{"check_numbers": true, "replacement": replacement}
+// part checked against the card rule when numbers is set, and inJSON taken
+// as a row's detail, nested no deeper than a row holds, when detail is set.
+func coreRedactJSONOpts(inJSON, extraKeysJSON, replacement string, numbers, detail bool) (string, error) {
+	opts := map[string]any{"check_numbers": numbers, "detail": detail, "replacement": replacement}
 	if extraKeysJSON != "" {
 		opts["extra_keys"] = json.RawMessage(extraKeysJSON)
 	}
@@ -113,6 +115,9 @@ func coreRedactJSONOpts(inJSON, extraKeysJSON, replacement string) (string, erro
 // coreRegisterCodes registers codes in fasten-core's catalog. Validation
 // errors from the core are returned as Go errors.
 func coreRegisterCodes(domain, codesJSON string) error {
+	if err := noNUL("the domain", domain); err != nil {
+		return fmt.Errorf("fasten.Register: %s", strings.TrimPrefix(err.Error(), "fasten: "))
+	}
 	cDomain := C.CString(domain)
 	defer C.free(unsafe.Pointer(cDomain))
 	cCodes := C.CString(codesJSON)
@@ -134,6 +139,9 @@ func coreRegisterCodes(domain, codesJSON string) error {
 
 // coreMetaOfJSON returns the code's metadata as JSON, or "{}" if unknown.
 func coreMetaOfJSON(code string) (string, error) {
+	if strings.IndexByte(code, 0) >= 0 {
+		return "{}", nil
+	}
 	cs := C.CString(code)
 	defer C.free(unsafe.Pointer(cs))
 	var outJSON, outErr *C.char

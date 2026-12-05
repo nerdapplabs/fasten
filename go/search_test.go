@@ -1,7 +1,6 @@
 package fasten
 
 import (
-	"database/sql"
 	"strings"
 	"testing"
 
@@ -19,15 +18,7 @@ func initSearch(t *testing.T, enabled, withStore bool) {
 	resetGlobals(t)
 	cfg := Config{ServiceID: "svc", NodeID: "node", SearchEnabled: enabled}
 	if withStore {
-		db, err := sql.Open("sqlite", ":memory:")
-		if err != nil {
-			t.Fatalf("sql.Open: %v", err)
-		}
-		t.Cleanup(func() { db.Close() })
-		ss, err := NewStreamStore(db, "syslog")
-		if err != nil {
-			t.Fatalf("NewStreamStore: %v", err)
-		}
+		ss := newStreamStore(t, "syslog")
 		cfg.SyslogStore = ss
 	}
 	if err := Init(cfg); err != nil {

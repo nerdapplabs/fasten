@@ -9,7 +9,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::replication_tests::pg::{client, dsn, table, DropTable};
+use crate::pg_test_support::{client, dsn, table, DropTable};
 use crate::{verify_chain, AuditStore, PostgresStore, ReplicatedRow};
 
 /// `dsn` with one more connection parameter.
@@ -21,7 +21,8 @@ fn with_param(dsn: &str, param: &str) -> String {
 fn store(dsn: &str, prefix: &str) -> (Arc<PostgresStore>, String, DropTable) {
     let table = table(prefix);
     let app = table.clone();
-    let store = PostgresStore::new(&with_param(dsn, &format!("application_name={app}")), table.clone()).unwrap();
+    // One connection: these tests end it and count it.
+    let store = PostgresStore::with_pool_size(&with_param(dsn, &format!("application_name={app}")), table.clone(), 1).unwrap();
     (Arc::new(store), app, DropTable(dsn.to_string(), table))
 }
 
@@ -212,11 +213,13 @@ fn calls(dsn: &str, table: &str) -> i64 {
     r.get(0)
 }
 
-// The connection ends during COMMIT. The COMMIT is not run again: the row
-// is read back once, and since the server rolled it back, the call fails
-// with an error the drainer retries. A later insert takes the seq.
+// The connection ends during COMMIT. The write runs once more on a new
+// connection, reading first what is stored under its id, so a COMMIT that
+// took effect is returned rather than written twice. Here the server rolls
+// back every attempt, so the call fails with an error the drainer retries,
+// nothing is stored, and a later insert takes the seq.
 #[test]
-fn a_commit_cut_short_is_read_back_and_not_run_again() {
+fn a_commit_cut_short_runs_once_more() {
     let Some(dsn) = dsn() else { return };
     let (store, _app, drop) = store(&dsn, "rec_commit");
     let table = drop.1.clone();
@@ -224,18 +227,18 @@ fn a_commit_cut_short_is_read_back_and_not_run_again() {
 
     let err = store.allocate_and_insert_originated(&row("kill-1", "node-1")).unwrap_err();
     assert!(matches!(err, crate::Error::AuditStoreInsert(_)), "{err:?}");
-    assert_eq!(calls(&dsn, &table), 1, "the COMMIT ran again");
+    assert_eq!(calls(&dsn, &table), 2, "run once more, and no more");
     assert!(store.chain_rows("node-1").unwrap().is_empty());
 
     let sealed = sealed_batch("node-2", &["kill-s1"]);
     let err = store.insert_sealed(&sealed[0].row, false).unwrap_err();
     assert!(matches!(err, crate::Error::AuditStoreInsert(_)), "{err:?}");
-    assert_eq!(calls(&dsn, &table), 2);
+    assert_eq!(calls(&dsn, &table), 4);
 
     let batch = sealed_batch("node-3", &["ok-1", "kill-2"]);
     let err = store.ingest_replicated(&batch, None).unwrap_err();
     assert!(matches!(err, crate::Error::AuditStoreInsert(_)), "{err:?}");
-    assert_eq!(calls(&dsn, &table), 3);
+    assert_eq!(calls(&dsn, &table), 6);
     // Atomic: the row before the failed one is not stored either.
     assert!(store.chain_rows("node-3").unwrap().is_empty());
 
@@ -259,7 +262,8 @@ fn a_statement_timeout_is_not_a_lost_connection() {
     let node = format!("node-{table}");
     let node = node.as_str();
     let timed = with_param(&dsn, &format!("application_name={app}&options=-c%20statement_timeout%3D300"));
-    let store = PostgresStore::new(&timed, table).unwrap();
+    // One connection, so the same one is checked before and after.
+    let store = PostgresStore::with_pool_size(&timed, table, 1).unwrap();
     store.allocate_and_insert_originated(&row("t-1", node)).unwrap();
     let before = pids(&dsn, &app);
     assert_eq!(before.len(), 1);
@@ -387,10 +391,10 @@ impl Drop for Role {
     }
 }
 
-// A failed reconnect is reported by error type. The driver's message, which
-// here names the role, is left out.
+// A failed reconnect is reported by error type (audit) or backend kind
+// (stream). The driver's message, which here names the role, is left out.
 #[test]
-fn a_failed_reconnect_is_reported_by_error_type() {
+fn a_failed_reconnect_leaves_out_the_driver_message() {
     let Some(dsn) = dsn() else { return };
     let role = table("rec_role");
     let mut admin = client(&dsn);
@@ -426,10 +430,10 @@ fn a_failed_reconnect_is_reported_by_error_type() {
     ];
     let texts: Vec<String> = errs.iter().map(ToString::to_string).collect();
     assert_eq!(texts, [
-        "audit store purge: cannot connect again (AuditStoreInsert)",
-        "audit store: cannot connect again (AuditStoreInsert)",
-        "audit store: cannot connect again (AuditStoreInsert)",
-        "stream store: cannot connect again (StreamStore)",
+        "audit store purge: cannot connect again (postgres 28000)",
+        "audit store read: cannot connect again (postgres 28000)",
+        "audit store: cannot connect again (postgres 28000)",
+        "stream store: cannot connect again (postgres 28000)",
     ]);
     assert!(texts.iter().all(|t| !t.contains(&role)), "{texts:?}");
 }

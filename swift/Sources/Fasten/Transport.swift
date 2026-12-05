@@ -32,10 +32,23 @@ final class StdoutTransport: @unchecked Sendable {
         return e
     }()
 
+    private func encode(_ row: AuditRow) throws -> String {
+        guard let stored = row.storedDetailJSON else {
+            return String(decoding: try encoder.encode(row), as: UTF8.self)
+        }
+        // Keys are sorted and every key before "detail" holds a string, so
+        // the first match is the row's own detail.
+        let body = String(decoding: try encoder.encode(row.withDetail([:])), as: UTF8.self)
+        guard let r = body.range(of: #""detail":{}"#) else {
+            throw FastenError("no detail in the encoded row")
+        }
+        return body.replacingCharacters(in: r, with: "\"detail\":" + stored)
+    }
+
     func emit(_ row: AuditRow) {
         let body: String
         do {
-            body = String(decoding: try encoder.encode(row), as: UTF8.self)
+            body = try encode(row)
         } catch {
             // e.g. a NaN or infinite number in detail, which JSON cannot hold.
             warn("fasten: audit row \(row.id) not written to stdout: \(error)")

@@ -82,16 +82,12 @@ extern "C" {
     struct FastenStore* fasten_store_from_callback(
         FastenInsertCallbackFn fn, void* userdata, char** out_err);
     void fasten_store_close(struct FastenStore* store);
-    int32_t fasten_drainer_install(
-        struct FastenStore* store, uint64_t capacity,
-        uint64_t retry_initial_ms, uint64_t retry_max_ms,
-        int retry_jitter, uint32_t max_attempts, char** out_err);
     typedef void (*FastenSysLogFn)(const char* event_json, void* userdata);
-    int32_t fasten_drainer_install_with_sys_log(
-        struct FastenStore* store, uint64_t capacity,
-        uint64_t retry_initial_ms, uint64_t retry_max_ms,
-        int retry_jitter, uint32_t max_attempts,
-        FastenSysLogFn sys_log, void* userdata, char** out_err);
+    typedef void (*FastenStoredRowFn)(const char* row_json, void* userdata);
+    int32_t fasten_drainer_start(
+        struct FastenStore* store, const char* config_json,
+        FastenSysLogFn sys_log, void* sys_log_userdata,
+        FastenStoredRowFn on_stored, void* on_stored_userdata, char** out_err);
     int32_t fasten_drainer_enqueue(
         struct FastenStore* store, const char* row_json, char** out_err);
     int32_t fasten_drainer_flush(
@@ -100,6 +96,16 @@ extern "C" {
     int32_t fasten_drainer_stats_json(
         struct FastenStore* store, char** out_json, char** out_err);
     void fasten_drainer_close(struct FastenStore* store);
+    int32_t fasten_store_connect(
+        const char* backend, const char* connstr, const char* table,
+        const char* options_json, struct FastenStore** out_store, char** out_err);
+    int32_t fasten_store_insert_returning(
+        struct FastenStore* store, const char* row_json, char** out_row_json, char** out_err);
+    int32_t fasten_store_list_redaction_candidates(
+        struct FastenStore* store, const char* before_iso8601, const char* codes_json,
+        char** out_json, uint64_t* out_skipped, char** out_err);
+    int32_t fasten_store_redact_rows(
+        struct FastenStore* store, const char* ids_json, char** out_ids_json, char** out_err);
 }
 
 namespace fasten {
@@ -213,8 +219,10 @@ struct InitError : std::runtime_error {
 
 // FastenErrorCode values from fasten-core/src/error.rs that this header
 // tests; spec/codegen.py checks them against that enum.
+static constexpr int32_t kErrBadTable = 2;
 static constexpr int32_t kErrBadJson = 3;
 static constexpr int32_t kErrNullArg = 4;
+static constexpr int32_t kErrRowRejected = 11;
 static constexpr int32_t kErrUnknown = 99;
 
 namespace detail_ {
@@ -730,6 +738,7 @@ struct InsertRejected : std::runtime_error {
     explicit InsertRejected(const std::string& msg) : std::runtime_error(msg) {}
 };
 
+
 namespace detail_ {
 
 // Postgres refuses NUL in text, so its store rejects a row with one rather
@@ -965,20 +974,22 @@ class CFastenDrainer {
             throw std::runtime_error(msg);
         }
         sink_ref_ = ref;
-        int jitter = retry_jitter ? 1 : 0;
-        int32_t rc = fasten_drainer_install_with_sys_log(
-            store_,
-            static_cast<uint64_t>(capacity),
-            static_cast<uint64_t>(retry_initial.count()),
-            static_cast<uint64_t>(retry_max.count()),
-            jitter,
-            static_cast<uint32_t>(max_attempts),
-            &CFastenDrainer::sys_log_,
-            this,
-            &err
-        );
+        // 0 means the default: left out of the config.
+        std::string config = std::string("{\"retry_jitter\":") + (retry_jitter ? "true" : "false");
+        const std::pair<const char*, uint64_t> settings[] = {
+            {"capacity", static_cast<uint64_t>(capacity)},
+            {"retry_initial_ms", static_cast<uint64_t>(retry_initial.count())},
+            {"retry_max_ms", static_cast<uint64_t>(retry_max.count())},
+            {"max_attempts", static_cast<uint64_t>(max_attempts)},
+        };
+        for (const auto& kv : settings) {
+            if (kv.second > 0) config += std::string(",\"") + kv.first + "\":" + std::to_string(kv.second);
+        }
+        config += "}";
+        int32_t rc = fasten_drainer_start(
+            store_, config.c_str(), &CFastenDrainer::sys_log_, this, nullptr, nullptr, &err);
         if (rc != 0) {
-            std::string msg = err ? err : "fasten_drainer_install failed";
+            std::string msg = err ? err : "fasten_drainer_start failed";
             if (err) fasten_store_free_str(err);
             fasten_store_close(store_);
             delete sink_ref_;
@@ -1726,6 +1737,159 @@ inline void init(std::string service_id,
 // ran; if none was, emit() calls the current sink directly and
 // reports its failures as sys events instead of throwing.
 using AuditSink = std::function<void(const Row&)>;
+
+namespace detail_ {
+
+// The JSON text of each object in a JSON array of objects, strings inside
+// them skipped whole.
+inline std::vector<std::string> json_array_objects_(const std::string& json) {
+    std::vector<std::string> out;
+    int depth = 0;
+    size_t start = 0;
+    for (size_t i = 0; i < json.size(); ++i) {
+        const char c = json[i];
+        if (c == '"') {
+            for (++i; i < json.size() && json[i] != '"'; ++i) {
+                if (json[i] == '\\') ++i;
+            }
+        } else if (c == '{') {
+            if (depth++ == 0) start = i;
+        } else if (c == '}' && --depth == 0) {
+            out.push_back(json.substr(start, i - start + 1));
+        }
+    }
+    return out;
+}
+
+// The strings of a JSON array of strings.
+inline std::vector<std::string> json_array_strings_(const std::string& json) {
+    std::vector<std::string> out;
+    for (size_t i = 0; i < json.size(); ++i) {
+        if (json[i] != '"') continue;
+        ++i;
+        out.push_back(read_json_str(json, i));
+    }
+    return out;
+}
+
+inline std::string json_string_array_(const std::vector<std::string>& items) {
+    std::string out = "[";
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (i) out += ',';
+        out += json_str(items[i]);
+    }
+    return out + "]";
+}
+
+// An audit store held by fasten-core: SqliteStore and PostgresStore open
+// one, and every call goes through the C ABI. A row with monotonic_seq 0
+// gets the node's next seq and is sealed into the node's hash chain in the
+// insert's transaction (spec §2.1); a row with a seq of its own is stored
+// as given.
+class CoreAuditStore {
+public:
+    CoreAuditStore(const char* kind, const char* backend, const std::string& connstr,
+                   const std::string& table, const char* options_json)
+        : kind_(kind)
+    {
+        char* err = nullptr;
+        const int32_t rc = fasten_store_connect(backend, connstr.c_str(), table.c_str(),
+                                             options_json, &store_, &err);
+        if (rc != 0) {
+            const std::string msg = std::string("fasten ") + kind_ + ": " + take_(err);
+            if (rc == kErrBadTable) throw std::invalid_argument(msg);
+            throw std::runtime_error(msg);
+        }
+    }
+
+    ~CoreAuditStore() { fasten_store_close(store_); }
+
+    CoreAuditStore(const CoreAuditStore&)            = delete;
+    CoreAuditStore& operator=(const CoreAuditStore&) = delete;
+
+    /// Insert one audit row. Thread-safe. The same row again is fine.
+    /// Throws InsertRejected for a row that can never be stored (a different
+    /// row under its id, data the database refuses), so the drainer
+    /// dead-letters it; std::runtime_error else.
+    void insert(const Row& row) {
+        char* stored = nullptr;
+        char* err = nullptr;
+        const int32_t rc = fasten_store_insert_returning(store_, row.to_json().c_str(), &stored, &err);
+        take_(stored);
+        if (rc == 0) return;
+        const std::string msg = take_(err);
+        if (rc == kErrRowRejected) throw InsertRejected(std::string("fasten ") + kind_ + " insert: " + msg);
+        throw std::runtime_error(std::string("fasten ") + kind_ + " insert: " + msg);
+    }
+
+    /// An AuditSink that calls insert(). The store must outlive it.
+    AuditSink sink() {
+        return [this](const Row& row) { insert(row); };
+    }
+
+    /// (id, monotonic_seq) of rows with a code in `codes`, older than
+    /// `before`, that redact_rows() would redact (spec §7.1), by seq. A
+    /// sealed row under form "1" is never one: its detail is in the hash.
+    /// Their number goes to `skipped`.
+    std::vector<std::pair<std::string, int64_t>> list_redaction_candidates(
+        std::chrono::system_clock::time_point before,
+        const std::vector<std::string>& codes,
+        int64_t* skipped = nullptr)
+    {
+        std::vector<std::pair<std::string, int64_t>> out;
+        if (skipped) *skipped = 0;
+        if (codes.empty()) return out;
+        char* json = nullptr;
+        char* err = nullptr;
+        uint64_t n = 0;
+        const int32_t rc = fasten_store_list_redaction_candidates(
+            store_, iso8601(before).c_str(), json_string_array_(codes).c_str(), &json, &n, &err);
+        if (rc != 0)
+            throw std::runtime_error(std::string("fasten ") + kind_ + " list_redaction_candidates: " + take_(err));
+        const std::string text = take_(json);
+        for (const auto& obj : json_array_objects_(text)) {
+            std::string id;
+            int64_t seq = 0;
+            for (const auto& kv : split_json_object_(obj)) {
+                if (kv.first == "id" && !kv.second.empty()) {
+                    size_t i = 1;
+                    id = read_json_str(kv.second, i);
+                } else if (kv.first == "monotonic_seq") {
+                    seq = std::stoll(kv.second);
+                }
+            }
+            out.emplace_back(id, seq);
+        }
+        if (skipped) *skipped = static_cast<int64_t>(n);
+        return out;
+    }
+
+    /// Sets detail to the JSON literal null and clears detail_salt on these
+    /// ids (spec §7.1). Hash, prev_hash and seq are kept. A sealed form-"1"
+    /// row is left alone. Safe to repeat; returns `ids`.
+    std::vector<std::string> redact_rows(const std::vector<std::string>& ids) {
+        if (ids.empty()) return ids;
+        char* json = nullptr;
+        char* err = nullptr;
+        const int32_t rc = fasten_store_redact_rows(store_, json_string_array_(ids).c_str(), &json, &err);
+        if (rc != 0)
+            throw std::runtime_error(std::string("fasten ") + kind_ + " redact_rows: " + take_(err));
+        return json_array_strings_(take_(json));
+    }
+
+private:
+    static std::string take_(char* s) {
+        if (!s) return "";
+        std::string out(s);
+        fasten_store_free_str(s);
+        return out;
+    }
+
+    const char*         kind_;
+    struct FastenStore* store_ = nullptr;
+};
+
+}  // namespace detail_
 
 inline void set_audit_sink(AuditSink sink) {
     auto& g = detail_::globals();

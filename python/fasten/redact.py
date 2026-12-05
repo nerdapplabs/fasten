@@ -209,8 +209,8 @@ class Redactor:
             return [self._redact_native(v) for v in value]
         return self._redact_leaf(value)
 
-    def _fast_redact_json(self, in_json: str) -> str:
-        if self._is_default:
+    def _fast_redact_json(self, in_json: str, detail: bool = False) -> str:
+        if self._is_default and not detail:
             return core_ffi.redact_json(in_json)
         return core_ffi.redact_json_full(
             in_json,
@@ -218,15 +218,18 @@ class Redactor:
             replacement=self._replacement if self._replacement != _REDACT_REPLACEMENT else None,
             extra_value_patterns=self._extra_vp or None,
             check_numbers=self._check_numbers,
+            detail=detail,
         )
 
-    def redact(self, value: Any) -> Any:
+    def redact(self, value: Any, *, detail: bool = False) -> Any:
         """Return a redacted copy of a dict, list or scalar.
 
         Values over FASTEN_MAX_DETAIL_BYTES (default 64 KiB) are replaced by a
         truncation marker, and values the core fails on (e.g. nesting deeper
-        than 128) by an ``<unredactable>`` marker, so emit() does not raise.
-        The original value is never returned in either case.
+        than 128, or than 127 with ``detail``) by an ``<unredactable>``
+        marker, so emit() does not raise. The original value is never
+        returned in either case. ``detail`` is for an audit row's detail,
+        which sits one level down inside its row.
 
         Raises OSError when libfasten_core can't be loaded.
         """
@@ -248,8 +251,12 @@ class Redactor:
             return _truncated_marker(value, raw_bytes, cap)
         try:
             if native:
+                # Redaction never nests deeper than its input, so a detail
+                # within the limit as JSON text stays within it redacted.
+                if detail:
+                    self._fast_redact_json(in_json, detail=True)
                 return self._redact_native(value)
-            return json.loads(self._fast_redact_json(in_json))
+            return json.loads(self._fast_redact_json(in_json, detail=detail))
         except OSError:  # libfasten_core didn't load
             raise
         except Exception as e:  # noqa: BLE001  deep nesting or invalid utf-8

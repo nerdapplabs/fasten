@@ -345,16 +345,17 @@ useful life than `audit`.
 ## §11 Backends & cross-language parity
 
 **SQLite is the baseline for v1, and Postgres is a supported stream backend**
-in both SDKs.
+in every SDK with a log store: each uses fasten-core's.
 
 - Postgres uses the same form-`"1"` schema (`BIGSERIAL seq`, `ILIKE` for `q=`).
 - The backend is selected by the stream DSN scheme (`sqlite://…` or
-  `postgres://…`). The Go SDK instead has the caller construct the store and
-  pass it in through config.
+  `postgres://…`). Go also takes a store the caller constructs through
+  config, and opens one from `FASTEN_API_DSN` / `FASTEN_SYSLOG_DSN` when
+  none is given.
 - High-volume `api`/`sys` streams, where SQLite's single-writer lock is the
   bottleneck, should use Postgres.
 
-The feature MUST behave the same in Python and Go:
+The feature MUST behave the same in every SDK with a log store:
 
 - Same form-`"1"` columns and indexes (§2), so a table is portable.
 - Same exact-match filters and lexicographic time windows (§4).

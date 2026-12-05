@@ -14,7 +14,7 @@
  *
  * Ownership rules
  * ---------------
- * 1. A handle returned by fasten_store_open() is owned by the caller.
+ * 1. A handle fasten_store_connect() sets is owned by the caller.
  *    Release it with fasten_store_close().
  * 2. Error strings written into *out_err, and JSON output strings written into
  *    *out_rows_json, are heap-allocated by the library.  The caller must free
@@ -33,8 +33,9 @@
  * same moment can still reach the freed handle, and a second close can
  * return while the first is still waiting. A call that starts later usually
  * gets FASTEN_ERR_NULL_ARG, but that is not guaranteed.
- * Don't call fasten_store_close() or fasten_drainer_close() from an insert
- * or sys_log callback on the same handle: they wait for that callback.
+ * Don't call fasten_store_close() or fasten_drainer_close() from an insert,
+ * sys_log or on_stored callback on the same handle: they wait for that
+ * callback.
  *
  * String arguments must be UTF-8; a string that isn't, including an
  * optional one such as a query filter, returns FASTEN_ERR_NULL_ARG.
@@ -53,7 +54,7 @@ extern "C" {
 
 /**
  * Opaque audit-store handle. Do not inspect or allocate directly.
- * Obtain one via fasten_store_open(); release via fasten_store_close().
+ * Get one from fasten_store_connect(); release it with fasten_store_close().
  */
 typedef struct FastenStore FastenStore;
 
@@ -95,10 +96,21 @@ typedef enum {
  *                 ("audit.audit_log"). Both parts must match
  *                 [A-Za-z_][A-Za-z0-9_]*.
  *                 The schema and table are auto-created if absent.
+ * @param options_json  NULL, or a JSON object: {"wal": false} turns off
+ *                 SQLite's WAL (on by default); {"pool_size": n} lets a
+ *                 PostgreSQL store hold up to n connections (default 4,
+ *                 n from 1 to 64), opened as calls overlap. Each backend ignores
+ *                 the other's option; any other key or a pool_size outside that is
+ *                 FASTEN_ERR_BAD_JSON.
+ * @param out_store  Non-null; set on success to the handle. Close it with
+ *                 fasten_store_close().
  * @param out_err  On failure: set to a heap-allocated error string (free with
  *                 fasten_store_free_str). May be NULL if not needed.
  *
- * @return  Non-null handle on success; NULL on failure (out_err set).
+ * @return  FASTEN_OK, or FASTEN_ERR_BAD_TABLE for a table name the store
+ *          refuses, FASTEN_ERR_BAD_BACKEND for an unknown backend,
+ *          FASTEN_ERR_BACKEND when the database cannot be opened or the
+ *          table cannot be created; *out_store is left NULL on failure.
  *
  * An existing PostgreSQL table whose timestamp or shipped_at is
  * TIMESTAMPTZ, as in the Go SDK's own tables, is read and written as it
@@ -107,11 +119,13 @@ typedef enum {
  * not RFC 3339 is FASTEN_ERR_ROW_REJECTED. The column types are read when
  * the store opens.
  */
-FastenStore* fasten_store_open(
-    const char* backend,
-    const char* connstr,
-    const char* table,
-    char**      out_err
+FastenErrorCode fasten_store_connect(
+    const char*   backend,
+    const char*   connstr,
+    const char*   table,
+    const char*   options_json,
+    FastenStore** out_store,
+    char**        out_err
 );
 
 /**
@@ -146,13 +160,16 @@ FastenStore* fasten_store_open(
  * own PostgreSQL tables, is read in the canonical form
  * YYYY-MM-DDTHH:MM:SS.ffffffZ, the form Go hashed.
  *
- * Arguments, ownership and result as for fasten_store_open().
+ * Arguments, ownership and result as for fasten_store_connect(), without
+ * options: a missing table, or one the role may not read, is
+ * FASTEN_ERR_BACKEND.
  */
-FastenStore* fasten_store_open_readonly(
-    const char* backend,
-    const char* connstr,
-    const char* table,
-    char**      out_err
+FastenErrorCode fasten_store_connect_readonly(
+    const char*   backend,
+    const char*   connstr,
+    const char*   table,
+    FastenStore** out_store,
+    char**        out_err
 );
 
 /**
@@ -161,7 +178,8 @@ FastenStore* fasten_store_open_readonly(
  * Stops any drainer, refuses new calls on the handle, and waits for calls
  * still running on other threads before freeing it. Safe to call with
  * NULL. After this call the handle is invalid; do not pass it to any other
- * function.
+ * function. A drain thread fasten_drainer_close_within() left in a store
+ * call is not waited for; it holds the store until that call returns.
  */
 void fasten_store_close(FastenStore* store);
 
@@ -189,7 +207,18 @@ void fasten_store_close(FastenStore* store);
  * (spec §8.2). On a table created by this library a (source_node_id,
  * monotonic_seq) clash is an error.
  *
- * @param store    Non-null handle returned by fasten_store_open().
+ * detail is sealed and stored as it is written in row_json, so each number
+ * token and string in it is kept: an integer past 64 bits, 75.0 and an
+ * unpaired surrogate included. A detail holding NaN, Infinity or a number
+ * out of the double range, or nested deeper than 127 levels (past which
+ * its row does not seal), a missing detail, and a key given
+ * twice are FASTEN_ERR_BAD_JSON. timestamp, and shipped_at when set, are stored in
+ * the wire form (UTC, six fractional digits); one that is not RFC 3339 is
+ * FASTEN_ERR_ROW_REJECTED. A callback store (fasten_store_from_callback)
+ * passes its callback the row with detail as written in row_json, and
+ * does not check the timestamps.
+ *
+ * @param store    Non-null handle returned by fasten_store_connect().
  * @param row_json UTF-8 JSON object matching the fasten wire schema.
  *                 Required fields: id, wire_version, origin_id,
  *                 monotonic_seq, timestamp, code, action, severity,
@@ -380,8 +409,9 @@ FastenErrorCode fasten_store_max_monotonic_seq(
 
 /**
  * List rows a PII retention horizon would redact: timestamp < before, code
- * in codes, detail not already redacted. Sealed rows (a non-empty hash) are
- * never listed.
+ * in codes, detail not already redacted, and detail outside any hash: an
+ * unsealed row, or a form "2" row, whose hash covers the detail's
+ * commitment. A sealed form "1" row is never listed.
  *
  * @param store          Non-null handle.
  * @param before_iso8601 ISO-8601 UTC cutoff; rows strictly older qualify.
@@ -389,8 +419,8 @@ FastenErrorCode fasten_store_max_monotonic_seq(
  * @param out_json       On success: heap-allocated JSON array of
  *                       {"id": "...", "monotonic_seq": n}, ordered by
  *                       monotonic_seq. Free with fasten_store_free_str().
- * @param out_skipped    On success: number of matching sealed rows left out
- *                       of out_json. May be NULL.
+ * @param out_skipped    On success: number of matching sealed form "1" rows
+ *                       left out of out_json. May be NULL.
  * @param out_err        Set on error; may be NULL.
  *
  * @return  FASTEN_OK on success, error code otherwise (out_err set).
@@ -463,9 +493,9 @@ FastenErrorCode fasten_store_redact_rows(
  * under the same JSON encodings (CPython or stored numbers, DEL escaped or
  * raw); a missing salt is a break.
  *
- * Not accepted: rows an earlier Swift release sealed, form "1" with a hash
- * over a subset of the fields. They report "hash mismatch". The current
- * Swift SDK does not seal.
+ * Not accepted: rows a Swift release sealed before it sealed through
+ * fasten-core, form "1" with a hash over a subset of the fields. They
+ * report "hash mismatch".
  */
 
 /**
@@ -501,7 +531,9 @@ FastenErrorCode fasten_chain_seal(
  *
  * A break is reported in the result, not as an error. The result is a JSON
  * object: {"ok", "total_rows", "sealed_rows", "first_break_at",
- * "first_break_node", "reason"}. "ok" is also true when nothing was sealed,
+ * "first_break_node", "reason"}. A row's detail may be nested up to 128
+ * levels, one more than fasten_chain_seal() takes, as a row sealed by an
+ * older writer or another node holds it. "ok" is also true when nothing was sealed,
  * so read it with "sealed_rows": ok with sealed_rows 0 means nothing was
  * checked. "first_break_at" is the lowest seq of any break, null when ok.
  *
@@ -532,9 +564,11 @@ FastenErrorCode fasten_chain_verify(
  * checked here: verify the batch first, or use
  * fasten_store_ingest_replicated(). A row whose id is stored with the same
  * hash is a no-op, even if its unhashed fields differ; another hash under a
- * stored id is FASTEN_ERR_ROW_REJECTED. A (source_node_id, monotonic_seq)
- * clash is FASTEN_ERR_BACKEND, but for a sealed row it does not clear on
- * retry.
+ * stored id is FASTEN_ERR_ROW_REJECTED, and so is a (source_node_id,
+ * monotonic_seq) clash, which cannot clear on retry. The row was sealed
+ * elsewhere, so its detail may be nested up to 128 levels, as
+ * fasten_chain_verify() and fasten_store_chain_rows() take it back;
+ * deeper is FASTEN_ERR_BAD_JSON.
  *
  * @param pii_in_detail  The row's flag, which the hash does not cover; a
  *                       pii_in_detail key in row_json is ignored.
@@ -563,7 +597,8 @@ FastenErrorCode fasten_store_insert_replicated(
  * A break is reported in the result, not as an error. The result is a JSON
  * object: {"inserted", "rejected_from_seq", "reason"}; the last two are null
  * when the whole batch was stored. A row that cannot be read (a field of the
- * wrong type, say) is a break at its seq, like a row that does not verify;
+ * wrong type, say, or a detail nested deeper than 128 levels) is a break at
+ * its seq, like a row that does not verify;
  * one whose monotonic_seq cannot be read refuses the batch. An error
  * normally means nothing was stored, but one after a lost connection can
  * leave the batch stored; sending it again is safe.
@@ -708,6 +743,97 @@ FastenErrorCode fasten_chain_verifier_finish(
 /** Free a verifier. NULL is a no-op. */
 void fasten_chain_verifier_free(FastenChainVerifier* verifier);
 
+/* Reader reads */
+
+/*
+ * The audit reads the HTTP readers serve: newest first (timestamp, then
+ * monotonic_seq), with the reader's filters. Rows come out as in the Chain
+ * functions above, with every detail token as stored, and each with its
+ * pii_in_detail, which the hash leaves out. A callback store does
+ * not read and returns FASTEN_ERR_BACKEND. Every output pointer must be
+ * non-NULL.
+ *
+ * On a PostgreSQL table with a TIMESTAMPTZ timestamp, as in the Go SDK's
+ * own tables, a time bound that is an RFC 3339 timestamp or a date is
+ * compared as that UTC instant, whatever the session's zone.
+ */
+
+/**
+ * Rows matching a query, newest first.
+ *
+ * @param query_json  NULL for every row, or a JSON object with any of
+ *                    "request_id", "code", "domain", "source_node_id",
+ *                    "actor", "target" (exact text; empty is no filter),
+ *                    "tenant_id" (exact; "" matches only rows stored with
+ *                    an empty tenant), "since" and "until" (canonical
+ *                    timestamps, inclusive), "limit" (0 for all),
+ *                    "offset", and "after_seq" (above 0, only rows with a
+ *                    lower monotonic_seq: the cursor of the next page).
+ *                    Any other key is FASTEN_ERR_BAD_JSON.
+ * @param out_rows_json  Set to a JSON array of rows.
+ */
+FastenErrorCode fasten_store_read(
+    FastenStore* store,
+    const char*  query_json,
+    char**       out_rows_json,
+    char**       out_err
+);
+
+/** How many rows match `query_json`, ignoring limit, offset and after_seq. */
+FastenErrorCode fasten_store_read_count(
+    FastenStore* store,
+    const char*  query_json,
+    uint64_t*    out_count,
+    char**       out_err
+);
+
+/**
+ * A free-text search of detail (spec persistent-streams.md §9): rows whose
+ * detail holds "q", ignoring case over all of Unicode, newest first. "%",
+ * "_" and "\" in "q" match literally. A "q" holding a NUL ("\u0000")
+ * matches no row: a stored detail is JSON text, which escapes one.
+ *
+ * @param search_json  Non-null JSON object: "q", "since" (rows at or after
+ *                     it; "" for all), "until" (inclusive), "limit" (0 for
+ *                     all), "tenant_id". Any other key is
+ *                     FASTEN_ERR_BAD_JSON.
+ */
+FastenErrorCode fasten_store_search(
+    FastenStore* store,
+    const char*  search_json,
+    char**       out_rows_json,
+    char**       out_err
+);
+
+/**
+ * Rows per (source_node_id, service_id, tenant_id) within [since, until],
+ * busiest first: a JSON array of objects with source_node_id, service_id,
+ * tenant_id, rows, first_seen and last_seen (canonical timestamps).
+ *
+ * @param since  NULL or "" for no lower bound.
+ * @param until  NULL or "" for no upper bound.
+ */
+FastenErrorCode fasten_store_sources(
+    FastenStore* store,
+    const char*  since,
+    const char*  until,
+    char**       out_json,
+    char**       out_err
+);
+
+/**
+ * A node's newest `limit` rows by monotonic_seq, oldest first: a sample of
+ * its chain to verify. Ordered by seq, not time, so a clock step back does
+ * not read as a break.
+ */
+FastenErrorCode fasten_store_chain_tail(
+    FastenStore* store,
+    const char*  node,
+    uint32_t     limit,
+    char**       out_rows_json,
+    char**       out_err
+);
+
 /**
  * Each node's sealed row with the highest monotonic_seq, ordered by node
  * id: what a checkpoint records. A node with no sealed row is left out.
@@ -763,6 +889,91 @@ void fasten_store_free_str(char* s);
  */
 const char* fasten_store_version(void);
 
+/* Ids */
+
+/**
+ * Mint an id from the system's cryptographic random source.
+ *
+ * @param kind        "event": "evt-" and 20 lowercase hex digits, the
+ *                    pattern spec/row-schema.json gives id and origin_id.
+ *                    "boot", "sched", "bg", "lib" or "orphan": a sentinel
+ *                    request id "<kind>-<service_id>-<12 hex>", as the
+ *                    Python, Go, JS, Rust and C++ SDKs mint them. Any other
+ *                    kind is FASTEN_ERR_NULL_ARG.
+ * @param service_id  For a sentinel; NULL or "" means "svc". Ignored for
+ *                    "event".
+ * @param out_id      On success: heap-allocated id. Free with
+ *                    fasten_store_free_str(). May be NULL.
+ * @param out_err     Set on error; may be NULL.
+ *
+ * @return FASTEN_OK, FASTEN_ERR_NULL_ARG for a NULL or unknown kind, or
+ *         FASTEN_ERR_BACKEND when the random source fails.
+ */
+FastenErrorCode fasten_mint_id(
+    const char* kind,
+    const char* service_id,
+    char**      out_id,
+    char**      out_err
+);
+
+/**
+ * Build an unsealed audit row from an emit, as the SDKs build one.
+ *
+ * @param input_json  JSON object:
+ *   {
+ *     "code": "USER_CREATED",        required, non-empty
+ *     "target": "u-1",               required string (may be empty)
+ *     "actor": "system",             optional, default "system"
+ *     "actor_kind": "service",       optional, default "service"
+ *     "method": "sdk",               optional, default "sdk"
+ *     "severity": "warn",            optional; the meta's when absent or null
+ *     "request_id": "...",           optional; 12 hex digits are minted
+ *                                    when absent, null or ""
+ *     "service_id": "api",           required, non-empty
+ *     "source_node_id": "n1",        required, non-empty
+ *     "tenant_id": "t1",             optional
+ *     "meta": {...},                 required: the code's Meta as
+ *                                    fasten_meta_of() returns it
+ *     "redact": {...},               optional: fasten_redact_opts() options
+ *     "detail": {...}                optional object; absent or null is {}
+ *   }
+ *   detail is read as written, so its number tokens and strings reach the
+ *   row unchanged unless redacted.
+ * @param out_row_json  On success: heap-allocated row JSON in the wire
+ *   shape: a new event id as id and origin_id, timestamp now as
+ *   YYYY-MM-DDTHH:MM:SS.ffffffZ, wire_version "1", monotonic_seq 0, action,
+ *   category and domain from the meta, pii_in_detail from the meta, tenant_id
+ *   and shipped_at null when unset, prev_hash and hash "", and detail last.
+ *   Free with fasten_store_free_str(). May be NULL.
+ * @param out_err  Set on error; may be NULL.
+ *
+ * detail: for a pii_in_detail code only the meta's detail_passthrough_keys
+ * are kept and redacted, then "_redacted": "***" and "_pii_in_detail": true
+ * are set over them (whatever the replacement); any other detail is
+ * redacted whole. Redaction is fasten_redact_opts() with "redact": an
+ * oversize detail is the truncation marker (with the two PII markers added
+ * for a PII code), sized as the compact JSON of the detail (the kept keys
+ * for a PII code). A detail nested deeper than 127 levels, past which its
+ * row does not seal, is no error in itself: over max_bytes it is
+ * the truncation marker, else with "unredactable_marker" the unredactable
+ * marker, else FASTEN_ERR_BAD_JSON; for a PII code only the kept keys
+ * count.
+ *
+ * @return FASTEN_OK; FASTEN_ERR_BAD_JSON for input that is not that object
+ *   (a field of the wrong type, a string with an unpaired surrogate outside
+ *   detail, an unknown or repeated key, a detail that is not an object, an
+ *   empty code, service_id or source_node_id, a severity outside debug, info,
+ *   warn, error, critical) or a redaction option fasten_redact_opts()
+ *   refuses; FASTEN_ERR_ID_MISMATCH when meta.id names another code;
+ *   FASTEN_ERR_NULL_ARG for a NULL input; FASTEN_ERR_BACKEND when the random
+ *   source fails.
+ */
+FastenErrorCode fasten_row_build(
+    const char* input_json,
+    char**      out_row_json,
+    char**      out_err
+);
+
 /* Redaction */
 
 /**
@@ -776,6 +987,16 @@ const char* fasten_store_version(void);
  * Default value shapes: JWT, PEM private key, AWS key, GitHub token,
  * Stripe live key, OpenAI key, Slack token, URL credentials, Authorization
  * value, credit-card (Luhn-validated).
+ *
+ * The output has its object keys sorted by code point and no whitespace.
+ * Every number token and string not redacted is written as it is in
+ * in_json: an integer past 64 bits, 75.0, -0, 1E+2 and an unpaired
+ * surrogate escape such as "\udcff" are kept. Strings are written with
+ * non-ASCII text as it is; only '"', '\', control characters and an
+ * unpaired surrogate are escaped. NaN, Infinity, a number past the double
+ * range and nesting deeper than 128 are FASTEN_ERR_BAD_JSON; a key given
+ * twice keeps its last value. The same holds for every redaction function
+ * below.
  *
  * @param in_json   NUL-terminated UTF-8 JSON (object, array, or scalar).
  * @param out_json  On success: set to heap-allocated redacted JSON.
@@ -827,13 +1048,51 @@ FastenErrorCode fasten_redact_full(
  *     "extra_keys":           ["my_field"],
  *     "replacement":          "[gone]",
  *     "extra_value_patterns": [{"pattern":"<regex>","replacement":"***X***"}],
- *     "check_numbers":        true
+ *     "check_numbers":        true,
+ *     "max_bytes":            65536,
+ *     "unredactable_marker":  true,
+ *     "detail":               true
  *   }
  *
  * check_numbers (default false) checks numbers with no fractional part
  * (integers and whole-number floats) against the card rule: one whose
- * integer digits match becomes the string "***CC***". An unknown field is
- * an error.
+ * integer digits match becomes the string "***CC***".
+ *
+ * max_bytes (default: no cap; an integer of 1 or more) caps the size of
+ * in_json, counted in UTF-8 bytes as given, before it is redacted. Input
+ * longer than that is not read: out_json is the truncation marker, with
+ * FASTEN_OK. For input whose first non-whitespace character is '{' it is
+ *
+ *   {"_truncated":true,"_truncated_bytes":N,"_max_detail_bytes":CAP,
+ *    "_summary":"<truncated N bytes; cap CAP>"}
+ *
+ * (on one line, fields in that order), where N is the input's size and CAP
+ * is max_bytes; for any other input it is the string
+ * "<truncated N bytes; cap CAP>". Input of exactly max_bytes is redacted.
+ *
+ * unredactable_marker (default false): input that cannot be redacted (not
+ * JSON, nested deeper than 128, or holding NaN, Infinity or a number past
+ * the double range) gives the unredactable marker with FASTEN_OK instead of
+ * FASTEN_ERR_BAD_JSON:
+ *
+ *   {"_redact_failed":true,"_summary":"<unredactable>"}
+ *
+ * for input starting with '{', the string "<unredactable>" otherwise. Bad
+ * options (an unknown field, a pattern that does not compile) are still
+ * errors. Neither marker holds anything of the input but its size.
+ *
+ * detail (default false) takes in_json as an audit row's detail, which sits
+ * one level down inside its row: input nested deeper than 127 levels, past
+ * which its row does not seal, cannot be redacted, so out_json is
+ * always a detail fasten_store_insert and fasten_drainer_enqueue store, and
+ * fasten_row_build redacts a detail the same way. Without it the limit is
+ * 128, for JSON that is not a row's detail, such as a whole stream row.
+ *
+ * An unknown field is an error.
+ *
+ * The patterns built for a set of options are kept, for up to 16 sets, so a
+ * caller that redacts every event with the same options compiles them once.
+ * fasten_redact_full shares that store.
  *
  * @param in_json      NUL-terminated UTF-8 JSON.
  * @param options_json Optional: the options object. NULL = defaults.
@@ -872,13 +1131,46 @@ FastenErrorCode fasten_redact_opts(
  *   FASTEN_ERR_INVALID_KEY      code key is not UPPER_SNAKE_CASE
  *   FASTEN_ERR_ID_MISMATCH      Meta.id disagrees with the dict key
  *   FASTEN_ERR_DOMAIN_MISMATCH  Meta.domain disagrees with domain argument
- *   FASTEN_ERR_DUPLICATE_CODE   code was already registered
+ *   FASTEN_ERR_DUPLICATE_CODE   code was already registered, or its key is
+ *                               given twice in codes_json
+ *   FASTEN_ERR_BAD_JSON         codes_json is not an object of Meta objects,
+ *                               or a severity outside debug, info, warn,
+ *                               error, critical, or a retention_class outside
+ *                               short, medium, long (spec/row-schema.json)
+ *
+ * A batch with any code refused registers none. Codes are checked in sorted
+ * key order, so a batch with several faults always reports the same one.
  *
  * @return FASTEN_OK on success, error code otherwise (out_err set).
  */
 FastenErrorCode fasten_register_codes(
     const char* domain,
     const char* codes_json,
+    char**      out_err
+);
+
+/**
+ * Check a batch of codes as fasten_register_codes() would, against the
+ * global registry as it stands, without registering them. The registry is
+ * not changed.
+ *
+ * @param domain     As for fasten_register_codes().
+ * @param codes_json As for fasten_register_codes().
+ * @param out_normalized_json  On success: heap-allocated JSON object mapping
+ *                   each code key, sorted, to its Meta as fasten_meta_of()
+ *                   would return it once registered: id filled from the
+ *                   key, defaults filled in, and retention_class "short"
+ *                   when pii_in_detail is true. Free with
+ *                   fasten_store_free_str(). May be NULL.
+ * @param out_err    Set on error; may be NULL.
+ *
+ * @return FASTEN_OK, or the code and message fasten_register_codes() would
+ *         return for the same batch.
+ */
+FastenErrorCode fasten_catalog_validate(
+    const char* domain,
+    const char* codes_json,
+    char**      out_normalized_json,
     char**      out_err
 );
 
@@ -1010,7 +1302,9 @@ int32_t fasten_meta_of_buf(
 
 /**
  * Callback invoked by the drainer for each row insert, on the drain thread.
- * `row_json` is valid only for the duration of the call.
+ * `row_json` is valid only for the duration of the call. Its detail is as
+ * written in the row given to fasten_drainer_enqueue or
+ * fasten_store_insert, so storing `row_json` keeps each number token.
  * Return 0 = success; FASTEN_INSERT_REJECTED (or any negative value) = the
  * store rejected this row, so it is dead-lettered without retry; any
  * positive value = error, retried up to max_attempts.
@@ -1026,7 +1320,7 @@ typedef int32_t (*FastenInsertCallbackFn)(const char* row_json, void* userdata);
  * Create a store handle backed by a C insert callback.
  *
  * Use this to bridge an SDK-owned store into the fasten drainer without
- * migrating the store to fasten_store_open().  Returns NULL, with *out_err
+ * migrating the store to fasten_store_connect().  Returns NULL, with *out_err
  * set, when `fn` is NULL.
  *
  * @param fn       Insert callback; must be non-null.
@@ -1042,6 +1336,21 @@ FastenStore* fasten_store_from_callback(
 /* Drainer */
 
 /**
+ * Receives one drainer sys event as a NUL-terminated JSON object with
+ * `shape`, `level`, `event`, `timestamp` and the event's fields. The string
+ * is valid only during the call.
+ */
+typedef void (*FastenSysLogFn)(const char* event_json, void* userdata);
+
+/**
+ * Receives one row the drainer stored, as a NUL-terminated JSON object: the
+ * row as the store holds it, with the seq and chain fields it was given and
+ * its detail as stored, or for an id already stored, that row. The string
+ * is valid only during the call.
+ */
+typedef void (*FastenStoredRowFn)(const char* row_json, void* userdata);
+
+/**
  * Attach a background-drain queue to an existing store handle.
  *
  * Must be called before fasten_drainer_enqueue. The drainer shares the
@@ -1050,64 +1359,71 @@ FastenStore* fasten_store_from_callback(
  * and then stopped. Rows it could not write are reported in an
  * `audit_drain_install_incomplete` sys event.
  *
- * @param store            Non-null handle returned by fasten_store_open().
- * @param capacity         Max queued + in-flight slots (0 = default 100).
- * @param retry_initial_ms First backoff window ms (0 = default 100).
- * @param retry_max_ms     Backoff ceiling ms (0 = default 60 000).
- * @param retry_jitter     Non-zero = apply +/-20% uniform jitter.
- * @param max_attempts     Dead-letter threshold (0 = default 50).
- * @param out_err          Set on error; may be NULL.
+ * @param store        Non-null handle from fasten_store_connect() or
+ *                     fasten_store_from_callback().
+ * @param config_json  NULL for the defaults, or a JSON object with any of
+ *                     "capacity" (max queued + in-flight rows, default
+ *                     100), "retry_initial_ms" (first backoff, default
+ *                     100), "retry_max_ms" (backoff ceiling, default
+ *                     60000), "retry_jitter" (true: +/-20% uniform jitter,
+ *                     the default), "max_attempts" (dead-letter
+ *                     threshold, default 50) and "on_full" (below).
+ *                     Numbers must be above 0; a bad value or any other
+ *                     key is FASTEN_ERR_BAD_JSON.
+ *
+ * on_full is what fasten_drainer_enqueue does once "capacity" rows are
+ * queued or in flight. "block" (the default) waits for a slot.
+ * "warn_only" never waits: the row is taken and the queue grows past
+ * capacity, which then only sets the thresholds for the audit_queue_high_water
+ * (depth at 50% of capacity) and audit_queue_near_full (80%) events, each
+ * sent once per crossing and re-armed when depth falls below 50%, as the JS
+ * drainer does. fasten_drainer_stats_json() reports it as
+ * "capacity_semantics": "block" or "warn_only".
+ * @param sys_log      Receives the drainer's sys events (audit_drain_*,
+ *                     audit_queue_*); NULL sends them to stderr. Called
+ *                     with no drainer lock held, from the drain thread or
+ *                     from a thread calling enqueue, install or close on
+ *                     this handle; it must not call fasten_drainer_enqueue,
+ *                     flush, close or install on the same handle.
+ * @param sys_log_userdata  Passed to `sys_log`.
+ * @param on_stored    Receives each row the drainer stored, from the drain
+ *                     thread, once per row; NULL for none. When set, rows
+ *                     are written as fasten_store_insert_returning() writes
+ *                     them. A callback store holds no rows to return, so
+ *                     setting it there is FASTEN_ERR_BACKEND. The drain
+ *                     thread waits for it, holding the row's queue slot: it
+ *                     must not call fasten_drainer_enqueue, flush, close or
+ *                     install on the same handle.
+ * @param on_stored_userdata  Passed to `on_stored`.
+ * @param out_err      Set on error; may be NULL.
+ *
+ * Both callbacks and their userdata must stay valid until
+ * fasten_drainer_close (or an install that replaces this drainer) returns;
+ * close waits for enqueue calls still running, so none calls them after
+ * that.
  *
  * @return FASTEN_OK on success, error code otherwise.
  */
-FastenErrorCode fasten_drainer_install(
-    FastenStore* store,
-    uint64_t     capacity,
-    uint64_t     retry_initial_ms,
-    uint64_t     retry_max_ms,
-    int          retry_jitter,
-    uint32_t     max_attempts,
-    char**       out_err
-);
-
-/**
- * Receives one drainer sys event as a NUL-terminated JSON object with
- * `shape`, `level`, `event`, `timestamp` and the event's fields. The string
- * is valid only during the call.
- */
-typedef void (*FastenSysLogFn)(const char* event_json, void* userdata);
-
-/**
- * fasten_drainer_install, with the drainer's sys events (audit_drain_*,
- * audit_queue_*) sent to `sys_log` instead of stderr. NULL = stderr.
- *
- * `sys_log` is called with no drainer lock held, from the drain thread or
- * from a thread calling enqueue, install or close on this handle. It must
- * not call fasten_drainer_enqueue, flush, close or install on the same
- * handle. It
- * and `userdata` must stay valid until fasten_drainer_close (or an install
- * that replaces this drainer) returns; close waits for enqueue calls still
- * running, so none calls `sys_log` after that.
- */
-FastenErrorCode fasten_drainer_install_with_sys_log(
-    FastenStore*   store,
-    uint64_t       capacity,
-    uint64_t       retry_initial_ms,
-    uint64_t       retry_max_ms,
-    int            retry_jitter,
-    uint32_t       max_attempts,
-    FastenSysLogFn sys_log,
-    void*          userdata,
-    char**         out_err
+FastenErrorCode fasten_drainer_start(
+    FastenStore*      store,
+    const char*       config_json,
+    FastenSysLogFn    sys_log,
+    void*             sys_log_userdata,
+    FastenStoredRowFn on_stored,
+    void*             on_stored_userdata,
+    char**            out_err
 );
 
 /**
  * Enqueue a row JSON for asynchronous insertion.
  *
- * Blocks under back-pressure (queue full + store slow). Returns
+ * Blocks under back-pressure (queue full + store slow), unless the drainer
+ * was started with "on_full": "warn_only". Returns
  * FASTEN_ERR_NULL_ARG when no drainer is installed, and
  * FASTEN_ERR_DRAINER_STOPPED when the drainer is stopping and the row was
  * not queued; in both cases the caller should store the row itself.
+ * row_json is checked, and its detail later stored, as fasten_store_insert()
+ * does; a row it refuses is FASTEN_ERR_BAD_JSON here and is not queued.
  *
  * @param store    Non-null handle.
  * @param row_json UTF-8 JSON object matching the fasten wire schema.
@@ -1166,6 +1482,236 @@ FastenErrorCode fasten_drainer_stats_json(
  */
 void fasten_drainer_close(FastenStore* store);
 
+/**
+ * fasten_drainer_close(), returning within timeout_ms even if the store is
+ * stuck in an insert.
+ *
+ * Each queued row gets one more attempt, as with fasten_drainer_close().
+ * If the drain thread has not finished by the deadline, the rows still
+ * queued and the row in the store call left behind are reported lost (an
+ * audit_drain_lost_at_stop event each, error_type "stop_timeout") and the
+ * thread is left to finish that call on its own. The row in that call may
+ * still be stored: a lost report can be a false alarm, but a row not
+ * reported lost was stored (spec/drainer-conformance.md section 10).
+ *
+ * The thread left behind calls no sys_log or on_stored again once this
+ * returns, and begins no further insert: it checks before each store call,
+ * under the lock this call marks it left behind under, so the one store
+ * call it had begun by then, which may reach a callback store's insert
+ * callback just after this returns, is its last. A callback store's insert
+ * callback and userdata must stay valid until that call returns. A sys_log or on_stored call already running at the deadline is
+ * waited for, so the bound holds for a stuck store call, not a stuck
+ * sys_log or on_stored callback.
+ *
+ * While that thread is still in its store call, fasten_drainer_start() on
+ * this store fails with FASTEN_ERR_DRAINER_STOPPED, from another thread
+ * while this call is still waiting too; once the call returns it succeeds. fasten_store_close() does not wait for the thread: it
+ * releases the handle, and the store itself (a SQLite or PostgreSQL
+ * connection) is released when the stuck call returns.
+ *
+ * @param store            Non-null handle.
+ * @param timeout_ms       How long to wait for the drain thread; 0 does not
+ *                         wait. A drainer another thread's install is still
+ *                         retiring is waited for within the same deadline.
+ * @param out_report_json  On success: heap-allocated
+ *                         {"stopped":bool,"lost_row_ids":["...",...]}.
+ *                         stopped is false when a drain thread was still
+ *                         running at the deadline; lost_row_ids are the rows
+ *                         this close reported lost, those whose final
+ *                         attempt failed included. Free with
+ *                         fasten_store_free_str(). May be NULL.
+ * @param out_err          Set on error; may be NULL.
+ *
+ * @return FASTEN_OK, or FASTEN_ERR_NULL_ARG for a NULL or closed handle.
+ */
+FastenErrorCode fasten_drainer_close_within(
+    FastenStore* store,
+    uint64_t     timeout_ms,
+    char**       out_report_json,
+    char**       out_err
+);
+
+/* Stream stores */
+
+/**
+ * Opaque handle: one api or sys stream table (spec persistent-streams.md
+ * §2), the table every SDK's stream store uses. Thread-safe; the database
+ * work of calls on one handle runs one call at a time.
+ *
+ * A row is stored with its JSON text as given, as its payload, and reads
+ * return that text unchanged, so a number reads back as it was written.
+ */
+typedef struct FastenStreamStore FastenStreamStore;
+
+/**
+ * Open a stream table, creating it and its indexes if absent.
+ *
+ * @param backend       "sqlite" or "postgres".
+ * @param connstr       A file path (or ":memory:") for SQLite, a DSN for
+ *                      PostgreSQL; sslmode as for fasten_store_connect().
+ * @param table         A name, or for PostgreSQL also "schema.name"; the
+ *                      schema is created if absent.
+ * @param options_json  NULL, or a JSON object, as for fasten_store_connect():
+ *                      {"wal": false} for SQLite, {"pool_size": n} for
+ *                      PostgreSQL.
+ * @param out_store     Non-null; set on success to the handle. Close it
+ *                      with fasten_stream_close().
+ * @param out_err       Set on failure; may be NULL.
+ *
+ * @return FASTEN_OK, or FASTEN_ERR_BAD_TABLE for a table name the store
+ *         refuses, FASTEN_ERR_BAD_BACKEND for an unknown backend,
+ *         FASTEN_ERR_BACKEND when the database cannot be opened.
+ *
+ * A PostgreSQL store holds up to its pool size of connections, each opened
+ * again when found closed. A read or count that loses its connection runs
+ * once more on a new one.
+ * An insert or purge is never run again, since it may have committed, so
+ * it fails instead.
+ */
+FastenErrorCode fasten_stream_open(
+    const char*         backend,
+    const char*         connstr,
+    const char*         table,
+    const char*         options_json,
+    FastenStreamStore** out_store,
+    char**              out_err
+);
+
+/**
+ * Open an existing stream table read-only, as a health check probing a log
+ * table with read-only credentials needs.
+ *
+ * Nothing is created or altered: no file, schema, table or index. Reads,
+ * counts and searches work; fasten_stream_insert() and
+ * fasten_stream_purge() fail with FASTEN_ERR_BACKEND. A missing file or
+ * table is an error ("table <name> does not exist"), and so is a table
+ * without the stream columns, such as a mistyped name that matches another
+ * table, or, on PostgreSQL, one the role may not read.
+ *
+ * SQLite: locking, hot journals and "file:<path>?immutable=1" are as for
+ * fasten_store_connect_readonly(). PostgreSQL: the session is set to
+ * default_transaction_read_only, and the store refuses writes itself as
+ * well. The table is found along the search_path.
+ *
+ * Arguments, ownership and result as for fasten_stream_open(), without
+ * options: a missing table, or one the role may not read, is
+ * FASTEN_ERR_BACKEND.
+ */
+FastenErrorCode fasten_stream_open_readonly(
+    const char*         backend,
+    const char*         connstr,
+    const char*         table,
+    FastenStreamStore** out_store,
+    char**              out_err
+);
+
+/**
+ * Refuse new calls, wait for calls running on other threads, then free the
+ * handle. Safe to call with NULL. The handle is invalid afterwards.
+ */
+void fasten_stream_close(FastenStreamStore* store);
+
+/**
+ * Store one row. request_id, timestamp, level, service_id, event, method
+ * and path fill their columns when they are strings, status when it is an
+ * integer, or a string of digits (optionally signed, surrounding spaces
+ * ignored), that fits 32 bits.
+ *
+ * @param row_json  A JSON object; anything else is FASTEN_ERR_BAD_JSON.
+ */
+FastenErrorCode fasten_stream_insert(
+    FastenStreamStore* store,
+    const char*        row_json,
+    char**             out_err
+);
+
+/**
+ * Up to `limit` rows matching a filter, newest first.
+ *
+ * @param filter_json    NULL for every row, or a JSON object with any of
+ *                       "level", "request_id", "service_id", "event",
+ *                       "method", "path" (exact text), "status" (an
+ *                       integer), "since" and "until" (timestamp text,
+ *                       inclusive; a row without a timestamp compares as
+ *                       ""). An empty string is no filter; any other key is
+ *                       FASTEN_ERR_BAD_JSON.
+ * @param limit          0 for no limit.
+ * @param out_rows_json  Non-null; set to a JSON array of the rows as stored.
+ *                       A stored payload that is not a JSON object comes
+ *                       back as {"payload": <it>}; one that is not JSON
+ *                       fails the call with FASTEN_ERR_BAD_JSON.
+ */
+FastenErrorCode fasten_stream_query(
+    FastenStreamStore* store,
+    const char*        filter_json,
+    uint32_t           limit,
+    char**             out_rows_json,
+    char**             out_err
+);
+
+/** How many rows match `filter_json`, as for fasten_stream_query(). */
+FastenErrorCode fasten_stream_count(
+    FastenStreamStore* store,
+    const char*        filter_json,
+    uint64_t*          out_count,
+    char**             out_err
+);
+
+/**
+ * Rows whose stored JSON holds `q`, ignoring case over all of Unicode,
+ * newest first. "%", "_" and "\" in `q` match literally. A linear scan.
+ * `q` ends at its first NUL; pass a term that may hold one through
+ * fasten_stream_search_json().
+ *
+ * @param since          Non-null; rows with a timestamp at or after it (""
+ *                       for all).
+ * @param until          NULL or "" for no upper bound, else inclusive.
+ * @param limit          0 for no limit.
+ * @param out_rows_json  As for fasten_stream_query().
+ */
+FastenErrorCode fasten_stream_search(
+    FastenStreamStore* store,
+    const char*        q,
+    const char*        since,
+    const char*        until,
+    uint32_t           limit,
+    char**             out_rows_json,
+    char**             out_err
+);
+
+/**
+ * fasten_stream_search() with its terms as a JSON object, which can carry
+ * any term: a "q" holding a NUL ("\u0000") matches no row, since a stored
+ * row is JSON text, which escapes one.
+ *
+ * @param search_json    Non-null JSON object: "q" (absent or "" matches
+ *                       every row), "since" (rows at or after
+ *                       it; absent or "" for all), "until" (inclusive;
+ *                       absent or "" for no bound), "limit" (absent or 0
+ *                       for all). Any other key is FASTEN_ERR_BAD_JSON.
+ * @param out_rows_json  As for fasten_stream_query().
+ */
+FastenErrorCode fasten_stream_search_json(
+    FastenStreamStore* store,
+    const char*        search_json,
+    char**             out_rows_json,
+    char**             out_err
+);
+
+/**
+ * Delete rows with a timestamp before `before`, an RFC 3339 timestamp or a
+ * date (midnight UTC); anything else is FASTEN_ERR_NULL_ARG. Rows without a
+ * timestamp are kept. Sets `out_deleted` to how many were deleted. A purge
+ * that loses its connection fails rather than run again, since its count
+ * would then be the second run's.
+ */
+FastenErrorCode fasten_stream_purge(
+    FastenStreamStore* store,
+    const char*        before,
+    uint64_t*          out_deleted,
+    char**             out_err
+);
+
 /* Additional error codes (catalog) */
 
 /* These values extend the FastenErrorCode enum defined above. */
@@ -1180,12 +1726,13 @@ void fasten_drainer_close(FastenStore* store);
  * FASTEN_ERR_ROW_REJECTED is returned only when the row can never be
  * stored: a different row under its id, an unsealed row where a sealed one
  * is required, a seq out of range, a timestamp that is not RFC 3339, an
- * origin_id that is not the id, or a callback store's
- * FASTEN_INSERT_REJECTED. Do not retry it.
- * FASTEN_ERR_BACKEND is not always worth retrying: a (source_node_id,
- * monotonic_seq) clash on a row with its own seq, and a constraint or data
- * error from the database, are permanent too but return it; out_err says
- * which.
+ * origin_id that is not the id, a callback store's FASTEN_INSERT_REJECTED,
+ * a row with a seq of its own at a (source_node_id, monotonic_seq) another
+ * row holds, text with a NUL byte on PostgreSQL (out_err names the field),
+ * or a database error the row will always meet: on PostgreSQL SQLSTATE
+ * class 22 (data), 23 (constraint) or 54 (a size limit), on SQLite a
+ * constraint or type mismatch. Do not retry it. A PostgreSQL error's text
+ * ends with its SQLSTATE, as "(SQLSTATE 54000)".
  */
 
 #ifdef __cplusplus

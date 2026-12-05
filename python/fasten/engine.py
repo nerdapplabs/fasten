@@ -146,7 +146,7 @@ def _store_from_dsn(dsn: str) -> Any:
     if scheme in ("postgres", "postgresql"):
         from .store.postgres import PostgresStore
         # from_dsn rebuilds the URL with urlunparse, which writes the scheme
-        # in lowercase: libpq reads a URL only in that case.
+        # in lowercase: fasten-core reads a URL only in that case.
         return PostgresStore.from_dsn(dsn)
     from .store.sqlite import SQLiteStore
     return SQLiteStore.from_dsn(dsn)
@@ -299,12 +299,15 @@ _LOST_LINE_REPORT_INTERVAL_S = 60.0
 
 
 def _rejects_row(exc: BaseException) -> bool:
-    """The store refused the row itself, so retrying cannot help. sqlite3 and
-    psycopg raise the DB-API DataError / IntegrityError for that; psycopg
+    """The store refused the row itself, so retrying cannot help. fasten-core's
+    stores say so with ERR_ROW_REJECTED. A store of the caller's own over
+    sqlite3 or psycopg raises the DB-API DataError / IntegrityError; psycopg
     also gives the SQLSTATE, which covers errors it files under
     OperationalError, such as a value too long for an index."""
     if isinstance(exc, ChainInputError):
         return True  # core cannot seal the row as it is
+    if getattr(exc, "rc", None) == _ffi.ERR_ROW_REJECTED:
+        return True
     sqlstate = getattr(exc, "sqlstate", None)
     if isinstance(sqlstate, str) and sqlstate[:2] in _REJECTING_SQLSTATE_CLASSES:
         return True
@@ -776,12 +779,12 @@ class Engine:
             # The markers last, so a passthrough key with a marker's name
             # can't replace it.
             detail = {
-                **self._redactor.redact(kept),
+                **self._redactor.redact(kept, detail=True),
                 "_redacted": "***",
                 "_pii_in_detail": True,
             }
         else:
-            detail = self._redactor.redact(detail)
+            detail = self._redactor.redact(detail, detail=True)
 
         # Build the row with a placeholder seq; the store seals it at insert
         # (see below).

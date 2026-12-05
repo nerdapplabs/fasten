@@ -237,6 +237,7 @@ source = { editable = "." }
 dev = [
     { name = "httpx" },
     { name = "mypy" },
+    { name = "psycopg", extra = ["binary"] },
     { name = "pytest" },
     { name = "pytest-cov" },
     { name = "pyyaml" },
@@ -251,9 +252,6 @@ fastapi = [
 mqtt = [
     { name = "paho-mqtt" },
 ]
-postgres = [
-    { name = "psycopg", extra = ["binary"] },
-]
 structlog = [
     { name = "structlog" },
 ]
@@ -267,7 +265,7 @@ requires-dist = [
     { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.27" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.20.2" },
     { name = "paho-mqtt", marker = "extra == 'mqtt'", specifier = ">=2.1.0" },
-    { name = "psycopg", extras = ["binary"], marker = "extra == 'postgres'", specifier = ">=3.3.4" },
+    { name = "psycopg", extras = ["binary"], marker = "extra == 'dev'", specifier = ">=3.3.4" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=7" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5" },
     { name = "pyyaml", marker = "extra == 'dev'", specifier = ">=6" },
@@ -278,7 +276,7 @@ requires-dist = [
     { name = "structlog", marker = "extra == 'structlog'", specifier = ">=25.5.0" },
     { name = "types-pyyaml", marker = "extra == 'dev'", specifier = ">=6" },
 ]
-provides-extras = ["sqlite", "postgres", "fastapi", "mqtt", "tui", "structlog", "dev"]
+provides-extras = ["sqlite", "fastapi", "mqtt", "tui", "structlog", "dev"]
 
 [[package]]
 name = "h11"

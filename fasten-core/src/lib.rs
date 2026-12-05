@@ -6,7 +6,7 @@
 //!  ┌──────────────────────────────────────────────────────────────┐
 //!  │  Language SDK  (Python · Node · Go · C++ · Swift · Java)     │
 //!  │                                                              │
-//!  │  fasten_store_open / fasten_store_insert / fasten_store_ping │
+//!  │  fasten_store_connect / fasten_store_insert / fasten_store_ping │
 //!  └────────────────────────┬─────────────────────────────────────┘
 //!                           │  C ABI  (cdylib / staticlib)
 //!  ┌────────────────────────▼─────────────────────────────────────┐

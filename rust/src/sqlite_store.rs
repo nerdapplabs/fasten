@@ -2,10 +2,8 @@
 //! compiled in.
 //! Enable with: fasten-sdk = { features = ["store-sqlite"] }
 
-use fasten_core::chain::ChainRow;
-use fasten_core::checkpoint::ChainTip;
-use fasten_core::replication::{IngestResult, ReplicatedRow};
-use fasten_core::store::{Filter, Store};
+use crate::core_audit::{core_audit_store, CoreAudit};
+use crate::core_stream::Here;
 
 /// SQLite audit store.
 ///
@@ -33,245 +31,34 @@ use fasten_core::store::{Filter, Store};
 ///     ..Default::default()
 /// }).expect("init");
 /// ```
-#[derive(Debug)]
 pub struct SqliteStore {
-    inner: fasten_core::SqliteStore,
+    inner: CoreAudit<fasten_core::SqliteStore, Here>,
 }
 
-// A failed write. A row the store can never take is AuditStoreRejected.
-fn write_err(e: fasten_core::Error, row: &fasten_core::Row) -> crate::Error {
-    match e {
-        fasten_core::Error::Seal(msg) => crate::Error::Seal(msg),
-        e if fasten_core::drainer::rejected(&e, row) => crate::Error::AuditStoreRejected(e.to_string()),
-        e => crate::Error::AuditStoreInsert(e.to_string()),
+impl std::fmt::Debug for SqliteStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SqliteStore").finish_non_exhaustive()
     }
-}
-
-// A failed write of a row sealed elsewhere: one the store refuses is
-// AuditStoreRejected.
-fn replicated_err(e: fasten_core::Error) -> crate::Error {
-    match e {
-        e @ (fasten_core::Error::RowRejected(_) | fasten_core::Error::SeqClash(_)) => {
-            crate::Error::AuditStoreRejected(e.to_string())
-        }
-        e => write_err(e, &fasten_core::Row::default()),
-    }
-}
-
-fn read_err(e: fasten_core::Error) -> crate::Error {
-    crate::Error::AuditStoreRead(e.to_string())
 }
 
 impl SqliteStore {
-    /// Open the database at `path`, a file path or `":memory:"`, creating
-    /// the file (owner-only on Unix), the table and its indexes if absent.
-    /// A file database uses WAL journal mode. `table` must match
-    /// `^[A-Za-z_][A-Za-z0-9_]*$`.
     pub fn open(path: &str, table: &str) -> Result<Self, crate::Error> {
         Self::open_with_wal(path, table, true)
     }
 
-    /// [`SqliteStore::open`], with WAL journal mode on or off, as a DSN's
-    /// `?wal=false` asks.
     pub fn open_with_wal(path: &str, table: &str, wal: bool) -> Result<Self, crate::Error> {
         let inner = fasten_core::SqliteStore::open(path, table, wal)
             .map_err(|e| crate::Error::AuditStoreInsert(e.to_string()))?;
-        Ok(Self { inner })
-    }
-
-    /// The unshipped rows, ordered by `monotonic_seq`, read as the
-    /// [`crate::Row`] type holds them: a detail number `serde_json` cannot
-    /// hold exactly is changed, and a redacted detail reads as empty. A row
-    /// a `Row` cannot hold (a timestamp outside its range, a detail that is
-    /// not an object) fails the call with [`crate::Error::AuditStoreRead`].
-    /// Rows to ship come from [`crate::AuditStore::list_unshipped_sealed`],
-    /// which keeps each row as it was hashed. `limit == 0` returns all;
-    /// `origin` is as there.
-    #[cfg(test)]
-    pub(crate) fn list_unshipped(&self, limit: usize, origin: Option<(&str, &str)>) -> Result<Vec<crate::Row>, crate::Error> {
-        let rows = crate::AuditStore::list_unshipped_sealed(self, limit, origin)?;
-        rows.iter().map(crate::row_from_replicated).collect()
-    }
-
-    /// Verify a batch of rows sealed on other nodes and store its verified
-    /// prefix; see [`crate::AuditStore::ingest_replicated`].
-    pub fn ingest_replicated(
-        &self,
-        rows: &[ReplicatedRow],
-        local_node_id: Option<&str>,
-    ) -> Result<IngestResult, crate::Error> {
-        crate::AuditStore::ingest_replicated(self, rows, local_node_id)
-    }
-
-    /// The rows of `source_node_id`, ordered by `monotonic_seq`, for
-    /// [`crate::verify_chain`]. Each row's `detail` is parsed from the
-    /// stored text, so its numbers are the tokens that were hashed.
-    ///
-    /// Every row of the node is read into memory in one query, with no
-    /// paging, and the store's connection is held until it returns, so
-    /// inserts through this store wait meanwhile.
-    pub fn chain_rows(&self, source_node_id: &str) -> Result<Vec<ChainRow>, crate::Error> {
-        let filter = Filter { source_node_id: Some(source_node_id.to_string()), ..Default::default() };
-        self.inner.chain_rows(&filter).map_err(read_err)
-    }
-
-    /// Every row in the table, ordered by node id and `monotonic_seq`: the
-    /// whole chain, for [`crate::verify_chain_with_checkpoints`].
-    ///
-    /// The whole table is read into memory in one query, with no paging,
-    /// and the store's connection is held until it returns, so inserts
-    /// through this store wait meanwhile. On a large table verify one node
-    /// at a time with [`SqliteStore::chain_rows`] and
-    /// `CheckpointOptions::partial()`.
-    pub fn all_chain_rows(&self) -> Result<Vec<ChainRow>, crate::Error> {
-        self.inner.chain_rows(&Filter::default()).map_err(read_err)
-    }
-
-    /// Each node's latest sealed row (node id, seq and hash), ordered by
-    /// node id, for [`crate::take_checkpoints`].
-    pub fn chain_tips(&self) -> Result<Vec<ChainTip>, crate::Error> {
-        self.inner.chain_tips().map_err(read_err)
-    }
-
-    /// Store a sealed row from elsewhere exactly as it was sealed, with
-    /// `detail` written as the text of `row.detail`, so a number such as
-    /// `-0` or a 30-digit integer reads back as it was hashed. A
-    /// [`crate::Row`] cannot carry those; `insert` is for rows this process
-    /// built. `pii_in_detail` is the row's flag, which a `ChainRow` does not
-    /// hold.
-    ///
-    /// The row must have a hash, a non-zero `monotonic_seq`, and timestamps
-    /// the Python and Go stores can read back (RFC 3339, years 1 to 9999 in
-    /// UTC); timestamps are stored in the canonical form. Its hash is not verified here: run
-    /// [`crate::verify_chain`] over the batch first, or use
-    /// [`SqliteStore::ingest_replicated`]. Storing the same row again is a
-    /// no-op; a different row under a stored id, or another row at its node
-    /// and seq, is [`crate::Error::AuditStoreRejected`].
-    pub fn insert_sealed(&self, row: &ChainRow, pii_in_detail: bool) -> Result<(), crate::Error> {
-        self.inner.insert_sealed(row, pii_in_detail).map_err(replicated_err)
+        Ok(Self { inner: CoreAudit::new(inner) })
     }
 }
 
-impl crate::checkpoints::CheckpointStore for SqliteStore {
-    fn chain_tips(&self) -> Result<Vec<ChainTip>, crate::Error> {
-        SqliteStore::chain_tips(self)
-    }
-}
-
-impl crate::AuditStore for SqliteStore {
-    fn insert(&self, row: &crate::Row) -> Result<(), crate::Error> {
-        self.allocate_and_insert_originated(row).map(|_| ())
-    }
-
-    fn seals(&self) -> bool {
-        true
-    }
-
-    fn allocate_and_insert_originated(&self, row: &crate::Row) -> Result<crate::Row, crate::Error> {
-        let core = crate::engine::sdk_row_to_core(row);
-        let stored = self.inner.insert_stored(&core).map_err(|e| write_err(e, &core))?;
-        Ok(crate::Row {
-            monotonic_seq: stored.monotonic_seq,
-            prev_hash: stored.prev_hash.unwrap_or_default(),
-            hash: stored.hash.unwrap_or_default(),
-            canonical_form_id: stored.canonical_form_id.unwrap_or_default(),
-            detail_salt: stored.detail_salt,
-            detail_commitment: stored.detail_commitment,
-            ..row.clone()
-        })
-    }
-
-    fn list_redaction_candidates(
-        &self,
-        before: chrono::DateTime<chrono::Utc>,
-        codes: &[String],
-    ) -> Result<Vec<crate::RedactionCandidate>, crate::Error> {
-        let found = self
-            .inner
-            .list_redaction_candidates(&crate::canonical_ts(&before), codes)
-            .map_err(read_err)?;
-        Ok(found
-            .rows
-            .into_iter()
-            .map(|(id, monotonic_seq)| crate::RedactionCandidate { id, monotonic_seq })
-            .collect())
-    }
-
-    fn count_skipped_legacy_form(
-        &self,
-        before: chrono::DateTime<chrono::Utc>,
-        codes: &[String],
-    ) -> Result<u64, crate::Error> {
-        let found = self
-            .inner
-            .list_redaction_candidates(&crate::canonical_ts(&before), codes)
-            .map_err(read_err)?;
-        Ok(found.skipped)
-    }
-
-    fn redact_rows(&self, ids: &[String]) -> Result<Vec<String>, crate::Error> {
-        self.inner.redact_rows(ids).map_err(|e| crate::Error::AuditStoreInsert(e.to_string()))
-    }
-
-    fn insert_replicated(&self, row: &ReplicatedRow) -> Result<(), crate::Error> {
-        self.insert_sealed(&row.row, row.pii_in_detail)
-    }
-
-    fn list_unshipped_sealed(
-        &self,
-        limit: usize,
-        origin: Option<(&str, &str)>,
-    ) -> Result<Vec<ReplicatedRow>, crate::Error> {
-        let limit = u32::try_from(limit).unwrap_or(0);
-        self.inner.list_unshipped_sealed(limit, origin).map_err(read_err)
-    }
-
-    fn mark_shipped(&self, ids: &[String]) -> Result<(), crate::Error> {
-        self.inner.mark_shipped(ids).map_err(|e| crate::Error::AuditStoreInsert(e.to_string()))
-    }
-
-    fn ingest_replicated(
-        &self,
-        rows: &[ReplicatedRow],
-        local_node_id: Option<&str>,
-    ) -> Result<IngestResult, crate::Error> {
-        self.inner.ingest_replicated(rows, local_node_id).map_err(replicated_err)
-    }
-
-    fn purge(&self, before: chrono::DateTime<chrono::Utc>, respect_unshipped: bool) -> Result<u64, crate::Error> {
-        self.inner
-            .purge(&crate::canonical_ts(&before), respect_unshipped)
-            .map_err(|e| crate::Error::AuditStorePurge(e.to_string()))
-    }
-
-    fn query(&self, q: &crate::AuditQuery) -> Result<Vec<ChainRow>, crate::Error> {
-        self.inner.read_rows(q).map_err(read_err)
-    }
-
-    fn count(&self, q: &crate::AuditQuery) -> Result<u64, crate::Error> {
-        self.inner.count_rows(q).map_err(read_err)
-    }
-
-    fn search(&self, s: &crate::AuditSearch) -> Result<Vec<ChainRow>, crate::Error> {
-        self.inner.search_rows(s).map_err(read_err)
-    }
-
-    fn sources(&self, since: Option<&str>, until: Option<&str>) -> Result<Vec<crate::Source>, crate::Error> {
-        self.inner.sources(since, until).map_err(read_err)
-    }
-
-    fn chain_tail(&self, source_node_id: &str, limit: u32) -> Result<Vec<ChainRow>, crate::Error> {
-        self.inner.chain_tail(source_node_id, limit).map_err(read_err)
-    }
-
-    fn kind(&self) -> &str {
-        "SqliteStore"
-    }
-}
+core_audit_store!(SqliteStore, "SqliteStore");
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fasten_core::chain::ChainRow;
     use crate::checkpoints::{
         load_checkpoints, publish_checkpoints, verify_chain_with_checkpoints, CheckpointOptions,
         FileCheckpointSink,

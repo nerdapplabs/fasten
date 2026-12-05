@@ -16,7 +16,7 @@ backoff on insert failures, and sys events that report its state.
 - Python, Go and C++ bind to it over FFI (ctypes, cgo, `extern "C"`).
 - Rust implements it natively and is the reference implementation.
 - JS and Swift each run their own in-process drainer loop in the host
-  language, with no Rust dependency, conforming to this spec.
+  language, conforming to this spec, over fasten-core's stores.
 
 This document is the single source of truth for the externally visible
 drainer contract. Where an SDK differs from it, the spec wins.
@@ -106,9 +106,11 @@ rows:
 - a SQLite constraint or datatype-mismatch error: primary result code 19
   (`SQLITE_CONSTRAINT`, with its extended codes) or 20 (`SQLITE_MISMATCH`);
 - the store's own refusal of the row: `AuditRowRejectedError` from the JS
-  stores, `AuditStoreRejected` from a Rust SDK store, `RowRejected` in
-  fasten-core. A store raises it for a row no retry can store, such as a
-  different row under a stored id or a row it cannot seal as given.
+  stores, `AuditStoreRejected` from a Rust SDK store, `InsertRejected`
+  from a C++ store or sink, `RowRejectedError` from a Swift store,
+  `RowRejected` in fasten-core. A store raises it for a row no retry can
+  store, such as a different row under a stored id or a row it cannot seal
+  as given.
 
 Class 42 (syntax error or access rule violation) is retried: it usually
 means the deploy, such as a revoked grant or a table renamed mid-migration,
@@ -118,14 +120,15 @@ Over the shared C ABI, an insert callback signals a rejected row by
 returning a negative code (`FASTEN_INSERT_REJECTED`); any positive code is
 retried as usual. fasten-core's native stores, the Rust SDK's Postgres
 store and store adapter, and the Python, Go and JS drainers apply these
-rules. Where they differ:
+rules, and so do the C++ drainer for a row its store or sink refuses
+(`InsertRejected`, returned to fasten-core as `FASTEN_INSERT_REJECTED`) and
+the Swift drainer for a row its store refuses (`RowRejectedError`). Where
+they differ:
 
 - Python also takes any DB-API `DataError` or `IntegrityError` as a
   rejected row, whatever its SQLSTATE.
 - fasten-core also dead-letters a row with its own `monotonic_seq` when
   another row holds that seq on its node.
-- The C++ and Swift SDKs do not read a SQLSTATE yet, so they retry a
-  rejected row until `max_attempts`.
 
 ---
 
@@ -178,11 +181,11 @@ early warning again. A dip into the 50 to 80 % band re-arms neither flag.
 **Errors.** `error` and `last_error` SHOULD name the error type only, not
 its message: a driver message can carry row values, SQL or the database
 host.
-The JS drainer records the error's name (its class name when the name is
-pg's `error`); the Rust SDK records the variant of its error, such as
-`AuditStoreInsert` or `AuditStoreRejected`. Python and Go drain through
-fasten-core over the C ABI, where the insert callback returns only a code,
-so their events carry fasten-core's `insert callback returned non-zero
+The JS drainer records the error's name (its class name when it has none,
+or when a custom store's driver names it a bare `error`); the Rust SDK records the variant of its error, such as
+`AuditStoreInsert` or `AuditStoreRejected`. Python, Go and C++ drain
+through fasten-core over the C ABI, where the insert callback returns only
+a code, so their events carry fasten-core's `insert callback returned non-zero
 rc=<n>` in place of a type; the exception itself goes to their own logger,
 redacted. The Swift drainer does not follow this yet: it writes
 `"<Type>: <message>"`.
@@ -308,7 +311,7 @@ these fields:
 | `last_error` | string\|null | Error string from the most recent failure, null when healthy |
 | `dead_lettered_total` | int | Total rows moved to the DLQ |
 | `dead_letter_depth` | int | Rows currently in the DLQ ring |
-| `capacity_semantics` | string | `"block"`: `put()` blocks when full. All SDKs except JS, which reports `"warn_only"` and never blocks. |
+| `capacity_semantics` | string | `"block"`: `put()` blocks when full. All SDKs except JS, which reports `"warn_only"` and never blocks. fasten-core's drainer reports `"warn_only"` when started with `"on_full": "warn_only"` and then never blocks either. |
 
 `dead_letter_depth` is bounded by an internal ring of 10 entries. Once the
 ring is full, the oldest entry is dropped.
@@ -544,6 +547,10 @@ first five delays are 100 ms, 200 ms, 400 ms, 800 ms and 1600 ms.
    may release that callback once stop returns; if it takes longer than
    the stop timeout, emit `audit_drain_stop_slow`. Other implementations
    MAY join with a short timeout.
+   fasten-core's `fasten_drainer_close_within` is the bounded form: at
+   its deadline it reports the rows still queued and the one in the
+   store call lost, and leaves the thread to finish that call without
+   calling the host again.
 
 A row that fails its shutdown attempt, or is still unstored when the
 shutdown timeout passes, is reported with `audit_drain_lost_at_stop`, not

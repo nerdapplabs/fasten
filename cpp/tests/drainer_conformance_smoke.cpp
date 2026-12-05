@@ -86,7 +86,7 @@ void v1_happy_path() {
     fasten::set_audit_sink([&](const fasten::Row&) { ++n; });
     fasten::init(cfg("queue"));
     emit_one("u-1"); emit_one("u-2");
-    assert(fasten::flush(milliseconds(1000)));
+    { bool flushed = fasten::flush(milliseconds(1000)); assert(flushed); (void)flushed; }
     assert(n == 2);
     std::cout << "V-1: PASS\n";
 }
@@ -136,7 +136,7 @@ void v5_stats_after_drain() {
     fasten::set_audit_sink([](const fasten::Row&) {});
     fasten::init(cfg("queue"));
     emit_one();
-    assert(fasten::flush(milliseconds(1000)));
+    { bool flushed = fasten::flush(milliseconds(1000)); assert(flushed); (void)flushed; }
     auto s = fasten::queue_stats();
     assert(s);
     assert(s->depth == 0);
@@ -153,7 +153,7 @@ void v6_flush_noop_in_raise() {
     fasten::set_audit_sink([](const fasten::Row&) {});
     fasten::init(cfg("raise"));
     emit_one();
-    assert(fasten::flush(milliseconds(100)));
+    { bool flushed = fasten::flush(milliseconds(100)); assert(flushed); (void)flushed; }
     std::cout << "V-6: PASS\n";
 }
 
@@ -164,10 +164,10 @@ void v7_high_water_monotonic() {
     c.queue_capacity = 10;
     fasten::init(c);
     for (int i = 0; i < 5; ++i) emit_one();
-    assert(fasten::flush(milliseconds(1000)));
+    { bool flushed = fasten::flush(milliseconds(1000)); assert(flushed); (void)flushed; }
     auto hw1 = fasten::queue_stats()->high_water;
     emit_one();
-    assert(fasten::flush(milliseconds(1000)));
+    { bool flushed = fasten::flush(milliseconds(1000)); assert(flushed); (void)flushed; }
     assert(fasten::queue_stats()->high_water >= hw1);
     std::cout << "V-7: PASS\n";
 }
@@ -429,7 +429,7 @@ void short_flush_does_not_wait_for_a_stuck_row() {
     release = true;
     assert(!drained && !zero);
     assert(took < milliseconds(500));
-    assert(fasten::flush(milliseconds(2000)));
+    { bool flushed = fasten::flush(milliseconds(2000)); assert(flushed); (void)flushed; }
     std::cout << "short flush does not wait for a stuck row: PASS\n";
 }
 
@@ -439,7 +439,7 @@ void zero_flush_with_idle_drainer() {
     fasten::set_audit_sink([](const fasten::Row&) {});
     fasten::init(cfg("queue"));
     assert(fasten::queue_stats());
-    assert(fasten::flush(milliseconds(0)));
+    { bool flushed = fasten::flush(milliseconds(0)); assert(flushed); (void)flushed; }
     std::cout << "zero flush with an idle drainer: PASS\n";
 }
 

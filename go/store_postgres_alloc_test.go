@@ -22,10 +22,7 @@ import (
 func pgAllocStore(t *testing.T, table string) *PostgresStore {
 	t.Helper()
 	db := pgDB(t) // skips when the DSN is unset
-	store, err := NewPostgresStore(db, table)
-	if err != nil {
-		t.Fatalf("NewPostgresStore: %v", err)
-	}
+	store := pgStore(t, table)
 	if _, err := db.Exec("DELETE FROM " + table); err != nil {
 		t.Fatalf("clean: %v", err)
 	}
@@ -158,11 +155,12 @@ func TestPGAlloc_RetryIsIdempotent(t *testing.T) {
 	store := pgAllocStore(t, "fasten_audit_alloc4")
 	ctx := context.Background()
 
-	first, err := store.AllocateAndInsertOriginated(ctx, allocRow("pa-idem", "svc-a"))
+	row := allocRow("pa-idem", "svc-a")
+	first, err := store.AllocateAndInsertOriginated(ctx, row)
 	if err != nil {
 		t.Fatal(err)
 	}
-	again, err := store.AllocateAndInsertOriginated(ctx, allocRow("pa-idem", "svc-a"))
+	again, err := store.AllocateAndInsertOriginated(ctx, row)
 	if err != nil {
 		t.Fatal(err)
 	}

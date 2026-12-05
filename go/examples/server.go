@@ -20,7 +20,6 @@ package main
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -33,7 +32,6 @@ import (
 	"time"
 
 	fasten "github.com/nerdapplabs/fasten/go"
-	_ "modernc.org/sqlite"
 )
 
 // User ids are a counter, so none is derived from the email.
@@ -53,11 +51,7 @@ func main() {
 		},
 	})
 
-	db, err := sql.Open("sqlite", "./demo-audit.db")
-	if err != nil {
-		log.Fatal(err)
-	}
-	store, err := fasten.NewSQLiteStore(db, "fasten_audit")
+	store, err := fasten.NewSQLiteStore("./demo-audit.db", "fasten_audit")
 	if err != nil {
 		log.Fatal(err)
 	}

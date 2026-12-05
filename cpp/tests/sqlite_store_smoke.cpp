@@ -3,6 +3,9 @@
 #include "fasten.hpp"
 #include "fasten_store_sqlite.hpp"
 
+// The tests read the file directly.
+#include <sqlite3.h>
+
 #include <algorithm>
 #include <cassert>
 #ifndef _WIN32
@@ -181,12 +184,17 @@ void test_next_seq_uses_index() {
     sqlite3_finalize(q);
     sqlite3_close(db);
     std::remove(path.c_str());
-    assert(plan.find("idx_audit_log_node_seq") != std::string::npos);
+    // An index search, not a scan of the table: the node/seq constraint's.
+    assert(plan.find("SEARCH") != std::string::npos && plan.find("INDEX") != std::string::npos);
     std::cout << "  test_next_seq_uses_index: PASS\n";
 }
 
 // A COMMIT that fails (another connection holds a read lock, rollback
 // journal) must not leave the connection inside the transaction.
+// A write that cannot commit fails, and leaves the store usable. The reader
+// that blocks it runs in a child process: fasten-core carries its own
+// SQLite, and two SQLite libraries in one process do not see each other's
+// file locks.
 void test_failed_commit_does_not_wedge_the_store() {
     const std::string path = "/tmp/fasten_commit_" + fasten::mint_id() + ".db";
     {
@@ -195,20 +203,36 @@ void test_failed_commit_does_not_wedge_the_store() {
         first.monotonic_seq = 0;
         store.insert(first);
 
-        sqlite3* reader = nullptr;
-        sqlite3_open(path.c_str(), &reader);
-        sqlite3_exec(reader, "BEGIN; SELECT COUNT(*) FROM audit_log;", nullptr, nullptr, nullptr);
+        int ready[2], done[2];
+        int rc_ready = pipe(ready);
+        int rc_done = pipe(done);
+        assert(rc_ready == 0 && rc_done == 0);
+        const pid_t pid = fork();
+        if (pid == 0) {
+            sqlite3* reader = nullptr;
+            sqlite3_open(path.c_str(), &reader);
+            sqlite3_exec(reader, "BEGIN; SELECT COUNT(*) FROM audit_log;", nullptr, nullptr, nullptr);
+            char c = 1;
+            (void)!write(ready[1], &c, 1);
+            (void)!read(done[0], &c, 1);
+            sqlite3_exec(reader, "COMMIT", nullptr, nullptr, nullptr);
+            sqlite3_close(reader);
+            _exit(0);
+        }
+        char c = 0;
+        (void)!read(ready[0], &c, 1);
         auto blocked = make_row("evt-c1", "TEST_COMMIT");
         blocked.monotonic_seq = 0;
         bool threw = false;
         try { store.insert(blocked); } catch (const std::runtime_error&) { threw = true; }
         assert(threw);
-        sqlite3_exec(reader, "COMMIT", nullptr, nullptr, nullptr);
-        sqlite3_close(reader);
+        (void)!write(done[1], &c, 1);
+        int status = 0;
+        waitpid(pid, &status, 0);
 
         auto after = make_row("evt-c2", "TEST_COMMIT");
         after.monotonic_seq = 0;
-        store.insert(after);  // threw "cannot start a transaction within a transaction"
+        store.insert(after);
     }
     std::remove(path.c_str());
     std::cout << "  test_failed_commit_does_not_wedge_the_store: PASS\n";
@@ -312,7 +336,7 @@ void test_taken_seq_is_named_in_the_error() {
         } catch (const fasten::InsertRejected& e) {
             msg = e.what();
         }
-        assert(msg.find("another unique index") != std::string::npos);
+        assert(msg.find("seq clash") != std::string::npos && msg.find("evt-clash-1") != std::string::npos);
     }
     assert(count_rows(path) == 1);
     std::remove(path.c_str());
@@ -357,7 +381,7 @@ void test_minted_ids_do_not_repeat() {
 void test_forked_child_mints_different_ids() {
     fasten::detail_::mint_id_bytes(10);
     int fds[2];
-    assert(pipe(fds) == 0);
+    { int rc = pipe(fds); assert(rc == 0); (void)rc; }
     const pid_t pid = fork();
     if (pid == 0) {
         const std::string id = fasten::detail_::mint_id_bytes(10);

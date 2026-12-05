@@ -6,11 +6,20 @@
 //!
 //! `REDACTOR` is the default instance used by the C ABI. `Redactor::new`
 //! builds one with extra keys, a custom replacement and extra value patterns.
+//!
+//! [`Redactor::redact_json`] works on JSON text and keeps every number token
+//! and string it does not redact as written, an integer past 64 bits, `75.0`,
+//! `-0` and an unpaired surrogate included. [`Redactor::redact_value`] works
+//! on a `serde_json::Value` for callers that hold one.
 
 use regex::Regex;
+use serde::Deserialize;
 use serde_json::Value;
-use std::sync::LazyLock;
+use std::borrow::Cow;
+use std::num::NonZeroU64;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
+use crate::chain::{plain_json, Json, JsonString};
 use crate::error::Error;
 
 // Keep in sync with x-fasten-redact.patterns in spec/row-schema.json.
@@ -273,6 +282,22 @@ fn whole_number_digits(n: &serde_json::Number) -> Option<String> {
     (f.is_finite() && f.fract() == 0.0 && f.abs() < 1e19).then(|| format!("{f:.0}"))
 }
 
+/// [`whole_number_digits`] for a number token, read as `serde_json` reads it:
+/// a token that fits a u64 or an i64 is an integer, any other a float.
+fn whole_token_digits(tok: &str) -> Option<String> {
+    if tok.parse::<u64>().is_ok() || tok.parse::<i64>().is_ok() {
+        return Some(tok.to_owned());
+    }
+    let f = tok.parse::<f64>().ok()?;
+    (f.is_finite() && f.fract() == 0.0 && f.abs() < 1e19).then(|| format!("{f:.0}"))
+}
+
+/// The text of `s`, an unpaired surrogate as U+FFFD, which no key pattern or
+/// value shape matches.
+fn text_of(s: &JsonString) -> Cow<'_, str> {
+    s.as_str().map_or_else(|| Cow::Owned(s.to_string_lossy()), Cow::Borrowed)
+}
+
 pub struct Redactor {
     key_re:      Regex,
     replacement: String,
@@ -385,14 +410,185 @@ impl Redactor {
         }
     }
 
+    /// [`Redactor::redact_value`] for a [`Json`] value: what is not redacted
+    /// is kept as it is held.
+    pub fn redact_tokens(&self, value: &Json) -> Json {
+        match value {
+            Json::Object(map) => Json::Object(
+                map.iter()
+                    .map(|(k, v)| {
+                        let out = if self.key_re.is_match(&text_of(k)) {
+                            Json::String(self.replacement.as_str().into())
+                        } else {
+                            self.redact_tokens(v)
+                        };
+                        (k.clone(), out)
+                    })
+                    .collect(),
+            ),
+            Json::Array(items) => Json::Array(items.iter().map(|v| self.redact_tokens(v)).collect()),
+            Json::String(s) => self
+                .check_value(&text_of(s))
+                .map_or_else(|| value.clone(), |t| Json::String(t.into())),
+            Json::Number(tok)
+                if self.check_numbers && whole_token_digits(tok).is_some_and(|d| has_card(&d)) =>
+            {
+                Json::String("***CC***".into())
+            }
+            _ => value.clone(),
+        }
+    }
+
+    /// Redact JSON text. Object keys come out sorted, with no whitespace;
+    /// every number token and string not redacted is written as it was read,
+    /// with non-ASCII text unescaped.
+    ///
+    /// # Errors
+    ///
+    /// `Error::BadRow` for text that is not JSON, nested deeper than 128, or
+    /// holding `NaN`, `Infinity` or a number past the f64 range.
     pub fn redact_json(&self, input: &str) -> Result<String, Error> {
-        let v: Value = serde_json::from_str(input)?;
-        let out = self.redact_value(&v);
-        serde_json::to_string(&out).map_err(Error::Json)
+        self.redact_parsed(&Json::parse(input)?)
+    }
+
+    fn redact_parsed(&self, v: &Json) -> Result<String, Error> {
+        if !v.is_finite() {
+            return Err(Error::BadRow("NaN, Infinity or a number out of range".into()));
+        }
+        Ok(plain_json(&self.redact_tokens(v)))
     }
 }
 
 pub static REDACTOR: LazyLock<Redactor> = LazyLock::new(Redactor::default);
+
+/// Extra keys, replacement, value patterns as `(pattern, replacement)`, and
+/// whether numbers get the card rule: everything a `Redactor` is built from.
+pub(crate) type RedactorArgs = (Vec<String>, String, Vec<(String, String)>, bool);
+
+/// Redactors built, most recently used last. Hosts pass the same settings on
+/// every emit and log line, so this skips recompiling the patterns each
+/// call; a few entries cover a host that redacts with more than one set.
+pub(crate) static REDACTORS: Mutex<Vec<(RedactorArgs, Arc<Redactor>)>> = Mutex::new(Vec::new());
+const REDACTORS_KEPT: usize = 16;
+
+pub(crate) fn custom_redactor(
+    extra_keys: Vec<String>,
+    replacement: &str,
+    extra_vp: Vec<ExtraValuePattern>,
+    check_numbers: bool,
+) -> Result<Arc<Redactor>, Error> {
+    let args: RedactorArgs = (
+        extra_keys,
+        replacement.to_owned(),
+        extra_vp.into_iter().map(|p| (p.pattern, p.replacement)).collect(),
+        check_numbers,
+    );
+    let mut cache = REDACTORS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(i) = cache.iter().position(|(built_from, _)| *built_from == args) {
+        let hit = cache.remove(i);
+        let r = hit.1.clone();
+        cache.push(hit);
+        return Ok(r);
+    }
+    let key_refs: Vec<&str> = args.0.iter().map(String::as_str).collect();
+    let vp_refs: Vec<(&str, &str)> = args.2.iter().map(|(p, r)| (p.as_str(), r.as_str())).collect();
+    let r = Arc::new(
+        Redactor::new(&key_refs, &args.1).with_value_patterns(&vp_refs)?.with_check_numbers(args.3),
+    );
+    if cache.len() == REDACTORS_KEPT {
+        cache.remove(0);
+    }
+    cache.push((args, r.clone()));
+    Ok(r)
+}
+
+/// An extra value-shape pattern: a regex and the token a match becomes.
+#[derive(Deserialize, Clone, Debug)]
+pub struct ExtraValuePattern {
+    pub pattern:     String,
+    pub replacement: String,
+}
+
+/// The options of `fasten_redact_opts`; every field is optional.
+#[derive(Deserialize, Default, Clone, Debug)]
+#[serde(default, deny_unknown_fields)]
+pub struct RedactOptions {
+    pub extra_keys:           Vec<String>,
+    pub replacement:          String,
+    pub extra_value_patterns: Vec<ExtraValuePattern>,
+    pub check_numbers:        bool,
+    pub max_bytes:            Option<NonZeroU64>,
+    pub unredactable_marker:  bool,
+    /// Parse the input as a row's detail, one level down inside its row, so
+    /// a detail this redacts is one a row holds and stores.
+    pub detail:               bool,
+}
+
+/// What an input over `max_bytes` becomes, in the SDKs' shape and field
+/// order: the marker object for an object, its summary string for any other
+/// value. It holds nothing of the input but its size.
+fn truncated_marker(size: u64, cap: u64, object: bool) -> String {
+    let summary = format!("<truncated {size} bytes; cap {cap}>");
+    if object {
+        format!(
+            r#"{{"_truncated":true,"_truncated_bytes":{size},"_max_detail_bytes":{cap},"_summary":"{summary}"}}"#
+        )
+    } else {
+        format!("\"{summary}\"")
+    }
+}
+
+/// What an input that cannot be redacted becomes, shaped as
+/// [`truncated_marker`].
+fn unredactable_marker(object: bool) -> String {
+    if object {
+        r#"{"_redact_failed":true,"_summary":"<unredactable>"}"#.to_owned()
+    } else {
+        r#""<unredactable>""#.to_owned()
+    }
+}
+
+
+/// Redact JSON text with `opts`, as `fasten_redact_opts` does: input over
+/// `max_bytes` is the truncation marker, and with `unredactable_marker`
+/// input that cannot be redacted is that marker instead of an error. The
+/// redactor built for a set of options is kept for the next call. With
+/// `detail` the input is parsed as [`Json::parse_detail`] parses it.
+pub fn redact_with(input: &str, opts: &RedactOptions) -> Result<String, Error> {
+    redact_opts(input, opts, if opts.detail { Json::parse_detail } else { Json::parse })
+}
+
+/// [`redact_with`] for a row's detail, whatever `opts.detail` says.
+pub(crate) fn redact_detail_with(input: &str, opts: &RedactOptions) -> Result<String, Error> {
+    redact_opts(input, opts, Json::parse_detail)
+}
+
+fn redact_opts(
+    input: &str,
+    opts: &RedactOptions,
+    parse: fn(&str) -> Result<Json, crate::chain::ChainError>,
+) -> Result<String, Error> {
+    let redactor = custom_redactor(
+        opts.extra_keys.clone(),
+        &opts.replacement,
+        opts.extra_value_patterns.clone(),
+        opts.check_numbers,
+    )?;
+    let object = input.trim_start_matches([' ', '\t', '\n', '\r']).starts_with('{');
+    // The SDKs cap the JSON they send, before redaction, so the size in the
+    // marker is the one each of them reports today.
+    if let Some(cap) = opts.max_bytes {
+        let size = input.len() as u64;
+        if size > cap.get() {
+            return Ok(truncated_marker(size, cap.get(), object));
+        }
+    }
+    match parse(input).map_err(Error::from).and_then(|v| redactor.redact_parsed(&v)) {
+        Err(_) if opts.unredactable_marker => Ok(unredactable_marker(object)),
+        out => out,
+    }
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -584,6 +780,50 @@ mod tests {
     #[test]
     fn luhn_invalid() {
         assert!(!luhn_valid("4539578763621487"));
+    }
+
+    #[test]
+    fn json_text_keeps_number_tokens() {
+        let input = r#"{"big":123456789012345678901234567890,"e":1E+2,"f":75.0,"neg":-123456789012345678901234567890,"z":-0}"#;
+        assert_eq!(r().redact_json(input).unwrap(), input);
+        assert_eq!(rn().redact_json(input).unwrap(), input);
+    }
+
+    #[test]
+    fn json_text_keeps_strings_as_written() {
+        let input = "{\"d\":\"\\udcff\",\"del\":\"a\u{7f}b\",\"hi\":\"\\ud83d\\ude00\",\"t\":\"caf\u{e9} \u{65e5}\u{672c}\"}";
+        let want = "{\"d\":\"\\udcff\",\"del\":\"a\u{7f}b\",\"hi\":\"\u{1f600}\",\"t\":\"caf\u{e9} \u{65e5}\u{672c}\"}";
+        assert_eq!(r().redact_json(input).unwrap(), want);
+    }
+
+    #[test]
+    fn json_text_redacts_next_to_kept_tokens() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.abc123";
+        let input = format!(r#"{{"b":[1.50,{{"password":7}}],"\udcff":"{jwt}","a":4111111111111111}}"#);
+        assert_eq!(
+            rn().redact_json(&input).unwrap(),
+            r#"{"a":"***CC***","b":[1.50,{"password":"***"}],"\udcff":"***JWT***"}"#
+        );
+    }
+
+    #[test]
+    fn json_text_number_card_rule_matches_value_rule() {
+        for tok in [
+            "4111111111111111", "-4111111111111111", "9704000000000000008", "18446744073709551615",
+            "4111111111111111.0", "4.111111111111111e15", "-9.704000000000016e18", "4111111111111111.5",
+            "1234567890123456", "4.111111111111111e19", "-0", "0",
+        ] {
+            let via_value = rn().redact_value(&serde_json::from_str(tok).unwrap()).is_string();
+            let via_text = rn().redact_json(tok).unwrap().starts_with('"');
+            assert_eq!(via_text, via_value, "{tok}");
+        }
+    }
+
+    #[test]
+    fn json_text_refuses_what_serde_refuses() {
+        for bad in ["NaN", "[Infinity]", r#"{"n":-Infinity}"#, "1e400", "{", r#"{"a":1}x"#] {
+            assert!(matches!(r().redact_json(bad), Err(Error::BadRow(_))), "{bad}");
+        }
     }
 
     // Non-ASCII digits are not card digits, and must not reach luhn_valid.

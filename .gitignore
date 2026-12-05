@@ -58,7 +58,13 @@ package-lock.json
 
 # Swift
 swift/.build/
+swift/.core/
+swift/CFastenCore.xcframework/
 swift/Package.resolved
 
 # Website
 website/dist/
+
+# The native addon, built by npm run build:native or the release.
+js/prebuilds/
+js/native/target/

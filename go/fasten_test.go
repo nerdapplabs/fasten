@@ -103,6 +103,28 @@ func TestRegister_FillsIDFromKey(t *testing.T) {
 	}
 }
 
+// An unset severity is info, as in a catalog file; one outside the spec's
+// set is an error.
+func TestRegister_SeverityDefaultsToInfo(t *testing.T) {
+	clearBothRegistries()
+	t.Cleanup(clearBothRegistries)
+
+	if err := Register("svc", map[Code]Meta{
+		"NO_SEVERITY": {Domain: "svc", Category: "x", Action: "x"},
+	}); err != nil {
+		t.Fatalf("register failed: %v", err)
+	}
+	if m, ok := metaOf("NO_SEVERITY"); !ok || m.Severity != SevInfo {
+		t.Fatalf("severity not info: ok=%v severity=%q", ok, m.Severity)
+	}
+	err := Register("svc", map[Code]Meta{
+		"BAD_SEVERITY": {Domain: "svc", Category: "x", Action: "x", Severity: "warning"},
+	})
+	if err == nil || !strings.Contains(err.Error(), "severity") {
+		t.Fatalf("expected a severity error, got %v", err)
+	}
+}
+
 // An explicit ID that disagrees with the map key is an error.
 func TestRegister_IDMismatchRaises(t *testing.T) {
 	clearBothRegistries()
@@ -140,8 +162,7 @@ func TestEmit_RequiresInit(t *testing.T) {
 func TestEmit_UnknownCode(t *testing.T) {
 	resetGlobals(t)
 	registerTestCodes(t)
-	store, cleanup := newMemStore(t, "fasten_audit")
-	t.Cleanup(cleanup)
+	store := memSQLiteStore(t, "fasten_audit")
 	// spec §8.1: without an audit store rows go out unsealed, since sealing
 	// is the store's job (§2.1). So attach one.
 	if err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: store}); err != nil {
@@ -156,8 +177,7 @@ func TestEmit_UnknownCode(t *testing.T) {
 func TestEmit_Roundtrip(t *testing.T) {
 	resetGlobals(t)
 	registerTestCodes(t)
-	store, cleanup := newMemStore(t, "fasten_audit")
-	t.Cleanup(cleanup)
+	store := memSQLiteStore(t, "fasten_audit")
 	// spec §8.1: without an audit store rows go out unsealed, since sealing
 	// is the store's job (§2.1). So attach one, in raise mode so Emit
 	// returns the sealed row.
@@ -201,8 +221,7 @@ func TestEmit_Roundtrip(t *testing.T) {
 func TestEmit_MonotonicSeqIncreases(t *testing.T) {
 	resetGlobals(t)
 	registerTestCodes(t)
-	store, cleanup := newMemStore(t, "fasten_audit")
-	t.Cleanup(cleanup)
+	store := memSQLiteStore(t, "fasten_audit")
 	// spec §8.1: without an audit store rows go out unsealed, since sealing
 	// is the store's job (§2.1). So attach one, in raise mode so Emit
 	// returns the sealed row.
@@ -233,8 +252,7 @@ func TestRequestIDFromContext_Empty(t *testing.T) {
 func TestEmit_UsesContextRequestID(t *testing.T) {
 	resetGlobals(t)
 	registerTestCodes(t)
-	store, cleanup := newMemStore(t, "fasten_audit")
-	t.Cleanup(cleanup)
+	store := memSQLiteStore(t, "fasten_audit")
 	// spec §8.1: without an audit store rows go out unsealed, since sealing
 	// is the store's job (§2.1). So attach one.
 	if err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: store}); err != nil {

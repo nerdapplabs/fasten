@@ -153,7 +153,7 @@ type Row struct {
 //
 // Python writes a whole-number float as "999.0", but a float64 re-encodes as
 // "999", so a Python-sealed row would fail VerifyChain here. With UseNumber
-// each value keeps its original token, which canonicalJSON writes back as is.
+// each value keeps its original token, which fasten-core hashes as written.
 func (r *Row) UnmarshalJSON(data []byte) error {
 	type rowAlias Row // alias drops the method set, preventing infinite recursion
 	aux := struct {
@@ -250,6 +250,10 @@ func marshalCodesForRust(domain string, codes map[Code]Meta) (string, error) {
 		if rc == "" {
 			rc = "medium"
 		}
+		sev := string(meta.Severity)
+		if sev == "" {
+			sev = string(SevInfo)
+		}
 		passthrough := meta.DetailPassthroughKeys
 		if passthrough == nil {
 			passthrough = []string{}
@@ -258,7 +262,7 @@ func marshalCodesForRust(domain string, codes map[Code]Meta) (string, error) {
 			Domain:                string(meta.Domain),
 			Category:              meta.Category,
 			Action:                meta.Action,
-			Severity:              string(meta.Severity),
+			Severity:              sev,
 			Description:           meta.Description,
 			Emitter:               meta.Emitter,
 			ID:                    string(meta.ID),
@@ -467,8 +471,8 @@ type Config struct {
 	AuditStore AuditRepository
 
 	// APIStore and SyslogStore persist the api and sys streams. Use
-	// NewStreamStore (SQLite) or NewPostgresStreamStore; the caller owns
-	// the *sql.DB.
+	// NewStreamStore (SQLite) or NewPostgresStreamStore, and call Close on
+	// a store you opened.
 	APIStore    StreamRepository
 	SyslogStore StreamRepository
 

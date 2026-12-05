@@ -1,14 +1,15 @@
 """New SQLite store files are created 0600; existing files keep their mode."""
 import contextlib
 import os
-import sqlite3
 import stat
 import sys
 
 import pytest
 
-from fasten.store.sqlite import SQLiteStore, _uri_file_path
+from fasten.store.sqlite import SQLiteStore
 from fasten.store.stream import StreamStore
+
+from ._sqlite_tool import sqlite_exec
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
 
@@ -77,7 +78,7 @@ def test_file_uri_is_0600(tmp_path, umask_022):
 
 def test_read_only_file_uri_creates_nothing(tmp_path, umask_022):
     path = tmp_path / "store.db"
-    with pytest.raises(sqlite3.OperationalError):
+    with pytest.raises(RuntimeError):
         StreamStore(f"file:{path}?mode=ro", "t")
     assert not path.exists()
 
@@ -85,7 +86,7 @@ def test_read_only_file_uri_creates_nothing(tmp_path, umask_022):
 @pytest.mark.parametrize("param", ["immutable=1", "vfs=memdb"])
 def test_file_uri_without_a_file_to_create_creates_nothing(tmp_path, umask_022, param):
     path = tmp_path / "store.db"
-    with contextlib.suppress(sqlite3.Error):
+    with contextlib.suppress(RuntimeError):
         StreamStore(f"file:{path}?{param}", "t")
     # Some SQLite versions create an empty file for immutable=1 themselves,
     # with the umask; fasten must not create one 0600 first.
@@ -103,8 +104,15 @@ def test_file_uri_path_ends_at_nul(tmp_path, umask_022):
 
 
 @pytest.mark.parametrize("value,creates", [("TRUE", False), ("7", False), ("0", True), ("off", True)])
-def test_file_uri_immutable_forms(value, creates):
-    assert (_uri_file_path(f"file:/d/a.db?immutable={value}") == "/d/a.db") is creates
+def test_file_uri_immutable_forms(tmp_path, umask_022, value, creates):
+    path = tmp_path / "a.db"
+    with contextlib.suppress(RuntimeError):
+        StreamStore(f"file:{path}?immutable={value}", "t")
+    if creates:
+        assert _mode(path) == 0o600
+    else:
+        # SQLite may create it itself, with the umask; fasten does not first.
+        assert not path.exists() or _mode(path) == 0o644
 
 
 @pytest.mark.parametrize("open_store", [_open_audit, _open_stream])
@@ -116,19 +124,8 @@ def test_dangling_symlink_target_is_0600(tmp_path, umask_022, open_store):
     assert _mode(target) == 0o600
 
 
-def test_file_uri_without_sqlite_uri_support(tmp_path, monkeypatch):
-    # A SQLite built without SQLITE_USE_URI reads "file:..." as a plain
-    # file name unless connect() is given uri=True.
-    real_connect = sqlite3.connect
-
-    def connect(database, *args, uri=False, **kwargs):
-        if not uri and str(database).startswith("file:"):
-            database = "./" + str(database)
-        return real_connect(database, *args, uri=uri, **kwargs)
-
-    monkeypatch.setattr(sqlite3, "connect", connect)
+def test_a_relative_file_uri_opens_that_file(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     _open_stream("file:rel.db")
     assert sorted(p.name for p in tmp_path.iterdir() if not p.name.startswith("rel.db-")) == ["rel.db"]
-    with real_connect(tmp_path / "rel.db") as conn:
-        assert conn.execute("SELECT count(*) FROM api_stream").fetchone() == (1,)
+    assert sqlite_exec(tmp_path / "rel.db", "SELECT count(*) FROM api_stream") == [(1,)]
