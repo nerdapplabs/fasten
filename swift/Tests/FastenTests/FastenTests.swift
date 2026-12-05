@@ -335,7 +335,10 @@ final class SQLiteStoreTests: FastenTestCase {
         XCTAssertEqual(store.maxMonotonicSeq(), 1)
     }
 
-    func testDrainerKeepsTheStoreErrorMessage() throws {
+    // spec/drainer-conformance.md 4: last_error holds the error's type; a
+    // store of the SDK's reaches fasten-core's drainer through a callback,
+    // whose code is kept.
+    func testDrainerRecordsTheStoreFailure() throws {
         let path = tempDBPath(self)
         let store = try SQLiteStore(path: path)
         try SQLiteCLI.run(path, "DROP TABLE audit_log")
@@ -343,8 +346,47 @@ final class SQLiteStoreTests: FastenTestCase {
         defer { drainer.close() }
         drainer.enqueue(testRow("evt-gone"))
         XCTAssertFalse(drainer.flush(timeout: 0.2))
-        XCTAssertTrue(drainer.statsJSON.contains("no such table"), drainer.statsJSON)
+        XCTAssertTrue(drainer.statsJSON.contains(#""last_error":"insert callback returned non-zero rc=1""#),
+                      drainer.statsJSON)
     }
+
+    // The drainer's events leave the store's message out, so it goes to
+    // stderr, redacted.
+    func testQueuedInsertFailureReportsTheStoreMessageRedacted() throws {
+        Fasten.register("user", codes: userCreated)
+        let engine = Engine()
+        engine.retryInitialMs = 20
+        engine.transport.write = { _ in }
+        let lock = Lock()
+        var warnings: [String] = []
+        engine.transport.warn = { w in lock.withLock { warnings.append(w) } }
+        engine.configure(serviceID: "svc", nodeID: "node", store: MessageFailingStore())
+        defer { _ = engine.close(timeout: 1) }
+        try engine.emit(code: "USER_CREATED", target: "res-1", actor: "admin")
+        XCTAssertFalse(engine.flush(timeout: 0.3))
+        let w = lock.withLock { warnings }
+        XCTAssertGreaterThan(w.count, 1, "\(w)")
+        guard w.count > 1 else { return }
+        XCTAssertTrue(w[0].hasPrefix("fasten: audit row evt-"), w[0])
+        XCTAssertTrue(w[0].hasSuffix(" not stored: FastenError: disk full"), w[0])
+        XCTAssertTrue(w[1].hasSuffix(" not stored: ***URL_CREDENTIALS***"), w[1])
+        XCTAssertFalse(w.contains { $0.contains("hunter2") }, "\(w)")
+    }
+}
+
+private final class MessageFailingStore: AuditStore, @unchecked Sendable {
+    private let lock = Lock()
+    private var calls = 0
+    func insert(_ row: AuditRow) throws -> AuditRow {
+        let first = lock.withLock { () -> Bool in
+            calls += 1
+            return calls == 1
+        }
+        if first { throw FastenError("disk full") }
+        throw FastenError("connect to postgres://app:hunter2@db.internal/audit failed")
+    }
+    func ping() throws {}
+    func maxMonotonicSeq(sourceNodeID: String?) -> Int { 0 }
 }
 
 // MARK: - Context propagation
@@ -358,13 +400,6 @@ final class ContextTests: FastenTestCase {
         XCTAssertNotNil(id.range(of: "^[0-9a-f]{12}$", options: .regularExpression), id)
     }
 
-    func testEventIDFormat() {
-        // spec/row-schema.json pins id and origin_id to this pattern; it is the
-        // dedup key when rows replicate.
-        let id = _mintEventID()
-        XCTAssertNotNil(id.range(of: "^evt-[0-9a-f]{20}$", options: .regularExpression), id)
-    }
-
     // Captures the stdout lines an Engine writes, parsed as JSON objects.
     private func capturingEngine() -> (Engine, () throws -> [[String: Any]]) {
         let engine = Engine()
@@ -372,7 +407,7 @@ final class ContextTests: FastenTestCase {
         var lines: [String] = []
         engine.transport.write = { line in lock.withLock { lines.append(line) } }
         engine.configure(serviceID: "svc", nodeID: "node")
-        CodeRegistry.shared.register("ctxtest", ["CTX_TEST_EVENT": Meta(
+        try? CodeRegistry.shared.register("ctxtest", ["CTX_TEST_EVENT": Meta(
             id: "CTX_TEST_EVENT", domain: "ctxtest", category: "c", action: "a",
             description: "d", emitter: "e")])
         addTeardownBlock { CodeRegistry.shared.clear() }
@@ -413,22 +448,27 @@ final class ContextTests: FastenTestCase {
         XCTAssertEqual(sys["request_id"] as? String, "abcdef012345")
     }
 
-    func testUnwritableLinesAreReported() throws {
+    // A detail fasten-core cannot redact (NaN) is the unredactable marker,
+    // and a log field with no JSON form is written as its description.
+    func testValuesJSONCannotHoldStillWriteTheirLines() throws {
         let (engine, rows) = capturingEngine()
         let lock = Lock()
         var warnings: [String] = []
         engine.transport.warn = { w in lock.withLock { warnings.append(w) } }
         try engine.emit(code: "CTX_TEST_EVENT", target: "x", actor: "a",
                         detail: ["reading": Double.nan])
-        engine.log(level: "info", event: "e", fields: ["at": Date()])
+        let at = Date(timeIntervalSince1970: 0)
+        engine.log(level: "info", event: "e", fields: ["at": at])
 
         let all = try rows()
-        XCTAssertNil(all.first { $0["code"] as? String == "CTX_TEST_EVENT" })
-        XCTAssertNil(all.first { $0["event"] as? String == "e" })
-        let w = lock.withLock { warnings }
-        XCTAssertEqual(w.count, 2, "\(w)")
-        XCTAssertTrue(w.contains { $0.hasPrefix("fasten: audit row evt-") }, "\(w)")
-        XCTAssertTrue(w.contains { $0.hasPrefix("fasten: log line e ") }, "\(w)")
+        let audit = try XCTUnwrap(all.first { $0["code"] as? String == "CTX_TEST_EVENT" })
+        let detail = try XCTUnwrap(audit["detail"] as? [String: Any])
+        XCTAssertEqual(detail["_redact_failed"] as? Bool, true, "\(detail)")
+        XCTAssertEqual(detail["_summary"] as? String, "<unredactable>")
+        XCTAssertNil(detail["reading"])
+        let sys = try XCTUnwrap(all.first { $0["event"] as? String == "e" })
+        XCTAssertEqual(sys["at"] as? String, "\(at)")
+        XCTAssertEqual(lock.withLock { warnings }, [])
     }
 
     func testCallerFieldsOnALogLine() throws {
@@ -677,7 +717,7 @@ final class SealedLineTests: FastenTestCase {
     }
 
     private func engine(store: (any AuditStore)?, strategy: FailureStrategy) -> (Engine, Lines) {
-        CodeRegistry.shared.register("user", userCreated)
+        try? CodeRegistry.shared.register("user", userCreated)
         let engine = Engine()
         let lines = Lines()
         engine.transport.write = { lines.add($0) }
@@ -846,7 +886,7 @@ final class SealedLineTests: FastenTestCase {
         XCTAssertEqual(dead.count, 1, "\(logged)")
         XCTAssertEqual(dead.first?["row_id"] as? String, "evt-dup")
         XCTAssertEqual(dead.first?["attempt_count"] as? Int, 1)
-        XCTAssertTrue((dead.first?["last_error"] as? String ?? "").contains("RowRejectedError"), "\(dead)")
+        XCTAssertEqual(dead.first?["last_error"] as? String, "insert callback returned non-zero rc=-1", "\(dead)")
     }
 
     func testDrainerHandsTheStoredRowToOnStored() throws {
@@ -1053,14 +1093,18 @@ final class RedactionTests: FastenTestCase {
         XCTAssertEqual(store.inner.all().first?.detail["email"]?.value as? String, "a@example.com")
     }
 
-    func testInsertSetsPiiInDetailFromRegistry() throws {
+    func testEmittedRowsCarryPiiInDetailIntoTheStore() throws {
         registerCodes()
         let path = tempDBPath(self)
         let store = try SQLiteStore(path: path)
-        try store.insert(testRow("pii", code: "USER_EMAIL_SEEN"))
-        try store.insert(testRow("plain", code: "USER_LOGIN"))
-        XCTAssertEqual(try query(path, "SELECT id, pii_in_detail FROM audit_log ORDER BY id"),
-                       [["pii", "1"], ["plain", "0"]])
+        for strategy in [FailureStrategy.raise, .queue] {
+            try Fasten.configure(serviceID: "svc", nodeID: "node", store: store, strategy: strategy)
+            try Fasten.emit("USER_EMAIL_SEEN", target: "pii", actor: "a")
+            try Fasten.emit("USER_LOGIN", target: "plain", actor: "a")
+            XCTAssertTrue(Fasten.flush(timeout: 5))
+        }
+        XCTAssertEqual(try query(path, "SELECT target, pii_in_detail FROM audit_log ORDER BY monotonic_seq"),
+                       [["pii", "1"], ["plain", "0"], ["pii", "1"], ["plain", "0"]])
     }
 
     func testRedactExpiredOnMemoryStore() throws {
@@ -1282,5 +1326,235 @@ final class OutputTests: FastenTestCase {
         engine.log(level: "info", event: "after_reset", fields: [:])
         XCTAssertEqual(sink.all.count, seen)
         XCTAssertTrue(captured.all.contains { $0.contains("\"after_reset\"") })
+    }
+}
+
+// MARK: - Rows and catalogs through fasten-core
+
+final class CoreRowTests: FastenTestCase {
+    override func setUp() { Fasten._resetForTests() }
+    override func tearDown() {
+        unsetenv("FASTEN_MAX_DETAIL_BYTES")
+        Fasten._resetForTests()
+    }
+
+    private func meta(_ id: String, domain: String = "user", pii: Bool = false,
+                      passthrough: [String] = []) -> Meta {
+        Meta(id: id, domain: domain, category: "account", action: "create",
+             description: "Test", emitter: "test", piiInDetail: pii,
+             detailPassthroughKeys: passthrough)
+    }
+
+    // The audit lines of `emits`, parsed, from a stdout-only engine.
+    private func lines(_ emits: (Engine) throws -> Void) throws -> [[String: Any]] {
+        let engine = Engine()
+        let lock = Lock()
+        var lines: [String] = []
+        engine.transport.write = { line in lock.withLock { lines.append(line) } }
+        engine.configure(serviceID: "svc", nodeID: "node")
+        try emits(engine)
+        return try lock.withLock { lines }.compactMap {
+            try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any])
+        }.filter { $0["shape"] as? String == "audit" }
+    }
+
+    func testRowMatchesTheRowSchema() throws {
+        try CodeRegistry.shared.register("user", ["USER_CREATED": meta("USER_CREATED")])
+        let row = try XCTUnwrap(try lines {
+            try $0.emit(code: "USER_CREATED", target: "u-1", actor: "admin", detail: ["n": 1])
+        }.first)
+        let here = URL(fileURLWithPath: #file)
+        let schemaURL = here.deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("spec/row-schema.json")
+        let schema = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: schemaURL)) as? [String: Any])
+        for key in try XCTUnwrap(schema["required"] as? [String]) {
+            XCTAssertNotNil(row[key], key)
+        }
+        let props = try XCTUnwrap(schema["properties"] as? [String: Any])
+        for key in row.keys where key != "shape" {
+            XCTAssertNotNil(props[key], "\(key) is not in the row schema")
+        }
+        for key in ["id", "origin_id"] {
+            XCTAssertNotNil((row[key] as? String)?.range(of: "^evt-[0-9a-f]{20}$", options: .regularExpression), key)
+        }
+        XCTAssertNotNil((row["timestamp"] as? String)?.range(
+            of: #"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$"#, options: .regularExpression),
+            "\(row["timestamp"] ?? "")")
+        XCTAssertEqual(row["wire_version"] as? String, "1")
+        XCTAssertEqual(row["monotonic_seq"] as? Int, 0)
+        XCTAssertEqual(row["pii_in_detail"] as? Bool, false)
+        XCTAssertEqual(row["prev_hash"] as? String, "")
+        XCTAssertEqual(row["hash"] as? String, "")
+        XCTAssertNil(row["canonical_form_id"])
+        XCTAssertEqual(row["severity"] as? String, "info")
+        XCTAssertEqual(row["method"] as? String, "sdk")
+        XCTAssertEqual(row["actor_kind"] as? String, "user")
+    }
+
+    func testPiiRowsCarryTheFlagOnTheLineAndInTheStore() throws {
+        try CodeRegistry.shared.register("user", ["USER_PII": meta("USER_PII", pii: true, passthrough: ["tenant"])])
+        let line = try XCTUnwrap(try lines {
+            try $0.emit(code: "USER_PII", target: "u-1", actor: "a", detail: ["email": "a@b.c", "tenant": "t"])
+        }.first)
+        XCTAssertEqual(line["pii_in_detail"] as? Bool, true)
+        let detail = try XCTUnwrap(line["detail"] as? [String: Any])
+        XCTAssertEqual(Set(detail.keys), ["_redacted", "_pii_in_detail", "tenant"])
+
+        let path = tempDBPath(self)
+        let store = try SQLiteStore(path: path)
+        try Fasten.configure(serviceID: "svc", nodeID: "node", store: store, strategy: .raise)
+        try Fasten.emit("USER_PII", target: "u-2", actor: "a", detail: ["email": "a@b.c"])
+        store.close()
+        XCTAssertEqual(try SQLiteCLI.run(path, "SELECT pii_in_detail FROM audit_log"), [["1"]])
+    }
+
+    func testDetailOverTheCapIsTheTruncationMarker() throws {
+        setenv("FASTEN_MAX_DETAIL_BYTES", "100", 1)
+        try CodeRegistry.shared.register("user", ["USER_CREATED": meta("USER_CREATED")])
+        let note = String(repeating: "é", count: 60)
+        let row = try XCTUnwrap(try lines {
+            try $0.emit(code: "USER_CREATED", target: "u", actor: "a", detail: ["note": note])
+        }.first)
+        let detail = try XCTUnwrap(row["detail"] as? [String: Any])
+        XCTAssertEqual(detail["_truncated"] as? Bool, true, "\(detail)")
+        // Compact JSON, non-ASCII text counted in UTF-8: {"note":"..."} is 11 + 120 bytes.
+        XCTAssertEqual(detail["_truncated_bytes"] as? Int, 131)
+        XCTAssertEqual(detail["_max_detail_bytes"] as? Int, 100)
+        XCTAssertNil(detail["note"])
+    }
+
+    func testACapOutOfRangeGivesTheDefault() throws {
+        try CodeRegistry.shared.register("user", ["USER_CREATED": meta("USER_CREATED")])
+        for raw in ["99999999999999999999", "-5", "0", "junk", "1.5"] {
+            setenv("FASTEN_MAX_DETAIL_BYTES", raw, 1)
+            let rows = try lines {
+                try $0.emit(code: "USER_CREATED", target: "u", actor: "a",
+                            detail: ["note": String(repeating: "x", count: 1_000)])
+                try $0.emit(code: "USER_CREATED", target: "u", actor: "a",
+                            detail: ["note": String(repeating: "x", count: 70_000)])
+            }
+            XCTAssertEqual(rows.count, 2, raw)
+            guard rows.count == 2 else { continue }
+            XCTAssertEqual(((rows[0]["detail"] as? [String: Any])?["note"] as? String)?.count, 1_000, raw)
+            XCTAssertEqual((rows[1]["detail"] as? [String: Any])?["_max_detail_bytes"] as? Int, 65_536, raw)
+        }
+    }
+
+    private func nested(_ depth: Int) -> [String: Any] {
+        var d: [String: Any] = ["leaf": 1]
+        for _ in 1..<depth { d = ["n": d] }
+        return d
+    }
+
+    // A row's detail sits one level down in the row, so 127 levels seal and
+    // 128 is the unredactable marker, which seals too.
+    func testDetailNestedPastTheLimitIsTheUnredactableMarker() throws {
+        try CodeRegistry.shared.register("user", ["USER_CREATED": meta("USER_CREATED")])
+        let store = try SQLiteStore(path: ":memory:")
+        try Fasten.configure(serviceID: "svc", nodeID: "node", store: store, strategy: .raise)
+        try Fasten.emit("USER_CREATED", target: "deep127", actor: "a", detail: nested(127))
+        try Fasten.emit("USER_CREATED", target: "deep128", actor: "a", detail: nested(128))
+        XCTAssertEqual(store.maxMonotonicSeq(), 2)
+
+        let rows = try lines {
+            try $0.emit(code: "USER_CREATED", target: "deep127", actor: "a", detail: self.nested(127))
+            try $0.emit(code: "USER_CREATED", target: "deep128", actor: "a", detail: self.nested(128))
+        }
+        XCTAssertNotNil((rows.first?["detail"] as? [String: Any])?["n"])
+        let marker = try XCTUnwrap(rows.last?["detail"] as? [String: Any])
+        XCTAssertEqual(marker["_redact_failed"] as? Bool, true, "\(marker)")
+        XCTAssertEqual(marker["_summary"] as? String, "<unredactable>")
+    }
+
+    func testCatalogRefusalsThrowFastenErrorAndRegisterNothing() throws {
+        let cases: [(String, [Code: Meta], String)] = [
+            ("user", ["bad_key": meta("bad_key")], "UPPER_SNAKE"),
+            ("user", ["USER_A": meta("USER_B")], "USER_B"),
+            ("user", ["USER_A": meta("USER_A", domain: "billing")], "billing"),
+        ]
+        for (domain, codes, mentions) in cases {
+            XCTAssertThrowsError(try CodeRegistry.shared.register(domain, codes)) { error in
+                XCTAssertTrue(error is FastenError, "\(error)")
+                XCTAssertTrue("\(error)".contains(mentions), "\(error)")
+            }
+        }
+        // The good code of a refused batch is not kept, and registers after.
+        let batch = ["USER_OK": meta("USER_OK"), "USER_X": meta("USER_X", domain: "billing")]
+        XCTAssertThrowsError(try CodeRegistry.shared.register("user", batch))
+        XCTAssertNil(CodeRegistry.shared.lookup("USER_OK"))
+        XCTAssertNoThrow(try CodeRegistry.shared.register("user", ["USER_OK": meta("USER_OK")]))
+        XCTAssertNotNil(CodeRegistry.shared.metaJSON("USER_OK"))
+        // A code already registered is refused, and its first Meta kept.
+        XCTAssertThrowsError(try CodeRegistry.shared.register("user", ["USER_OK": meta("USER_OK", pii: true)])) {
+            XCTAssertTrue("\($0)".contains("USER_OK"), "\($0)")
+        }
+        XCTAssertEqual(CodeRegistry.shared.lookup("USER_OK")?.piiInDetail, false)
+        // The public register reports it and keeps nothing of the batch.
+        Fasten.register("user", codes: ["USER_NEW": meta("USER_NEW"), "USER_OK": meta("USER_OK")])
+        XCTAssertNil(CodeRegistry.shared.lookup("USER_NEW"))
+    }
+
+    func testAnEmitFastenCoreRefusesThrowsFastenError() throws {
+        try CodeRegistry.shared.register("user", ["USER_CREATED": meta("USER_CREATED")])
+        let engine = Engine()
+        engine.transport.write = { _ in }
+        engine.configure(serviceID: "", nodeID: "node")
+        XCTAssertThrowsError(try engine.emit(code: "USER_CREATED", target: "u", actor: "a")) { error in
+            XCTAssertTrue(error is FastenError, "\(error)")
+            XCTAssertTrue("\(error)".contains("service_id"), "\(error)")
+            XCTAssertFalse("\(error)".contains("register"), "\(error)")
+        }
+    }
+
+    func testDetailValuesKeepTheirNumberTokens() throws {
+        try CodeRegistry.shared.register("user", ["USER_CREATED": meta("USER_CREATED")])
+        let engine = Engine()
+        let lock = Lock()
+        var lines: [String] = []
+        engine.transport.write = { line in lock.withLock { lines.append(line) } }
+        engine.configure(serviceID: "svc", nodeID: "node")
+        try engine.emit(code: "USER_CREATED", target: "u", actor: "a",
+                        detail: ["e16": 1e16, "whole": 75.0, "i64": Int64(-7), "u64": UInt64.max,
+                                 "f": Float(0.1), "flag": true, "none": NSNull()])
+        let line = try XCTUnwrap(lock.withLock { lines }.first { $0.contains("USER_CREATED") })
+        for token in [#""e16":1e+16"#, #""whole":75.0"#, #""i64":-7"#, #""u64":18446744073709551615"#,
+                      #""f":0.1"#, #""flag":true"#, #""none":null"#] {
+            XCTAssertTrue(line.contains(token), "\(token) in \(line)")
+        }
+    }
+
+    func testJSONWriterAndReaderKeepStringsAndNumbers() throws {
+        let tricky = "q\"b\\s/\n\r\t\u{01}\u{1F}\u{7F} é 😀 \u{2028}"
+        let key = "k\"\n😀"
+        let text = jsonText([key: tricky, "n": [1, -2, 1.5, UInt64.max, NSNull(), true] as [Any]] as [String: Any])
+        let standard = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
+        XCTAssertEqual(standard[key] as? String, tricky, text)
+        let back = try XCTUnwrap(parseJSON(text) as? [String: Any], text)
+        XCTAssertEqual(back[key] as? String, tricky)
+        let n = try XCTUnwrap(back["n"] as? [Any])
+        XCTAssertEqual(n[0] as? Int, 1)
+        XCTAssertEqual(n[1] as? Int, -2)
+        XCTAssertEqual(n[2] as? Double, 1.5)
+        XCTAssertEqual(n[3] as? UInt64, UInt64.max)
+        XCTAssertTrue(n[4] is NSNull)
+        XCTAssertEqual(n[5] as? Bool, true)
+        XCTAssertEqual(Redactor().redact([key: tricky])[key] as? String, tricky)
+
+        XCTAssertEqual(parseJSON(#""é😀\/\b\f""#) as? String, "é😀/\u{8}\u{C}")
+        XCTAssertEqual(parseJSON(#""\ud800a\udc00""#) as? String, "\u{FFFD}a\u{FFFD}")
+        XCTAssertEqual(parseJSON(#""\ud800A""#) as? String, "\u{FFFD}A")
+        XCTAssertEqual(parseJSON(#""x\ud800""#) as? String, "x\u{FFFD}")
+        XCTAssertNil(parseJSON(#""\u12""#))
+        XCTAssertEqual(parseJSON("123456789012345678901234567890") as? Double,
+                       Double("123456789012345678901234567890"))
+        XCTAssertEqual(parseJSON("-9223372036854775809") as? Double, -9223372036854775809.0)
+        for bad in ["NaN", "Infinity", "-Infinity", "{\"a\":1} x", "[1,]"] {
+            XCTAssertNil(parseJSON(bad), bad)
+        }
+
+        XCTAssertEqual(jsonText([Double.nan, Double.infinity, -Double.infinity, Float.nan] as [Any]),
+                       "[NaN,Infinity,-Infinity,NaN]")
+        XCTAssertEqual(jsonText(Int64.min), "-9223372036854775808")
     }
 }

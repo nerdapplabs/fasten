@@ -19,7 +19,7 @@
     "id":             { "type": "string", "pattern": "^evt-[0-9a-f]{20}$", "description": "evt-<20 hex chars>" },
     "origin_id":      { "type": "string", "pattern": "^evt-[0-9a-f]{20}$", "description": "Dedup key for replication; equals id on first emission." },
     "monotonic_seq":  { "type": "integer", "description": "Per-node counter, allocated by the audit store; orders rows whose timestamps tie. 0 on a row no store has allocated." },
-    "timestamp":      { "type": "string", "format": "date-time", "description": "UTC ISO-8601 with a Z suffix and microsecond precision, e.g. 2026-06-15T10:30:45.123456Z. The Swift SDK writes whole seconds." },
+    "timestamp":      { "type": "string", "format": "date-time", "description": "UTC ISO-8601 with a Z suffix and microsecond precision, e.g. 2026-06-15T10:30:45.123456Z." },
     "code":           { "type": "string", "description": "SCREAMING_SNAKE registered code." },
     "action":         { "type": "string", "description": "Denormalised from code.Meta." },
     "severity": {

@@ -338,7 +338,7 @@ final class DrainerConformanceTests: FastenTestCase {
 
         let lost = log.named("audit_drain_lost_at_stop")
         XCTAssertEqual(lost.count, 1, "\(log.events)")
-        XCTAssertEqual(lost.first?["error_type"] as? String, "FastenError")
+        XCTAssertEqual(lost.first?["error_type"] as? String, "CallbackFailed")
         XCTAssertNotNil(lost.first?["row_id"] as? String)
     }
 
@@ -395,10 +395,10 @@ final class DrainerConformanceTests: FastenTestCase {
         let drain = log.events.filter { $0.hasPrefix("audit_drain_") }
         XCTAssertEqual(drain, ["audit_drain_failed", "audit_drain_degraded", "audit_drain_recovered"])
         XCTAssertEqual(log.named("audit_drain_failed").first?["error"] as? String,
-                       "FastenError: insert failed")
+                       "insert callback returned non-zero rc=1")
         let degraded = log.named("audit_drain_degraded").first
         XCTAssertEqual(degraded?["retry_count"] as? Int, 5)
-        XCTAssertEqual(degraded?["last_error"] as? String, "FastenError: insert failed")
+        XCTAssertEqual(degraded?["last_error"] as? String, "insert callback returned non-zero rc=1")
         XCTAssertNotNil(degraded?["in_backoff_seconds"] as? Double)
         let after = log.named("audit_drain_recovered").first?["recovery_after_seconds"] as? Double
         XCTAssertGreaterThan(after ?? 0, 0)
@@ -424,7 +424,7 @@ final class DrainerStopTests: FastenTestCase {
         XCTAssertEqual(dead.count, 1)
         XCTAssertEqual(dead.first?["row_id"] as? String, "r1")
         XCTAssertEqual(dead.first?["attempt_count"] as? Int, 3)
-        XCTAssertEqual(dead.first?["last_error"] as? String, "FastenError: insert failed")
+        XCTAssertEqual(dead.first?["last_error"] as? String, "insert callback returned non-zero rc=1")
     }
 
     func testEnqueueAfterCloseIsRefusedAndReported() {
