@@ -16,13 +16,17 @@ func describeError(_ error: Error) -> String {
 /// `AuditStore`: a bounded queue and a drain thread that retries with
 /// backoff. `enqueue()` blocks while the queue is full ("block"
 /// capacity_semantics). The drain thread calls back into the store through
-/// a callback store; sys events go to `sysLog(level, event, fields)` and
-/// rows the store returns to `onStored`, both on fasten-core's threads.
+/// a callback store; sys events go to `sysLog(level, event, fields)`, rows
+/// the store returns to `onStored` and each failed insert's error to
+/// `onInsertError`, all on fasten-core's threads. The drainer's events name
+/// no error message (spec §4), so `onInsertError` is the only place a
+/// store's message is seen.
 final class QueueDrainer: @unchecked Sendable {
 
     let store:            any AuditStore
     private let sysLog:   (String, String, [String: Any]) -> Void
     private let onStored: (AuditRow) -> Void
+    private let onInsertError: (AuditRow, Error) -> Void
 
     private let cond = NSCondition()
     private var handle: OpaquePointer?
@@ -44,14 +48,16 @@ final class QueueDrainer: @unchecked Sendable {
         retryJitter:    Bool   = true,
         maxAttempts:    Int    = 50,
         sysLog: @escaping (String, String, [String: Any]) -> Void = { _, _, _ in },
-        onStored: @escaping (AuditRow) -> Void = { _ in }
+        onStored: @escaping (AuditRow) -> Void = { _ in },
+        onInsertError: @escaping (AuditRow, Error) -> Void = { _, _ in }
     ) {
         self.store    = store
         self.sysLog   = sysLog
         self.onStored = onStored
+        self.onInsertError = onInsertError
         let ms = { (x: Double) in max(1, Int(x.rounded(.up))) }
         let config = jsonText([
-            // 0 or less is no limit, as before.
+            // 0 or less is no limit.
             "capacity": capacity > 0 ? capacity : Int(Int32.max),
             "retry_initial_ms": ms(retryInitialMs),
             "retry_max_ms": ms(retryMaxMs),
@@ -222,10 +228,9 @@ final class QueueDrainer: @unchecked Sendable {
         guard let row = try? AuditRow.fromCore(text) else { return FASTEN_INSERT_REJECTED }
         do {
             onStored(try store.insert(row))
-        } catch is RowRejectedError {
-            return FASTEN_INSERT_REJECTED
         } catch {
-            return 1
+            onInsertError(row, error)
+            return error is RowRejectedError ? FASTEN_INSERT_REJECTED : 1
         }
         cond.lock()
         let recovered = reportedLost.remove(row.id) != nil

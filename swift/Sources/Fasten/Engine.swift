@@ -49,7 +49,8 @@ final class Engine: @unchecked Sendable {
                 sysLog: { [weak self] level, event, fields in
                     self?.log(level: level, event: event, fields: fields)
                 },
-                onStored: { [weak self] row in self?.writeSealed(row) }
+                onStored: { [weak self] row in self?.writeSealed(row) },
+                onInsertError: { [weak self] row, error in self?.reportInsertError(row, error) }
             )
         }
         // The old drainer's unstored count is read at the swap, so a row
@@ -122,6 +123,14 @@ final class Engine: @unchecked Sendable {
         } else {
             transport.emit(row)
         }
+    }
+
+    // The store's message, which drainer events leave out (spec §4), to
+    // stderr, redacted as a log line is: it can carry row values or a DSN.
+    private func reportInsertError(_ row: AuditRow, _ error: Error) {
+        let redactor = lock.withLock { self.redactor }
+        let text = redactor.redactLine(["error": describeError(error)])["error"] as? String
+        transport.warn("fasten: audit row \(row.id) not stored: \(text ?? "<unredactable>")")
     }
 
     /// The sealed row as stored, written again (spec 8 phase 2). A row the
@@ -267,11 +276,11 @@ final class Engine: @unchecked Sendable {
         // A drainer already retired during the flush is checked too.
         let checked = seen + all.filter { d in !seen.contains { $0 === d } }
         // Closed side by side, so they drain in parallel.
-        let remaining = max(0, deadline.timeIntervalSinceNow)
         let results = Lock()
         var ok = true
+        // Each from the deadline: with few cores they can run one after another.
         DispatchQueue.concurrentPerform(iterations: all.count) { i in
-            let closed = all[i].close(timeout: remaining)
+            let closed = all[i].close(timeout: max(0, deadline.timeIntervalSinceNow))
             results.withLock { ok = ok && closed }
         }
         for d in checked where d.lostCount > lostBefore[ObjectIdentifier(d)] ?? 0 {

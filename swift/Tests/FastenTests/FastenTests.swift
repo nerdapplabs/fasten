@@ -349,6 +349,44 @@ final class SQLiteStoreTests: FastenTestCase {
         XCTAssertTrue(drainer.statsJSON.contains(#""last_error":"insert callback returned non-zero rc=1""#),
                       drainer.statsJSON)
     }
+
+    // The drainer's events leave the store's message out, so it goes to
+    // stderr, redacted.
+    func testQueuedInsertFailureReportsTheStoreMessageRedacted() throws {
+        Fasten.register("user", codes: userCreated)
+        let engine = Engine()
+        engine.retryInitialMs = 20
+        engine.transport.write = { _ in }
+        let lock = Lock()
+        var warnings: [String] = []
+        engine.transport.warn = { w in lock.withLock { warnings.append(w) } }
+        engine.configure(serviceID: "svc", nodeID: "node", store: MessageFailingStore())
+        defer { _ = engine.close(timeout: 1) }
+        try engine.emit(code: "USER_CREATED", target: "res-1", actor: "admin")
+        XCTAssertFalse(engine.flush(timeout: 0.3))
+        let w = lock.withLock { warnings }
+        XCTAssertGreaterThan(w.count, 1, "\(w)")
+        guard w.count > 1 else { return }
+        XCTAssertTrue(w[0].hasPrefix("fasten: audit row evt-"), w[0])
+        XCTAssertTrue(w[0].hasSuffix(" not stored: FastenError: disk full"), w[0])
+        XCTAssertTrue(w[1].hasSuffix(" not stored: ***URL_CREDENTIALS***"), w[1])
+        XCTAssertFalse(w.contains { $0.contains("hunter2") }, "\(w)")
+    }
+}
+
+private final class MessageFailingStore: AuditStore, @unchecked Sendable {
+    private let lock = Lock()
+    private var calls = 0
+    func insert(_ row: AuditRow) throws -> AuditRow {
+        let first = lock.withLock { () -> Bool in
+            calls += 1
+            return calls == 1
+        }
+        if first { throw FastenError("disk full") }
+        throw FastenError("connect to postgres://app:hunter2@db.internal/audit failed")
+    }
+    func ping() throws {}
+    func maxMonotonicSeq(sourceNodeID: String?) -> Int { 0 }
 }
 
 // MARK: - Context propagation
