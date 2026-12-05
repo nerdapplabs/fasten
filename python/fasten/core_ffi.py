@@ -177,6 +177,10 @@ def _configure(lib: ctypes.CDLL) -> None:
     lib.fasten_store_connect_readonly.argtypes = [
         c_char_p, c_char_p, c_char_p, ctypes.POINTER(vp), ctypes.POINTER(c_char_p)]
 
+    lib.fasten_stream_open_readonly.restype  = c_int
+    lib.fasten_stream_open_readonly.argtypes = [
+        c_char_p, c_char_p, c_char_p, ctypes.POINTER(vp), ctypes.POINTER(c_char_p)]
+
     lib.fasten_store_chain_rows.restype  = c_int
     lib.fasten_store_chain_rows.argtypes = [
         vp, c_char_p, ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p)]
@@ -517,6 +521,19 @@ def store_open_readonly(backend: str, connstr: str, table: str) -> ctypes.c_void
     _call_no_out(get_lib().fasten_store_connect_readonly,
                  backend.encode(), connstr.encode(), table.encode(), ctypes.byref(handle))
     return handle
+
+
+def stream_open_readonly(backend: str, connstr: str, table: str) -> ctypes.c_void_p:
+    """A read-only handle on an existing stream table; close it with
+    stream_close. Raises RuntimeError when it cannot be opened."""
+    handle = ctypes.c_void_p(None)
+    _call_no_out(get_lib().fasten_stream_open_readonly,
+                 backend.encode(), connstr.encode(), table.encode(), ctypes.byref(handle))
+    return handle
+
+
+def stream_close(handle: ctypes.c_void_p) -> None:
+    get_lib().fasten_stream_close(handle)
 
 
 def store_chain_rows(handle: ctypes.c_void_p, filter_json: Optional[str]) -> str:

@@ -66,29 +66,30 @@ def _error_text(e: Exception, dsn: str) -> str:
 def _probe(dsn: str, is_postgres: bool, sqlite_path: str, default_table: str,
            audit: bool = False) -> int:
     """Rows a one-row sample of the table returns. Unlike the store
-    constructors, it creates no file and no table and alters nothing. The
-    Postgres audit table is opened read-only in fasten-core, which parses
-    the DSN and connects as ``fasten.init`` will; the api table, which
-    fasten-core cannot open read-only, through psycopg."""
+    constructors, it creates no file and no table and alters nothing. A
+    Postgres table is opened read-only in fasten-core, which parses the DSN
+    and connects as ``fasten.init`` will."""
     u = urlsplit(dsn)
     query = parse_qs(u.query)
     table = query.pop("table", [default_table])[0]
     if not _TABLE_RE.fullmatch(table):
         raise ValueError("invalid table name")
-    if is_postgres and audit:
+    if is_postgres:
         from .. import core_ffi
         query.setdefault("connect_timeout", ["5"])
         conninfo = urlunsplit(u._replace(query=urlencode(query, doseq=True)))
-        handle = core_ffi.store_open_readonly("postgres", conninfo, table)
+        if audit:
+            handle = core_ffi.store_open_readonly("postgres", conninfo, table)
+            try:
+                return len(json.loads(
+                    core_ffi.call_json("fasten_store_read", handle, b'{"limit":1}')))
+            finally:
+                core_ffi.store_close(handle)
+        handle = core_ffi.stream_open_readonly("postgres", conninfo, table)
         try:
-            return len(json.loads(core_ffi.call_json("fasten_store_read", handle, b'{"limit":1}')))
+            return len(json.loads(core_ffi.call_json("fasten_stream_query", handle, b"{}", 1)))
         finally:
-            core_ffi.store_close(handle)
-    if is_postgres:
-        import psycopg
-        conninfo = urlunsplit(u._replace(query=urlencode(query, doseq=True)))
-        with psycopg.connect(conninfo, connect_timeout=5) as conn:
-            return len(conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchall())
+            core_ffi.stream_close(handle)
     if not sqlite_path or not os.path.isfile(sqlite_path):
         raise FileNotFoundError("SQLite file not found")
     lite = sqlite3.connect(Path(sqlite_path).resolve().as_uri() + "?mode=ro", uri=True)

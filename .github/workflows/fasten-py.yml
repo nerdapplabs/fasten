@@ -85,7 +85,7 @@ jobs:
       # Without the fastapi extra the reader tests skip themselves
       # (importorskip) and the job still passes.
       - name: Install dev dependencies
-        run: uv sync --locked --extra dev --extra postgres --extra fastapi --extra sqlite --extra structlog
+        run: uv sync --locked --extra dev --extra fastapi --extra sqlite --extra structlog
 
       - name: Activate venv for subsequent steps
         run: echo "$PWD/.venv/bin" >> "$GITHUB_PATH"

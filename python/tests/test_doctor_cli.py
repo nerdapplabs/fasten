@@ -247,3 +247,26 @@ def test_the_postgres_audit_probe_connects_as_init_does(doctor_env, monkeypatch,
     assert "audit_dsn     postgres: " in out
     monkeypatch.setenv("FASTEN_AUDIT_DSN", full)
     assert "audit_dsn     postgres (connected" in _run(capsys)
+
+
+@pytest.mark.skipif(not os.environ.get("FASTEN_TEST_POSTGRES_DSN"),
+                    reason="set FASTEN_TEST_POSTGRES_DSN")
+def test_the_postgres_api_probe_connects_as_init_does(doctor_env, monkeypatch, capsys):
+    # The api table is probed through fasten-core, as the engine's stream
+    # store opens it: a password only in PGPASSWORD fails both.
+    from urllib.parse import urlsplit, urlunsplit
+
+    from fasten.store.stream_postgres import PostgresStreamStore
+    full = os.environ["FASTEN_TEST_POSTGRES_DSN"]
+    PostgresStreamStore(full, "api_log").close()
+    u = urlsplit(full)
+    bare = urlunsplit(u._replace(netloc=f"{u.username}@{u.hostname}:{u.port}"))
+    monkeypatch.setenv("PGPASSWORD", u.password)
+    with pytest.raises(RuntimeError):
+        PostgresStreamStore.from_dsn(bare, "api_log")
+    monkeypatch.setenv("FASTEN_API_DSN", bare)
+    out = _run(capsys)
+    assert "api_dsn       postgres (connected" not in out
+    assert "api_dsn       postgres: " in out
+    monkeypatch.setenv("FASTEN_API_DSN", full)
+    assert "api_dsn       postgres (connected" in _run(capsys)

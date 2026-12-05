@@ -562,9 +562,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 - Python: `SQLiteStore`, `PostgresStore`, `StreamStore` and
   `PostgresStreamStore` are fasten-core's stores, with the same
-  constructors and calls except as listed here. The stores do not need
-  psycopg; the `postgres` extra is only for `fasten doctor`'s probe of a
-  Postgres `FASTEN_API_DSN`.
+  constructors and calls except as listed here. Nothing needs psycopg and
+  there is no `postgres` extra: `fasten doctor` probes a Postgres
+  `FASTEN_API_DSN` read-only through fasten-core, as `fasten.init` opens
+  it.
   `PostgresStore` and `PostgresStreamStore` hold up to 4 connections;
   `pool_size=` sets another number.
 - Python: a row the store can never take raises

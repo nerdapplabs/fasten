@@ -10,7 +10,6 @@ v1.0 GA tag.
 ```bash
 pip install ./python                # core
 pip install ./python[fastapi]       # + ASGI router for the /logs/* reader
-pip install ./python[postgres]      # + the Postgres probe in fasten doctor
 pip install ./python[tui]           # + fasten tui, the terminal viewer
 ```
 
@@ -361,7 +360,7 @@ The same steps CI runs (see
 ```bash
 (cd fasten-core && cargo build --release --locked --features all)
 cd python
-pip install -e ".[dev,postgres,fastapi,sqlite]" pyyaml structlog
+pip install -e ".[dev,fastapi,sqlite]" pyyaml structlog
 LD_LIBRARY_PATH=$PWD/../fasten-core/target/release python -m pytest tests/ -q
 ```
 

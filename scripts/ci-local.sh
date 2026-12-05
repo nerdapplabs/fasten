@@ -123,7 +123,7 @@ echo "== python =="
 if docker run --rm -v "$PWD":/w -w /w/python \
      -e FASTEN_CORE_LIB=/w/fasten-core/target/release/libfasten_core.so \
      python:3.12-slim sh -c \
-     "pip install -q -e '.[sqlite,postgres,fastapi,dev]' && \
+     "pip install -q -e '.[sqlite,fastapi,dev]' && \
       ruff check fasten/ && mypy fasten/ && python -m pytest tests/ -q" >/dev/null 2>&1; then
   pass "ruff + mypy + pytest"
 else
@@ -154,7 +154,7 @@ if docker run -d --name "$PGC" -e POSTGRES_PASSWORD=pw -e POSTGRES_DB=fasten \
   if docker run --rm --network host -v "$PWD":/w -w /w/python \
        -e FASTEN_CORE_LIB=/w/fasten-core/target/release/libfasten_core.so \
        -e FASTEN_TEST_POSTGRES_DSN="$DSN" python:3.12-slim sh -c \
-       "pip install -q -e '.[sqlite,postgres,fastapi,dev]' && \
+       "pip install -q -e '.[sqlite,fastapi,dev]' && \
         python -m pytest tests/test_postgres_allocation.py -q" >/dev/null 2>&1; then
     pass "python postgres allocation"
   else
