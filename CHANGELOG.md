@@ -6,6 +6,28 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed: the Rust SDK runs on fasten-core's redaction, catalog and queues
+
+- Rust: a `detail` over `FASTEN_MAX_DETAIL_BYTES` (64 KiB by default)
+  becomes the truncation marker, and a sys or api line over it keeps its
+  envelope beside the marker.
+- Rust: `Config::extra_redact_keys`, `redact_replacement` and
+  `redact_numbers` left as `None` take `FASTEN_REDACT_KEYS`,
+  `FASTEN_REDACT_REPLACEMENT` and `FASTEN_REDACT_NUMBERS` at each redaction.
+  `config_from_env` leaves them `None`, and `init` fails when one of those
+  variables is not valid UTF-8.
+- Rust: `register` and `codes::load` share fasten-core's registry. A code
+  declared in two yaml files, or in a yaml file and a `register` call, is
+  refused, and loading a file again replaces the codes it gave before.
+- Rust: queue events (`audit_drain_*`) on stderr carry `service_id` and
+  are redacted as the SDK's own events are.
+- Rust: `init` on a running engine returns without waiting for the old
+  queue; fasten-core flushes and closes it in the background, and `flush`
+  and `close` wait for it.
+- Rust: a store that panics on an inline insert while the queue closes
+  costs that row, reported with `audit_sync_fallback_failed` and
+  `error_type` `"panic"`, and `submit` returns.
+
 ### Added: fasten-core redaction settings, envelope and markers
 
 - fasten-core: `fasten_redact_opts` takes `"max_bytes": "env"`, which reads

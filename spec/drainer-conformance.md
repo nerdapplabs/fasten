@@ -14,7 +14,8 @@ backoff on insert failures, and sys events that report its state.
 - The shared `fasten-core` C ABI (`libfasten_core.so` / `.dylib`) provides
   the implementation.
 - Python, Go and C++ bind to it over FFI (ctypes, cgo, `extern "C"`).
-- Rust implements it natively and is the reference implementation.
+- Rust links fasten-core as a crate and runs its queues (§11) over its own
+  stores, called on fasten-core's drain thread.
 - JS and Swift each run their own in-process drainer loop in the host
   language, conforming to this spec, over fasten-core's stores.
 
