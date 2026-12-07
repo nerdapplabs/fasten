@@ -6,6 +6,24 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ## [Unreleased]
 
+### Added: fasten-core catalog documents, reload and register results
+
+- fasten-core: `fasten_catalog_load_doc` and `fasten_catalog_reload` take
+  catalog documents (a codes yaml file parsed to JSON) and apply the file
+  format: a required top-level `domain`, file and per-entry defaults, and
+  refusal of a code declared in two files or in a file and a register call.
+  A reload swaps every file code in one step, keeps register codes, drops
+  codes no longer in any file, and on error keeps the catalog it had.
+- fasten-core: `fasten_register_codes_ex` registers and returns the codes as
+  stored with a warning for each code whose `pii_in_detail` forces its
+  retention class to `short`; `fasten_registry_pii_codes` lists the codes
+  whose rows may carry personal data.
+- fasten-core: a code's Meta field of the wrong type, or a required one
+  missing, is refused with a message naming the code and the field, as
+  `register: code "X": severity must be a string`.
+- fasten-core: `fasten_row_build` without `meta` uses the registered Meta
+  of `code`, and refuses a code not registered.
+
 ### Added: an option to send fasten's output lines somewhere other than stdout
 
 - All SDKs: a new option takes a function that receives each NDJSON line
