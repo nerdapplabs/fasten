@@ -68,7 +68,7 @@ func TestRedactConformance(t *testing.T) {
 			e := &Engine{}
 			setRedactNumbers(t, e, c.CheckNumbers)
 			m := Meta{Domain: "d", Category: "c", Action: "a", Severity: SevInfo, Description: "d", Emitter: "e"}
-			mj, _ := json.Marshal(m)
+			mj, _ := json.Marshal(coreMeta(m))
 			row, _, err := e.buildRow(Row{Code: "CONFORMANCE", ServiceID: "s", SourceNodeID: "n", Detail: c.Input}, m, string(mj))
 			if err != nil {
 				t.Fatalf("buildRow: %v", err)
