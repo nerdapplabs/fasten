@@ -98,12 +98,12 @@ The audit row is also stored in the `audit_log` table of
 `./fasten-audit.db`.
 
 To send the lines somewhere else, such as a file or a log shipper, pass a
-function that takes each line: one JSON object, without a newline. It runs
-on the thread that wrote the row, and receives every line the SDK would
-print, its own events included. Keep it fast: a slow one holds up the thread
-that wrote the line. Don't emit audit
-rows from it: a sealed line is written on the background writer, and once
-the queue is full an emit there waits for that same writer.
+function that takes each line: one JSON object, without a newline. It
+receives every line the SDK would print, its own events included, on the
+thread that wrote the line: the emitting thread for a row, the queue's
+background threads for its sealed lines and events. Keep it fast: a slow
+one holds up that thread. An emit from it while the queue is full is
+stored inline rather than queued.
 
 ```swift
 try Fasten.configure(serviceID: "api", nodeID: "node-1", output: { shipper.send($0) })
