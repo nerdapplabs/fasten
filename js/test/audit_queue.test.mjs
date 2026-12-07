@@ -1043,3 +1043,27 @@ test('a worker torn down while the drain thread waits on it', async () => {
         rmSync(dir, { recursive: true, force: true });
     }
 });
+
+test('an emit from the output of a sealed line, with the queue full, does not stall', async () => {
+    const stored = [];
+    const store = { insert: async (row) => { stored.push(row.target); return { ...row, hash: 'h'.repeat(64) }; } };
+    let chained = 0;
+    _initQueue(store, {
+        queueCapacity: 1,
+        output: (line) => {
+            const l = JSON.parse(line);
+            if (l.shape === 'audit' && l.hash && chained < 5) {
+                chained++;
+                // Two per sealed line, so the one-slot queue is over capacity.
+                emit({ code: 'USER_CREATED', target: `c-${chained}a` });
+                emit({ code: 'USER_CREATED', target: `c-${chained}b` });
+            }
+        },
+    });
+    emit({ code: 'USER_CREATED', target: 'first' });
+    const t0 = Date.now();
+    assert.equal(await flush(3000), true);
+    assert.ok(Date.now() - t0 < 2000, `flush took ${Date.now() - t0} ms`);
+    assert.equal(stored.length, 11);
+    assert.equal(stored[0], 'first');
+});
