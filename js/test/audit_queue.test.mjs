@@ -1061,9 +1061,11 @@ test('an emit from the output of a sealed line, with the queue full, does not st
         },
     });
     emit({ code: 'USER_CREATED', target: 'first' });
-    const t0 = Date.now();
-    assert.equal(await flush(3000), true);
-    assert.ok(Date.now() - t0 < 2000, `flush took ${Date.now() - t0} ms`);
+    // flush() covers only the rows queued when it is called, and these
+    // rows are emitted while it runs.
+    const deadline = Date.now() + 2000;
+    while (stored.length < 11 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5));
     assert.equal(stored.length, 11);
+    assert.equal(await flush(1000), true);
     assert.equal(stored[0], 'first');
 });
