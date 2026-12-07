@@ -90,9 +90,10 @@ let cfg = fasten::Config {
 Rows and log lines are redacted by fasten-core. `Config::extra_redact_keys`,
 `redact_replacement` and `redact_numbers` win over `FASTEN_REDACT_KEYS`,
 `FASTEN_REDACT_REPLACEMENT` and `FASTEN_REDACT_NUMBERS`, read when they are
-`None`. A `detail`, sys line or api row over `FASTEN_MAX_DETAIL_BYTES`
-(64 KiB by default) becomes the truncation marker; a sys or api line keeps
-its envelope beside it (`spec/persistent-streams.md` section 1.3).
+`None` (or, for the keys, empty). A `detail`, sys line or api row over
+`FASTEN_MAX_DETAIL_BYTES` (64 KiB by default) becomes the truncation marker;
+a sys or api line keeps its envelope beside it
+(`spec/persistent-streams.md` section 1.3).
 
 ## Worked example: tiny_http service
 
@@ -139,9 +140,9 @@ there.
 fasten-core queue, drained on a background thread with exponential backoff
 (100 ms to 60 s, plus or minus 20 % jitter). Store failures stay off the
 request path. The queue's sys events (`spec/drainer-conformance.md` section
-4) go to stderr with the service id, as the SDK's own do. A re-init hands
-the old queue to fasten-core, which flushes and closes it in the background;
-`flush` and `close` wait for it too. Set
+4) go to stderr and the sys stream with the service id, as the SDK's own
+do. A re-init hands the old queue to fasten-core, which flushes and closes
+it in the background; `flush` and `close` wait for it too. Set
 `Config::audit_store_failure_strategy = Some("raise".into())` for
 synchronous writes that return `AuditStoreError`. `fasten::queue_stats()`
 and `fasten::flush(timeout)` complete the public surface.

@@ -2480,6 +2480,12 @@ mod tests {
         assert_eq!(lines[0]["level"], "warn");
         assert_eq!(lines[0]["flushed"], true);
         assert_eq!(lines[0]["unstored"], 1);
+        let streams = e.reader_state().streams.unwrap();
+        let filter = crate::streams::StreamFilter {
+            event: Some("audit_drain_install_incomplete".into()),
+            ..Default::default()
+        };
+        assert_eq!(streams.sys.query(&filter, 10).unwrap().len(), 1, "queue events reach the sys stream");
         e.reset_for_tests();
     }
 

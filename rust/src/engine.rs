@@ -570,7 +570,8 @@ impl Engine {
         // Only a notify_stored misconfiguration fails; rows then go inline.
         *slot = opened.ok();
         if let Some(q) = slot.as_ref() {
-            spawn_pump(Arc::clone(q), cfg, self.swallowed());
+            let streams = self.streams.lock_or_recover().clone();
+            spawn_pump(Arc::clone(q), cfg, streams, self.swallowed());
         }
     }
 
@@ -798,10 +799,10 @@ impl Drop for Engine {
     }
 }
 
-/// Take a queue's items until it is closed: its sys events go to stderr as
-/// the engine's own do. The queue writes sealed lines itself, through the
-/// store adapter.
-fn spawn_pump(q: Arc<Queue>, cfg: &Config, swallowed: Arc<AtomicBool>) {
+/// Take a queue's items until it is closed: its sys events go to stderr and
+/// the sys stream as the engine's own do. The queue writes sealed lines
+/// itself, through the store adapter.
+fn spawn_pump(q: Arc<Queue>, cfg: &Config, streams: Option<Arc<Streams>>, swallowed: Arc<AtomicBool>) {
     // Only what a sys line reads, so the pump holds no store.
     let cfg = Config {
         service_id: cfg.service_id.clone(),
@@ -813,7 +814,7 @@ fn spawn_pump(q: Arc<Queue>, cfg: &Config, swallowed: Arc<AtomicBool>) {
     };
     let _ = std::thread::Builder::new().name("fasten-queue-pump".into()).spawn(move || loop {
         match q.next(fasten_core::queue::MAX_WAIT) {
-            Ok(Item::Sys(line)) => queue_sys_line(&cfg, &line),
+            Ok(Item::Sys(line)) => queue_sys_line(&cfg, streams.as_deref(), &line),
             Ok(Item::Timeout | Item::Stored(_) | Item::Insert { .. }) => {}
             Ok(Item::Closed) | Err(_) => {
                 if q.stats().unstored_total > 0 {
@@ -826,14 +827,14 @@ fn spawn_pump(q: Arc<Queue>, cfg: &Config, swallowed: Arc<AtomicBool>) {
 }
 
 /// A sys line from a queue, written as the engine writes its own events.
-fn queue_sys_line(cfg: &Config, line: &str) {
+fn queue_sys_line(cfg: &Config, streams: Option<&Streams>, line: &str) {
     let Ok(serde_json::Value::Object(mut fields)) = serde_json::from_str::<serde_json::Value>(line) else { return };
     let text = |v: Option<serde_json::Value>| v.and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
     let level = text(fields.remove("level"));
     let event = text(fields.remove("event"));
     fields.remove("shape");
     fields.remove("timestamp");
-    sys_line(Some(cfg), &level, &event, serde_json::Value::Object(fields));
+    write_sys(false, Some(cfg), &level, &event, serde_json::Value::Object(fields), streams);
 }
 
 /// Write an SDK sys event to stderr.
@@ -842,7 +843,7 @@ pub(crate) fn sys_line(cfg: Option<&Config>, level: &str, event: &str, fields: s
 }
 
 /// `row`, a sys or api line, redacted by fasten-core with the `envelope`
-/// it keeps when over the size cap. Settings that no longer resolve give
+/// it keeps when over the size cap. Settings that fail to resolve give
 /// the unredactable marker, so a line never goes out unredacted.
 pub(crate) fn redact_map(
     row: serde_json::Map<String, serde_json::Value>,

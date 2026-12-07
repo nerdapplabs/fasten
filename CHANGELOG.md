@@ -19,8 +19,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - Rust: `register` and `codes::load` share fasten-core's registry. A code
   declared in two yaml files, or in a yaml file and a `register` call, is
   refused, and loading a file again replaces the codes it gave before.
-- Rust: queue events (`audit_drain_*`) on stderr carry `service_id` and
-  are redacted as the SDK's own events are.
+- Rust: queue events (`audit_drain_*`) carry `service_id`, are redacted
+  and reach the sys stream as the SDK's own events do.
 - Rust: `init` on a running engine returns without waiting for the old
   queue; fasten-core flushes and closes it in the background, and `flush`
   and `close` wait for it.
