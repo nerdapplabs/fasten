@@ -436,10 +436,8 @@ type Config struct {
 	// rows and the sys lines written through fasten, one JSON object per
 	// call without a newline. It runs on the goroutine that wrote the row,
 	// so it must be safe for concurrent use, and fast: in queue mode a slow
-	// one holds up the background writer. Don't emit audit rows from it: a
-	// sealed line is written on the background writer, and once the queue
-	// is full an emit there waits for that same writer. A panic costs only
-	// that line.
+	// one holds up the background writer. It may emit audit rows. A panic
+	// costs only that line.
 	// SDK self-reports still go to stderr.
 	Output func(line string)
 

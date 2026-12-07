@@ -625,6 +625,9 @@ a rejection (§3), dead-lettered without retry, when `rejected` is true, its
 (`SQLITE_CONSTRAINT`) or 20 (`SQLITE_MISMATCH`). Its `error_type` is
 recorded, `RowRejected` or `Store` when it names none; its `message` is
 never recorded. A token settled twice, or never issued, is refused.
+The host settles before it writes the row's sealed line: until the settle
+the row holds its queue slot, and an output that emits from that line
+would wait for it.
 
 **Refused submits.** A queue refuses a row while it is closing and, in pull
 mode, when it is full in `block` mode and the caller is the pump thread,

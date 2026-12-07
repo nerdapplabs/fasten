@@ -67,6 +67,27 @@ func TestQueueReinitReplacesTheQueueOverACoreStore(t *testing.T) {
 	}
 }
 
+// A replaced queue's pump, idle when Init replaces it, is woken to take
+// the close fasten-core makes on a thread of its own.
+func TestQueueReinitWakesAnIdleReplacedPump(t *testing.T) {
+	registerTestCodes(t)
+	resetGlobals(t)
+	store := fileSQLiteStore(t, filepath.Join(t.TempDir(), "audit.db"), "fasten_audit")
+	initQueue(t, store, Config{})
+	old := Default.activeDrainer()
+	emitN(t, 1)
+	if !Flush(2 * time.Second) {
+		t.Fatal("Flush timed out")
+	}
+	time.Sleep(200 * time.Millisecond)
+	initQueue(t, store, Config{})
+	select {
+	case <-old.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the replaced queue's pump was not woken for its close")
+	}
+}
+
 func TestQueueCloseWhileAnInsertIsInFlight(t *testing.T) {
 	registerTestCodes(t)
 	resetGlobals(t)
@@ -236,6 +257,10 @@ func TestQueueIdlePumpDoesNotPollAndFlushStillGetsTheEvents(t *testing.T) {
 	if n := q.nexts.Load() - before; n > 1 {
 		t.Fatalf("an idle pump called fasten_queue_next %d times in 500 ms", n)
 	}
+	start := time.Now()
+	if !Flush(2*time.Second) || time.Since(start) > time.Second {
+		t.Fatalf("Flush of an idle queue took %v", time.Since(start))
+	}
 	for i := range 3 {
 		store.mu.Lock()
 		store.failIf = func(Row) bool { return true }
@@ -268,6 +293,9 @@ func TestQueueFlushWaitsForTheSealedLineOfASettledRow(t *testing.T) {
 	resetGlobals(t)
 	sink := &lineSink{}
 	gate := make(chan struct{})
+	var release sync.Once
+	open := func() { release.Do(func() { close(gate) }) }
+	t.Cleanup(open)
 	output := func(line string) {
 		var m map[string]any
 		if json.Unmarshal([]byte(line), &m) == nil && m["shape"] == "audit" && m["hash"] != "" {
@@ -284,7 +312,7 @@ func TestQueueFlushWaitsForTheSealedLineOfASettledRow(t *testing.T) {
 	if got := len(store.rows(t)); got != 1 {
 		t.Fatalf("rows = %d, want the row stored", got)
 	}
-	close(gate)
+	open()
 	if !Flush(2 * time.Second) {
 		t.Fatal("Flush timed out")
 	}

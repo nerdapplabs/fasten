@@ -95,8 +95,11 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - Go: a re-`Init` returns without waiting for the old queue, which
   fasten-core flushes for up to 5 s and closes within 2 s; `Flush` waits
   for it.
-- Go: `Flush` returns once the events of the rows it drained are on the
-  sys stream.
+- Go: `Flush` returns once the events of the rows it drained, and their
+  sealed lines, are written.
+- Go: `Config.Output` may emit audit rows: in queue mode a row's sealed
+  line is written once its insert is settled, so an emit from it never
+  waits on its own row's slot.
 - Go: `QueueStats` adds `LostTotal`, `UnstoredTotal` and `EventsDropped`.
 
 ### Added: an option to send fasten's output lines somewhere other than stdout
@@ -106,9 +109,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   through fasten), one JSON object per call without a newline. Without it,
   lines go to stdout as before. If the function throws (or panics, in Go
   and Rust, or returns a promise that rejects, in JS), only that line is
-  lost; the row is still stored. The function must not emit audit rows: a
-  sealed line is written on the background writer, and once the queue is
-  full an emit there would wait for that same writer.
+  lost; the row is still stored. Except in Go, the function must not emit
+  audit rows: a sealed line is written on the background writer, and once
+  the queue is full an emit there would wait for that same writer.
 - Python `fasten.init(output=...)`, Go `Config.Output`, JS
   `init({ output })`, Rust `Config::output`, C++ `Config::output`, Swift
   `Fasten.configure(output:)`. SDK self-reports stay on stderr, except in
