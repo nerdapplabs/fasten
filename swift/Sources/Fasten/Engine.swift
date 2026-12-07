@@ -160,8 +160,8 @@ final class Engine: @unchecked Sendable {
 
     // fasten-core builds the row: the code's meta from its registry, ids,
     // timestamp, defaults from the meta, the PII passthrough and markers,
-    // and the redacted detail under the size cap. seq and the chain fields come from the store (spec 2.1), so
-    // the row has seq 0 and no hash.
+    // and the redacted detail under the size cap. seq and the chain fields
+    // come from the store (spec 2.1), so the row has seq 0 and no hash.
     private func makeRow(
         code: Code, target: String, actor: String, actorKind: ActorKind,
         detail: [String: Any], method: Method, severity: Severity?

@@ -18,7 +18,8 @@ func describeError(_ error: Error) -> String {
 /// logs the sys events, and an insert thread calls the store for each
 /// insert and settles it, so a store that hangs holds up no event. Sys
 /// events go to `sysLog(level, event, fields)`, each row the store returns
-/// to `onStored` and each failed insert's error to `onInsertError`, the
+/// to `onStored` (on a serial queue of its own, after the settle) and each
+/// failed insert's error to `onInsertError`, the
 /// only place a store's message is seen (spec §4).
 final class QueueDrainer: @unchecked Sendable {
 
