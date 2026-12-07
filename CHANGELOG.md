@@ -94,7 +94,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   logger.
 - Python: `fasten.queue_stats()` also reports `lost_total`,
   `unstored_total` and `events_dropped`.
-- Python: `fasten.redact.redacted_json` is removed, and `describe_error`
+- Python: an emit from the `output` function on the `fasten-queue` thread
+  while the queue is full is stored inline rather than queued.
+- Python: `fasten.transport.stdout.redact_keeping_envelope` is removed;
+  sys and api lines keep their envelope through fasten-core. `describe_error`
   is in `fasten.errors` (`fasten.redact.describe_error` still works).
 
 ### Added: an option to send fasten's output lines somewhere other than stdout

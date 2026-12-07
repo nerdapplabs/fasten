@@ -1653,3 +1653,143 @@ def test_exit_with_a_working_store_finalizes_as_usual(tmp_path, ending, status):
     assert proc.returncode == status, proc.stderr
     assert _printed(proc) == ["buffered output", "earlier hook ran"]
     assert _assert_each_row_once(tmp_path, proc) == []
+
+
+def test_flush_and_close_return_once_drained(tmp_path):
+    store = FlakyStore(str(tmp_path / "a.db"))
+    _init(store)
+    for i in range(5):
+        fasten.emit(code="USER_CREATED", target=f"u-{i}")
+        started = time.monotonic()
+        assert fasten.flush(timeout=5.0)
+        assert time.monotonic() - started < 1.0
+    started = time.monotonic()
+    assert fasten.flush(timeout=5.0)        # idle
+    assert time.monotonic() - started < 1.0
+    started = time.monotonic()
+    assert fasten.close(timeout=5.0)
+    assert time.monotonic() - started < 1.0
+    assert len(_rows(store)) == 5
+
+
+def test_flush_returns_after_the_events_of_its_rows(tmp_path, monkeypatch):
+    store = FlakyStore(str(tmp_path / "a.db"), fail=1)
+    _init(store)
+    log = _default._drainer_sys_log
+
+    def slow_recovered(level, event, fields, **kw):
+        if event == "audit_drain_recovered":
+            time.sleep(0.3)
+        return log(level, event, fields, **kw)
+
+    monkeypatch.setattr(_default, "_drainer_sys_log", slow_recovered)
+    fasten.emit(code="USER_CREATED", target="u-1")
+    assert fasten.flush(timeout=5.0)
+    assert "audit_drain_recovered" in _sys_events()
+
+
+def test_emit_from_a_sealed_line_with_the_queue_full_is_stored(tmp_path):
+    store = FlakyStore(str(tmp_path / "a.db"))
+    nested = threading.Event()
+
+    def output(line):
+        obj = json.loads(line)
+        if obj.get("target") == "r0" and obj.get("hash") and not nested.is_set():
+            # r0 holds the one slot until it is settled.
+            fasten.emit(code="USER_CREATED", target="nested")
+            nested.set()
+
+    _init(store, queue_capacity=1, output=output)
+    fasten.emit(code="USER_CREATED", target="r0")
+    assert nested.wait(5)
+    assert fasten.flush(timeout=5.0)
+    assert sorted(r.target for r in _rows(store)) == ["nested", "r0"]
+
+
+def test_emit_from_a_sealed_line_after_another_thread_took_an_item_is_stored(tmp_path):
+    # Core refuses a full queue's row only on the thread it counts as the
+    # pump, the last one in fasten_queue_next, as a flush or close taking
+    # items beside the pump becomes.
+    store = FlakyStore(str(tmp_path / "a.db"))
+    nested = threading.Event()
+
+    def take():
+        item = _default._take(_default._queue, 0)
+        if item is not None and item["kind"] == "sys":
+            _default._handle(_default._queue, item, background=False)
+
+    def output(line):
+        obj = json.loads(line)
+        if obj.get("target") != "r0" or not obj.get("hash") or nested.is_set():
+            return
+        taker = threading.Thread(target=take)
+        taker.start()
+        taker.join()
+        fasten.emit(code="USER_CREATED", target="nested")
+        nested.set()
+
+    _init(store, queue_capacity=1, output=output)
+    fasten.emit(code="USER_CREATED", target="r0")
+    assert nested.wait(5)
+    assert fasten.flush(timeout=5.0)
+    assert sorted(r.target for r in _rows(store)) == ["nested", "r0"]
+
+
+class _BadSqlstate(Exception):
+    sqlstate = "\ud800"
+
+
+def test_a_failure_core_cannot_read_is_still_settled(tmp_path):
+    store = FlakyStore(str(tmp_path / "a.db"))
+    insert, failed = store.allocate_and_insert_originated, [False]
+
+    def once(row):
+        if not failed[0]:
+            failed[0] = True
+            raise _BadSqlstate("bad")
+        return insert(row)
+    store.allocate_and_insert_originated = once
+    _init(store)
+    fasten.emit(code="USER_CREATED", target="u-1")
+    fasten.emit(code="USER_CREATED", target="u-2")
+    assert fasten.flush(timeout=5.0)
+    assert sorted(r.target for r in _rows(store)) == ["u-1", "u-2"]
+    failed = [r for r in fasten.transport().query_syslog(limit=1000)
+              if r.get("event") == "audit_drain_failed"]
+    assert [r["error"] for r in failed] == ["_BadSqlstate"]
+
+
+def test_flush_writes_its_rows_events_while_the_pump_is_in_a_later_store_call(
+        tmp_path, monkeypatch):
+    store = FlakyStore(str(tmp_path / "a.db"), fail=1)
+    gate, insert = threading.Event(), store.allocate_and_insert_originated
+
+    def held(row):
+        if row.target == "r1":
+            assert gate.wait(10)
+        return insert(row)
+    store.allocate_and_insert_originated = held
+    _init(store, queue_retry_initial_ms=300, queue_retry_max_ms=300)
+    settle = _default._settle
+
+    def slow_settle(q, token, result):
+        settle(q, token, result)
+        # The drainer queues r0's recovery and r1's insert meanwhile, and
+        # the insert goes out first.
+        if result.get("ok") and threading.current_thread().name == "fasten-queue":
+            time.sleep(0.2)
+
+    monkeypatch.setattr(_default, "_settle", slow_settle)
+    fasten.emit(code="USER_CREATED", target="r0")
+    _wait_for_attempts(store, 1)
+    result = {}
+    flusher = threading.Thread(target=lambda: result.update(ok=fasten.flush(timeout=3.0)))
+    flusher.start()
+    time.sleep(0.05)                # the flush counts r0 only
+    fasten.emit(code="USER_CREATED", target="r1")
+    try:
+        flusher.join(5)
+        assert result["ok"]
+        assert "audit_drain_recovered" in _sys_events()
+    finally:
+        gate.set()

@@ -206,6 +206,12 @@ class _Queue:
     unstored: int = 0           # core's unstored_total, as last read
     failed_inline: int = 0      # refused rows the inline store did not store
     reporting: int = 0          # sys items taken and not yet written
+    # Rows stored or unstored (core's counts) as of the latest take that
+    # found no item waiting: every event of those rows has been taken.
+    empty_done: int = -1
+    # The thread fasten-core counts as the pump: the last one in
+    # fasten_queue_next.
+    next_thread: Optional[int] = None
     done: bool = False          # the pump has been handed "closed"
     pump: Optional[threading.Thread] = None
     lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
@@ -234,8 +240,9 @@ class _Queue:
 
 _LOST_LINE_REPORT_INTERVAL_S = 60.0
 
-# How long the pump waits in fasten_queue_next before looking again.
-_PUMP_WAIT_MS = 100
+# The longest the pump waits in fasten_queue_next before looking again; core
+# wakes it for every item.
+_PUMP_WAIT_MS = 1000
 
 
 def _rejects_row(exc: BaseException) -> bool:
@@ -250,12 +257,23 @@ def _rejects_row(exc: BaseException) -> bool:
     return any(c.__name__ in ("DataError", "IntegrityError") for c in type(exc).__mro__)
 
 
+def _utf8(text: str) -> bool:
+    """Whether ``text`` is valid UTF-8, as core reads a settle's fields."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _settle_failure(exc: BaseException) -> dict[str, Any]:
     """A failed insert as fasten_queue_settle takes it. The message is left
     out: a driver message can quote row values."""
-    result: dict[str, Any] = {"ok": False, "error_type": type(exc).__name__}
+    result: dict[str, Any] = {"ok": False}
+    if _utf8(type(exc).__name__):
+        result["error_type"] = type(exc).__name__
     sqlstate = getattr(exc, "sqlstate", None)
-    if isinstance(sqlstate, str):
+    if isinstance(sqlstate, str) and _utf8(sqlstate):
         result["sqlstate"] = sqlstate
     code = getattr(exc, "sqlite_errorcode", None)
     if isinstance(code, int) and not isinstance(code, bool):
@@ -759,8 +777,22 @@ class Engine:
 
     def _submit(self, q: _Queue, row: AuditRow) -> AuditRow:
         """Queue ``row``; a row the queue refuses is stored here, in its store."""
+        row_json = json.dumps(row.to_dict(), default=str)
         try:
-            result = _ffi.queue_submit(q.id, json.dumps(row.to_dict(), default=str))
+            if threading.current_thread() is q.pump:
+                # Core refuses a full queue's row on the pump thread, which
+                # the drainer waits on, rather than wait for a slot. It knows
+                # that thread as the last one in fasten_queue_next, and a
+                # flush or close may have taken items since: then core would
+                # wait for a slot only this thread can free.
+                with q.taking:
+                    known = q.next_thread == threading.get_ident()
+                    if known:
+                        result = _ffi.queue_submit(q.id, row_json)
+                if not known:
+                    return self._store_inline(row, q.store, q.gen)
+            else:
+                result = _ffi.queue_submit(q.id, row_json)
         except RuntimeError:
             # The queue has closed, or cannot take the row; core reports
             # nothing, so the inline store reports its own failure.
@@ -828,10 +860,38 @@ class Engine:
         # Covers the queues it replaced.
         drained = self._flush_queue(q, timeout)
         if drained:
-            # The events of the rows it drained, such as a recovery, are
-            # written before flush returns.
-            self._drain(q, deadline, grace=0.0, background=q.deadline is not None)
+            self._await_events(q, deadline)
         return drained
+
+    def _await_events(self, q: _Queue, deadline: float) -> None:
+        """Wait, until ``deadline``, for the events of the rows stored or
+        unstored so far, such as a recovery, to be written. Core queues each
+        before it counts the row. They are taken here only while the pump
+        is held up in a store call: taken beside the pump, they could be
+        written out of order."""
+        done = self._done_count(q)
+        if done is None or threading.current_thread() is q.pump:
+            return
+        while True:
+            left = deadline - time.monotonic()
+            with q.lock:
+                if left <= 0 or ((q.done or q.empty_done >= done) and q.reporting == 0):
+                    return
+            if q.insert_lock.locked():
+                item = self._take(q, 0, lock_timeout=0)
+                if item is not None and item["kind"] not in ("timeout", "closed"):
+                    self._handle(q, item, background=q.deadline is not None)
+                    continue
+            with q.lock:
+                q.reported.wait(min(left, 0.05))
+
+    @staticmethod
+    def _done_count(q: _Queue) -> Optional[int]:
+        try:
+            stats = _ffi.queue_stats(q.id)
+        except RuntimeError:
+            return None
+        return int(stats.get("drained_total", 0)) + int(stats.get("unstored_total", 0))
 
     def _flush_queue(self, q: _Queue, timeout: float) -> bool:
         try:
@@ -1192,12 +1252,20 @@ class Engine:
         """The queue's pump: store each row it hands out, write its events,
         until it is closed. Only Python code runs on this thread, so a store
         call can hang through interpreter exit without a Rust frame on it."""
+        wait_ms = 0
         try:
             while True:
                 try:
-                    item = self._take(q, _PUMP_WAIT_MS)
+                    item = self._take(q, wait_ms)
                     if item is None:
                         continue
+                    if item["kind"] == "timeout":
+                        # Each empty take notes the rows whose events are all
+                        # taken, which a flush waits on, so they come often
+                        # after an item and rarely when idle.
+                        wait_ms = min(_PUMP_WAIT_MS, max(1, wait_ms * 2))
+                        continue
+                    wait_ms = 0
                     if item["kind"] == "closed":
                         return
                     self._handle(q, item, background=q.deadline is not None)
@@ -1218,13 +1286,22 @@ class Engine:
         try:
             if q.done:
                 return {"kind": "closed"}
+            # Read before the take: the events of the rows counted here are
+            # queued already, so a take that finds none has taken them all.
+            done = self._done_count(q)
             try:
                 item = _ffi.queue_next(q.id, wait_ms)
             except RuntimeError as e:
                 if getattr(e, "rc", None) != _ffi.ERR_DRAINER_STOPPED:
                     raise
                 item = {"kind": "closed"}
-            if item["kind"] == "closed":
+            q.next_thread = threading.get_ident()
+            if item["kind"] == "timeout" and done is not None:
+                with q.lock:
+                    if done > q.empty_done:
+                        q.empty_done = done
+                        q.reported.notify_all()
+            elif item["kind"] == "closed":
                 q.done = True
             elif item["kind"] == "sys":
                 with q.lock:
@@ -1278,6 +1355,10 @@ class Engine:
         except RuntimeError as e:
             self._stdlib_logger.error("audit queue settle failed: %s",
                                       describe_error(e, q.redactor))
+            # The drainer waits for this settle, so a field core refuses
+            # must not leave it unsettled.
+            if getattr(e, "rc", None) == _ffi.ERR_BAD_JSON and set(result) - {"ok", "rejected"}:
+                self._settle(q, token, {"ok": False, "rejected": bool(result.get("rejected"))})
 
     def _pump_sys(self, q: _Queue, line: dict[str, Any], background: bool) -> None:
         """Write one of the queue's sys events (spec §4) to its transport.
@@ -1305,7 +1386,7 @@ class Engine:
         hard = deadline + grace
         while True:
             left = hard - time.monotonic()
-            if left <= 0:
+            if left <= 0 or q.finished.is_set():
                 return
             if not q.done:
                 item = self._take(q, 10, lock_timeout=min(left, 0.05))
