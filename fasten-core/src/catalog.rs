@@ -8,6 +8,7 @@ use std::sync::{LazyLock, Mutex};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::error::Error;
 
@@ -62,10 +63,13 @@ fn one_of(key: &str, field: &'static str, value: &str, allowed: &[&str], listed:
 }
 
 /// A codes JSON object as `(key, Meta)` pairs. A key given twice is
-/// `Error::DuplicateInBatch`, where a map would keep the last one.
+/// `Error::DuplicateInBatch`, where a map would keep the last one. A Meta
+/// that is not an object, lacks a required field or has a field of the
+/// wrong type is `Error::MetaField`, naming the code and the field; keys
+/// are checked in sorted order.
 pub fn parse_codes(json: &str) -> Result<Vec<(String, Meta)>, Error> {
     struct Codes {
-        pairs: Vec<(String, Meta)>,
+        pairs: Vec<(String, Value)>,
         repeated: Option<String>,
     }
     impl<'de> Deserialize<'de> for Codes {
@@ -95,11 +99,99 @@ pub fn parse_codes(json: &str) -> Result<Vec<(String, Meta)>, Error> {
             d.deserialize_map(V)
         }
     }
-    let codes: Codes = serde_json::from_str(json)?;
-    match codes.repeated {
-        Some(key) => Err(Error::DuplicateInBatch(key)),
-        None => Ok(codes.pairs),
+    let mut codes: Codes = serde_json::from_str(json)?;
+    if let Some(key) = codes.repeated {
+        return Err(Error::DuplicateInBatch(key));
     }
+    codes.pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    codes
+        .pairs
+        .into_iter()
+        .map(|(key, value)| {
+            let Value::Object(obj) = value else {
+                return Err(Error::MetaField(key, format!("Meta must be an object, got {}", json_type(&value))));
+            };
+            if let Some((field, fault)) = meta_field_fault(&obj) {
+                return Err(Error::MetaField(key, format!("{field} {fault}")));
+            }
+            let meta = serde_json::from_value(Value::Object(obj))?;
+            Ok((key, meta))
+        })
+        .collect()
+}
+
+/// Meta's string fields in the order they are checked, and whether each is
+/// required.
+const STR_FIELDS: [(&str, bool); 8] = [
+    ("domain", true),
+    ("category", true),
+    ("action", true),
+    ("severity", true),
+    ("description", true),
+    ("emitter", true),
+    ("id", false),
+    ("retention_class", false),
+];
+const BOOL_FIELDS: [&str; 3] = ["high_volume", "pii_in_detail", "declared_unused"];
+
+/// The first field of a Meta object that is missing though required, or of
+/// the wrong type, with the fault.
+fn meta_field_fault(obj: &serde_json::Map<String, Value>) -> Option<(&'static str, &'static str)> {
+    for (field, required) in STR_FIELDS {
+        match obj.get(field) {
+            None if required => return Some((field, "is required")),
+            Some(v) if !v.is_string() => return Some((field, "must be a string")),
+            _ => {}
+        }
+    }
+    for field in BOOL_FIELDS {
+        if obj.get(field).is_some_and(|v| !v.is_boolean()) {
+            return Some((field, "must be a bool"));
+        }
+    }
+    if obj
+        .get("detail_passthrough_keys")
+        .is_some_and(|v| !v.as_array().is_some_and(|a| a.iter().all(Value::is_string)))
+    {
+        return Some(("detail_passthrough_keys", "must be a list of strings"));
+    }
+    None
+}
+
+fn json_type(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// A note about a code the registry accepted but changed.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Warning {
+    pub code:    String,
+    pub message: String,
+}
+
+/// A warning for each code whose `pii_in_detail` forces a retention class
+/// other than `short` to `short`, in key order.
+fn pii_warnings(codes: &[(String, Meta)]) -> Vec<Warning> {
+    let mut out: Vec<Warning> = codes
+        .iter()
+        .filter(|(_, m)| m.pii_in_detail && m.retention_class != "short")
+        .map(|(code, m)| Warning {
+            code:    code.clone(),
+            message: format!(
+                "fasten: code {code} has pii_in_detail=True; retention_class forced to SHORT (was {}).",
+                m.retention_class.to_uppercase()
+            ),
+        })
+        .collect();
+    out.sort_by(|a, b| a.code.cmp(&b.code));
+    out
 }
 
 /// Check a batch of codes for `domain` and normalize them, as
@@ -143,17 +235,118 @@ pub fn check_codes(
     Ok(out)
 }
 
+/// The source a register call tags its codes with when it names none.
+pub const REGISTER_SOURCE: &str = "register";
+
+/// Where a registered code came from. Codes from a register call stay until
+/// [`CodeRegistry::clear`]; codes from catalog documents are replaced by
+/// [`CodeRegistry::reload`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Origin {
+    /// A register call, with the source it was tagged with.
+    Register(String),
+    /// A catalog document, by its source path.
+    Doc(String),
+}
+
+/// "already ..." for a code held under `origin`, as duplicate messages
+/// give it.
+fn already(origin: &Origin) -> String {
+    match origin {
+        Origin::Register(s) if s == REGISTER_SOURCE => "already registered programmatically".to_owned(),
+        Origin::Register(s) | Origin::Doc(s) => format!("already loaded from {s}"),
+    }
+}
+
+/// What a register, load or reload stored: the codes as stored, the
+/// warnings, and the codes it dropped (a reload's codes no longer in any
+/// document, or a document's codes no longer in it).
+#[derive(Debug, Default, Serialize)]
+pub struct Outcome {
+    pub codes:    BTreeMap<String, Meta>,
+    pub warnings: Vec<Warning>,
+    pub removed:  Vec<String>,
+}
+
+/// A catalog document: a JSON object, as an SDK parses a codes yaml file.
+///
+/// - `domain`: required, a non-empty string
+/// - `emitter`: optional string, the default for each entry (default `""`)
+/// - `codes`: optional object of code key to entry (default `{}`)
+///
+/// An entry is an object; absent fields take `domain` and `emitter` from the
+/// file, `category`, `action` and `description` `""`, `severity` `"info"`,
+/// `retention_class` `"medium"`, the bools `false` and
+/// `detail_passthrough_keys` `[]`. `id` is always the key. The codes are
+/// then checked as [`check_codes`] checks them for the file's domain.
+fn parse_doc(source: &str, doc: &Value) -> Result<(BTreeMap<String, Meta>, Vec<Warning>), Error> {
+    let empty = serde_json::Map::new();
+    let doc = match doc {
+        Value::Null => &empty,
+        Value::Object(o) => o,
+        _ => return Err(Error::CatalogDoc(format!("{source}: top-level must be a mapping"))),
+    };
+    let domain = match doc.get("domain") {
+        Some(Value::String(d)) if !d.is_empty() => d.as_str(),
+        _ => return Err(Error::CatalogDoc(format!("{source}: top-level 'domain' is required (string)"))),
+    };
+    let emitter = match doc.get("emitter") {
+        None | Some(Value::Null) => "",
+        Some(Value::String(e)) => e.as_str(),
+        Some(_) => return Err(Error::CatalogDoc(format!("{source}: top-level 'emitter' must be a string"))),
+    };
+    let codes = match doc.get("codes") {
+        None => &empty,
+        Some(Value::Object(c)) => c,
+        Some(_) => return Err(Error::CatalogDoc(format!("{source}: 'codes' must be a mapping"))),
+    };
+    let mut entries = Vec::with_capacity(codes.len());
+    for (code, raw) in codes {
+        let Value::Object(raw) = raw else {
+            return Err(Error::CatalogDoc(format!("{source}:{code}: entry must be a mapping, got {}", json_type(raw))));
+        };
+        let mut entry = raw.clone();
+        let defaults: [(&str, Value); 11] = [
+            ("domain", domain.into()),
+            ("category", "".into()),
+            ("action", "".into()),
+            ("severity", "info".into()),
+            ("description", "".into()),
+            ("emitter", emitter.into()),
+            ("retention_class", "medium".into()),
+            ("high_volume", false.into()),
+            ("pii_in_detail", false.into()),
+            ("declared_unused", false.into()),
+            ("detail_passthrough_keys", Value::Array(Vec::new())),
+        ];
+        for (field, value) in defaults {
+            entry.entry(field).or_insert(value);
+        }
+        entry.insert("id".to_owned(), code.as_str().into());
+        if let Some((field, fault)) = meta_field_fault(&entry) {
+            return Err(Error::CatalogDoc(format!("{source}:{code}: {field} {fault}")));
+        }
+        entries.push((code.clone(), serde_json::from_value::<Meta>(Value::Object(entry))?));
+    }
+    let warnings = pii_warnings(&entries);
+    let checked = check_codes(domain, entries).map_err(|e| Error::InSource(source.to_owned(), Box::new(e)))?;
+    Ok((checked, warnings))
+}
+
 pub struct CodeRegistry {
-    store: HashMap<String, Meta>,
+    store:   HashMap<String, Meta>,
+    origins: HashMap<String, Origin>,
 }
 
 impl CodeRegistry {
     pub fn new() -> Self {
-        Self { store: HashMap::new() }
+        Self { store: HashMap::new(), origins: HashMap::new() }
     }
 
     /// [`check_codes`], and a key already in this registry is
-    /// `Error::DuplicateCode`: the codes as [`CodeRegistry::register`] would
+    /// `Error::DuplicateCode` (held by a plain register call) or
+    /// `Error::DuplicateFrom` (held by a document or a register call tagged
+    /// with another source): the codes as [`CodeRegistry::register`] would
     /// store them, or the error it would return. Nothing is registered.
     pub fn validate(
         &self,
@@ -162,7 +355,12 @@ impl CodeRegistry {
     ) -> Result<BTreeMap<String, Meta>, Error> {
         let codes = check_codes(domain, codes)?;
         if let Some(name) = codes.keys().find(|name| self.store.contains_key(*name)) {
-            return Err(Error::DuplicateCode(name.clone()));
+            return Err(match self.origins.get(name) {
+                Some(Origin::Register(s) | Origin::Doc(s)) if s != REGISTER_SOURCE => {
+                    Error::DuplicateFrom(name.clone(), s.clone())
+                }
+                _ => Error::DuplicateCode(name.clone()),
+            });
         }
         Ok(codes)
     }
@@ -171,13 +369,130 @@ impl CodeRegistry {
     /// [`CodeRegistry::validate`] checks them. A batch with any code refused
     /// registers none.
     pub fn register(&mut self, domain: &str, codes: impl IntoIterator<Item = (String, Meta)>) -> Result<(), Error> {
-        let codes = self.validate(domain, codes)?;
-        self.store.extend(codes);
-        Ok(())
+        self.register_from(domain, codes, REGISTER_SOURCE).map(|_| ())
+    }
+
+    /// [`CodeRegistry::register`], tagging the codes with `source` for the
+    /// duplicate messages of later calls, and returning the codes as stored
+    /// with a warning for each code whose `pii_in_detail` forced its
+    /// retention class to `short`.
+    pub fn register_from(
+        &mut self,
+        domain: &str,
+        codes: impl IntoIterator<Item = (String, Meta)>,
+        source: &str,
+    ) -> Result<Outcome, Error> {
+        let given: Vec<(String, Meta)> = codes.into_iter().collect();
+        let warnings = pii_warnings(&given);
+        let codes = self.validate(domain, given)?;
+        for (name, meta) in &codes {
+            self.store.insert(name.clone(), meta.clone());
+            self.origins.insert(name.clone(), Origin::Register(source.to_owned()));
+        }
+        Ok(Outcome { codes, warnings, removed: Vec::new() })
+    }
+
+    /// Load one catalog document (see [`parse_doc`] for its format) under
+    /// `source`, its path. A code another document or a register call holds
+    /// is `Error::CatalogDuplicate`. Loading a source again replaces the
+    /// codes it gave before. Nothing changes on error.
+    pub fn load_doc(&mut self, source: &str, doc: &Value) -> Result<Outcome, Error> {
+        let (codes, warnings) = parse_doc(source, doc)?;
+        for code in codes.keys() {
+            match self.origins.get(code) {
+                Some(Origin::Doc(p)) if p == source => {}
+                Some(origin) => {
+                    return Err(Error::CatalogDuplicate(format!("{source}:{code}: duplicate code ({})", already(origin))));
+                }
+                None => {}
+            }
+        }
+        let removed: Vec<String> = self.doc_codes(Some(source)).filter(|c| !codes.contains_key(c)).collect();
+        self.drop_codes(&removed);
+        self.insert_doc(source, &codes);
+        Ok(Outcome { codes, warnings, removed: sorted(removed) })
+    }
+
+    /// Replace every code loaded from documents with the codes of `docs`,
+    /// `(source, document)` pairs, in one step. A code in two documents, or
+    /// held by a register call, is `Error::CatalogDuplicate`; a source given
+    /// twice is `Error::CatalogDoc`. Codes from register calls are kept;
+    /// document codes in none of `docs` are dropped. On error the registry
+    /// is left as it was.
+    pub fn reload(&mut self, docs: &[(String, Value)]) -> Result<Outcome, Error> {
+        let mut fresh: BTreeMap<String, (Meta, &str)> = BTreeMap::new();
+        let mut warnings = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (source, doc) in docs {
+            if !seen.insert(source.as_str()) {
+                return Err(Error::CatalogDoc(format!("reload: source {source:?} is given twice")));
+            }
+            let (codes, doc_warnings) = parse_doc(source, doc)?;
+            for (code, meta) in codes {
+                if let Some((_, other)) = fresh.get(&code) {
+                    return Err(Error::CatalogDuplicate(format!("{source}:{code}: duplicate code (already declared in {other})")));
+                }
+                if let Some(origin @ Origin::Register(_)) = self.origins.get(&code) {
+                    return Err(Error::CatalogDuplicate(format!("{source}:{code}: duplicate code ({})", already(origin))));
+                }
+                fresh.insert(code, (meta, source.as_str()));
+            }
+            warnings.extend(doc_warnings);
+        }
+        let old: Vec<String> = self.doc_codes(None).collect();
+        let removed = old.iter().filter(|c| !fresh.contains_key(*c)).cloned().collect();
+        self.drop_codes(&old);
+        let mut codes = BTreeMap::new();
+        for (code, (meta, source)) in fresh {
+            self.store.insert(code.clone(), meta.clone());
+            self.origins.insert(code.clone(), Origin::Doc(source.to_owned()));
+            codes.insert(code, meta);
+        }
+        Ok(Outcome { codes, warnings, removed: sorted(removed) })
+    }
+
+    /// Codes loaded from documents: from `source` only, or from any.
+    fn doc_codes<'a>(&'a self, source: Option<&'a str>) -> impl Iterator<Item = String> + 'a {
+        self.origins.iter().filter_map(move |(code, origin)| match origin {
+            Origin::Doc(p) if source.is_none_or(|s| s == p) => Some(code.clone()),
+            _ => None,
+        })
+    }
+
+    fn drop_codes(&mut self, codes: &[String]) {
+        for code in codes {
+            self.store.remove(code);
+            self.origins.remove(code);
+        }
+    }
+
+    fn insert_doc(&mut self, source: &str, codes: &BTreeMap<String, Meta>) {
+        for (code, meta) in codes {
+            self.store.insert(code.clone(), meta.clone());
+            self.origins.insert(code.clone(), Origin::Doc(source.to_owned()));
+        }
     }
 
     pub fn meta_of(&self, code: &str) -> Option<&Meta> {
         self.store.get(code)
+    }
+
+    pub fn origin_of(&self, code: &str) -> Option<&Origin> {
+        self.origins.get(code)
+    }
+
+    /// Codes whose rows may carry personal data in `detail`: those with
+    /// `pii_in_detail` or retention class `short`, sorted. The PII
+    /// retention purger deletes their rows first.
+    pub fn pii_codes(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .store
+            .iter()
+            .filter(|(_, m)| m.pii_in_detail || m.retention_class == "short")
+            .map(|(code, _)| code.clone())
+            .collect();
+        out.sort_unstable();
+        out
     }
 
     /// `id,domain,severity`, sorted, one per line. Used by the cross-language
@@ -201,7 +516,13 @@ impl CodeRegistry {
 
     pub fn clear(&mut self) {
         self.store.clear();
+        self.origins.clear();
     }
+}
+
+fn sorted(mut v: Vec<String>) -> Vec<String> {
+    v.sort_unstable();
+    v
 }
 
 impl Default for CodeRegistry {
