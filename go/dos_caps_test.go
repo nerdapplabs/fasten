@@ -33,8 +33,8 @@ func TestRedactDetail_ReturnsTruncatedMarkerForOversize(t *testing.T) {
 	if _, kept := out["blob"]; kept {
 		t.Fatal("oversize: original PII-suspect key must not leak into marker")
 	}
-	if out["_max_detail_bytes"] != float64(MaxDetailBytesDefault) {
-		t.Fatalf("_max_detail_bytes: got %v, want %d", out["_max_detail_bytes"], MaxDetailBytesDefault)
+	if out["_max_detail_bytes"] != float64(coreDefaultMaxDetailBytes) {
+		t.Fatalf("_max_detail_bytes: got %v, want %d", out["_max_detail_bytes"], coreDefaultMaxDetailBytes)
 	}
 }
 

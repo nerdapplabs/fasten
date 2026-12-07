@@ -309,7 +309,7 @@ func TestPostgresStoreRefusesATextTimestampPastYear9999(t *testing.T) {
 		row := nodeSeqRow("evt-c0000000000000000001")
 		row.Timestamp = ts
 		_, err := store.AllocateAndInsertOriginated(ctx, row)
-		if !errors.Is(err, errTimestampOutOfRange) || !rejectsRow(err) {
+		if !errors.Is(err, errTimestampOutOfRange) || settleResult(err)["rejected"] != true {
 			t.Fatalf("insert at %v = %v, want a refused errTimestampOutOfRange", ts, err)
 		}
 	}

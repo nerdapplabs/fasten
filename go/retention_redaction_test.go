@@ -210,7 +210,10 @@ type noRedactStore struct{ AuditRepository }
 
 func TestRetention_CodeSetDerivedFromCatalog(t *testing.T) {
 	registerPIICodes(t)
-	got := piiCodes()
+	got, err := piiCodes()
+	if err != nil {
+		t.Fatal(err)
+	}
 	var hasPII, hasOps bool
 	for _, c := range got {
 		if c == piiCode {

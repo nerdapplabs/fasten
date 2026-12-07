@@ -28,18 +28,8 @@ codes:
 // resetYAMLState clears yaml-loader state between tests.
 func resetYAMLState(t *testing.T) {
 	t.Helper()
-	yamlMu.Lock()
-	yamlPaths = nil
-	yamlCodes = map[Code]bool{}
-	yamlMu.Unlock()
 	clearBothRegistries()
-	t.Cleanup(func() {
-		yamlMu.Lock()
-		yamlPaths = nil
-		yamlCodes = map[Code]bool{}
-		yamlMu.Unlock()
-		clearBothRegistries()
-	})
+	t.Cleanup(clearBothRegistries)
 }
 
 func writeYAML(t *testing.T, contents string) string {
@@ -139,13 +129,14 @@ func TestReload_FaultTolerant(t *testing.T) {
 	if err := Load(path); err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	// Snapshot known-good registry contents
-	regMu.RLock()
-	snapshot := make(map[Code]Meta, len(_registry))
-	for k, v := range _registry {
-		snapshot[k] = v
+	snapshot := map[Code]Meta{}
+	for _, k := range []Code{"FLEET_NODE_REGISTERED", "FLEET_DEPLOY_FAILED"} {
+		m, ok := metaOf(k)
+		if !ok {
+			t.Fatalf("%s not loaded", k)
+		}
+		snapshot[k] = m
 	}
-	regMu.RUnlock()
 
 	// Corrupt the yaml with an invalid severity
 	if err := os.WriteFile(path, []byte(`
@@ -161,13 +152,8 @@ codes:
 	}
 
 	// Live registry must be unchanged.
-	regMu.RLock()
-	defer regMu.RUnlock()
-	if len(_registry) != len(snapshot) {
-		t.Fatalf("registry mutated by failed reload: before=%d after=%d", len(snapshot), len(_registry))
-	}
 	for k, v := range snapshot {
-		if got, ok := _registry[k]; !ok || got.Severity != v.Severity {
+		if got, ok := metaOf(k); !ok || got.Severity != v.Severity {
 			t.Fatalf("registry mutated by failed reload: key=%s", k)
 		}
 	}
@@ -271,9 +257,8 @@ func TestRegisterRefusesACodeLoadedFromYAML(t *testing.T) {
 		"FLEET_DEPLOY_FAILED":   {Domain: "fleet", Category: "c", Action: "a", Severity: SevInfo},
 		"FLEET_NODE_REGISTERED": {Domain: "fleet", Category: "c", Action: "a", Severity: SevInfo},
 	})
-	if err == nil || !strings.Contains(err.Error(),
-		"duplicate code FLEET_DEPLOY_FAILED, FLEET_NODE_REGISTERED (already loaded from a catalog file)") {
-		t.Fatalf("Register of yaml codes = %v, want a duplicate-code error naming both", err)
+	if err == nil || !strings.Contains(err.Error(), `duplicate code "FLEET_DEPLOY_FAILED" (already loaded from `) {
+		t.Fatalf("Register of yaml codes = %v, want a duplicate-code error naming the file", err)
 	}
 	if m, _ := metaOf("FLEET_DEPLOY_FAILED"); m.Severity != SevError || m.Action != "failed" {
 		t.Fatalf("the yaml code was replaced: %+v", m)

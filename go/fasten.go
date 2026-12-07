@@ -21,9 +21,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
-	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/nerdapplabs/fasten/go/fastenctx"
@@ -206,116 +204,40 @@ type Domain string
 //     keeping only the keys listed in DetailPassthroughKeys.
 //  3. Rows carry PiiInDetail, which Config.RetentionPII uses to expire the
 //     stored Detail (Engine.RedactExpired, spec §7.1, §7.2).
+//
+// Its JSON form is the one fasten-core's catalog reads and returns.
 type Meta struct {
-	ID             Code
-	Domain         Domain
-	Category       string
-	Action         string
-	Severity       Severity
-	Description    string
-	Emitter        string
-	RetentionClass RetentionClass
-	HighVolume     bool
-	PiiInDetail    bool
+	ID             Code           `json:"id,omitempty"`
+	Domain         Domain         `json:"domain"`
+	Category       string         `json:"category"`
+	Action         string         `json:"action"`
+	Severity       Severity       `json:"severity"`
+	Description    string         `json:"description"`
+	Emitter        string         `json:"emitter"`
+	RetentionClass RetentionClass `json:"retention_class,omitempty"`
+	HighVolume     bool           `json:"high_volume"`
+	PiiInDetail    bool           `json:"pii_in_detail"`
 	// DetailPassthroughKeys are the Detail keys kept when PiiInDetail is
 	// set. Empty means none.
-	DetailPassthroughKeys []string
+	DetailPassthroughKeys []string `json:"detail_passthrough_keys,omitempty"`
 }
 
-var (
-	regMu     sync.RWMutex
-	_registry = map[Code]Meta{}
-)
-
-// rustMeta is the JSON shape fasten-core's catalog reads and returns.
-type rustMeta struct {
-	Domain                string   `json:"domain"`
-	Category              string   `json:"category"`
-	Action                string   `json:"action"`
-	Severity              string   `json:"severity"`
-	Description           string   `json:"description"`
-	Emitter               string   `json:"emitter"`
-	ID                    string   `json:"id"`
-	RetentionClass        string   `json:"retention_class"`
-	HighVolume            bool     `json:"high_volume"`
-	PiiInDetail           bool     `json:"pii_in_detail"`
-	DetailPassthroughKeys []string `json:"detail_passthrough_keys"`
-}
-
-func marshalCodesForRust(domain string, codes map[Code]Meta) (string, error) {
-	m := make(map[string]rustMeta, len(codes))
-	for k, meta := range codes {
-		m[string(k)] = toRustMeta(meta)
-	}
-	b, err := json.Marshal(m)
-	return string(b), err
-}
-
-// toRustMeta is meta in fasten-core's shape, with Go's zero values read as
-// the defaults: severity info, retention_class medium.
-func toRustMeta(meta Meta) rustMeta {
-	rc := string(meta.RetentionClass)
-	if rc == "" {
-		rc = "medium"
-	}
-	sev := string(meta.Severity)
-	if sev == "" {
-		sev = string(SevInfo)
-	}
-	passthrough := meta.DetailPassthroughKeys
-	if passthrough == nil {
-		passthrough = []string{}
-	}
-	return rustMeta{
-		Domain:                string(meta.Domain),
-		Category:              meta.Category,
-		Action:                meta.Action,
-		Severity:              sev,
-		Description:           meta.Description,
-		Emitter:               meta.Emitter,
-		ID:                    string(meta.ID),
-		RetentionClass:        rc,
-		HighVolume:            meta.HighVolume,
-		PiiInDetail:           meta.PiiInDetail,
-		DetailPassthroughKeys: passthrough,
-	}
-}
-
-func unmarshalMetaJSON(s string) (Meta, bool) {
-	var rm rustMeta
-	if err := json.Unmarshal([]byte(s), &rm); err != nil {
-		return Meta{}, false
-	}
-	return Meta{
-		ID:                    Code(rm.ID),
-		Domain:                Domain(rm.Domain),
-		Category:              rm.Category,
-		Action:                rm.Action,
-		Severity:              Severity(rm.Severity),
-		Description:           rm.Description,
-		Emitter:               rm.Emitter,
-		RetentionClass:        RetentionClass(rm.RetentionClass),
-		HighVolume:            rm.HighVolume,
-		PiiInDetail:           rm.PiiInDetail,
-		DetailPassthroughKeys: rm.DetailPassthroughKeys,
-	}, true
-}
-
-// clearBothRegistries clears the Go cache and fasten-core's catalog. Tests only.
+// clearBothRegistries clears fasten-core's catalog and the catalog files
+// Reload re-reads. Tests only.
 func clearBothRegistries() {
-	regMu.Lock()
-	for k := range _registry {
-		delete(_registry, k)
-	}
-	regMu.Unlock()
+	yamlMu.Lock()
+	yamlPaths = nil
+	yamlMu.Unlock()
 	coreRegistryClear()
 }
 
 // Register adds a batch of codes for a domain.
 //
-// Validation (UPPER_SNAKE_CASE keys, Meta.ID, domain, duplicates, and
-// pii_in_detail forcing RetShort) is done by fasten-core, shared by all
-// SDKs. On success the Go cache is filled from fasten-core's result.
+// fasten-core checks the batch (UPPER_SNAKE_CASE keys, Meta.ID, domain,
+// duplicates, including codes loaded from a catalog file) and registers it
+// for every SDK in the process; a PiiInDetail code gets RetShort, with a
+// warning on stderr when it declared another class. An empty Severity registers as SevInfo and an
+// empty RetentionClass as RetMedium.
 //
 // Meta.ID can be left out; the map key is used:
 //
@@ -323,41 +245,23 @@ func clearBothRegistries() {
 //	    "USER_CREATED": {Domain: "user", Action: "create", Severity: fasten.SevInfo, ...},
 //	})
 func Register(domain Domain, codes map[Code]Meta) error {
-	codesJSON, err := marshalCodesForRust(string(domain), codes)
+	batch := make(map[Code]Meta, len(codes))
+	for k, m := range codes {
+		// Core requires a severity; a Go Meta cannot leave the field out.
+		if m.Severity == "" {
+			m.Severity = SevInfo
+		}
+		batch[k] = m
+	}
+	codesJSON, err := json.Marshal(batch)
 	if err != nil {
 		return fmt.Errorf("fasten.Register: %w", err)
 	}
-	// A yaml code is not in fasten-core, so core would accept it, and Reload
-	// would later drop what Register added. Refuse it, as Load refuses a
-	// registered code, and as the other SDKs refuse any duplicate. yamlMu is
-	// held from the check to the update, so a Load cannot pass in between;
-	// it is taken before regMu, as Load and Reload take them.
-	yamlMu.Lock()
-	defer yamlMu.Unlock()
-	var taken []string
-	for name := range codes {
-		if yamlCodes[name] {
-			taken = append(taken, string(name))
-		}
+	res, err := coreRegisterCodesEx(string(domain), string(codesJSON))
+	if err != nil {
+		return fmt.Errorf("fasten.Register: %s", strings.TrimPrefix(err.Error(), "fasten: "))
 	}
-	if len(taken) > 0 {
-		sort.Strings(taken)
-		return fmt.Errorf("fasten.Register: duplicate code %s (already loaded from a catalog file)",
-			strings.Join(taken, ", "))
-	}
-	if err := coreRegisterCodes(string(domain), codesJSON); err != nil {
-		return err // already prefixed with "fasten.Register: "
-	}
-	regMu.Lock()
-	defer regMu.Unlock()
-	for name := range codes {
-		metaJSON, _ := coreMetaOfJSON(string(name))
-		if metaJSON != "" && metaJSON != "{}" {
-			if m, ok := unmarshalMetaJSON(metaJSON); ok {
-				_registry[name] = m
-			}
-		}
-	}
+	res.logWarnings()
 	return nil
 }
 
@@ -368,11 +272,23 @@ func MustRegister(domain Domain, codes map[Code]Meta) {
 	}
 }
 
+// metaOf is the code's Meta from fasten-core's catalog.
 func metaOf(c Code) (Meta, bool) {
-	regMu.RLock()
-	defer regMu.RUnlock()
-	m, ok := _registry[c]
+	m, _, ok := metaWithJSON(c)
 	return m, ok
+}
+
+// metaWithJSON is metaOf, and the Meta's JSON as core gave it.
+func metaWithJSON(c Code) (Meta, string, bool) {
+	text, _ := coreMetaOfJSON(string(c))
+	if text == "" || text == "{}" {
+		return Meta{}, "", false
+	}
+	var m Meta
+	if err := json.Unmarshal([]byte(text), &m); err != nil {
+		return Meta{}, "", false
+	}
+	return m, text, true
 }
 
 // The request id helpers below call package fastenctx, which has no cgo.
@@ -461,6 +377,12 @@ type QueueStats struct {
 	DeadLetteredTotal int     `json:"dead_lettered_total"`
 	DeadLetterDepth   int     `json:"dead_letter_depth"`
 	CapacitySemantics string  `json:"capacity_semantics"`
+	// LostTotal counts rows reported lost at stop, UnstoredTotal those and
+	// the dead-lettered ones, and EventsDropped the queue events dropped
+	// once too many were waiting.
+	LostTotal     int `json:"lost_total"`
+	UnstoredTotal int `json:"unstored_total"`
+	EventsDropped int `json:"events_dropped"`
 }
 
 // Config for Init. A nil AuditStore, APIStore or SyslogStore is opened from

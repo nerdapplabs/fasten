@@ -262,10 +262,10 @@ func TestQueueEmitsRacingUninstallAreAllStored(t *testing.T) {
 	}
 }
 
-func TestQueueRowsAtStopAreRecoveredOrReportedLost(t *testing.T) {
+func TestQueueRowsAtStopAreStoredOrReportedLost(t *testing.T) {
 	registerTestCodes(t)
 	resetGlobals(t)
-	store := newFlakyStore(t, 2) // "good" fails its first try and its try at stop
+	store := newFlakyStore(t, 1) // "good" fails its first try; its try at stop stores it
 	store.failIf = func(r Row) bool { return r.Target == "bad" }
 	initQueue(t, store, Config{QueueRetryInitial: 10 * time.Second, QueueRetryMax: 10 * time.Second})
 	good, _ := Emit(context.Background(), "USER_CREATED", Target("good"))
@@ -276,7 +276,7 @@ func TestQueueRowsAtStopAreRecoveredOrReportedLost(t *testing.T) {
 	if len(rows) != 1 || rows[0].ID != good.ID {
 		t.Fatalf("stored %+v, want only %s", rows, good.ID)
 	}
-	// Both are reported below, so neither is also reported as dead-lettered.
+	// "bad" is reported lost, so not also as dead-lettered.
 	if ev := sysEvents(t, "audit_drain_dead_letter"); len(ev) != 0 {
 		t.Fatalf("dead_letter events = %v", ev)
 	}
@@ -285,9 +285,6 @@ func TestQueueRowsAtStopAreRecoveredOrReportedLost(t *testing.T) {
 	}
 	if ev := sysEvents(t, "audit_drain_lost_at_stop"); len(ev) != 1 || ev[0]["row_id"] != bad.ID {
 		t.Fatalf("lost events = %v", ev)
-	}
-	if ev := sysEvents(t, "audit_drain_recovered_at_stop"); len(ev) != 1 || len(ev[0]["row_ids"].([]any)) != 1 {
-		t.Fatalf("recovered events = %v", ev)
 	}
 }
 
@@ -382,45 +379,15 @@ func TestQueuePanickingStoreIsAFailedInsert(t *testing.T) {
 	}
 }
 
-func TestQueueRowsRecoveredAtStopKeepEmitOrder(t *testing.T) {
-	registerTestCodes(t)
-	resetGlobals(t)
-	store := newFlakyStore(t, 0)
-	tried := map[string]int{}
-	// Each row fails its first try, and every try fails until all three
-	// have had one: the drainer gives up on them all at stop.
-	store.failIf = func(r Row) bool {
-		tried[r.ID]++
-		return tried[r.ID] == 1 || store.attempts < 4
-	}
-	initQueue(t, store, Config{QueueRetryInitial: 10 * time.Second, QueueRetryMax: 10 * time.Second})
-	emitted := emitN(t, 3)
-	waitForTries(t, store, 1)
-	Default.uninstallDrainer()
-	rows := store.rows(t)
-	if len(rows) != 3 {
-		t.Fatalf("rows = %d, want 3", len(rows))
-	}
-	bySeq := map[int64]string{}
-	for _, r := range rows {
-		bySeq[r.MonotonicSeq] = r.ID
-	}
-	for i, e := range emitted {
-		if bySeq[int64(i+1)] != e.ID {
-			t.Fatalf("seq %d = %s, want %s", i+1, bySeq[int64(i+1)], e.ID)
-		}
-	}
-}
-
 func TestQueueFlushWaitsForARetiringDrainer(t *testing.T) {
 	registerTestCodes(t)
 	resetGlobals(t)
-	store := newFlakyStore(t, 2) // first try and the try at stop fail
+	store := newFlakyStore(t, 1) // the first try fails
 	initQueue(t, store, Config{QueueRetryInitial: 10 * time.Second, QueueRetryMax: 10 * time.Second})
 	emitN(t, 1)
 	waitForTries(t, store, 1)
 	store.mu.Lock()
-	store.delay = 200 * time.Millisecond // the inline store at stop is slow
+	store.delay = 200 * time.Millisecond // the try at stop is slow
 	store.mu.Unlock()
 	go Default.uninstallDrainer()
 	for Default.activeDrainer() != nil {
@@ -438,15 +405,19 @@ func TestQueueOldStoreLosingRowsDoesNotDegradeTheNewOne(t *testing.T) {
 	registerTestCodes(t)
 	resetGlobals(t)
 	old := newFlakyStore(t, math.MaxInt32)
-	initQueue(t, old, Config{QueueRetryInitial: 10 * time.Second, QueueRetryMax: 10 * time.Second})
+	initQueue(t, old, Config{QueueDrainMaxAttempts: 3})
 	emitN(t, 1)
 	waitForTries(t, old, 1)
 	initQueue(t, newFlakyStore(t, 0), Config{})
+	// The new queue's flush covers the old one it replaced.
+	if !Flush(5 * time.Second) {
+		t.Fatal("Flush timed out")
+	}
+	if old.tries() != 3 {
+		t.Fatalf("old store attempts = %d, want 3", old.tries())
+	}
 	if Default.auditWriteSwallowed.Load() {
 		t.Fatal("rows lost by the old store must not degrade the new one")
-	}
-	if old.tries() < 3 {
-		t.Fatalf("old store attempts = %d, want >= 3", old.tries())
 	}
 }
 
@@ -687,12 +658,14 @@ func TestQueueRowRefusedAtStopGetsOneAbandonedEvent(t *testing.T) {
 	store.gate = make(chan struct{})
 	initQueue(t, store, Config{QueueCapacity: 1})
 	emitN(t, 1) // the held row takes the only slot
-	blocked := make(chan struct{})
+	blocked, submitting := make(chan struct{}), make(chan struct{})
+	testHookEnqueue = func() { close(submitting) }
+	t.Cleanup(func() { testHookEnqueue = nil })
 	go func() { defer close(blocked); emitN(t, 1) }()
+	<-submitting
+	testHookEnqueue = nil
+	time.Sleep(50 * time.Millisecond) // the emit waits for the slot
 	deadline := time.Now().Add(5 * time.Second)
-	for Default.activeDrainer().pendingLen() < 2 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
 	closed := make(chan struct{})
 	go func() { defer close(closed); Default.uninstallDrainer() }()
 	for len(sysEvents(t, "audit_drain_abandoned")) == 0 && time.Now().Before(deadline) {
@@ -722,28 +695,38 @@ type sqliteErr int
 func (e sqliteErr) Error() string { return "sqlite error" }
 func (e sqliteErr) Code() int     { return int(e) }
 
-func TestRejectsRow(t *testing.T) {
+func TestSettleResultCarriesTheStoreErrorCodes(t *testing.T) {
+	// fasten-core classifies the codes (tests/queue.rs); the pump only
+	// passes them on.
 	for _, c := range []struct {
 		err  error
-		want bool
+		want map[string]any
 	}{
-		{sqlStateErr("22021"), true},  // NUL byte / bad encoding
-		{sqlStateErr("23505"), true},  // unique violation
-		{sqlStateErr("42501"), false}, // insufficient privilege: the deploy, not the row
-		{sqlStateErr("42P01"), false}, // undefined table
-		{sqlStateErr("54000"), true},  // program limit, e.g. index row too long
-		{sqlStateErr("08006"), false}, // connection failure
-		{sqlStateErr("53300"), false}, // too many connections
-		{sqlStateErr("40001"), false}, // serialization failure
-		{fmt.Errorf("insert: %w", sqlStateErr("23502")), true},
-		{sqliteErr(2067), true}, // SQLITE_CONSTRAINT_UNIQUE
-		{sqliteErr(20), true},   // SQLITE_MISMATCH
-		{sqliteErr(5), false},   // SQLITE_BUSY
-		{errors.New("store down"), false},
+		{nil, map[string]any{"ok": true}},
+		{sqlStateErr("22021"), map[string]any{"ok": false, "error_type": "fasten.sqlStateErr", "sqlstate": "22021"}},
+		{fmt.Errorf("insert: %w", sqlStateErr("23502")), map[string]any{"ok": false, "error_type": "*fmt.wrapError", "sqlstate": "23502"}},
+		{sqliteErr(2067), map[string]any{"ok": false, "error_type": "fasten.sqliteErr", "sqlite_code": 2067}},
+		{errTimestampOutOfRange, map[string]any{"ok": false, "error_type": "*errors.errorString", "rejected": true}},
+		{errors.New("store down"), map[string]any{"ok": false, "error_type": "*errors.errorString"}},
 	} {
-		if got := rejectsRow(c.err); got != c.want {
-			t.Errorf("rejectsRow(%v) = %v, want %v", c.err, got, c.want)
+		if got := settleResult(c.err); fmt.Sprint(got) != fmt.Sprint(c.want) {
+			t.Errorf("settleResult(%v) = %v, want %v", c.err, got, c.want)
 		}
+	}
+}
+
+func TestQueueSQLiteMismatchIsDeadLetteredAtOnce(t *testing.T) {
+	registerTestCodes(t)
+	resetGlobals(t)
+	store := newFlakyStore(t, math.MaxInt32)
+	store.failWith = sqliteErr(20) // SQLITE_MISMATCH
+	initQueue(t, store, Config{QueueRetryInitial: 10 * time.Second, QueueRetryMax: 10 * time.Second})
+	emitN(t, 1)
+	if !Flush(2 * time.Second) {
+		t.Fatal("a rejected row was retried")
+	}
+	if s := GetQueueStats(); s.DeadLetteredTotal != 1 || s.UnstoredTotal != 1 || store.tries() != 1 {
+		t.Fatalf("stats = %+v after %d tries, want one dead letter after one try", s, store.tries())
 	}
 }
 

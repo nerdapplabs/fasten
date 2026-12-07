@@ -108,7 +108,7 @@ func refusesASecondRowAtASeq(t *testing.T, insert func(context.Context, Row) err
 	}
 	b := nodeSeqRow("evt-e0000000000000000002")
 	b.MonotonicSeq = 7
-	if err := insert(ctx, b); !rejectsRow(err) {
+	if err := insert(ctx, b); settleResult(err)["rejected"] != true {
 		t.Fatalf("second row at the same (node, seq) = %v, want it refused", err)
 	}
 }

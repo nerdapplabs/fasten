@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"os"
@@ -15,7 +16,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 )
 
 // Engine holds all runtime state for one fasten deployment context.
@@ -60,11 +60,11 @@ type Engine struct {
 	prevHash string
 
 	drainerMu sync.Mutex
-	drainer   *cFastenDrainer
-	retired   chan struct{} // closed once the last drainer taken out has been retired
-	closing   *closeCall    // the Close in progress, if any
-	storeGen  atomic.Int64  // bumped when Init switches to another audit store
-	closed    atomic.Bool   // Close has run and Init has not since
+	drainer   *auditQueue
+	retired   <-chan struct{} // closed once the last queue taken out has been retired
+	closing   *closeCall      // the Close in progress, if any
+	storeGen  atomic.Int64    // bumped when Init switches to another audit store
+	closed    atomic.Bool     // Close has run and Init has not since
 
 	// pendingClose, guarded by drainerMu, is closed once the stores a
 	// timed-out Close left open are closed.
@@ -75,12 +75,9 @@ type Engine struct {
 	// doesn't require NoteWriteFailure. It stays set until the next Init.
 	auditWriteSwallowed atomic.Bool
 
-	// Redaction settings for this Engine. redactMu guards Init's writes
-	// against reads from Emit. Empty values mean the core defaults.
-	redactMu            sync.RWMutex
-	redactExtraKeysJSON string
-	redactReplacement   string
-	redactNumbers       bool
+	// redact is this Engine's redaction settings as fasten-core resolved
+	// them at Init; nil before.
+	redact atomic.Pointer[redactConfig]
 
 	// retentionCancel stops this Engine's purger goroutines and retentionWg
 	// waits for them, so their stores are closed only once they have exited.
@@ -119,46 +116,6 @@ func (e *Engine) config() *engineConfig {
 		return c
 	}
 	return &engineConfig{}
-}
-
-// configureRedaction sets this Engine's extra redact keys and replacement
-// from config, or else from FASTEN_REDACT_KEYS (comma-separated) and
-// FASTEN_REDACT_REPLACEMENT, and whether numbers get the card rule from
-// config, or else from FASTEN_REDACT_NUMBERS. All are always set, so a
-// repeat Init doesn't keep the previous values.
-func (e *Engine) configureRedaction(extraKeys []string, replacement string, numbers *bool) {
-	if len(extraKeys) == 0 {
-		if env := envOr("FASTEN_REDACT_KEYS", ""); env != "" {
-			for _, k := range strings.Split(env, ",") {
-				if k = strings.TrimSpace(k); k != "" {
-					extraKeys = append(extraKeys, k)
-				}
-			}
-		}
-	}
-	extraJSON := ""
-	if len(extraKeys) > 0 {
-		if b, err := json.Marshal(extraKeys); err == nil {
-			extraJSON = string(b)
-		}
-	}
-	replacement = firstNonEmpty(replacement, envOr("FASTEN_REDACT_REPLACEMENT", ""))
-	// A replacement that isn't UTF-8 is treated as unset (the default
-	// "***"), as in the other SDKs.
-	if !utf8.ValidString(replacement) {
-		replacement = ""
-	}
-
-	checkNumbers := isTruthy(envOr("FASTEN_REDACT_NUMBERS", ""))
-	if numbers != nil {
-		checkNumbers = *numbers
-	}
-
-	e.redactMu.Lock()
-	e.redactExtraKeysJSON = extraJSON
-	e.redactReplacement = replacement
-	e.redactNumbers = checkNumbers
-	e.redactMu.Unlock()
 }
 
 // Init configures this Engine. See Config.
@@ -208,6 +165,10 @@ func (e *Engine) Init(cfg Config) error {
 	ret, err := retentionFromEnv(cfg.RetentionAPI, cfg.RetentionSyslog, cfg.RetentionPII)
 	if err != nil {
 		return err
+	}
+	redact, err := resolveRedaction(cfg.ExtraRedactKeys, cfg.RedactReplacement, cfg.RedactNumbers)
+	if err != nil {
+		return fmt.Errorf("fasten.Init: %s", strings.TrimPrefix(err.Error(), "fasten: "))
 	}
 	// A store opened from a DSN can always redact.
 	if ret.pii > 0 && cfg.AuditStore != nil {
@@ -275,7 +236,7 @@ func (e *Engine) Init(cfg Config) error {
 	x := NewTransport(2000)
 	// Sys and api rows are redacted before they are stored; see
 	// Transport.redactRow.
-	x.redact = e.redactDetail
+	x.redact = e.redactLine
 	// Stream rows without a request_id get this boot id until the first
 	// real request arrives.
 	x.serviceID = serviceID
@@ -291,41 +252,32 @@ func (e *Engine) Init(cfg Config) error {
 	e.persistedStreams = persistedStreams(cfg.AuditStore, cfg.APIStore, cfg.SyslogStore)
 	e.storeMu.Unlock()
 
-	e.configureRedaction(cfg.ExtraRedactKeys, cfg.RedactReplacement, cfg.RedactNumbers)
+	e.redact.Store(redact)
 
-	var nextDrainer *cFastenDrainer
+	// A new queue replaces the old one in fasten-core, which flushes and
+	// closes it on a thread of its own while the new one takes rows; with
+	// no new queue the old one is retired here.
+	old := e.activeDrainer()
+	var nextQueue *auditQueue
 	if strategy == "queue" && e.auditStore != nil {
-		capacity := cfg.QueueCapacity
-		if capacity <= 0 {
-			capacity = 100
-		}
-		retryInitialMs := cfg.QueueRetryInitial.Milliseconds()
-		if retryInitialMs <= 0 {
-			retryInitialMs = 100
-		}
-		retryMaxMs := cfg.QueueRetryMax.Milliseconds()
-		if retryMaxMs <= 0 {
-			retryMaxMs = 60_000
-		}
-		maxAttempts := cfg.QueueDrainMaxAttempts
-		if maxAttempts <= 0 {
-			maxAttempts = 50
-		}
-		nextDrainer = e.newDrainer(
-			e.auditStore,
-			capacity, retryInitialMs, retryMaxMs, !cfg.DisableQueueJitter, maxAttempts,
-		)
+		nextQueue = e.newDrainer(e.auditStore, queueConfig(cfg), old)
 	}
-	// Swap in the new drainer, then retire the old one: emits keep being
-	// queued while it drains, and its rows and events keep its own config.
-	old, done := e.swapDrainer(nextDrainer)
+	e.swapDrainer(nextQueue, nextQueue == nil)
 	e.closed.Store(false)
-	e.retireOld(old, done, 5*time.Second, time.Time{})
-	// The old drainer and the streams no longer write to these; nor will
+	if testHookRetire != nil {
+		testHookRetire()
+	}
+	if old != nil && nextQueue == nil {
+		old.retire()
+	}
+	// The old queue and the streams no longer write to these; nor will
 	// retention once it has stopped.
 	e.stopRetention()
 	if prevStore != nil && slices.ContainsFunc(unused, func(s *envStore) bool { return s.store == prevStore }) {
 		<-insertsDone(prevInserts)
+		if old != nil {
+			<-old.done
+		}
 	}
 	if prevX != nil && slices.ContainsFunc(unused, func(s *envStore) bool {
 		return s.store == prevX.APIStore || s.store == prevX.SyslogStore
@@ -539,7 +491,7 @@ func (e *Engine) emitRow(ctx context.Context, code Code, durable bool, opts ...E
 	if c.serviceID == "" {
 		return Row{}, errors.New("fasten.Init() must be called before Emit()")
 	}
-	m, ok := metaOf(code)
+	m, metaJSON, ok := metaWithJSON(code)
 	if !ok {
 		return Row{}, fmt.Errorf("fasten: unknown audit code %q: call Register() first", code)
 	}
@@ -563,7 +515,7 @@ func (e *Engine) emitRow(ctx context.Context, code Code, durable bool, opts ...E
 	for _, opt := range opts {
 		opt(&in)
 	}
-	row, line, err := e.buildRow(in, m)
+	row, line, err := e.buildRow(in, m, metaJSON)
 	if err != nil {
 		return Row{}, err
 	}
@@ -587,10 +539,21 @@ func (e *Engine) emitRow(ctx context.Context, code Code, durable bool, opts ...E
 
 // buildRow builds the unsealed row for an emit with fasten_row_build: ids,
 // timestamp, the PII passthrough and its markers, and the detail redacted
-// with the size cap. It returns the row and its stdout line.
-func (e *Engine) buildRow(in Row, m Meta) (Row, map[string]any, error) {
-	meta := toRustMeta(m)
-	detail := detailForCore(in.Detail, &meta)
+// with the size cap. m is the code's Meta and metaJSON its JSON as core
+// gave it. It returns the row and its stdout line.
+func (e *Engine) buildRow(in Row, m Meta, metaJSON string) (Row, map[string]any, error) {
+	detail, ok := detailForCore(in.Detail, m)
+	meta := json.RawMessage(metaJSON)
+	if !ok && m.PiiInDetail {
+		// Core keeps only the passthrough keys of a PII detail; these let the
+		// unredactable marker through beside the PII markers.
+		m.DetailPassthroughKeys = slices.Concat(m.DetailPassthroughKeys, slices.Collect(maps.Keys(unredactableMarker())))
+		b, err := json.Marshal(m)
+		if err != nil {
+			return Row{}, nil, fmt.Errorf("fasten: emit: %w", err)
+		}
+		meta = b
+	}
 	fields := map[string]any{
 		"code":           string(in.Code),
 		"target":         in.Target,
@@ -599,7 +562,7 @@ func (e *Engine) buildRow(in Row, m Meta) (Row, map[string]any, error) {
 		"service_id":     in.ServiceID,
 		"source_node_id": in.SourceNodeID,
 		"meta":           meta,
-		"redact":         e.redactOptions(true),
+		"redact":         json.RawMessage(e.redaction().detail),
 	}
 	// Core's defaults apply only to an absent field, and the spec has no
 	// empty method.
@@ -643,11 +606,12 @@ func (e *Engine) buildRow(in Row, m Meta) (Row, map[string]any, error) {
 
 // detailForCore is d as JSON text for fasten_row_build. For a PII code
 // only the kept keys are encoded, so a value Go cannot encode outside them
-// does not cost them. A detail Go cannot encode is the unredactable marker.
-func detailForCore(d map[string]any, meta *rustMeta) string {
-	if meta.PiiInDetail {
-		kept := make(map[string]any, len(meta.DetailPassthroughKeys))
-		for _, k := range meta.DetailPassthroughKeys {
+// does not cost them. A detail Go cannot encode is the unredactable
+// marker, with ok false.
+func detailForCore(d map[string]any, m Meta) (text string, ok bool) {
+	if m.PiiInDetail {
+		kept := make(map[string]any, len(m.DetailPassthroughKeys))
+		for _, k := range m.DetailPassthroughKeys {
 			if v, ok := d[k]; ok {
 				kept[k] = v
 			}
@@ -655,15 +619,9 @@ func detailForCore(d map[string]any, meta *rustMeta) string {
 		d = kept
 	}
 	if b, err := encodeJSON(d); err == nil {
-		return string(b)
+		return string(b), true
 	}
-	if meta.PiiInDetail {
-		// Core keeps only the passthrough keys of a PII detail; these let the
-		// marker through beside the PII markers.
-		meta.DetailPassthroughKeys = append(slices.Clone(meta.DetailPassthroughKeys), "_redact_failed", "_summary")
-	}
-	b, _ := json.Marshal(unredactableMarker())
-	return string(b)
+	return unredactableJSON(), false
 }
 
 // storeAudit stores an emitted row in the audit store, if there is one.
@@ -681,57 +639,86 @@ func (e *Engine) storeAudit(ctx context.Context, strategy string, row Row, durab
 		}
 		return sealed, nil
 	}
-	// The drainer retries the insert; the store seals the row when it
-	// lands (spec §2.1, §8). A durable emit must not return before the
-	// row is persisted, so it takes the synchronous path, and so does
-	// a row the drainer refuses.
-	d := e.activeDrainer()
-	queued, refused := false, false
+	// The queue retries the insert; the store seals the row when it lands
+	// (spec §2.1, §8). A durable emit must not return before the row is
+	// persisted, so it takes the synchronous path.
+	q := e.activeDrainer()
 	switch {
 	case durable:
-	case d != nil && d.gen != gen:
+	case q != nil && q.gen != gen:
 		// Init is switching stores: store it inline in the new one.
-	case d == nil && e.closed.Load():
+	case q == nil && e.closed.Load():
 		// After Close, rows are stored inline.
-	case d == nil:
-		// No drainer to take the row (spec §7 V-12).
-		refused = true
-		e.drainerSysLog("error", "audit_drain_abandoned", map[string]any{
-			"reason": "no_drainer", "row_id": row.ID,
-		})
+	case q == nil:
+		// No queue to take the row, or to report it (spec §7 V-12).
+		return e.storeRefused(ctx, store, gen, row, "no_drainer")
 	default:
-		var reported bool
-		queued, reported = d.enqueue(row)
-		refused = !queued
-		if refused && !reported {
-			// fasten-core reports only the rows it refused at stop.
-			e.drainerSysLog("error", "audit_drain_abandoned", map[string]any{
-				"reason": "enqueue_refused", "row_id": row.ID,
-			})
+		if testHookEnqueue != nil {
+			testHookEnqueue()
 		}
-	}
-	if queued {
-		return row, nil
+		res, err := q.submit(row)
+		switch {
+		case err != nil:
+			// The queue is gone, so it reported nothing.
+			return e.storeRefused(ctx, store, gen, row, "enqueue_refused")
+		case res.Queued:
+			return row, nil
+		case res.InsertToken != nil:
+			// The queue refused the row and its event follows the settle.
+			sealed, ferr := e.allocateAndStore(ctx, store, e.out(), row)
+			q.settle(*res.InsertToken, ferr)
+			if ferr != nil {
+				e.markWriteLost(store, gen)
+				return row, nil
+			}
+			return sealed, nil
+		case res.Stored:
+			var sealed Row
+			if json.Unmarshal(res.Row, &sealed) != nil {
+				return row, nil
+			}
+			e.writeSealed(e.out(), sealed)
+			return sealed, nil
+		default:
+			// Core's inline store failed, and it said so.
+			e.markWriteLost(store, gen)
+			return row, nil
+		}
 	}
 	sealed, ferr := e.allocateAndStore(ctx, store, e.out(), row)
 	if ferr == nil {
-		if refused {
-			// Follows the abandoned event.
-			e.drainerSysLog("info", "audit_drain_stored_inline", map[string]any{"row_id": row.ID})
-		}
 		return sealed, nil
 	}
 	if durable {
 		return row, &AuditStoreError{Err: ferr}
 	}
-	// The error is swallowed, so mark the audit stream degraded.
+	e.storeFailed(store, gen, row, ferr)
+	return row, nil
+}
+
+// storeRefused stores a row no queue took inline. There is no fasten-core
+// queue to report it through, so the engine sends the events a queue's
+// refusal sends (spec drainer-conformance §4, §7 V-9 and V-12).
+func (e *Engine) storeRefused(ctx context.Context, store AuditRepository, gen int64, row Row, reason string) (Row, error) {
+	e.drainerSysLog("error", "audit_drain_abandoned", map[string]any{"reason": reason, "row_id": row.ID})
+	sealed, err := e.allocateAndStore(ctx, store, e.out(), row)
+	if err != nil {
+		e.storeFailed(store, gen, row, err)
+		return row, nil
+	}
+	e.drainerSysLog("info", "audit_drain_stored_inline", map[string]any{"row_id": row.ID})
+	return sealed, nil
+}
+
+// storeFailed reports a row an inline store outside any queue lost: the
+// error is swallowed, so the audit stream is marked degraded.
+func (e *Engine) storeFailed(store AuditRepository, gen int64, row Row, err error) {
 	e.markWriteLost(store, gen)
 	e.drainerSysLog("error", "audit_sync_fallback_failed", map[string]any{
-		// Type-only — see retention_purge_failed comment.
-		"error_type": fmt.Sprintf("%T", ferr),
+		// Type-only: see retention_purge_failed.
+		"error_type": fmt.Sprintf("%T", err),
 		"row_id":     row.ID,
 	})
-	return row, nil
 }
 
 // useAuditStore returns the audit store and its generation, and counts an
@@ -802,21 +789,12 @@ func allDone(chs ...<-chan struct{}) <-chan struct{} {
 // GetTransport returns the active Transport (ring buffers + stdout). Nil before Init.
 func (e *Engine) GetTransport() *Transport { return e.xport.Load() }
 
-// GetQueueStats returns a snapshot of the drainer state, or nil in raise mode.
+// GetQueueStats returns a snapshot of the queue state, or nil in raise mode.
 func (e *Engine) GetQueueStats() *QueueStats {
-	d := e.activeDrainer()
-	if d == nil {
-		return nil
+	if q := e.activeDrainer(); q != nil {
+		return q.stats()
 	}
-	raw := d.statsJSON()
-	if raw == "null" || raw == "" {
-		return nil
-	}
-	var s QueueStats
-	if err := json.Unmarshal([]byte(raw), &s); err != nil {
-		return nil
-	}
-	return &s
+	return nil
 }
 
 // Flush blocks until pending audit rows drain, or timeout elapses.
@@ -825,25 +803,21 @@ func (e *Engine) Flush(timeout time.Duration) bool {
 	e.drainerMu.Lock()
 	retired := e.retired
 	e.drainerMu.Unlock()
-	if retired != nil {
-		select {
-		case <-retired:
-		case <-time.After(timeout):
-			return false
-		}
+	if retired != nil && !waitUntil(retired, deadline) {
+		return false
 	}
-	d := e.activeDrainer()
-	if d == nil {
+	q := e.activeDrainer()
+	if q == nil {
 		return true
 	}
-	return d.flush(time.Until(deadline))
+	return q.flush(time.Until(deadline))
 }
 
-// Close flushes pending audit rows for up to half of timeout, then stops the
-// drainer and stores any row it still holds. A row not stored once timeout
-// has passed is reported lost (audit_drain_lost_at_stop). Call it on
-// shutdown: Flush alone leaves a row that is still being retried unreported
-// at exit.
+// Close flushes pending audit rows for up to half of timeout, then closes
+// the queue, which gives each row it holds one more attempt. A row not
+// stored once timeout has passed is reported lost on the sys stream. Call
+// it on shutdown: Flush alone leaves a row that is still being retried
+// unreported at exit.
 //
 // Close then stops retention and closes the stores Init opened from
 // FASTEN_AUDIT_DSN, FASTEN_API_DSN and FASTEN_SYSLOG_DSN. Stores passed in
@@ -895,10 +869,10 @@ func (e *Engine) close(timeout time.Duration) bool {
 	e.drainerMu.Lock()
 	earlier := e.pendingClose
 	e.drainerMu.Unlock()
-	d := e.activeDrainer()
-	var lost int64
-	if d != nil {
-		lost = d.lost.Load()
+	q := e.activeDrainer()
+	var unstored int64
+	if q != nil {
+		unstored = q.unstoredTotal()
 	}
 	e.closed.Store(true)
 	e.Flush(timeout / 2)
@@ -906,27 +880,34 @@ func (e *Engine) close(timeout time.Duration) bool {
 	// environment, however long a call already running on it takes.
 	purged := e.cancelRetention()
 	stores, inserts := e.releaseEnvStores()
-	old, done := e.swapDrainer(nil)
-	var retiring chan struct{}
+	old := e.activeDrainer()
+	e.swapDrainer(nil, true)
+	lost := false
+	var retiring <-chan struct{}
 	if old != nil {
-		retired := make(chan struct{})
-		go func() {
-			e.retireOld(old, done, 0, deadline)
-			close(retired)
-		}()
-		if !waitUntil(retired, deadline) {
-			retiring = retired
-			old.reportUnstored()
-			// Flush on a drainer a later Init installs must not wait on this one.
+		rep := old.close(time.Until(deadline))
+		lost = len(rep.LostRowIDs) > 0
+		// A queue that stopped hands its pump "closed" at once.
+		grace := time.Now().Add(time.Second)
+		wait := deadline
+		if rep.Stopped && grace.After(deadline) {
+			wait = grace
+		}
+		if !waitUntil(old.done, wait) {
+			// A store call is still running; the rows it reported lost
+			// are on the sys stream once Close returns.
+			old.caughtUp(grace)
+			retiring = old.done
+			// Flush on a queue a later Init opens must not wait on this one.
 			e.drainerMu.Lock()
-			if e.retired == done {
+			if e.retired == old.done {
 				e.retired = nil
 			}
 			e.drainerMu.Unlock()
 		}
 	}
 	if !waitUntil(purged, deadline) || retiring != nil || !waitUntil(inserts, deadline) {
-		// The old drainer, a purger or an insert still uses the stores.
+		// The old queue, a purger or an insert still uses the stores.
 		out := e.out()
 		pending := make(chan struct{})
 		e.drainerMu.Lock()
@@ -955,7 +936,7 @@ func (e *Engine) close(timeout time.Duration) bool {
 	if earlier != nil && !waitUntil(earlier, deadline) {
 		return false
 	}
-	return (d == nil || d.lost.Load() == lost) && closed
+	return !lost && (q == nil || q != old || q.unstored.Load() == unstored) && closed
 }
 
 // waitUntil waits for done to be closed until deadline, and reports whether
@@ -1008,7 +989,7 @@ func (e *Engine) LogSys(ctx context.Context, level, event string, kv []any) {
 	// "auth_failed", "password", pw)) never hit stdout, the ring, or the
 	// persistent store. PushSyslog would redact anyway; scrub the local
 	// copy up front so the stdout NDJSON also sees the redacted form.
-	row = SyslogRow(redactKeepingEnvelope(e.redactDetail, row, sysEnvelope))
+	row = SyslogRow(e.redactLine(row, "sys"))
 	x := e.xport.Load()
 	if x != nil {
 		x.PushSyslog(row)
@@ -1040,11 +1021,7 @@ func (e *Engine) ResetForTests() {
 	e.hashMu.Lock()
 	e.prevHash = ""
 	e.hashMu.Unlock()
-	e.redactMu.Lock()
-	e.redactExtraKeysJSON = ""
-	e.redactReplacement = ""
-	e.redactNumbers = false
-	e.redactMu.Unlock()
+	e.redact.Store(nil)
 }
 
 // SearchEnabled reports whether free-text search is enabled.
@@ -1059,68 +1036,72 @@ func isTruthy(s string) bool {
 	return false
 }
 
-// newDrainer builds a drainer for store, capturing the engine's current
-// transport, service id and store generation. Nil if it could not start.
-func (e *Engine) newDrainer(
-	store AuditRepository,
-	capacity int,
-	retryInitialMs, retryMaxMs int64,
-	retryJitter bool,
-	maxAttempts int,
-) *cFastenDrainer {
-	d, err := newCFastenDrainer(
-		e, store, capacity, retryInitialMs, retryMaxMs, retryJitter, maxAttempts,
-	)
+// newDrainer opens a queue for store, replacing old if set, with the
+// engine's current transport, service id and store generation. Nil if it
+// could not open.
+func (e *Engine) newDrainer(store AuditRepository, config map[string]any, old *auditQueue) *auditQueue {
+	q, err := openQueue(e, store, config, old)
 	if err != nil {
 		e.drainerSysLog("error", "audit_drainer_install_failed",
 			map[string]any{"error_type": fmt.Sprintf("%T", err)})
 		return nil
 	}
-	return d
+	return q
 }
 
-// swapDrainer installs next (nil removes the drainer) and returns the one it
-// replaced, with a channel Flush waits on until retireOld closes it. With no
-// drainer to replace, Flush keeps waiting on the one still being retired.
-func (e *Engine) swapDrainer(next *cFastenDrainer) (*cFastenDrainer, chan struct{}) {
+// queueConfig is the fasten-core queue config for cfg. A setting left at
+// zero is left out, so core's default applies.
+func queueConfig(cfg Config) map[string]any {
+	c := map[string]any{"retry_jitter": !cfg.DisableQueueJitter}
+	for k, v := range map[string]int64{
+		"capacity":         int64(cfg.QueueCapacity),
+		"retry_initial_ms": cfg.QueueRetryInitial.Milliseconds(),
+		"retry_max_ms":     cfg.QueueRetryMax.Milliseconds(),
+		"max_attempts":     int64(cfg.QueueDrainMaxAttempts),
+	} {
+		if v > 0 {
+			c[k] = v
+		}
+	}
+	return c
+}
+
+// swapDrainer installs next (nil removes the queue). With retire set,
+// Flush waits for the queue it replaced until that one's pump is done; the
+// caller retires it. Otherwise next replaced it in fasten-core, and next's
+// flush covers it.
+func (e *Engine) swapDrainer(next *auditQueue, retire bool) {
 	e.drainerMu.Lock()
 	defer e.drainerMu.Unlock()
 	old := e.drainer
 	e.drainer = next
-	if old == nil {
-		return nil, nil
+	if old != nil && retire {
+		e.retired = old.done
 	}
-	done := make(chan struct{})
-	e.retired = done
-	return old, done
 }
 
 // testHookStoreSwitched, when set, runs in Init once emits use the new
-// audit store, before the new drainer is installed.
+// audit store, before the new queue is installed.
 var testHookStoreSwitched func()
 
-// testHookRetire, when set, runs before a replaced drainer is retired.
+// testHookRetire, when set, runs in Init once the new queue is installed,
+// before the old one is retired.
 var testHookRetire func()
 
-// retireOld gives old up to flushFor to drain, then stops it and stores what
-// it did not write, up to deadline if one is set.
-func (e *Engine) retireOld(old *cFastenDrainer, done chan struct{}, flushFor time.Duration, deadline time.Time) {
-	if old == nil {
-		return
-	}
-	if testHookRetire != nil {
-		testHookRetire()
-	}
-	old.retire(flushFor, deadline)
-	close(done)
-}
+// testHookEnqueue, when set, runs in an emit before it submits its row.
+var testHookEnqueue func()
 
+// uninstallDrainer removes the queue and closes it, waiting for its pump.
 func (e *Engine) uninstallDrainer() {
-	old, done := e.swapDrainer(nil)
-	e.retireOld(old, done, 0, time.Time{})
+	old := e.activeDrainer()
+	e.swapDrainer(nil, true)
+	if old != nil {
+		old.close(time.Hour)
+		<-old.done
+	}
 }
 
-func (e *Engine) activeDrainer() *cFastenDrainer {
+func (e *Engine) activeDrainer() *auditQueue {
 	e.drainerMu.Lock()
 	defer e.drainerMu.Unlock()
 	return e.drainer
@@ -1152,10 +1133,15 @@ func (e *Engine) allocateAndStore(ctx context.Context, store AuditRepository, ou
 	if err != nil {
 		return row, err
 	}
+	e.writeSealed(out, sealed)
+	return sealed, nil
+}
+
+// writeSealed writes a row the store sealed to stdout (spec §8).
+func (e *Engine) writeSealed(out sysOut, sealed Row) {
 	if out.xport != nil && sealed.Hash != "" {
 		out.xport.WriteAudit(rowToMap(sealed))
 	}
-	return sealed, nil
 }
 
 // markWriteLost records that a row did not reach store, of store generation
@@ -1225,7 +1211,7 @@ func (e *Engine) sysLogTo(out sysOut, level, event string, fields map[string]any
 	// cites the column). Redact the local copy before both the transport
 	// push AND the direct stderr write — PushSyslog would redact its
 	// own copy, but the stderr line uses this local `row`.
-	row = SyslogRow(redactKeepingEnvelope(e.redactDetail, row, sysEnvelope))
+	row = SyslogRow(e.redactLine(row, "sys"))
 	if out.xport != nil {
 		out.xport.PushSyslog(row)
 	}

@@ -3,100 +3,109 @@ package fasten
 import (
 	"bytes"
 	"encoding/json"
-	"os"
-	"strconv"
+	"fmt"
+	"maps"
+	"strings"
+	"sync"
+	"unicode/utf8"
 )
 
-// MaxDetailBytesDefault is the per-row detail size cap when
-// FASTEN_MAX_DETAIL_BYTES is unset. At 64 KiB, 2000 ring slots stay under
-// 128 MiB.
-const MaxDetailBytesDefault = 64 * 1024
-
-// maxDetailBytes reads FASTEN_MAX_DETAIL_BYTES. A missing, malformed or
-// non-positive value gives the default, so there is always a cap.
-func maxDetailBytes() int {
-	if s := os.Getenv("FASTEN_MAX_DETAIL_BYTES"); s != "" {
-		if n, err := strconv.Atoi(s); err == nil && n > 0 {
-			return n
-		}
-	}
-	return MaxDetailBytesDefault
+// redactConfig holds the fasten_redact_opts options fasten-core resolved
+// for one Engine's settings, one per kind of value redacted.
+type redactConfig struct {
+	plain  string // a detail map (RedactDetail)
+	detail string // an audit row's detail (fasten_row_build)
+	sys    string // a sys line, which keeps its envelope over the size cap
+	api    string // an api line, likewise
 }
 
-// The fields a sys or api line keeps beside the truncation marker when the
-// whole row is over the size cap (spec persistent-streams §1.3).
-var (
-	sysEnvelope = []string{"timestamp", "level", "event", "service_id", "node_id", "request_id", "logger"}
-	apiEnvelope = []string{"timestamp", "method", "path", "status", "duration_ms", "request_id"}
-)
+// resolveRedaction has fasten-core resolve the redaction settings: the
+// explicit ones given, else the redaction environment, with the size cap
+// read at each redaction.
+func resolveRedaction(extraKeys []string, replacement string, numbers *bool) (*redactConfig, error) {
+	base := map[string]any{}
+	if len(extraKeys) > 0 {
+		base["extra_keys"] = extraKeys
+	}
+	if replacement != "" {
+		// A Go string that is not UTF-8 has no JSON form; as in the other
+		// SDKs it means the default replacement, which "" asks for.
+		if !utf8.ValidString(replacement) {
+			replacement = ""
+		}
+		base["replacement"] = replacement
+	}
+	if numbers != nil {
+		base["check_numbers"] = *numbers
+	}
+	var c redactConfig
+	for _, k := range []struct {
+		dst   *string
+		extra map[string]any
+	}{
+		{&c.plain, nil},
+		{&c.detail, map[string]any{"detail": true}},
+		{&c.sys, map[string]any{"envelope": "sys"}},
+		{&c.api, map[string]any{"envelope": "api"}},
+	} {
+		o := maps.Clone(base)
+		maps.Copy(o, k.extra)
+		b, err := json.Marshal(o)
+		if err != nil {
+			return nil, fmt.Errorf("fasten: redaction settings: %w", err)
+		}
+		if *k.dst, err = coreRedactConfig(string(b)); err != nil {
+			return nil, fmt.Errorf("fasten: redaction settings: %s", strings.TrimPrefix(err.Error(), "fasten: "))
+		}
+	}
+	return &c, nil
+}
 
-// envelopeTextMax is how many characters of an envelope text value are kept.
-const envelopeTextMax = 256
-
-// redactKeepingEnvelope is redact(row), the whole row, since a secret can be
-// in the event. A row over the size cap comes back as the truncation
-// marker; its envelope fields are then put back beside it, each redacted on
-// its own, so the line still says when, where and what. Only a scalar
-// value is put back (text cut to envelopeTextMax characters), and an event
-// over the cap on its own becomes "<truncated>".
-func redactKeepingEnvelope(redact func(map[string]any) map[string]any, row map[string]any, envelope []string) map[string]any {
-	out := redact(row)
-	if t, _ := out["_truncated"].(bool); !t {
-		return out
+// redaction is this Engine's resolved settings. Before Init they are the
+// defaults over the environment, resolved at each call; an environment
+// core refuses, which Init would refuse too, leaves core's own defaults.
+func (e *Engine) redaction() *redactConfig {
+	if c := e.redact.Load(); c != nil {
+		return c
 	}
-	head := make(map[string]any, len(envelope)+len(out))
-	for _, k := range envelope {
-		v, ok := row[k]
-		if !ok {
-			continue
-		}
-		r := redact(map[string]any{k: v})
-		if t, _ := r["_truncated"].(bool); !t {
-			if rv, ok := r[k]; ok {
-				switch x := rv.(type) {
-				case string:
-					if rs := []rune(x); len(rs) > envelopeTextMax {
-						x = string(rs[:envelopeTextMax])
-					}
-					head[k] = x
-					continue
-				case nil, bool, json.Number, float64, float32, int, int8, int16, int32, int64,
-					uint, uint8, uint16, uint32, uint64:
-					head[k] = x
-					continue
-				}
-			}
-		}
-		if k == "event" {
-			head[k] = "<truncated>"
-		}
+	if c, err := resolveRedaction(nil, "", nil); err == nil {
+		return c
 	}
-	for k, v := range out {
-		head[k] = v
-	}
-	return head
+	const marker = `{"unredactable_marker":true}`
+	return &redactConfig{plain: marker, detail: `{"unredactable_marker":true,"detail":true}`, sys: marker, api: marker}
 }
 
 // redactDetail returns a redacted copy of d through fasten_redact_opts with
-// this Engine's extra keys, replacement and number rule. An audit row's
-// detail is redacted by fasten_row_build instead (Engine.buildRow).
+// this Engine's settings. An audit row's detail is redacted by
+// fasten_row_build instead (Engine.buildRow).
 //
-// Input over the byte cap (FASTEN_MAX_DETAIL_BYTES) comes back as core's
-// truncation marker, and input core cannot redact (e.g. nested past its
-// limit) as its unredactable marker. Neither path returns the original map.
+// Input over the size cap comes back as core's truncation marker, and
+// input core cannot redact (e.g. nested past its limit) as its
+// unredactable marker. Neither path returns the original map.
 func (e *Engine) redactDetail(d map[string]any) map[string]any {
 	if d == nil {
 		return nil
 	}
-	b, err := encodeJSON(d)
+	return redactWith(d, e.redaction().plain)
+}
+
+// redactLine redacts a whole sys or api line, kind "sys" or "api", since a
+// secret can be in any field. Over the size cap core keeps the line's
+// envelope beside the truncation marker (spec persistent-streams §1.3).
+func (e *Engine) redactLine(row map[string]any, kind string) map[string]any {
+	c := e.redaction()
+	if kind == "api" {
+		return redactWith(row, c.api)
+	}
+	return redactWith(row, c.sys)
+}
+
+func redactWith(m map[string]any, opts string) map[string]any {
+	b, err := encodeJSON(m)
 	if err != nil {
 		return unredactableMarker()
 	}
-	opts, err := json.Marshal(e.redactOptions(false))
-	if err != nil {
-		return unredactableMarker()
-	}
-	out, err := coreRedactOpts(string(b), string(opts))
+	out, err := coreRedactOpts(string(b), opts)
 	if err != nil {
 		return unredactableMarker()
 	}
@@ -107,25 +116,8 @@ func (e *Engine) redactDetail(d map[string]any) map[string]any {
 	return result
 }
 
-// redactOptions is this Engine's fasten_redact_opts options object.
-func (e *Engine) redactOptions(detail bool) map[string]any {
-	e.redactMu.RLock()
-	defer e.redactMu.RUnlock()
-	opts := map[string]any{
-		"replacement":         e.redactReplacement,
-		"check_numbers":       e.redactNumbers,
-		"max_bytes":           maxDetailBytes(),
-		"unredactable_marker": true,
-		"detail":              detail,
-	}
-	if e.redactExtraKeysJSON != "" {
-		opts["extra_keys"] = json.RawMessage(e.redactExtraKeysJSON)
-	}
-	return opts
-}
-
 // encodeJSON is json.Marshal without HTML escaping, so the bytes the size
-// cap counts are the ones every SDK counts: '<' is one byte, not "\u003c".
+// cap counts are the ones every SDK counts: '<' is one byte, not "<".
 func encodeJSON(v any) ([]byte, error) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -136,14 +128,18 @@ func encodeJSON(v any) ([]byte, error) {
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
+var unredactableJSON = sync.OnceValue(func() string {
+	s, _ := coreRedactMarker("unredactable")
+	return s
+})
+
 // unredactableMarker is fasten-core's unredactable marker, for a value
 // core never sees because Go cannot encode it (a NaN, a channel, a map
 // with keys JSON has no form for).
 func unredactableMarker() map[string]any {
-	return map[string]any{
-		"_redact_failed": true,
-		"_summary":       "<unredactable>",
-	}
+	var m map[string]any
+	_ = json.Unmarshal([]byte(unredactableJSON()), &m)
+	return m
 }
 
 // RedactDetail redacts d with the Default engine's settings.
