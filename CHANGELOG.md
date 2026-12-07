@@ -541,7 +541,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - C++: `codes::load` and `codes::reload` read a file as YAML 1.2's core
   schema reads it and fasten-core fills in its defaults: a number where a
   string belongs, or `yes`, `no`, `on` or `off` for a bool, is refused
-  (`must be a string`, `must be a bool`), as is a key given twice.
+  (`must be a string`, `must be a bool`), as is a key given twice, a file
+  holding more than one document, or one nested deeper than 64 levels or
+  over a million nodes once its aliases are expanded.
 
 ### Changed: C++ builds its rows and checks its catalog through fasten-core
 

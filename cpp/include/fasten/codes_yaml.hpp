@@ -16,7 +16,7 @@
 //
 // The file is read as YAML 1.2's core schema reads it, as the Go, JS and
 // Rust loaders read it, and fasten-core checks the codes and fills in their
-// defaults.
+// defaults. A file holds one document.
 #pragma once
 
 #include "../fasten.hpp"
@@ -86,10 +86,23 @@ inline std::string scalar_json(const YAML::Node& n) {
     return ::fasten::detail_::json_str(text);
 }
 
+// Bounds on a document's nesting and node count. An alias repeats the node
+// it names, so a self-referencing or many-times-nested alias would
+// otherwise recurse without end or grow without bound.
+constexpr int         kMaxDepth = 64;
+constexpr std::size_t kMaxNodes = 1000000;
+
 // A YAML node as JSON. A mapping key must be a scalar and appear once, as
 // in a JSON object.
-inline std::string node_json(const YAML::Node& n, const std::string& path) {
+inline std::string node_json(const YAML::Node& n, const std::string& path,
+                             int depth, std::size_t& nodes) {
     using ::fasten::detail_::json_str;
+    if (depth > kMaxDepth) {
+        throw AuditCatalogError(path + ": nested deeper than " + std::to_string(kMaxDepth) + " levels");
+    }
+    if (++nodes > kMaxNodes) {
+        throw AuditCatalogError(path + ": more than " + std::to_string(kMaxNodes) + " nodes");
+    }
     if (!n.IsDefined() || n.IsNull()) return "null";
     if (n.IsScalar()) return scalar_json(n);
     std::string out;
@@ -97,7 +110,7 @@ inline std::string node_json(const YAML::Node& n, const std::string& path) {
         out = "[";
         for (const auto& item : n) {
             if (out.size() > 1) out += ',';
-            out += node_json(item, path);
+            out += node_json(item, path, depth + 1, nodes);
         }
         return out + "]";
     }
@@ -108,7 +121,7 @@ inline std::string node_json(const YAML::Node& n, const std::string& path) {
         const std::string key = kv.first.Scalar();
         if (!keys.insert(key).second) throw AuditCatalogError(path + ": duplicate key '" + key + "'");
         if (out.size() > 1) out += ',';
-        out += json_str(key) + ':' + node_json(kv.second, path);
+        out += json_str(key) + ':' + node_json(kv.second, path, depth + 1, nodes);
     }
     return out + "}";
 }
@@ -121,13 +134,15 @@ inline std::string read_doc(const std::string& path) {
     if (!in) throw AuditCatalogError("reading " + path + ": cannot open");
     std::stringstream ss;
     ss << in.rdbuf();
-    YAML::Node doc;
+    std::vector<YAML::Node> docs;
     try {
-        doc = YAML::Load(ss.str());
+        docs = YAML::LoadAll(ss.str());
     } catch (const YAML::Exception& e) {
         throw AuditCatalogError("parsing " + path + ": " + e.what());
     }
-    return detail_::node_json(doc, path);
+    if (docs.size() > 1) throw AuditCatalogError(path + ": holds more than one yaml document");
+    std::size_t nodes = 0;
+    return docs.empty() ? "null" : detail_::node_json(docs[0], path, 0, nodes);
 }
 
 }  // namespace detail_yaml

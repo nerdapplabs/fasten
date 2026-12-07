@@ -317,6 +317,20 @@ void test_yaml_core_schema() {
     refused("domain: x\ncodes:\n  X_YES:\n    high_volume: yes\n", "yes.yaml", "high_volume must be a bool");
     refused("domain: x\ncodes:\n  X_DUP:\n    severity: info\n  X_DUP:\n    severity: warn\n",
             "dupkey.yaml", "duplicate key 'X_DUP'");
+    // A second document would be dropped unread, and an alias repeats the
+    // node it names, so these are refused rather than loaded in part or
+    // expanded without end.
+    refused("domain: x\ncodes:\n  X_ONE:\n    severity: info\n---\ndomain: y\n", "multi.yaml",
+            "more than one yaml document");
+    refused("domain: x\ncodes: &a [*a]\n", "selfalias.yaml", "nested deeper than");
+    std::string laughs = "domain: x\nl0: &l0 [a, a, a, a, a, a, a, a, a, a]\n";
+    for (int i = 1; i < 8; ++i) {
+        const std::string prev = "*l" + std::to_string(i - 1);
+        laughs += "l" + std::to_string(i) + ": &l" + std::to_string(i) + " [";
+        for (int j = 0; j < 10; ++j) laughs += (j ? ", " : "") + prev;
+        laughs += "]\n";
+    }
+    refused(laughs, "laughs.yaml", "nodes");
     assert(fasten::registry().empty());
     fasten::codes::load(write_yaml(
         "domain: x\ncodes:\n  X_QUOTED:\n    category: \"12\"\n    high_volume: True\n", "quoted.yaml"));
