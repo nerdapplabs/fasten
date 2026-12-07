@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import os
 
 import pytest
 
@@ -473,3 +474,11 @@ def test_find_lib_raises_when_the_loader_search_fails(monkeypatch, tmp_path):
     monkeypatch.setattr(ctypes, "CDLL", failing_cdll)
     with pytest.raises(OSError, match="libfasten_core not found"):
         core_ffi._find_lib()
+
+
+@pytest.mark.skipif(not hasattr(os, "environb"), reason="needs bytes environment")
+@pytest.mark.parametrize("name", ["FASTEN_REDACT_KEYS", "FASTEN_REDACT_REPLACEMENT"])
+def test_a_redaction_setting_that_is_not_utf8_fails_init(name, monkeypatch):
+    monkeypatch.setitem(os.environb, name.encode(), b"a\xffb")
+    with pytest.raises(RuntimeError, match=f"{name} is not valid UTF-8"):
+        fasten.init(service_id="svc", node_id="node")
