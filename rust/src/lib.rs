@@ -2694,6 +2694,50 @@ mod tests {
         assert_eq!(*store.0.lock().unwrap(), ids);
     }
 
+    // Queue events go out with the engine's redaction settings.
+    #[test]
+    fn queue_events_are_redacted_with_the_config() {
+        register("pump_redact".into(), [("PUMP_REDACT".into(), plain_meta("pump_redact"))]).unwrap();
+        let cfg = Config {
+            extra_redact_keys: Some(vec!["row_id".into()]),
+            queue_drain_max_attempts: Some(1),
+            ..queue_config("svc-pump-redact", Arc::new(IdStore { fail: true, ..Default::default() }))
+        };
+        let e = Engine::new();
+        e.init(cfg).unwrap();
+        EmitBuilder::new("PUMP_REDACT", "t").submit_to(&e).expect("submit");
+        let dead = wait_for_sys_lines("svc-pump-redact", "audit_drain_dead_letter");
+        assert_eq!(dead[0]["row_id"], "***");
+        e.reset_for_tests();
+    }
+
+    // A gap in one store's history says nothing about another: rows the old
+    // queue fails to store after a re-init to a different store leave the
+    // new store's history whole.
+    #[test]
+    fn a_retired_queue_of_another_store_leaves_no_gap() {
+        register("gap_store".into(), [("GAP_STORE".into(), plain_meta("gap_store"))]).unwrap();
+        let failing = Config {
+            queue_retry_initial: Some(Duration::from_millis(20)),
+            queue_drain_max_attempts: Some(3),
+            disable_queue_jitter: true,
+            ..queue_config("svc-gap-store", Arc::new(IdStore { fail: true, ..Default::default() }))
+        };
+        let e = Engine::new();
+        e.init(failing).unwrap();
+        let old = e.active_queue().unwrap().id();
+        EmitBuilder::new("GAP_STORE", "t").submit_to(&e).expect("submit");
+        e.init(queue_config("svc-gap-store", Arc::new(IdStore::default()))).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while fasten_core::queue::lookup(old).is_ok() {
+            assert!(std::time::Instant::now() < deadline, "the old queue was not released");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(wait_for_sys_lines("svc-gap-store", "audit_drain_install_incomplete")[0]["unstored"], 1);
+        assert!(!e.audit_degraded());
+        e.reset_for_tests();
+    }
+
     // A queue a re-init replaced, or a close ended, is gone from fasten-core
     // once its pump has drained it, and a stale handle is refused.
     #[test]
