@@ -22,6 +22,19 @@ from ..store.stream import StreamStore
 _warned_stdout = False
 
 
+def __getattr__(name: str) -> Any:
+    # SYS_ENVELOPE and API_ENVELOPE: the fields a sys or api line keeps
+    # beside the truncation marker when over the size cap, as fasten-core
+    # names them. Read on first use, so importing needs no libfasten_core.
+    kind = {"SYS_ENVELOPE": "sys", "API_ENVELOPE": "api"}.get(name)
+    if kind is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from .. import core_ffi
+    fields = tuple(json.loads(core_ffi.redact_config({"envelope": kind}))["envelope"])
+    globals()[name] = fields
+    return fields
+
+
 def _stdout(line: str) -> None:
     sys.stdout.write(line + "\n")
     sys.stdout.flush()

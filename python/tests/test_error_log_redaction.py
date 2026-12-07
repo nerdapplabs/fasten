@@ -1,4 +1,5 @@
 """Exception log lines carry the type and frames, and a redacted message."""
+import json
 import logging
 import threading
 import time
@@ -121,6 +122,28 @@ def test_describe_error_skips_a_suppressed_context():
     assert "ValueError: outer" in text
     assert "KeyError" not in text
     assert "during handling of" not in text
+
+
+def test_redacted_json_survives_deep_nesting():
+    from fasten.redact import redacted_json
+
+    assert redacted_json("[" * 100_000 + "]" * 100_000) == "<not json>"
+
+
+def test_redacted_json_redacts_a_payload():
+    from fasten.redact import redacted_json
+
+    out = json.loads(redacted_json(json.dumps({"password": "hunter2", "n": 1})))
+    assert out == {"password": "***", "n": 1}
+
+
+def test_the_envelope_fields_are_cores():
+    from fasten.transport.stdout import API_ENVELOPE, SYS_ENVELOPE
+
+    assert SYS_ENVELOPE == ("timestamp", "level", "event", "service_id", "node_id",
+                            "request_id", "logger")
+    assert API_ENVELOPE == ("timestamp", "method", "path", "status", "duration_ms",
+                            "request_id")
 
 
 class _DataError(Exception):

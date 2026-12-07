@@ -349,3 +349,16 @@ class Redactor:
             redacted  = self._redact_for_log(payload)
             return {**internals, **redacted}
         return _processor
+
+
+def redacted_json(raw: Any, redactor: Optional[Redactor] = None) -> str:
+    """A JSON payload, redacted, for a log line. Not JSON, or not
+    redactable: a placeholder. Never raises."""
+    try:
+        value = json.loads(raw)
+    except Exception:  # noqa: BLE001  not JSON, or nested too deep
+        return "<not json>"
+    try:
+        return json.dumps((redactor or Redactor()).redact(value), default=str)
+    except Exception:  # noqa: BLE001
+        return unredactable_text()
