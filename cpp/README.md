@@ -208,7 +208,8 @@ node's next seq and seal it into the node's hash chain in the insert's
 transaction (spec §2.1), so `fasten verify` can check the table. With
 `store.sink()` as the audit sink the queue writes to the store inside
 fasten-core, and each sealed row goes to stdout (or `Config::output`) as a
-second audit line with its seq and hash (spec chain-replication §8).
+second audit line with its seq and hash (spec chain-replication §8), which
+`flush()` waits for.
 
 A re-init hands the old queue to fasten-core, which flushes it for up to
 5 s and then closes it; `flush()` waits for its rows too. A row offered

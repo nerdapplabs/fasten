@@ -506,7 +506,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   to stderr and `query_syslog()` just after the call that caused them
   returns. With `SqliteStore::sink()` or `PostgresStore::sink()` as the
   sink, rows go to the store inside fasten-core and each sealed row is
-  written as a second audit line with its seq and hash.
+  written as a second audit line with its seq and hash, which `flush()`
+  waits for.
 - C++: `shutdown()` and `uninstall_drainer()` give the queue 2 s for its
   last attempts, even when the sink hangs. Rows still unstored are reported
   as `audit_drain_lost_at_stop` and `shutdown()` returns false; a sink call

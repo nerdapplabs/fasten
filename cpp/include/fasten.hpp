@@ -943,6 +943,7 @@ class Queue {
           const std::string& config_json, uint64_t replaces_id)
         : st_(std::make_shared<State>()) {
         st_->sink = std::move(sink);
+        st_->sealed = store && config_json.find("\"notify_stored\":true") != std::string::npos;
         char* err = nullptr;
         const int32_t rc = store
             ? fasten_queue_open(store, config_json.c_str(), replaces_id, &st_->id, &err)
@@ -1018,11 +1019,23 @@ class Queue {
     }
 
     // Core reads a timeout of 0 as none, so at least 1 ms is passed. A queue
-    // whose pump has finished has nothing left to flush.
+    // whose pump has finished has nothing left to flush. Over a fasten-core
+    // store core's flush returns once the rows are stored, so this then
+    // waits, within the same timeout, for the pump to write their sealed
+    // lines; on the pump thread it cannot, and returns without them.
     bool flush(std::chrono::milliseconds timeout) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
         int drained = 0;
         if (fasten_queue_flush(st_->id, ms_(timeout, 1), &drained, nullptr) != 0) return true;
-        return drained != 0;
+        if (drained == 0) return false;
+        if (st_->sealed && std::this_thread::get_id() != pump_id_) {
+            const QueueStats s = stats();
+            const std::size_t want = s.drained_total > s.events_dropped
+                ? s.drained_total - s.events_dropped : 0;
+            std::unique_lock<std::mutex> lk(st_->mu);
+            st_->cv.wait_until(lk, deadline, [&] { return st_->done || st_->stored_seen >= want; });
+        }
+        return true;
     }
 
     // Closes the queue within `timeout`, then waits, within the same
@@ -1084,6 +1097,8 @@ class Queue {
         bool abandoned = false;  // set by close(): no sink call starts after
         bool done      = false;  // the pump has exited
         bool clean     = true;   // close() reported no row lost
+        bool sealed    = false;  // over a core store, with stored items
+        std::size_t stored_seen = 0;  // stored items taken
     };
 
     static uint64_t ms_(std::chrono::milliseconds t, int64_t floor) {
@@ -1179,6 +1194,13 @@ class Queue {
             }
         } catch (...) {
             if (kind == "insert") settle(st, token, "{\"ok\":false}");
+        }
+        if (kind == "stored") {
+            {
+                std::lock_guard<std::mutex> lk(st.mu);
+                ++st.stored_seen;
+            }
+            st.cv.notify_all();
         }
         return true;
     }
@@ -2100,7 +2122,8 @@ inline std::unique_ptr<QueueStats> queue_stats() {
 // Wait until queued audit rows are written or the timeout passes. Returns
 // true if everything drained, and true at once when no drainer is running.
 // A drainer a re-init is replacing is waited for as well. Each drainer gets
-// at least 1 ms, so flush(0) is true when nothing is queued.
+// at least 1 ms, so flush(0) is true when nothing is queued. With a store's
+// sink() it also waits, within the timeout, for the rows' sealed lines.
 inline bool flush(std::chrono::milliseconds timeout = std::chrono::milliseconds(5000)) {
     auto& g = detail_::globals();
     std::vector<std::shared_ptr<detail_::Queue>> ds;

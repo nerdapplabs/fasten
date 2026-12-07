@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <mutex>
 #include <stdexcept>
@@ -305,6 +306,125 @@ void core_store_writes_the_sealed_line() {
     std::cout << "core store writes the sealed line: PASS\n";
 }
 
+// Runs `body` on a thread of its own and fails the test if it has not
+// returned within `limit`: a stall shows as a failure, not a hung test.
+void within(milliseconds limit, const char* what, const std::function<void()>& body) {
+    std::atomic<bool> done{false};
+    std::thread t([&] { body(); done = true; });
+    const auto deadline = Clock::now() + limit;
+    while (!done && Clock::now() < deadline) std::this_thread::sleep_for(milliseconds(10));
+    if (!done) {
+        std::cerr << what << ": stalled\n";
+        std::_Exit(1);
+    }
+    t.join();
+}
+
+bool is_sealed_line(const std::string& line) {
+    return line.find("\"shape\":\"audit\"") != std::string::npos &&
+           line.find("\"hash\":\"\"") == std::string::npos;
+}
+
+std::string temp_db(char* path) {
+    const int fd = mkstemp(path);
+    assert(fd >= 0);
+    close(fd);
+    return path;
+}
+
+// flush() returns once the pump has written the sealed lines of the rows it
+// waited for, not only once core has stored them.
+void flush_waits_for_sealed_lines() {
+    reset_state();
+    std::mutex mu;
+    std::vector<std::string> sealed;
+    char path[] = "/tmp/fasten-pump-XXXXXX";
+    temp_db(path);
+    {
+        fasten::SqliteStore store(path);
+        fasten::set_audit_sink(store.sink());
+        auto c = cfg();
+        c.output = [&](const std::string& line) {
+            if (!is_sealed_line(line)) return;
+            std::this_thread::sleep_for(milliseconds(300));
+            std::lock_guard<std::mutex> lk(mu);
+            sealed.push_back(line);
+        };
+        fasten::init(c);
+        fasten::ShutdownGuard guard;
+        emit_one("u-1");
+        emit_one("u-2");
+        { bool flushed = fasten::flush(milliseconds(3000)); assert(flushed); (void)flushed; }
+        std::lock_guard<std::mutex> lk(mu);
+        assert(sealed.size() == 2);
+    }
+    std::remove(path);
+    std::cout << "flush waits for sealed lines: PASS\n";
+}
+
+// An emit made from a sealed line's output while the queue is full does not
+// wait on the row that line belongs to: core frees a core store's slot when
+// it stores the row, before the pump writes the line.
+void output_emits_from_sealed_line_with_queue_full() {
+    reset_state();
+    std::atomic<int> sealed{0};
+    char path[] = "/tmp/fasten-pump-XXXXXX";
+    temp_db(path);
+    {
+        fasten::SqliteStore store(path);
+        fasten::set_audit_sink(store.sink());
+        auto c = cfg();
+        c.queue_capacity = 1;
+        c.output = [&](const std::string& line) {
+            if (!is_sealed_line(line)) return;
+            ++sealed;
+            if (line.find("\"target\":\"parent\"") != std::string::npos) emit_one("child");
+        };
+        fasten::init(c);
+        fasten::ShutdownGuard guard;
+        within(milliseconds(10000), "output emitting from a sealed line", [&] {
+            emit_one("parent");
+            const auto deadline = Clock::now() + milliseconds(5000);
+            while (sealed < 2 && Clock::now() < deadline) {
+                fasten::flush(milliseconds(500));
+            }
+        });
+        assert(sealed == 2);
+        assert(fasten::queue_stats()->drained_total == 2);
+    }
+    std::remove(path);
+    std::cout << "output emitting from a sealed line with the queue full: PASS\n";
+}
+
+// A sink that emits while its own row holds the only slot gets the new row
+// back on the pump thread and stores it inline, without waiting.
+void sink_emits_with_queue_full() {
+    reset_state();
+    std::mutex mu;
+    std::vector<std::string> stored;
+    fasten::set_audit_sink([&](const fasten::Row& r) {
+        if (r.target == "parent") emit_one("child");
+        std::lock_guard<std::mutex> lk(mu);
+        stored.push_back(r.target);
+    });
+    auto c = cfg();
+    c.queue_capacity = 1;
+    fasten::init(c);
+    within(milliseconds(10000), "sink emitting with the queue full", [&] {
+        emit_one("parent");
+        bool flushed = fasten::flush(milliseconds(5000));
+        assert(flushed);
+        (void)flushed;
+    });
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        assert(stored.size() == 2);
+        assert(stored[0] == "child" && stored[1] == "parent");
+    }
+    fasten::shutdown();
+    std::cout << "sink emitting with the queue full: PASS\n";
+}
+
 FILE* g_exit_file = nullptr;
 
 // Runs in a child process: rows still queued when the process exits are
@@ -351,6 +471,9 @@ int main(int argc, char** argv) {
     reinit_replaces_the_queue();
     stale_handle_use();
     core_store_writes_the_sealed_line();
+    flush_waits_for_sealed_lines();
+    output_emits_from_sealed_line_with_queue_full();
+    sink_emits_with_queue_full();
     std::cout << "\nALL QUEUE PUMP TESTS PASSED\n";
     return 0;
 }
