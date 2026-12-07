@@ -1,6 +1,7 @@
 //! Every case in spec/redact-conformance.json through the C ABI:
 //! `fasten_redact`, and `fasten_redact_opts` for a case with
-//! `"check_numbers": true`.
+//! `"check_numbers": true`; every option case through
+//! `fasten_redact_opts_marked`.
 //!
 //! The corpus is read with the chain's parser and each input is sent as the
 //! text that holds, so numbers reach the core and compare as written.
@@ -19,6 +20,13 @@ extern "C" {
         in_json: *const c_char,
         options_json: *const c_char,
         out_json: *mut *mut c_char,
+        out_err: *mut *mut c_char,
+    ) -> FastenErrorCode;
+    fn fasten_redact_opts_marked(
+        in_json: *const c_char,
+        options_json: *const c_char,
+        out_json: *mut *mut c_char,
+        out_marker: *mut i32,
         out_err: *mut *mut c_char,
     ) -> FastenErrorCode;
 }
@@ -41,10 +49,14 @@ fn redact(input: &str, check_numbers: bool) -> String {
     text
 }
 
+fn corpus() -> Json {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../spec/redact-conformance.json");
+    Json::parse(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
 #[test]
 fn every_case_passes() {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../spec/redact-conformance.json");
-    let spec = Json::parse(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let spec = corpus();
     let cases = spec.get("cases").and_then(Json::as_array).unwrap();
     assert!(cases.len() > 100, "only {} cases read", cases.len());
     let mut failed = Vec::new();
@@ -66,4 +78,48 @@ fn every_case_passes() {
 fn stripe_live_key() {
     let key = format!("sk{}{}", "_live_", "A".repeat(24));
     assert_eq!(redact(&format!(r#"{{"note":"{key}"}}"#), false), r#"{"note":"***STRIPE_KEY***"}"#);
+}
+
+/// The option cases set FASTEN_MAX_DETAIL_BYTES; no other test here reads it.
+#[test]
+fn every_option_case_passes() {
+    let spec = corpus();
+    let cases = spec.get("option_cases").and_then(Json::as_array).unwrap();
+    assert!(cases.len() >= 20, "only {} option cases read", cases.len());
+    let mut failed = Vec::new();
+    for case in cases {
+        let name = case.get("name").and_then(Json::as_str).unwrap();
+        if let Some(Json::Object(env)) = case.get("env") {
+            for (k, v) in env {
+                let k = k.as_str().unwrap();
+                match v.as_str() {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+        let input = match case.get("input_text").and_then(Json::as_str) {
+            Some(text) => text.to_owned(),
+            None => stored_json(case.get("input").unwrap()),
+        };
+        let input = CString::new(input).unwrap();
+        let options = CString::new(stored_json(case.get("options").unwrap())).unwrap();
+        let (mut out, mut err, mut marker): (*mut c_char, *mut c_char, i32) = (null_mut(), null_mut(), -1);
+        let code = unsafe { fasten_redact_opts_marked(input.as_ptr(), options.as_ptr(), &mut out, &mut marker, &mut err) };
+        let p = if out.is_null() { err } else { out };
+        let got = unsafe { CStr::from_ptr(p) }.to_str().unwrap().to_owned();
+        unsafe { fasten_store_free_str(p) };
+        std::env::remove_var("FASTEN_MAX_DETAIL_BYTES");
+        let want = case.get("expected").unwrap();
+        let want_marker = match case.get("marker").and_then(Json::as_str).unwrap() {
+            "none" => 0,
+            "truncated" => 1,
+            "unredactable" => 2,
+            other => panic!("{name}: marker {other:?}"),
+        };
+        if code != FastenErrorCode::Ok || Json::parse(&got).as_ref() != Ok(want) || marker != want_marker {
+            failed.push(format!("{name}: {code:?} marker {marker}, got {got}, want {}", stored_json(want)));
+        }
+    }
+    assert!(failed.is_empty(), "{} of {} option cases failed:\n{}", failed.len(), cases.len(), failed.join("\n"));
 }

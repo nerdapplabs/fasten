@@ -163,7 +163,7 @@ impl Store for ArcStoreShim {
 /// key is an error.
 #[derive(serde::Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
-struct InstallConfig {
+pub(super) struct InstallConfig {
     capacity: Option<u64>,
     retry_initial_ms: Option<u64>,
     retry_max_ms: Option<u64>,
@@ -173,7 +173,7 @@ struct InstallConfig {
 }
 
 impl InstallConfig {
-    fn parse(json: Option<&str>) -> Result<DrainerConfig, Error> {
+    pub(super) fn parse(json: Option<&str>) -> Result<DrainerConfig, Error> {
         let c: Self = match json {
             Some(j) => serde_json::from_str(j)?,
             None => Self::default(),
@@ -264,7 +264,7 @@ pub unsafe extern "C" fn fasten_drainer_start(
         // Spec §10: build the new drainer, swap it in, then flush and stop
         // the old one outside the lock.
         let store_box = Box::new(ArcStoreShim(Arc::clone(&h.store)));
-        let new = Drainer::with_hooks(store_box, cfg, DrainerHooks { sys_log, on_stored });
+        let new = Drainer::with_hooks(store_box, cfg, DrainerHooks { sys_log, on_stored, on_late_stored: None });
         if let Some(old) = install(&h, new)? {
             retire(&h, &old, Some(Duration::from_secs(5)));
         }
