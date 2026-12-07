@@ -1,0 +1,218 @@
+{
+  "description": "Cases for fasten_redact_opts options, run by tests/redact_conformance.rs. They sit apart from spec/redact-conformance.json because every SDK runner reads that file whole, and one case here holds an unpaired surrogate escape that not every JSON parser accepts. Each runs with \"options\" as the options object; \"env\" sets each named variable for the call, null unsetting it. \"input_text\", given in place of \"input\", is the input as JSON text, for an input nested deeper than a JSON parser need take. \"marker\" is the marker the call reports: \"none\", \"truncated\" or \"unredactable\". The envelope cases follow spec/persistent-streams.md section 1.3; the env_cap cases read FASTEN_MAX_DETAIL_BYTES with \"max_bytes\": \"env\", where anything but an optional + and ASCII digits for 1 to 2^64 - 1, after trimming whitespace, is the 65536 default.",
+  "cases": [
+    {
+      "name":     "envelope_sys_over_cap",
+      "group":    "envelope",
+      "options":  {"max_bytes": 200, "envelope": "sys"},
+      "input":    {"timestamp": "2026-12-07T10:00:00.000000Z", "level": "info", "event": "user signed in", "service_id": "auth", "node_id": "n1", "request_id": "0123456789ab", "logger": "app.auth", "user": "u-42", "password": "hunter2", "blob": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},
+      "expected": {"timestamp": "2026-12-07T10:00:00.000000Z", "level": "info", "event": "user signed in", "service_id": "auth", "node_id": "n1", "request_id": "0123456789ab", "logger": "app.auth", "_truncated": true, "_truncated_bytes": 511, "_max_detail_bytes": 200, "_summary": "<truncated 511 bytes; cap 200>"},
+      "marker":   "truncated"
+    },
+    {
+      "name":     "envelope_under_cap_is_the_redacted_row",
+      "group":    "envelope",
+      "options":  {"max_bytes": 1000, "envelope": "sys"},
+      "input":    {"timestamp": "2026-12-07T10:00:00.000000Z", "level": "info", "event": "user signed in", "service_id": "auth", "node_id": "n1", "request_id": "0123456789ab", "logger": "app.auth", "user": "u-42", "password": "hunter2", "blob": "small"},
+      "expected": {"timestamp": "2026-12-07T10:00:00.000000Z", "level": "info", "event": "user signed in", "service_id": "auth", "node_id": "n1", "request_id": "0123456789ab", "logger": "app.auth", "user": "u-42", "password": "***", "blob": "small"},
+      "marker":   "none"
+    },
+    {
+      "name":     "envelope_event_redacted_on_its_own",
+      "group":    "envelope",
+      "options":  {"max_bytes": 200, "envelope": "sys"},
+      "input":    {"timestamp": "2026-12-07T10:00:00.000000Z", "level": "info", "event": "login with eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1LTQyIn0.abc123def456ghi789", "service_id": "auth", "node_id": "n1", "request_id": "0123456789ab", "logger": "app.auth", "user": "u-42", "password": "hunter2", "blob": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},
+      "expected": {"timestamp": "2026-12-07T10:00:00.000000Z", "level": "info", "event": "***JWT***", "service_id": "auth", "node_id": "n1", "request_id": "0123456789ab", "logger": "app.auth", "_truncated": true, "_truncated_bytes": 567, "_max_detail_bytes": 200, "_summary": "<truncated 567 bytes; cap 200>"},
+      "marker":   "truncated"
+    },
+    {
+      "name":     "envelope_event_over_cap_alone",
+      "group":    "envelope",
+      "options":  {"max_bytes": 200, "envelope": "sys"},
+      "input":    {"timestamp": "2026-12-07T10:00:00.000000Z", "level": "info", "event": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "service_id": "auth", "node_id": "n1", "request_id": "0123456789ab", "logger": "app.auth", "user": "u-42", "password": "hunter2", "blob": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},
+      "expected": {"timestamp": "2026-12-07T10:00:00.000000Z", "level": "info", "event": "<truncated>", "service_id": "auth", "node_id": "n1", "request_id": "0123456789ab", "logger": "app.auth", "_truncated": true, "_truncated_bytes": 747, "_max_detail_bytes": 200, "_summary": "<truncated 747 bytes; cap 200>"},
+      "marker":   "truncated"
+    },
+    {
+      "name":     "envelope_text_cut_to_256_code_points",
+      "group":    "envelope",
+      "options":  {"max_bytes": 1000, "envelope": "sys"},
+      "input":    {"timestamp": "2026-12-07T10:00:00.000000Z", "level": "info", "event": "\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9", "service_id": "auth", "node_id": "n1", "request_id": "0123456789ab", "logger": "\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00", "user": "u-42", "password": "hunter2", "blob": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},
+      "expected": {"timestamp": "2026-12-07T10:00:00.000000Z", "level": "info", "event": "\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9", "service_id": "auth", "node_id": "n1", "request_id": "0123456789ab", "_truncated": true, "_truncated_bytes": 2829, "_max_detail_bytes": 1000, "_summary": "<truncated 2829 bytes; cap 1000>"},
+      "marker":   "truncated"
+    },
+    {
+      "name":     "envelope_unpaired_surrogate_is_one_code_point",
+      "group":    "envelope",
+      "options":  {"max_bytes": 400, "envelope": "sys"},
+      "input":    {"timestamp": "2026-12-07T10:00:00.000000Z", "level": "info", "event": "\udcffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "service_id": "auth", "node_id": "n1", "request_id": "0123456789ab", "logger": "app.auth", "user": "u-42", "password": "hunter2", "blob": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},
+      "expected": {"timestamp": "2026-12-07T10:00:00.000000Z", "level": "info", "event": "\udcffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "service_id": "auth", "node_id": "n1", "request_id": "0123456789ab", "logger": "app.auth", "_truncated": true, "_truncated_bytes": 1003, "_max_detail_bytes": 400, "_summary": "<truncated 1003 bytes; cap 400>"},
+      "marker":   "truncated"
+    },
+    {
+      "name":     "envelope_non_scalar_left_out",
+      "group":    "envelope",
+      "options":  {"max_bytes": 150, "envelope": "sys"},
+      "input":    {"timestamp": "2026-12-07T10:00:00.000000Z", "level": 3, "event": ["a"], "service_id": "auth", "node_id": null, "request_id": {"a": 1}, "logger": true, "user": "u-42", "password": "hunter2", "blob": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},
+      "expected": {"timestamp": "2026-12-07T10:00:00.000000Z", "level": 3, "event": "<truncated>", "service_id": "auth", "node_id": null, "logger": true, "_truncated": true, "_truncated_bytes": 382, "_max_detail_bytes": 150, "_summary": "<truncated 382 bytes; cap 150>"},
+      "marker":   "truncated"
+    },
+    {
+      "name":     "envelope_api_by_name",
+      "group":    "envelope",
+      "options":  {"max_bytes": 200, "envelope": "api"},
+      "input":    {"timestamp": "2026-12-07T10:00:00.000000Z", "method": "POST", "path": "/v1/login", "status": 200, "duration_ms": 12.50, "request_id": "0123456789ab", "level": "info", "body": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"},
+      "expected": {"timestamp": "2026-12-07T10:00:00.000000Z", "method": "POST", "path": "/v1/login", "status": 200, "duration_ms": 12.50, "request_id": "0123456789ab", "_truncated": true, "_truncated_bytes": 464, "_max_detail_bytes": 200, "_summary": "<truncated 464 bytes; cap 200>"},
+      "marker":   "truncated"
+    },
+    {
+      "name":     "envelope_key_pattern_applies",
+      "group":    "envelope",
+      "options":  {"max_bytes": 200, "envelope": "api", "extra_keys": ["path"]},
+      "input":    {"timestamp": "2026-12-07T10:00:00.000000Z", "method": "POST", "path": "/v1/login", "status": 200, "duration_ms": 12.50, "request_id": "0123456789ab", "level": "info", "body": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"},
+      "expected": {"timestamp": "2026-12-07T10:00:00.000000Z", "method": "POST", "path": "***", "status": 200, "duration_ms": 12.50, "request_id": "0123456789ab", "_truncated": true, "_truncated_bytes": 464, "_max_detail_bytes": 200, "_summary": "<truncated 464 bytes; cap 200>"},
+      "marker":   "truncated"
+    },
+    {
+      "name":     "envelope_list_marker_fields_win",
+      "group":    "envelope",
+      "options":  {"max_bytes": 100, "envelope": ["event", "_summary", "missing"]},
+      "input":    {"event": "ev", "_summary": "mine", "blob": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},
+      "expected": {"event": "ev", "_summary": "<truncated 242 bytes; cap 100>", "_truncated": true, "_truncated_bytes": 242, "_max_detail_bytes": 100},
+      "marker":   "truncated"
+    },
+    {
+      "name":     "envelope_field_nested_past_the_limit",
+      "group":    "envelope",
+      "options":  {"max_bytes": 300, "envelope": "sys"},
+      "input_text": "{\"timestamp\":\"2026-12-07T10:00:00.000000Z\",\"level\":\"info\",\"event\":\"user signed in\",\"service_id\":\"auth\",\"node_id\":\"n1\",\"request_id\":\"0123456789ab\",\"logger\":\"app.auth\",\"user\":\"u-42\",\"password\":\"hunter2\",\"blob\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":1}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}",
+      "expected": {"timestamp": "2026-12-07T10:00:00.000000Z", "level": "info", "event": "user signed in", "service_id": "auth", "node_id": "n1", "request_id": "0123456789ab", "logger": "app.auth", "_truncated": true, "_truncated_bytes": 990, "_max_detail_bytes": 300, "_summary": "<truncated 990 bytes; cap 300>"},
+      "marker":   "truncated"
+    },
+    {
+      "name":     "envelope_unredactable_row_is_the_marker_alone",
+      "group":    "envelope",
+      "options":  {"max_bytes": 100000, "envelope": "sys", "unredactable_marker": true},
+      "input_text": "{\"timestamp\":\"2026-12-07T10:00:00.000000Z\",\"level\":\"info\",\"event\":\"user signed in\",\"service_id\":\"auth\",\"node_id\":\"n1\",\"request_id\":\"0123456789ab\",\"logger\":\"app.auth\",\"user\":\"u-42\",\"password\":\"hunter2\",\"blob\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":1}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}",
+      "expected": {"_redact_failed": true, "_summary": "<unredactable>"},
+      "marker":   "unredactable"
+    },
+    {
+      "name":     "env_cap_read",
+      "group":    "env_cap",
+      "options":  {"max_bytes": "env"},
+      "env":      {"FASTEN_MAX_DETAIL_BYTES": "20"},
+      "input":    {"note": "abcdefghijklmnopqrstuvwxyz"},
+      "expected": {"_truncated": true, "_truncated_bytes": 37, "_max_detail_bytes": 20, "_summary": "<truncated 37 bytes; cap 20>"},
+      "marker":   "truncated"
+    },
+    {
+      "name":     "env_cap_trimmed_with_plus",
+      "group":    "env_cap",
+      "options":  {"max_bytes": "env"},
+      "env":      {"FASTEN_MAX_DETAIL_BYTES": " +20\n"},
+      "input":    {"note": "abcdefghijklmnopqrstuvwxyz"},
+      "expected": {"_truncated": true, "_truncated_bytes": 37, "_max_detail_bytes": 20, "_summary": "<truncated 37 bytes; cap 20>"},
+      "marker":   "truncated"
+    },
+    {
+      "name":     "env_cap_leading_zeros",
+      "group":    "env_cap",
+      "options":  {"max_bytes": "env"},
+      "env":      {"FASTEN_MAX_DETAIL_BYTES": "0020"},
+      "input":    {"note": "abcdefghijklmnopqrstuvwxyz"},
+      "expected": {"_truncated": true, "_truncated_bytes": 37, "_max_detail_bytes": 20, "_summary": "<truncated 37 bytes; cap 20>"},
+      "marker":   "truncated"
+    },
+    {
+      "name":     "env_cap_max_u64",
+      "group":    "env_cap",
+      "options":  {"max_bytes": "env"},
+      "env":      {"FASTEN_MAX_DETAIL_BYTES": "18446744073709551615"},
+      "input":    {"note": "abcdefghijklmnopqrstuvwxyz"},
+      "expected": {"note": "abcdefghijklmnopqrstuvwxyz"},
+      "marker":   "none"
+    },
+    {
+      "name":     "env_cap_unset_is_default",
+      "group":    "env_cap",
+      "options":  {"max_bytes": "env"},
+      "env":      {"FASTEN_MAX_DETAIL_BYTES": null},
+      "input":    {"note": "abcdefghijklmnopqrstuvwxyz"},
+      "expected": {"note": "abcdefghijklmnopqrstuvwxyz"},
+      "marker":   "none"
+    },
+    {
+      "name":     "env_cap_empty_is_default",
+      "group":    "env_cap",
+      "options":  {"max_bytes": "env"},
+      "env":      {"FASTEN_MAX_DETAIL_BYTES": ""},
+      "input":    {"note": "abcdefghijklmnopqrstuvwxyz"},
+      "expected": {"note": "abcdefghijklmnopqrstuvwxyz"},
+      "marker":   "none"
+    },
+    {
+      "name":     "env_cap_zero_is_default",
+      "group":    "env_cap",
+      "options":  {"max_bytes": "env"},
+      "env":      {"FASTEN_MAX_DETAIL_BYTES": "0"},
+      "input":    {"note": "abcdefghijklmnopqrstuvwxyz"},
+      "expected": {"note": "abcdefghijklmnopqrstuvwxyz"},
+      "marker":   "none"
+    },
+    {
+      "name":     "env_cap_negative_is_default",
+      "group":    "env_cap",
+      "options":  {"max_bytes": "env"},
+      "env":      {"FASTEN_MAX_DETAIL_BYTES": "-20"},
+      "input":    {"note": "abcdefghijklmnopqrstuvwxyz"},
+      "expected": {"note": "abcdefghijklmnopqrstuvwxyz"},
+      "marker":   "none"
+    },
+    {
+      "name":     "env_cap_junk_is_default",
+      "group":    "env_cap",
+      "options":  {"max_bytes": "env"},
+      "env":      {"FASTEN_MAX_DETAIL_BYTES": "20kb"},
+      "input":    {"note": "abcdefghijklmnopqrstuvwxyz"},
+      "expected": {"note": "abcdefghijklmnopqrstuvwxyz"},
+      "marker":   "none"
+    },
+    {
+      "name":     "env_cap_underscore_is_default",
+      "group":    "env_cap",
+      "options":  {"max_bytes": "env"},
+      "env":      {"FASTEN_MAX_DETAIL_BYTES": "2_0"},
+      "input":    {"note": "abcdefghijklmnopqrstuvwxyz"},
+      "expected": {"note": "abcdefghijklmnopqrstuvwxyz"},
+      "marker":   "none"
+    },
+    {
+      "name":     "env_cap_past_u64_is_default",
+      "group":    "env_cap",
+      "options":  {"max_bytes": "env"},
+      "env":      {"FASTEN_MAX_DETAIL_BYTES": "18446744073709551616"},
+      "input":    {"note": "abcdefghijklmnopqrstuvwxyz"},
+      "expected": {"note": "abcdefghijklmnopqrstuvwxyz"},
+      "marker":   "none"
+    },
+    {
+      "name":     "env_cap_inner_space_is_default",
+      "group":    "env_cap",
+      "options":  {"max_bytes": "env"},
+      "env":      {"FASTEN_MAX_DETAIL_BYTES": "2 0"},
+      "input":    {"note": "abcdefghijklmnopqrstuvwxyz"},
+      "expected": {"note": "abcdefghijklmnopqrstuvwxyz"},
+      "marker":   "none"
+    },
+    {
+      "name":     "env_cap_with_envelope",
+      "group":    "env_cap",
+      "options":  {"max_bytes": "env", "envelope": "sys"},
+      "env":      {"FASTEN_MAX_DETAIL_BYTES": "200"},
+      "input":    {"timestamp": "2026-12-07T10:00:00.000000Z", "level": "info", "event": "user signed in", "service_id": "auth", "node_id": "n1", "request_id": "0123456789ab", "logger": "app.auth", "user": "u-42", "password": "hunter2", "blob": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},
+      "expected": {"timestamp": "2026-12-07T10:00:00.000000Z", "level": "info", "event": "user signed in", "service_id": "auth", "node_id": "n1", "request_id": "0123456789ab", "logger": "app.auth", "_truncated": true, "_truncated_bytes": 511, "_max_detail_bytes": 200, "_summary": "<truncated 511 bytes; cap 200>"},
+      "marker":   "truncated"
+    }
+  ]
+}
