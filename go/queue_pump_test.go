@@ -67,6 +67,39 @@ func TestQueueReinitReplacesTheQueueOverACoreStore(t *testing.T) {
 	}
 }
 
+// Flush after a re-Init waits for the sealed lines of the replaced queue's
+// rows, which that queue's pump writes.
+func TestQueueFlushAfterReinitWaitsForTheReplacedQueuesLines(t *testing.T) {
+	registerTestCodes(t)
+	resetGlobals(t)
+	store := fileSQLiteStore(t, filepath.Join(t.TempDir(), "audit.db"), "fasten_audit")
+	sink := &lineSink{}
+	output := func(line string) {
+		var m map[string]any
+		if json.Unmarshal([]byte(line), &m) == nil && m["shape"] == "audit" && m["hash"] != "" {
+			time.Sleep(5 * time.Millisecond)
+		}
+		sink.write(line)
+	}
+	initQueue(t, store, Config{Output: output})
+	rows := emitN(t, 30)
+	initQueue(t, store, Config{Output: output})
+	if !Flush(5 * time.Second) {
+		t.Fatal("Flush timed out")
+	}
+	sealed := map[any]bool{}
+	for _, m := range auditLines(t, sink) {
+		if m["hash"] != "" {
+			sealed[m["id"]] = true
+		}
+	}
+	for _, r := range rows {
+		if !sealed[r.ID] {
+			t.Fatalf("%d of %d sealed lines written when Flush returned", len(sealed), len(rows))
+		}
+	}
+}
+
 // A replaced queue's pump, idle when Init replaces it, is woken to take
 // the close fasten-core makes on a thread of its own.
 func TestQueueReinitWakesAnIdleReplacedPump(t *testing.T) {

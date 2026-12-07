@@ -78,8 +78,6 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   field, as `fleet.codes.yaml:FLEET_X: high_volume must be a bool`.
 - Go: `Register`, `Load` and `Reload` write a warning to stderr for each
   code whose `PiiInDetail` forces its retention class to short.
-- Go: `Meta` encodes to JSON with the catalog's keys (`id`, `domain`,
-  `retention_class`, ...).
 - Go: the size cap is fasten-core's, `MaxDetailBytesDefault` (64 KiB)
   unless `FASTEN_MAX_DETAIL_BYTES` sets it, which may have surrounding
   whitespace and a leading `+`.

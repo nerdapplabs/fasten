@@ -548,7 +548,7 @@ func (e *Engine) buildRow(in Row, m Meta, metaJSON string) (Row, map[string]any,
 		// Core keeps only the passthrough keys of a PII detail; these let the
 		// unredactable marker through beside the PII markers.
 		m.DetailPassthroughKeys = slices.Concat(m.DetailPassthroughKeys, slices.Collect(maps.Keys(unredactableMarker())))
-		b, err := json.Marshal(m)
+		b, err := json.Marshal(coreMeta(m))
 		if err != nil {
 			return Row{}, nil, fmt.Errorf("fasten: emit: %w", err)
 		}

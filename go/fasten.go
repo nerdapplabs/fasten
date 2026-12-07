@@ -204,22 +204,36 @@ type Domain string
 //     keeping only the keys listed in DetailPassthroughKeys.
 //  3. Rows carry PiiInDetail, which Config.RetentionPII uses to expire the
 //     stored Detail (Engine.RedactExpired, spec §7.1, §7.2).
-//
-// Its JSON form is the one fasten-core's catalog reads and returns.
 type Meta struct {
-	ID             Code           `json:"id,omitempty"`
-	Domain         Domain         `json:"domain"`
-	Category       string         `json:"category"`
-	Action         string         `json:"action"`
-	Severity       Severity       `json:"severity"`
-	Description    string         `json:"description"`
-	Emitter        string         `json:"emitter"`
-	RetentionClass RetentionClass `json:"retention_class,omitempty"`
-	HighVolume     bool           `json:"high_volume"`
-	PiiInDetail    bool           `json:"pii_in_detail"`
+	ID             Code
+	Domain         Domain
+	Category       string
+	Action         string
+	Severity       Severity
+	Description    string
+	Emitter        string
+	RetentionClass RetentionClass
+	HighVolume     bool
+	PiiInDetail    bool
 	// DetailPassthroughKeys are the Detail keys kept when PiiInDetail is
 	// set. Empty means none.
-	DetailPassthroughKeys []string `json:"detail_passthrough_keys,omitempty"`
+	DetailPassthroughKeys []string
+}
+
+// coreMeta is Meta in the JSON form fasten-core's catalog reads and
+// returns; it converts to and from Meta.
+type coreMeta struct {
+	ID                    Code           `json:"id,omitempty"`
+	Domain                Domain         `json:"domain"`
+	Category              string         `json:"category"`
+	Action                string         `json:"action"`
+	Severity              Severity       `json:"severity"`
+	Description           string         `json:"description"`
+	Emitter               string         `json:"emitter"`
+	RetentionClass        RetentionClass `json:"retention_class,omitempty"`
+	HighVolume            bool           `json:"high_volume"`
+	PiiInDetail           bool           `json:"pii_in_detail"`
+	DetailPassthroughKeys []string       `json:"detail_passthrough_keys,omitempty"`
 }
 
 // clearBothRegistries clears fasten-core's catalog and the catalog files
@@ -245,13 +259,13 @@ func clearBothRegistries() {
 //	    "USER_CREATED": {Domain: "user", Action: "create", Severity: fasten.SevInfo, ...},
 //	})
 func Register(domain Domain, codes map[Code]Meta) error {
-	batch := make(map[Code]Meta, len(codes))
+	batch := make(map[Code]coreMeta, len(codes))
 	for k, m := range codes {
 		// Core requires a severity; a Go Meta cannot leave the field out.
 		if m.Severity == "" {
 			m.Severity = SevInfo
 		}
-		batch[k] = m
+		batch[k] = coreMeta(m)
 	}
 	codesJSON, err := json.Marshal(batch)
 	if err != nil {
@@ -284,11 +298,11 @@ func metaWithJSON(c Code) (Meta, string, bool) {
 	if text == "" || text == "{}" {
 		return Meta{}, "", false
 	}
-	var m Meta
+	var m coreMeta
 	if err := json.Unmarshal([]byte(text), &m); err != nil {
 		return Meta{}, "", false
 	}
-	return m, text, true
+	return Meta(m), text, true
 }
 
 // The request id helpers below call package fastenctx, which has no cgo.

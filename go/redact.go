@@ -11,7 +11,7 @@ import (
 )
 
 // MaxDetailBytesDefault is the per-row detail size cap fasten-core applies
-// when FASTEN_MAX_DETAIL_BYTES is unset or malformed.
+// when its environment variable is unset or malformed.
 const MaxDetailBytesDefault = 64 * 1024
 
 // redactConfig holds the fasten_redact_opts options fasten-core resolved

@@ -1,6 +1,7 @@
 package fasten
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -287,5 +288,24 @@ func TestRegisterAndLoadOfOneCodeRacing(t *testing.T) {
 		if (a == nil) == (b == nil) {
 			t.Fatalf("Load and Register of one code: %v, %v; want exactly one error", a, b)
 		}
+	}
+}
+
+// Meta's own JSON form is Go's default; fasten-core's keys stay internal.
+func TestMetaJSONKeepsGoFieldNames(t *testing.T) {
+	b, err := json.Marshal(Meta{ID: "X_Y", HighVolume: true, RetentionClass: RetShort})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	if m["ID"] != "X_Y" || m["HighVolume"] != true || m["RetentionClass"] != "short" || m["high_volume"] != nil {
+		t.Fatalf("Meta JSON = %s", b)
+	}
+	var back Meta
+	if err := json.Unmarshal(b, &back); err != nil || !back.HighVolume || back.RetentionClass != RetShort {
+		t.Fatalf("round trip = %+v, %v", back, err)
 	}
 }

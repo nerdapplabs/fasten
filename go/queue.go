@@ -50,9 +50,9 @@ type auditQueue struct {
 	wake    chan struct{}
 	closing atomic.Bool
 	nexts   atomic.Int64 // fasten_queue_next calls made
-	// replaced is closed once the pump of the queue this one replaced is
-	// done; core retires that queue meanwhile and may report on this one.
-	replaced <-chan struct{}
+	// replaced is the queue this one replaced until its pump is done; core
+	// retires it meanwhile, and may report on this queue.
+	replaced atomic.Pointer[auditQueue]
 	// inserts counts the pull-mode inserts handed out whose sealed line is
 	// not written yet.
 	inserts atomic.Int64
@@ -73,7 +73,7 @@ const (
 	pumpBusyWait = 50 * time.Millisecond
 	// pumpIdleWait is how long an idle pump sleeps unless woken. Only a
 	// replaced queue's retirement can send an item without a call that
-	// wakes it, audit_drain_install_incomplete, just as its pump is done.
+	// wakes it: its install-incomplete event, just as its pump is done.
 	pumpIdleWait = 5 * time.Second
 )
 
@@ -91,7 +91,7 @@ func openQueue(e *Engine, store AuditRepository, config map[string]any, old *aud
 	var replaces C.uint64_t
 	if old != nil {
 		replaces = old.id
-		q.replaced = old.done
+		q.replaced.Store(old)
 	}
 	var c *coreAudit
 	switch s := store.(type) {
@@ -155,6 +155,21 @@ func (q *auditQueue) poke() {
 	}
 }
 
+// retiring is the queue this one replaced while its pump is not done.
+func (q *auditQueue) retiring() *auditQueue {
+	old := q.replaced.Load()
+	if old == nil {
+		return nil
+	}
+	select {
+	case <-old.done:
+		q.replaced.CompareAndSwap(old, nil)
+		return nil
+	default:
+		return old
+	}
+}
+
 // busy reports whether core may hand the pump an item no call of the
 // engine's wakes it for: a queued row can finish, fail or be retried.
 // Every event a finished row sends is in the outbox before stats stop
@@ -163,12 +178,8 @@ func (q *auditQueue) busy() bool {
 	if q.closing.Load() || q.inserts.Load() > 0 {
 		return true
 	}
-	if q.replaced != nil {
-		select {
-		case <-q.replaced:
-		default:
-			return true
-		}
+	if q.retiring() != nil {
+		return true
 	}
 	s := q.stats()
 	return s == nil || s.Depth > 0
@@ -415,7 +426,16 @@ func (q *auditQueue) flush(timeout time.Duration) bool {
 	}); err != nil {
 		return true
 	}
-	return drained != 0 && q.caughtUp(deadline)
+	if drained == 0 {
+		return false
+	}
+	// Core's flush covers the queue this one replaced; its pump writes
+	// that queue's events and sealed lines.
+	ok := q.caughtUp(deadline)
+	if old := q.retiring(); old != nil {
+		ok = old.caughtUp(deadline) && ok
+	}
+	return ok
 }
 
 func (q *auditQueue) statsJSON() (string, error) {
