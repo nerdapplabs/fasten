@@ -499,10 +499,55 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   than fasten-core redacts is the unredactable marker, and the emit goes
   through.
 
+### Changed: C++ drains, redacts and keeps its catalog through fasten-core
+
+- C++: the audit queue is a fasten-core queue. A background thread passes
+  each row to the audit sink and settles it, and passes the queue's events
+  to stderr and `query_syslog()` just after the call that caused them
+  returns. With `SqliteStore::sink()` or `PostgresStore::sink()` as the
+  sink, rows go to the store inside fasten-core and each sealed row is
+  written as a second audit line with its seq and hash.
+- C++: `shutdown()` and `uninstall_drainer()` give the queue 2 s for its
+  last attempts, even when the sink hangs. Rows still unstored are reported
+  as `audit_drain_lost_at_stop` and `shutdown()` returns false; a sink call
+  still running then is left to finish, and no other begins.
+- C++: a re-init returns without waiting for the old queue: fasten-core
+  flushes it for up to 5 s and then closes it, reporting
+  `audit_drain_install_incomplete` when rows were not stored, and `flush()`
+  waits for its rows too. A row emitted once a queue has closed is stored
+  by `emit` with no event; one offered while it closes is reported as
+  `audit_drain_abandoned` and stored at once.
+- C++: queue events name the error type `Store`, or `RowRejected` for a row
+  the sink refuses with `InsertRejected`, in place of `insert callback
+  returned non-zero rc=1`.
+- C++: `QueueStats` adds `lost_total`, `unstored_total` and
+  `events_dropped`.
+- C++: `init()` throws `InitError` for redaction settings fasten-core
+  refuses, such as an extra key too long for its key pattern or
+  `FASTEN_REDACT_KEYS` that is not UTF-8. `FASTEN_MAX_DETAIL_BYTES` is read
+  at each redaction.
+- C++: a log line's message, level and fields, and a shim line's message
+  and logger, are redacted as one row. Over the size cap the line keeps its
+  level, logger and message (cut to 256 code points, or `"<truncated>"`
+  when over the cap on its own) beside the truncation marker, without its
+  fields.
+- C++: `registry()`, `dump()` and `pii_codes()` read fasten-core's
+  registry, and the `pii_in_detail` warning on stderr is fasten-core's
+  (`retention_class forced to SHORT (was LONG).`).
+- C++: each code has one source. `register_codes` for a code a loaded yaml
+  file holds throws `AuditCatalogError` (`duplicate code ... (already
+  loaded from <path>)`), and `codes::load` or `codes::reload` refuses a
+  file declaring a code another file or `register_codes` holds.
+- C++: `codes::load` and `codes::reload` read a file as YAML 1.2's core
+  schema reads it and fasten-core fills in its defaults: a number where a
+  string belongs, or `yes`, `no`, `on` or `off` for a bool, is refused
+  (`must be a string`, `must be a bool`), as is a key given twice.
+
 ### Changed: C++ builds its rows and checks its catalog through fasten-core
 
 - C++: `emit` builds its rows with `fasten_row_build`, `codes::load` and
-  `codes::reload` check yaml codes with `fasten_catalog_validate`, request
+  `codes::reload` load yaml codes with `fasten_catalog_load_doc` and
+  `fasten_catalog_reload`, request
   and sentinel ids come from `fasten_mint_id`, and log lines and details are
   redacted by `fasten_redact_opts` with its size cap and markers, so C++
   writes what Rust writes. The audit timestamp comes from fasten-core's
@@ -514,8 +559,7 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `Row::to_json()`. A log line keeps its envelope beside the marker, and a
   message over the cap through `fasten::log` or the spdlog, glog or
   Boost.Log shim is `"<truncated>"`. A missing, malformed, non-positive or
-  past-int64 value gives the default. The cap holds when fasten-core
-  refuses the redaction options.
+  past-2^64 value gives the default.
 - C++: the message of a `fasten::log` line is redacted, as a shim's is.
 - C++: log line fields fasten-core cannot redact (nesting past its limit)
   are the unredactable marker (`_redact_failed`, `_summary`).
@@ -530,8 +574,6 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   an `AuditCatalogError` naming the file, code and field.
 - C++: `emit` throws `std::invalid_argument` or `std::runtime_error`
   ("fasten: emit: ...") when fasten-core refuses to build the row.
-  Redaction options fasten-core refuses still give a row with every detail
-  value replaced and a `redact_failed` line.
 
 ### Fixed: fasten-core redaction keeps number tokens and strings as written
 
