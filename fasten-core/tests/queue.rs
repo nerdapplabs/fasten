@@ -759,6 +759,19 @@ fn replace_reports_install_incomplete() {
     assert_eq!(old_events, [("audit_drain_lost_at_stop".to_owned(), json!("stuck"))]);
 }
 
+/// A close while the old queue is retiring covers it: a row the old queue
+/// loses is in the close report.
+#[test]
+fn close_reports_rows_a_retiring_queue_lost() {
+    let old = open_pull(FAST);
+    submit(old, &row("stuck")).unwrap();
+    let new = open_pull_with(FAST, old).unwrap();
+    let report = close(new, 200).unwrap();
+    assert_eq!(report["lost_row_ids"], json!(["stuck"]));
+    drain_items(new);
+    drain_items(old);
+}
+
 /// A replaced queue that drains is retired quietly.
 #[test]
 fn replace_of_a_draining_queue_is_quiet() {

@@ -659,8 +659,9 @@ impl Queue {
     /// rows not stored by the deadline are reported lost. A pull-mode
     /// insert the pump still holds is settled late; a success is reported
     /// with `audit_drain_recovered_at_stop`. Queues this one is retiring
-    /// are closed within the same deadline. A second close waits for the
-    /// first, up to its own deadline, and returns its report.
+    /// are closed within the same deadline, and the rows they lose are in
+    /// the report. A second close waits for the first, up to its own
+    /// deadline, and returns its report.
     pub fn close(&self, timeout: Duration) -> StopReport {
         let timeout = timeout.min(MAX_WAIT);
         let deadline = Instant::now() + timeout;
@@ -686,7 +687,11 @@ impl Queue {
         }
         let retiring = lock(&self.retiring).clone();
         for old in retiring {
-            old.close(deadline.saturating_duration_since(Instant::now()));
+            for id in old.close(deadline.saturating_duration_since(Instant::now())).lost_row_ids {
+                if !report.lost_row_ids.contains(&id) {
+                    report.lost_row_ids.push(id);
+                }
+            }
         }
         {
             let mut r = lock(&self.retiring);

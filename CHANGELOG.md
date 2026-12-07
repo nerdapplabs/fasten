@@ -84,7 +84,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `audit_sync_fallback_failed`. `fasten_queue_close` returns by its
   deadline; a row the pump stores after that is reported with
   `audit_drain_recovered_at_stop`. Opening a queue with `replaces_id`
-  retires the old one as re-installing a drainer does.
+  retires the old one as re-installing a drainer does; a close meanwhile
+  reports the rows the old queue loses too.
 - fasten-core: `fasten_drainer_stats_json` and `fasten_queue_stats_json`
   report `lost_total` and `unstored_total`; queues add `events_dropped`, the
   sys events dropped once 10000 are waiting for the pump, which the
