@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use crate::drainer::{
     error_type, sqlstate_rejects_row, sys_line, Drainer, DrainerConfig, DrainerHooks, LateStored, Offer, OnFull,
-    StopReport, StoredRow, SysLog,
+    QueueStats, StopReport, StoredRow, SysLog,
 };
 use crate::error::Error;
 use crate::row::Row;
@@ -641,9 +641,14 @@ impl Queue {
         drained
     }
 
-    /// Stats as [`Drainer::stats`] gives them, with `events_dropped`.
+    /// Stats as [`Drainer::stats`] gives them.
+    pub fn stats(&self) -> QueueStats {
+        self.drainer.stats()
+    }
+
+    /// [`Queue::stats`] as JSON, with `events_dropped`.
     pub fn stats_json(&self) -> Result<String, Error> {
-        let mut v = serde_json::to_value(self.drainer.stats())?;
+        let mut v = serde_json::to_value(self.stats())?;
         if let Some(o) = v.as_object_mut() {
             o.insert("events_dropped".into(), lock(&self.shared.m).dropped_total.into());
         }
