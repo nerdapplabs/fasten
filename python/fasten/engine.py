@@ -1151,7 +1151,7 @@ class Engine:
         if stdout is not None and sealed.hash:
             try:
                 stdout.write_audit(sealed.to_dict())
-            except Exception as e:  # noqa: BLE001 — the row is stored; don't report it as failed
+            except Exception as e:  # noqa: BLE001  # the row is stored; don't report it as failed
                 self._note_lost_stdout_line("sealed", sealed.id, e)
 
     def _note_lost_stdout_line(self, which: str, row_id: str, exc: BaseException) -> None:
@@ -1269,7 +1269,7 @@ class Engine:
                     if item["kind"] == "closed":
                         return
                     self._handle(q, item, background=q.deadline is not None)
-                except Exception as e:  # noqa: BLE001 — the pump must keep pumping
+                except Exception as e:  # noqa: BLE001  # the pump must keep pumping
                     self._stdlib_logger.error("audit queue pump failed: %s",
                                               describe_error(e, q.redactor))
                     time.sleep(0.01)
@@ -1340,7 +1340,7 @@ class Engine:
             row = AuditRow.from_wire(wire)
             with q.insert_lock:
                 sealed = self._allocate_and_store(row, q.store, None)
-        except BaseException as e:  # noqa: BLE001 — a failed insert, never "stored"
+        except BaseException as e:  # noqa: BLE001  # a failed insert, never "stored"
             self._stdlib_logger.error("audit insert failed for row %s: %s", wire.get("id"),
                                       describe_error(e, q.redactor))
             self._settle(q, token, _settle_failure(e))
@@ -1370,7 +1370,7 @@ class Engine:
             fields.pop("timestamp", None)
             self._drainer_sys_log(fields.pop("level", "info"), fields.pop("event", ""), fields,
                                   via=q, persist=not q.past_deadline(), background=background)
-        except Exception as e:  # noqa: BLE001 — an event must not stop the pump
+        except Exception as e:  # noqa: BLE001  # an event must not stop the pump
             self._stdlib_logger.error(
                 "audit queue sys event failed: %s: %s",
                 json.dumps(q.redactor._redact_for_log(line), default=str),
@@ -1438,7 +1438,7 @@ class Engine:
         if old is not None:
             try:
                 self._open_queue(**old.install)
-            except Exception as e:  # noqa: BLE001 — emits then store inline (no queue)
+            except Exception as e:  # noqa: BLE001  # emits then store inline (no queue)
                 self._stdlib_logger.error("audit queue reopen after fork failed: %s",
                                           describe_error(e, self._redactor))
                 # Core has no queue in this process to report it, so the SDK does.
