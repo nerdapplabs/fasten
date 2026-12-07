@@ -17,12 +17,13 @@
 #![allow(clippy::missing_safety_doc)]
 
 use std::collections::HashMap;
-use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::ffi::{c_char, c_int, c_void, CStr, CString, OsString};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use napi::bindgen_prelude::{BigInt, ToNapiValue};
-use napi::{check_status, sys, Env, JsError, JsUnknown, NapiRaw};
+use napi::{check_status, sys, Env, JsError, JsObject, JsUnknown, NapiRaw};
 use napi_derive::napi;
 
 mod catalog;
@@ -30,7 +31,7 @@ mod pool;
 mod queue;
 
 // Links fasten-core, whose C ABI the declarations below name.
-use fasten_core as _;
+use fasten_core::FastenErrorCode;
 
 type Code = c_int;
 type Out = *mut *mut c_char;
@@ -40,7 +41,6 @@ extern "C" {
     fn fasten_chain_verify(rows: *const c_char, checkpoints: *const c_char, partial: c_int, out: Out, err: Out) -> Code;
     fn fasten_row_build(input: *const c_char, out: Out, err: Out) -> Code;
     fn fasten_redact_opts(input: *const c_char, options: *const c_char, out: Out, err: Out) -> Code;
-    fn fasten_redact_config(overrides: *const c_char, out: Out, err: Out) -> Code;
     fn fasten_redact_marker(kind: *const c_char, out: Out, err: Out) -> Code;
     fn fasten_mint_id(kind: *const c_char, service_id: *const c_char, out: Out, err: Out) -> Code;
 
@@ -470,11 +470,18 @@ pub fn redact_opts(env: Env, input: String, options: Option<String>) -> napi::Re
     pair(env, outcome)
 }
 
-/// The `fasten_redact_opts` options for the host's settings, the
-/// environment's filling what `overrides` leaves out.
+/// The `fasten_redact_opts` options for the host's settings, `vars` (the
+/// isolate's `process.env`) filling what `overrides` leaves out. A worker's
+/// `process.env` is its own copy, which the process environment the C ABI
+/// reads never sees.
 #[napi]
-pub fn redact_config(env: Env, overrides: String) -> napi::Result<JsUnknown> {
-    let outcome = cs(&overrides).and_then(|o| text(|out, e| unsafe { fasten_redact_config(o.as_ptr(), out, e) }));
+pub fn redact_config(env: Env, overrides: String, vars: JsObject) -> napi::Result<JsUnknown> {
+    let read = |name: &str| vars.get::<_, String>(name).ok().flatten().map(OsString::from);
+    let outcome = match catch_unwind(AssertUnwindSafe(|| fasten_core::redact::redact_config(Some(&overrides), &read))) {
+        Ok(Ok(json)) => Ok(Value::Text(Some(json))),
+        Ok(Err(e)) => Err((FastenErrorCode::from(&e) as Code, e.to_string())),
+        Err(_) => Err((ERR_UNKNOWN, "the call panicked".into())),
+    };
     pair(env, outcome)
 }
 

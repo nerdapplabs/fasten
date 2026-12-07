@@ -307,3 +307,31 @@ test('each worker thread keeps its own catalog', async () => {
         _clearCatalog();
     }
 });
+
+// A worker's process.env is its own copy, which fasten-core's reads of the
+// process environment never see.
+const LOG_IN_WORKER = `
+import { parentPort, workerData } from 'node:worker_threads';
+if (workerData.set) Object.assign(process.env, workerData.set);
+const { Engine } = await import(workerData.index);
+const lines = [];
+const e = new Engine();
+e.init({ serviceId: 's', nodeId: 'n', output: (l) => lines.push(l) });
+e.log.info('evt', { plainfield: 'kept-or-not', other: 'x' });
+parentPort.postMessage(JSON.parse(lines.at(-1)));
+`;
+
+test('a worker\'s own redaction settings in its process.env apply to its lines', async () => {
+    const index = new URL('../src/index.js', import.meta.url).href;
+    const inWorker = (opts, set) => new Promise((resolve, reject) => {
+        const w = new Worker(LOG_IN_WORKER, { eval: true, workerData: { index, set }, ...opts });
+        w.once('message', resolve);
+        w.once('error', reject);
+    });
+    const settings = { FASTEN_REDACT_KEYS: 'plainfield', FASTEN_REDACT_REPLACEMENT: '[gone]' };
+    const fromOption = await inWorker({ env: { ...process.env, ...settings } });
+    assert.equal(fromOption.plainfield, '[gone]');
+    assert.equal(fromOption.other, 'x');
+    const setInWorker = await inWorker({}, settings);
+    assert.equal(setInWorker.plainfield, '[gone]');
+});
