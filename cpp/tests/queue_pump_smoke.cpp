@@ -425,6 +425,39 @@ void sink_emits_with_queue_full() {
     std::cout << "sink emitting with the queue full: PASS\n";
 }
 
+// A sink that only wraps a store's insert is a custom sink: it returns no
+// row, so its rows get no sealed line.
+void custom_sink_writes_no_sealed_line() {
+    reset_state();
+    std::mutex mu;
+    std::vector<std::string> lines;
+    char path[] = "/tmp/fasten-pump-XXXXXX";
+    temp_db(path);
+    {
+        fasten::SqliteStore store(path);
+        fasten::set_audit_sink([&store](const fasten::Row& r) { store.insert(r); });
+        auto c = cfg();
+        c.output = [&](const std::string& line) {
+            std::lock_guard<std::mutex> lk(mu);
+            lines.push_back(line);
+        };
+        fasten::init(c);
+        fasten::ShutdownGuard guard;
+        const fasten::Row row = emit_one();
+        { bool flushed = fasten::flush(milliseconds(2000)); assert(flushed); (void)flushed; }
+        assert(fasten::queue_stats()->drained_total == 1);
+        fasten::shutdown();
+        std::lock_guard<std::mutex> lk(mu);
+        std::size_t mine = 0;
+        for (const auto& l : lines) {
+            if (l.find("\"id\":\"" + row.id + "\"") != std::string::npos) ++mine;
+        }
+        assert(mine == 1);
+    }
+    std::remove(path);
+    std::cout << "custom sink writes no sealed line: PASS\n";
+}
+
 FILE* g_exit_file = nullptr;
 
 // Runs in a child process: rows still queued when the process exits are
@@ -474,6 +507,7 @@ int main(int argc, char** argv) {
     flush_waits_for_sealed_lines();
     output_emits_from_sealed_line_with_queue_full();
     sink_emits_with_queue_full();
+    custom_sink_writes_no_sealed_line();
     std::cout << "\nALL QUEUE PUMP TESTS PASSED\n";
     return 0;
 }
