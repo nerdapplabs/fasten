@@ -71,6 +71,36 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `audit_queue_events_dropped` event also reports.
 - Rust: `queue_stats()` also reports `lost_total` and `unstored_total`.
 
+### Changed: Go redaction, catalog and queue run in fasten-core
+
+- Go: `Register`, `Load` and `Reload` hand codes to fasten-core, which
+  applies the defaults and checks for every SDK. A code declared in two
+  catalog files, or in a file and a `Register` call, is refused by `Load`
+  as well as `Reload`. Errors are fasten-core's and name the file, code and
+  field, as `fleet.codes.yaml:FLEET_X: high_volume must be a bool`.
+- Go: `Register`, `Load` and `Reload` write a warning to stderr for each
+  code whose `PiiInDetail` forces its retention class to short.
+- Go: `Meta` encodes to JSON with the catalog's keys (`id`, `domain`,
+  `retention_class`, ...).
+- Go: `MaxDetailBytesDefault` is removed; the size cap is fasten-core's,
+  64 KiB unless `FASTEN_MAX_DETAIL_BYTES` sets it, which may have
+  surrounding whitespace and a leading `+`.
+- Go: `Init` fails when `FASTEN_REDACT_KEYS` or `FASTEN_REDACT_REPLACEMENT`
+  is not valid UTF-8, and `RedactDetail` before `Init` applies the
+  `FASTEN_REDACT_*` variables.
+- Go: queue mode runs on a fasten-core queue. Over `SQLiteStore` and
+  `PostgresStore` fasten-core writes the rows itself; any other store is
+  written by a goroutine that pumps the queue. Drain events carry
+  fasten-core's error kind, `Store` or `RowRejected`.
+- Go: `Close` gives each queued row one more attempt and reports a row
+  that fails it lost; the row is not tried again after the queue stops.
+- Go: a re-`Init` returns without waiting for the old queue, which
+  fasten-core flushes for up to 5 s and closes within 2 s; `Flush` waits
+  for it.
+- Go: `Flush` returns once the events of the rows it drained are on the
+  sys stream.
+- Go: `QueueStats` adds `LostTotal`, `UnstoredTotal` and `EventsDropped`.
+
 ### Added: an option to send fasten's output lines somewhere other than stdout
 
 - All SDKs: a new option takes a function that receives each NDJSON line
