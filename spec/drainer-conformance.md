@@ -14,6 +14,8 @@ backoff on insert failures, and sys events that report its state.
 - The shared `fasten-core` C ABI (`libfasten_core.so` / `.dylib`) provides
   the implementation.
 - Python, Go and C++ bind to it over FFI (ctypes, cgo, `extern "C"`).
+  Python opens its queues in pull mode (§11): its stores are Python
+  objects, called on a Python pump thread.
 - Rust implements it natively and is the reference implementation.
 - JS and Swift each run their own in-process drainer loop in the host
   language, conforming to this spec, over fasten-core's stores.
@@ -126,7 +128,7 @@ the Swift drainer for a row its store refuses (`RowRejectedError`). Where
 they differ:
 
 - Python also takes any DB-API `DataError` or `IntegrityError` as a
-  rejected row, whatever its SQLSTATE.
+  rejected row, whatever its SQLSTATE, and settles it with `rejected`.
 - fasten-core also dead-letters a row with its own `monotonic_seq` when
   another row holds that seq on its node.
 
@@ -184,11 +186,12 @@ its message: a driver message can carry row values, SQL or the database
 host.
 The JS drainer records the error's name (its class name when it has none,
 or when a custom store's driver names it a bare `error`); the Rust SDK records the variant of its error, such as
-`AuditStoreInsert` or `AuditStoreRejected`. Python, Go and C++ drain
-through fasten-core over the C ABI, where the insert callback returns only
-a code, so their events carry fasten-core's `insert callback returned non-zero
-rc=<n>` in place of a type; the exception itself goes to their own logger,
-redacted. The Swift drainer does not follow this yet: it writes
+`AuditStoreInsert` or `AuditStoreRejected`. Python settles each insert
+of its pull-mode queue with the exception's class name as `error_type`, so
+its events carry that type. Go and C++ drain through fasten-core over the C
+ABI, where the insert callback returns only a code, so their events carry
+fasten-core's `insert callback returned non-zero rc=<n>` in place of a type.
+Each logs the exception itself to its own logger, redacted. The Swift drainer does not follow this yet: it writes
 `"<Type>: <message>"`.
 
 **`audit_drain_failed` fields:**

@@ -375,8 +375,8 @@ def test_sync_fallback_emits_sys_event_on_queue_mode_no_drainer():
         audit_store=_BrokenStore(),
         audit_store_failure_strategy="queue",
     )
-    # Uninstall drainer to force the sync fallback path.
-    eng._uninstall_drainer()
+    # Uninstall the queue to force the sync fallback path.
+    eng._uninstall_queue()
 
     captured: list = []
     t = fasten.transport()
@@ -417,7 +417,7 @@ def test_sync_fallback_marks_engine_degraded_even_for_adopter_store_without_noti
         audit_store=_AdopterStore(),
         audit_store_failure_strategy="queue",
     )
-    eng._uninstall_drainer()
+    eng._uninstall_queue()
 
     assert eng.audit_write_swallowed() is False
     fasten.emit(code="USER_CREATED", target="u-adopter")

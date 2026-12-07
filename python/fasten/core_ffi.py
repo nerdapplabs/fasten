@@ -1,4 +1,4 @@
-"""ctypes bindings to libfasten_core (redaction, code catalog, audit queue).
+"""ctypes bindings to libfasten_core (redaction, code catalog, audit queues).
 
 The library is looked up in this order: FASTEN_CORE_LIB, next to this file
 (wheel), ctypes.util.find_library("fasten_core"), then
@@ -50,26 +50,6 @@ def _find_lib() -> str:
     )
 
 
-# Declared here so _configure() can reference it at library-load time.
-InsertCallbackFn = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_char_p, ctypes.c_void_p)
-# Insert callback result: the store rejected the row; dead-letter it, no retry.
-INSERT_REJECTED = -1
-
-
-class EnqueueError(RuntimeError):
-    """fasten_drainer_enqueue refused the row; ``rc`` is the error code."""
-
-    def __init__(self, rc: int, msg: str) -> None:
-        super().__init__(f"fasten_drainer_enqueue: {msg}")
-        self.rc = rc
-
-
-# Receives one drainer sys event as a JSON line.
-SysLogCallbackFn = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_void_p)
-# Receives each row the drainer stored, as JSON.
-StoredRowCallbackFn = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_void_p)
-
-
 def _configure(lib: ctypes.CDLL) -> None:
     c_char_p = ctypes.c_char_p
     c_int    = ctypes.c_int
@@ -88,37 +68,11 @@ def _configure(lib: ctypes.CDLL) -> None:
     lib.fasten_row_build.restype  = c_int
     lib.fasten_row_build.argtypes = [c_char_p, ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p)]
 
-    lib.fasten_register_codes.restype  = c_int
-    lib.fasten_register_codes.argtypes = [c_char_p, c_char_p, ctypes.POINTER(c_char_p)]
-
     lib.fasten_registry_clear.restype  = None
     lib.fasten_registry_clear.argtypes = []
 
     lib.fasten_store_free_str.restype  = None
     lib.fasten_store_free_str.argtypes = [c_char_p]
-
-    lib.fasten_store_from_callback.restype  = vp
-    lib.fasten_store_from_callback.argtypes = [InsertCallbackFn, vp, ctypes.POINTER(c_char_p)]
-
-    lib.fasten_drainer_start.restype  = c_int
-    lib.fasten_drainer_start.argtypes = [
-        vp, c_char_p, SysLogCallbackFn, vp, StoredRowCallbackFn, vp, ctypes.POINTER(c_char_p),
-    ]
-
-    lib.fasten_drainer_enqueue.restype  = c_int
-    lib.fasten_drainer_enqueue.argtypes = [vp, c_char_p, ctypes.POINTER(c_char_p)]
-
-    lib.fasten_drainer_flush.restype  = c_int
-    lib.fasten_drainer_flush.argtypes = [
-        vp, ctypes.c_uint64, ctypes.POINTER(c_int), ctypes.POINTER(c_char_p),
-    ]
-
-    lib.fasten_drainer_stats_json.restype  = c_int
-    lib.fasten_drainer_stats_json.argtypes = [
-        vp, ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p)]
-
-    lib.fasten_drainer_close.restype  = None
-    lib.fasten_drainer_close.argtypes = [vp]
 
     lib.fasten_store_close.restype  = None
     lib.fasten_store_close.argtypes = [vp]
@@ -381,83 +335,44 @@ def registry_clear() -> None:
     get_lib().fasten_registry_clear()
 
 
-# Audit queue drainer
+# Queues (spec/drainer-conformance.md section 11)
 
-def store_from_callback(cb: "ctypes._FuncPointer") -> ctypes.c_void_p:
-    """Create a FastenStore* backed by a Python insert callback."""
-    lib = get_lib()
-    err = ctypes.c_char_p(None)
-    ptr = lib.fasten_store_from_callback(cb, None, ctypes.byref(err))
-    if ptr is None:
-        msg = err.value.decode("utf-8", errors="replace") if err.value else "unknown"
-        raise RuntimeError(f"fasten_store_from_callback: {msg}")
-    return ptr
+def queue_open_pull(config: dict[str, Any], replaces: int = 0) -> int:
+    qid = ctypes.c_uint64(0)
+    _call_no_out(get_lib().fasten_queue_open_pull, json.dumps(config).encode(), replaces,
+                 ctypes.byref(qid))
+    return qid.value
 
 
-def drainer_install(
-    handle: ctypes.c_void_p,
-    capacity: int,
-    retry_initial_ms: int,
-    retry_max_ms: int,
-    retry_jitter: bool,
-    max_attempts: int,
-    sys_log: Any = None,
-) -> None:
-    """``sys_log``, a SysLogCallbackFn, receives the drainer's sys events
-    instead of stderr. The caller keeps it alive until drainer_close."""
-    # 0 means the default, as fasten.init_config documents: left out.
-    settings = {"capacity": capacity, "retry_initial_ms": retry_initial_ms,
-                "retry_max_ms": retry_max_ms, "max_attempts": max_attempts}
-    config = json.dumps({**{k: v for k, v in settings.items() if v},
-                         "retry_jitter": bool(retry_jitter)})
-    # A function-pointer argument takes a NULL instance of its type, not None.
-    _call_no_out(get_lib().fasten_drainer_start,
-                 handle, config.encode(), sys_log or SysLogCallbackFn(), None,
-                 StoredRowCallbackFn(), None)
+def queue_submit(qid: int, row_json: str) -> dict[str, Any]:
+    return cast(dict[str, Any], json.loads(
+        _call_out_str(get_lib().fasten_queue_submit, qid, row_json.encode())))
 
 
-def drainer_enqueue(handle: ctypes.c_void_p, row_json: str) -> None:
-    lib = get_lib()
-    err = ctypes.c_char_p(None)
-    rc  = lib.fasten_drainer_enqueue(handle, row_json.encode("utf-8"), ctypes.byref(err))
-    if rc != 0:
-        msg = err.value.decode("utf-8", errors="replace") if err.value else f"rc={rc}"
-        if err.value:
-            lib.fasten_store_free_str(err)
-        raise EnqueueError(rc, msg)
-    if err.value:
-        lib.fasten_store_free_str(err)
+def queue_next(qid: int, timeout_ms: int) -> dict[str, Any]:
+    return cast(dict[str, Any], json.loads(
+        _call_out_str(get_lib().fasten_queue_next, qid, timeout_ms)))
 
 
-def drainer_flush(handle: ctypes.c_void_p, timeout_ms: int) -> bool:
-    lib = get_lib()
+def queue_settle(qid: int, token: int, result: dict[str, Any]) -> None:
+    _call_no_out(get_lib().fasten_queue_settle, qid, token, json.dumps(result).encode())
+
+
+def queue_flush(qid: int, timeout_ms: int) -> bool:
+    """Whether the queue drained within ``timeout_ms`` (0 waits without limit)."""
     drained = ctypes.c_int(0)
-    err     = ctypes.c_char_p(None)
-    rc = lib.fasten_drainer_flush(handle, timeout_ms, ctypes.byref(drained), ctypes.byref(err))
-    msg = err.value.decode("utf-8", errors="replace") if err.value else f"rc={rc}"
-    if err.value:
-        lib.fasten_store_free_str(err)
-    if rc != 0:
-        raise RuntimeError(f"fasten_drainer_flush: {msg}")
+    _call_no_out(get_lib().fasten_queue_flush, qid, timeout_ms, ctypes.byref(drained))
     return bool(drained.value)
 
 
-def drainer_stats_json(handle: ctypes.c_void_p) -> Optional[str]:
-    lib  = get_lib()
-    out  = ctypes.c_char_p(None)
-    err  = ctypes.c_char_p(None)
-    rc   = lib.fasten_drainer_stats_json(handle, ctypes.byref(out), ctypes.byref(err))
-    if err.value:
-        lib.fasten_store_free_str(err)
-    if rc != 0 or out.value is None:
-        return None
-    result = out.value.decode("utf-8")
-    lib.fasten_store_free_str(out)
-    return result
+def queue_stats(qid: int) -> dict[str, Any]:
+    return cast(dict[str, Any], json.loads(_call_out_str(get_lib().fasten_queue_stats_json, qid)))
 
 
-def drainer_close(handle: ctypes.c_void_p) -> None:
-    get_lib().fasten_drainer_close(handle)
+def queue_close(qid: int, timeout_ms: int) -> dict[str, Any]:
+    """Close within ``timeout_ms``; returns ``{"stopped", "lost_row_ids"}``."""
+    return cast(dict[str, Any], json.loads(
+        _call_out_str(get_lib().fasten_queue_close, qid, timeout_ms)))
 
 
 def store_close(handle: ctypes.c_void_p) -> None:

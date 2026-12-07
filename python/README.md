@@ -196,14 +196,14 @@ SQLSTATE class 22, 23 or 54 error. `emit()` returns the row before it is stored,
 `AuditStoreError` and return the sealed row. `fasten.queue_stats()` and
 `fasten.flush()` complete the public surface.
 `fasten.close(timeout=5.0)` stops the drainer on shutdown (the exit hook
-calls it): it flushes for half of `timeout`, then stores the rows still
-held. It returns within about `timeout`, reports rows not stored by then
+calls it): it flushes for half of `timeout`, then closes the queue, which
+gives each row still queued one more try. It returns within about `timeout`, reports rows not stored by then
 as `audit_drain_lost_at_stop`, and returns False if any row was lost.
 A row reported lost may still be stored by a call left running; that is
 reported as `audit_drain_recovered_at_stop` unless the process has exited
 by then. A
 store call still running at that point is left behind on its thread
-(`fasten-store`), not interrupted, and does not hold up or affect
+(`fasten-queue`), not interrupted, and does not hold up or affect
 interpreter exit: the exit status and other atexit hooks are unchanged.
 Re-running `fasten.init()` waits at most 10 s for the drainer it replaces
 in the same way, and emits `audit_drain_install_incomplete` if that
