@@ -6,7 +6,7 @@ use super::util::{read_opt, read_req, set_error, write_to_buf, write_err_to_buf}
 use super::guarded;
 use crate::{
     error::{Error, FastenErrorCode},
-    redact::{custom_redactor, redact_with, ExtraValuePattern, RedactOptions},
+    redact::{custom_redactor, marker_json, redact_config_from_env, redact_marked, ExtraValuePattern, Marker, RedactOptions},
 };
 
 /// Redact a JSON value using the global default key-pattern + value-shape rules.
@@ -165,11 +165,15 @@ pub unsafe extern "C" fn fasten_redact_full(
 }
 
 fn redact_with_options(input: &str, options_json: Option<&str>) -> Result<String, Error> {
+    redact_marked_with_options(input, options_json).map(|(out, _)| out)
+}
+
+fn redact_marked_with_options(input: &str, options_json: Option<&str>) -> Result<(String, Marker), Error> {
     let opts: RedactOptions = match options_json {
         Some(json) if !json.is_empty() => serde_json::from_str(json)?,
         _ => RedactOptions::default(),
     };
-    redact_with(input, &opts)
+    redact_marked(input, &opts)
 }
 
 /// Redact a JSON value with options given as one JSON object:
@@ -227,6 +231,81 @@ pub unsafe extern "C" fn fasten_redact_opts_buf(
     match r {
         Ok(json)      => write_to_buf(out_buf, buf_len as usize, &json),
         Err((c, msg)) => write_err_to_buf(out_err_buf, err_buf_len as usize, &msg, c),
+    }
+}
+
+/// `fasten_redact_opts`, and in `*out_marker` which marker, if any, the
+/// output is: 0 none, 1 the truncation marker, 2 the unredactable marker.
+/// `out_marker` may be NULL; it is left alone on error.
+#[no_mangle]
+pub unsafe extern "C" fn fasten_redact_opts_marked(
+    in_json:      *const c_char,
+    options_json: *const c_char,
+    out_json:     *mut *mut c_char,
+    out_marker:   *mut i32,
+    out_err:      *mut *mut c_char,
+) -> FastenErrorCode {
+    match guarded(|| redact_marked_with_options(read_req(in_json)?, read_opt(options_json)?)) {
+        Ok((json, marker)) => {
+            if !out_marker.is_null() {
+                *out_marker = marker as i32;
+            }
+            set_error(out_json, &json);
+            FastenErrorCode::Ok
+        }
+        Err((code, msg)) => {
+            set_error(out_err, &msg);
+            code
+        }
+    }
+}
+
+/// The `fasten_redact_opts` options for a host's redaction settings:
+/// `overrides_json` merged over the `FASTEN_REDACT_*` variables and
+/// `FASTEN_MAX_DETAIL_BYTES`. See the header for the rules.
+#[no_mangle]
+pub unsafe extern "C" fn fasten_redact_config(
+    overrides_json:   *const c_char,
+    out_options_json: *mut *mut c_char,
+    out_err:          *mut *mut c_char,
+) -> FastenErrorCode {
+    if out_options_json.is_null() {
+        set_error(out_err, "out_options_json is NULL");
+        return FastenErrorCode::ErrNullArg;
+    }
+    match guarded(|| redact_config_from_env(read_opt(overrides_json)?)) {
+        Ok(json) => {
+            set_error(out_options_json, &json);
+            FastenErrorCode::Ok
+        }
+        Err((code, msg)) => {
+            set_error(out_err, &msg);
+            code
+        }
+    }
+}
+
+/// The JSON of a marker a host writes itself: `"unredactable"` or
+/// `"truncated"`. See the header.
+#[no_mangle]
+pub unsafe extern "C" fn fasten_redact_marker(
+    kind:     *const c_char,
+    out_json: *mut *mut c_char,
+    out_err:  *mut *mut c_char,
+) -> FastenErrorCode {
+    if out_json.is_null() {
+        set_error(out_err, "out_json is NULL");
+        return FastenErrorCode::ErrNullArg;
+    }
+    match guarded(|| marker_json(read_req(kind)?)) {
+        Ok(json) => {
+            set_error(out_json, &json);
+            FastenErrorCode::Ok
+        }
+        Err((code, msg)) => {
+            set_error(out_err, &msg);
+            code
+        }
     }
 }
 

@@ -6,6 +6,69 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ## [Unreleased]
 
+### Added: fasten-core redaction settings, envelope and markers
+
+- fasten-core: `fasten_redact_opts` takes `"max_bytes": "env"`, which reads
+  `FASTEN_MAX_DETAIL_BYTES` at each call (an optional `+` and digits for 1
+  to 2^64 - 1 after trimming whitespace; anything else is 65536), and
+  `"envelope"` (`"sys"`, `"api"` or a list of fields), which keeps a sys
+  or api row's envelope beside the truncation marker as
+  `spec/persistent-streams.md` section 1.3 has it.
+- fasten-core: `fasten_redact_config` resolves a host's explicit
+  redaction settings over `FASTEN_REDACT_KEYS`,
+  `FASTEN_REDACT_REPLACEMENT`, `FASTEN_REDACT_NUMBERS` and
+  `FASTEN_MAX_DETAIL_BYTES`, compiles its value patterns once and returns
+  the options for `fasten_redact_opts`; a bad pattern or a replacement that
+  is not UTF-8 is an error naming the field.
+- fasten-core: `fasten_redact_opts_marked` reports which marker, if any,
+  the output is, and `fasten_redact_marker` returns the unredactable marker
+  and the `"<truncated>"` envelope event.
+
+### Added: fasten-core catalog documents, reload and register results
+
+- fasten-core: `fasten_catalog_load_doc` and `fasten_catalog_reload` take
+  catalog documents (a codes yaml file parsed to JSON) and apply the file
+  format: a required top-level `domain`, file and per-entry defaults, and
+  refusal of a code declared in two files or in a file and a register call.
+  A reload swaps every file code in one step, keeps register codes, drops
+  codes no longer in any file, and on error keeps the catalog it had.
+- fasten-core: `fasten_register_codes_ex` registers and returns the codes as
+  stored with a warning for each code whose `pii_in_detail` forces its
+  retention class to `short`; `fasten_registry_pii_codes` lists the codes
+  whose rows may carry personal data.
+- fasten-core: a code's Meta field of the wrong type, or a required one
+  missing, is refused with a message naming the code and the field, as
+  `register: code "X": severity must be a string`.
+- fasten-core: `fasten_row_build` without `meta` uses the registered Meta
+  of `code`, and refuses a code not registered.
+
+### Added: fasten-core queues addressed by id
+
+- fasten-core: `fasten_queue_open`, `fasten_queue_open_pull`,
+  `fasten_queue_submit`, `fasten_queue_next`, `fasten_queue_settle`,
+  `fasten_queue_flush`, `fasten_queue_stats_json` and `fasten_queue_close`
+  run the drainer as a queue named by a `uint64_t` id that is never reused.
+  A queue never calls back into the host: sys events, stored rows and
+  inserts wait until the host's pump thread takes them with
+  `fasten_queue_next`. A call on a closed or unknown id fails with
+  `FASTEN_ERR_DRAINER_STOPPED`.
+- fasten-core: a pull-mode queue drains into a store in the host language.
+  The pump writes each row and settles its token, and fasten-core keeps the
+  retry, backoff, dead-letter and drain events. A settle with SQLSTATE
+  class 22, 23 or 54, a SQLite constraint or mismatch code, or
+  `"rejected":true` dead-letters the row at once.
+- fasten-core: a row submitted while a queue closes is stored inline, with
+  `audit_drain_abandoned` then `audit_drain_stored_inline` or
+  `audit_sync_fallback_failed`. `fasten_queue_close` returns by its
+  deadline; a row the pump stores after that is reported with
+  `audit_drain_recovered_at_stop`. Opening a queue with `replaces_id`
+  retires the old one as re-installing a drainer does.
+- fasten-core: `fasten_drainer_stats_json` and `fasten_queue_stats_json`
+  report `lost_total` and `unstored_total`; queues add `events_dropped`, the
+  sys events dropped once 10000 are waiting for the pump, which the
+  `audit_queue_events_dropped` event also reports.
+- Rust: `queue_stats()` also reports `lost_total` and `unstored_total`.
+
 ### Added: an option to send fasten's output lines somewhere other than stdout
 
 - All SDKs: a new option takes a function that receives each NDJSON line

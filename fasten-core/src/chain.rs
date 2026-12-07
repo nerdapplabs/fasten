@@ -100,6 +100,16 @@ impl JsonString {
         })
     }
 
+    /// The first `n` code points, an unpaired surrogate counted as one.
+    #[must_use]
+    pub fn prefix(&self, n: usize) -> JsonString {
+        let mut out = JsonString::default();
+        for code in self.code_points().take(n) {
+            out.push_code(code);
+        }
+        out
+    }
+
     fn push_str(&mut self, s: &str) {
         self.0.extend_from_slice(s.as_bytes());
     }

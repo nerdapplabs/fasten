@@ -76,6 +76,35 @@ pub enum Error {
     #[error("register: code {0:?}: {1}={2:?} is not one of {{{3}}}")]
     InvalidMetaValue(String, &'static str, String, &'static str),
 
+    /// A code's Meta is not an object, lacks a required field, or has a
+    /// field of the wrong type: the key, then the fault naming the field.
+    #[error("register: code {0:?}: {1}")]
+    MetaField(String, String),
+
+    /// A code already in the registry from a catalog document, or from a
+    /// register call tagged with another source: the key, the source.
+    #[error("register: duplicate code {0:?} (already loaded from {1})")]
+    DuplicateFrom(String, String),
+
+    /// A catalog document or reload set breaks the file format; the text
+    /// names the source and, for an entry, the code.
+    #[error("{0}")]
+    CatalogDoc(String),
+
+    /// A catalog document declares a code another document or a register
+    /// call already holds; the text names both sources.
+    #[error("{0}")]
+    CatalogDuplicate(String),
+
+    /// A catalog document's code refused by the register checks: the
+    /// document's source, then the refusal, whose error code it keeps.
+    #[error("{0}: {1}")]
+    InSource(String, Box<Error>),
+
+    /// `fasten_row_build` without a `meta` for a code not in the registry.
+    #[error("row: code {0:?} is not registered; register it or pass \"meta\"")]
+    UnknownCode(String),
+
     /// `fasten_drainer_enqueue` called with no drainer installed.
     #[error("no drainer installed; call fasten_drainer_start first")]
     DrainerNotInstalled,
@@ -83,6 +112,11 @@ pub enum Error {
     /// The drainer is stopping, so the row was not queued.
     #[error("drainer stopped; row not queued")]
     DrainerStopped,
+
+    /// A queue call out of turn: a second pump, or a settle for a token
+    /// that is not outstanding.
+    #[error("{0}")]
+    QueueMisuse(&'static str),
 
     /// A drain thread a timed-out close left inside a store call is still
     /// running on this store, so no new drainer starts.
@@ -163,6 +197,15 @@ pub enum Error {
     /// open takes.
     #[error("open options: {0}")]
     BadOption(String),
+
+    /// `fasten_redact_config` refused its overrides or the environment:
+    /// the message names the field or variable.
+    #[error("redact config: {0}")]
+    RedactConfig(String),
+
+    /// `fasten_redact_marker` was asked for a kind it does not have.
+    #[error("unknown marker kind {0:?}: expected \"unredactable\" or \"truncated\"")]
+    UnknownMarkerKind(String),
 }
 
 impl From<crate::chain::ChainError> for Error {
@@ -223,9 +266,17 @@ impl From<&Error> for FastenErrorCode {
             Error::DuplicateInBatch(_) => FastenErrorCode::ErrDuplicateCode,
             // A field value the catalog's schema refuses.
             Error::InvalidMetaValue(..) => FastenErrorCode::ErrBadJson,
+            Error::MetaField(..)       => FastenErrorCode::ErrBadJson,
+            Error::DuplicateFrom(..)   => FastenErrorCode::ErrDuplicateCode,
+            Error::CatalogDoc(_)       => FastenErrorCode::ErrBadJson,
+            Error::CatalogDuplicate(_) => FastenErrorCode::ErrDuplicateCode,
+            Error::InSource(_, inner)  => FastenErrorCode::from(inner.as_ref()),
+            Error::UnknownCode(_)      => FastenErrorCode::ErrBadJson,
             Error::DrainerNotInstalled => FastenErrorCode::ErrNullArg,
             Error::DrainerStopped      => FastenErrorCode::ErrDrainerStopped,
             Error::DrainerStillRunning => FastenErrorCode::ErrDrainerStopped,
+            // An invalid argument, like a NULL or non-UTF-8 one.
+            Error::QueueMisuse(_)      => FastenErrorCode::ErrNullArg,
             // A negative rc is the host saying the row itself was refused.
             Error::CallbackFailed(rc) if *rc < 0 => FastenErrorCode::ErrRowRejected,
             Error::CallbackFailed(_)   => FastenErrorCode::ErrBackend,
@@ -245,6 +296,8 @@ impl From<&Error> for FastenErrorCode {
             Error::Random(_)           => FastenErrorCode::ErrBackend,
             // An invalid argument, like a NULL or non-UTF-8 one.
             Error::UnknownIdKind(_)    => FastenErrorCode::ErrNullArg,
+            Error::RedactConfig(_)     => FastenErrorCode::ErrBadJson,
+            Error::UnknownMarkerKind(_) => FastenErrorCode::ErrNullArg,
             // A row the database can never take (a constraint, a data
             // error, a size limit): refused, not retried, as the drainer
             // treats it.
