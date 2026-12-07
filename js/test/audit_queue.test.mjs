@@ -3,11 +3,12 @@
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-    init, emit, register, registry as _reg,
+    init, emit, register, _clearCatalog,
     AuditStoreError, queueStats, flush, close, defaultEngine,
 } from '../src/index.js';
 import { DatabaseSync } from 'node:sqlite';
-import { uninstallDrainer, activeDrainer, rejectsRow } from '../src/audit_queue.js';
+import { AuditQueueDrainer, uninstallDrainer, settleFailure } from '../src/audit_queue.js';
+import { native } from '../src/native.js';
 import { SqliteStore } from '../src/store/sqlite.js';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -64,7 +65,7 @@ const TEST_META = {
 
 beforeEach(async () => {
     await defaultEngine.resetForTests();
-    _reg().clear();
+    _clearCatalog();
     register('user', TEST_META);
 });
 
@@ -171,16 +172,43 @@ test('a rejected row is dead-lettered at once', async () => {
     assert.equal(queueStats().dead_lettered_total, 1);
 });
 
-test('rejectsRow reads the SQLSTATE class', () => {
-    for (const code of ['22021', '23505', '54000', 'SQLITE_CONSTRAINT', 'SQLITE_CONSTRAINT_UNIQUE', 'SQLITE_MISMATCH']) {
-        assert.equal(rejectsRow({ code }), true, code);
-    }
-    for (const code of ['08006', '40001', '42501', '42P01', '53300', '57P01', 'SQLITE_BUSY', 'ECONNRESET', undefined, 54000]) {
-        assert.equal(rejectsRow({ code }), false, String(code));
-    }
+// One row per code through a queue that tries a row at most twice:
+// returns how many attempts the rows took and how many were dead-lettered.
+async function attemptsFor(codes) {
+    let attempts = 0;
+    const store = {
+        insert(row) {
+            attempts++;
+            throw Object.assign(new Error('refused'), codes[Number(row.target)]);
+        },
+    };
+    _initQueue(store, {
+        queueRetryInitialMs: 1, queueRetryMaxMs: 1, queueRetryJitter: false, queueDrainMaxAttempts: 2,
+    });
+    for (let i = 0; i < codes.length; i++) emit({ code: 'USER_CREATED', target: String(i) });
+    assert.equal(await flush(5000), true);
+    return { attempts, dead: queueStats().dead_lettered_total };
+}
+
+test('fasten-core reads the SQLSTATE class and SQLite codes a store error carries', async () => {
+    const rejected = ['22021', '23505', '54000', 'SQLITE_CONSTRAINT', 'SQLITE_CONSTRAINT_UNIQUE', 'SQLITE_MISMATCH']
+        .map((code) => ({ code }));
+    assert.deepEqual(await attemptsFor(rejected), { attempts: rejected.length, dead: rejected.length });
+    await defaultEngine.resetForTests();
+    const retried = ['08006', '40001', '42501', '42P01', '53300', '57P01', 'SQLITE_BUSY', 'ECONNRESET', undefined, 54000]
+        .map((code) => ({ code }));
+    assert.deepEqual(await attemptsFor(retried), { attempts: 2 * retried.length, dead: retried.length });
 });
 
-test('rejectsRow reads node:sqlite\'s extended result code', () => {
+test('a store error is settled by its type and driver fields, never its message', () => {
+    class DriverError extends Error { name = 'DriverError'; }
+    const err = Object.assign(new DriverError('value alice@example.com'), { code: '23505' });
+    assert.deepEqual(settleFailure(err), { ok: false, error_type: 'DriverError', sqlstate: '23505' });
+    assert.deepEqual(settleFailure({ code: 'SQLITE_CONSTRAINT_UNIQUE' }).sqlite_code, 19);
+    assert.deepEqual(settleFailure({ code: 'ERR_SQLITE_ERROR', errcode: 2067 }).sqlite_code, 2067);
+});
+
+test('node:sqlite\'s extended result code reaches fasten-core', () => {
     const db = new DatabaseSync(':memory:');
     db.exec('CREATE TABLE t (a TEXT NOT NULL, b INTEGER CHECK (b > 0))');
     for (const sql of ['INSERT INTO t VALUES (NULL, 1)', 'INSERT INTO t VALUES (\'x\', 0)']) {
@@ -192,7 +220,7 @@ test('rejectsRow reads node:sqlite\'s extended result code', () => {
         }
         assert.equal(err.code, 'ERR_SQLITE_ERROR');
         assert.equal(err.errcode & 0xff, 19);
-        assert.equal(rejectsRow(err), true, sql);
+        assert.equal(settleFailure(err).sqlite_code, err.errcode, sql);
     }
     let noTable;
     try {
@@ -200,7 +228,7 @@ test('rejectsRow reads node:sqlite\'s extended result code', () => {
     } catch (e) {
         noTable = e;
     }
-    assert.equal(rejectsRow(noTable), false);
+    assert.equal(settleFailure(noTable).sqlite_code & 0xff, 1);
     db.close();
 });
 
@@ -777,14 +805,10 @@ test('close keeps to its timeout while a re-init is stopping the old drainer', a
     await captureSys(async () => {
         _initQueue(store);
         emit({ code: 'USER_CREATED', target: 'u-1' });
-        const old = activeDrainer();
         _initQueue(new RecordingStore());
-        // The re-init's 5 s flush times out and it starts its own stop.
-        const deadline = Date.now() + 8000;
-        while (!old._stopped && Date.now() < deadline) {
-            await new Promise(r => setTimeout(r, 20));
-        }
-        assert.ok(old._stopped);
+        // The re-init's 5 s flush times out and fasten-core starts closing
+        // the old queue.
+        await new Promise(r => setTimeout(r, 5200));
         const t0 = Date.now();
         closed = await close(300);
         assert.ok(Date.now() - t0 < 1000, `close took ${Date.now() - t0} ms`);
@@ -825,7 +849,54 @@ test('queueCapacity 0 means the default, as in the other SDKs', async () => {
     assert.equal(queueStats().capacity, 100);
 });
 
-// fasten-core's drain thread waits on the JS thread for each insert.
+// fasten-core's queue hands each insert to the JS thread through its pump.
+
+test('a closed queue\'s id is stale: put, stats, flush, stop and settle say so', async () => {
+    const q = new AuditQueueDrainer({ store: new RecordingStore(), sysLog: () => {} });
+    assert.equal(await q.stop(1000), true);
+    await q.done;
+    assert.equal(q.put({ id: 'x' }), false);
+    assert.equal(q.stats(), null);
+    assert.equal(await q.flush(1000), true);
+    assert.equal(await q.stop(1000), true);
+    assert.equal(native().queueSettle(q._h, 1, '{"ok":true}'), 10);
+});
+
+test('an insert that settles after a bounded close is reported recovered, and the queue then closes', async () => {
+    let release;
+    const store = { insert: () => new Promise((r) => { release = r; }) };
+    let row;
+    let q;
+    const captured = await captureSys(async () => {
+        _initQueue(store);
+        q = defaultEngine._drainer;
+        row = emit({ code: 'USER_CREATED', target: 'u-1' });
+        while (!release) await new Promise((r) => setTimeout(r, 5));
+        assert.equal(await uninstallDrainer(100), false);
+        release();
+        await q.done;
+    });
+    const lost = captured.filter((r) => r.event === 'audit_drain_lost_at_stop' && r.row_id === row.id);
+    const back = captured.filter((r) => r.event === 'audit_drain_recovered_at_stop');
+    assert.equal(lost.length, 1);
+    assert.deepEqual(back.map((r) => r.row_ids), [[row.id]]);
+});
+
+test('a re-init while an insert is in flight stores the row and opens a new queue', async () => {
+    const a = new SlowStore(50);
+    const b = new RecordingStore();
+    _initQueue(a);
+    const old = defaultEngine._drainer;
+    emit({ code: 'USER_CREATED', target: 'old' });
+    await new Promise((r) => setTimeout(r, 10));
+    _initQueue(b);
+    assert.notEqual(defaultEngine._drainer, old);
+    emit({ code: 'USER_CREATED', target: 'new' });
+    assert.equal(await flush(2000), true);
+    await old.done;
+    assert.deepEqual(a.rows.map((r) => r.target), ['old']);
+    assert.deepEqual(b.rows.map((r) => r.target), ['new']);
+});
 
 test('a store that throws synchronously is retried, and a refused row dead-lettered at once', async () => {
     const { AuditRowRejectedError } = await import('../src/index.js');
