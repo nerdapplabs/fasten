@@ -93,7 +93,9 @@ public enum Fasten {
     ///                thread that wrote the line: the emitting thread for a
     ///                row, the queue's background threads for its sealed
     ///                lines and events. An emit from it while the queue is
-    ///                full is stored inline. `nil` writes to stdout.
+    ///                full waits for a free slot when called for a sealed
+    ///                line, and is stored inline when called for an event.
+    ///                `nil` writes to stdout.
     public static func configure(
         serviceID: String,
         nodeID: String,

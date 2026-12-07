@@ -778,6 +778,52 @@ final class SealedLineTests: FastenTestCase {
         try assertTwoLinesPerEmit(.queue)
     }
 
+    func testFlushWaitsForASlowSealedLine() throws {
+        try CodeRegistry.shared.register("user", userCreated)
+        let engine = Engine()
+        let lines = Lines()
+        engine.configure(serviceID: "svc", nodeID: "node", store: try SQLiteStore(path: ":memory:"),
+                         output: { line in
+            if line.contains("\"canonical_form_id\"") { Thread.sleep(forTimeInterval: 0.3) }
+            lines.add(line)
+        })
+        try engine.emit(code: "USER_CREATED", target: "r0", actor: "a")
+        XCTAssertTrue(engine.flush(timeout: 3))
+        XCTAssertEqual(lines.audit.filter { isSealed($0.obj) }.count, 1, "\(lines.all)")
+        XCTAssertTrue(engine.close(timeout: 2))
+    }
+
+    // The sealed line goes out after the row's slot is freed, so an emit
+    // from the output there with the queue full does not wait on itself.
+    func testEmitFromASealedLineWithTheQueueFullDoesNotWaitOnItself() throws {
+        try CodeRegistry.shared.register("user", userCreated)
+        let engine = Engine()
+        let lines = Lines()
+        let fired = Lines()
+        engine.configure(serviceID: "svc", nodeID: "node", store: try SQLiteStore(path: ":memory:"),
+                         queueCapacity: 1, output: { line in
+            lines.add(line)
+            guard line.contains("\"target\":\"r0\""), line.contains("\"canonical_form_id\""),
+                  fired.all.isEmpty else { return }
+            fired.add(line)
+            // Another thread takes the slot the row freed first.
+            DispatchQueue.global().async { try? engine.emit(code: "USER_CREATED", target: "other", actor: "a") }
+            Thread.sleep(forTimeInterval: 0.2)
+            try? engine.emit(code: "USER_CREATED", target: "nested", actor: "a")
+        })
+        try engine.emit(code: "USER_CREATED", target: "r0", actor: "a")
+        XCTAssertTrue(engine.flush(timeout: 3), "\(lines.all)")
+        // The other rows were queued after the first flush began.
+        let deadline = Date().addingTimeInterval(3)
+        while lines.audit.filter({ !isSealed($0.obj) }).count < 3, Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertTrue(engine.flush(timeout: 3), "\(lines.all)")
+        let sealed = lines.audit.filter { isSealed($0.obj) }.compactMap { $0.obj["target"] as? String }
+        XCTAssertEqual(sealed.sorted(), ["nested", "other", "r0"], "\(lines.all)")
+        XCTAssertTrue(engine.close(timeout: 2))
+    }
+
     func testSealedLinesVerifyWithFastenCore() throws {
         for strategy in [FailureStrategy.raise, .queue] {
             let (engine, lines) = engine(store: try SQLiteStore(path: ":memory:"), strategy: strategy)

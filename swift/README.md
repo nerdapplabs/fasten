@@ -102,8 +102,9 @@ function that takes each line: one JSON object, without a newline. It
 receives every line the SDK would print, its own events included, on the
 thread that wrote the line: the emitting thread for a row, the queue's
 background threads for its sealed lines and events. Keep it fast: a slow
-one holds up that thread. An emit from it while the queue is full is
-stored inline rather than queued.
+one holds up that thread. An emit from it while the queue is full waits
+for a free slot when called for a sealed line, and is stored inline when
+called for an event.
 
 ```swift
 try Fasten.configure(serviceID: "api", nodeID: "node-1", output: { shipper.send($0) })

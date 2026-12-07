@@ -153,6 +153,7 @@ final class QueueDrainer: @unchecked Sendable {
 
     private func drainEvents(until deadline: Date) {
         pump.drain(until: deadline)
+        pump.awaitSealed(until: deadline)
         let old = lock.withLock { () -> [QueueDrainer] in
             retiring.removeAll { $0.pump.finished }
             return retiring
@@ -185,6 +186,9 @@ private final class Pump: @unchecked Sendable {
     private var holder: Thread?
     private var waiting = 0
     private var done = false
+    private let sealedLines = DispatchQueue(label: "fasten-queue-sealed")
+    private var unsealed = 0           // stored rows whose sealed line is not written yet
+    private var sealer: Thread?        // the thread writing one
 
     init(id: UInt64, store: any AuditStore,
          sysLog: @escaping (String, String, [String: Any]) -> Void,
@@ -221,10 +225,20 @@ private final class Pump: @unchecked Sendable {
         let reentrant = guarded { holder === Thread.current }
         guard reentrant || acquire(until: deadline, yielding: false) else { return }
         defer { if !reentrant { release() } }
-        while true {
+        while Date() < deadline {
             let item = take(waitMs: 0)
             if case .timeout = item { return }
             if !handle(item) { return }
+        }
+    }
+
+    /// Waits for the sealed lines of the rows already settled, unless
+    /// called from one's output.
+    func awaitSealed(until deadline: Date) {
+        cond.lock()
+        defer { cond.unlock() }
+        while unsealed > 0, sealer !== Thread.current, Date() < deadline {
+            _ = cond.wait(until: min(deadline, Date().addingTimeInterval(0.1)))
         }
     }
 
@@ -311,14 +325,29 @@ private final class Pump: @unchecked Sendable {
             settle(token, RowRejectedError("fasten-core handed over a row the SDK cannot read"))
             return
         }
+        let stored: AuditRow
         do {
-            onStored(try store.insert(row))
+            stored = try store.insert(row)
         } catch {
             onInsertError(row, error)
             settle(token, error)
             return
         }
+        // The row holds a queue slot until it is settled, and an emit from
+        // the sealed line's output waits for a slot while the queue is
+        // full, so the line is written after the settle, off this thread.
+        // Counted first, so a flush that sees the row settled waits for it.
+        guarded { unsealed += 1 }
         settle(token, nil)
+        sealedLines.async { [self] in
+            guarded { sealer = Thread.current }
+            onStored(stored)
+            cond.lock()
+            unsealed -= 1
+            sealer = nil
+            cond.broadcast()
+            cond.unlock()
+        }
     }
 
     func settle(_ token: UInt64, _ error: Error?) {
