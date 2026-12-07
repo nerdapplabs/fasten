@@ -569,8 +569,6 @@ REPLACEMENTS: list[tuple[str, pathlib.Path, re.Pattern[str]]] = [
      re.compile(r'\breplacement:\s+String\s+= "([^"]*)"')),
     ("swift Engine", _SWIFT_SRC / "Engine.swift",
      re.compile(r'\bredactReplacement:\s+String\s+= "([^"]*)"')),
-    ("swift env default", _SWIFT_SRC / "Fasten.swift",
-     re.compile(r's\.isEmpty \? "([^"]*)" : s')),
 ]
 
 

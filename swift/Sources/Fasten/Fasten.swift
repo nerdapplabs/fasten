@@ -1,4 +1,5 @@
 import Foundation
+import CFastenCore
 
 /// fasten: audit and request correlation SDK for Swift.
 ///
@@ -49,25 +50,26 @@ public enum Fasten {
     /// Extra redact keys from FASTEN_REDACT_KEYS (comma-separated), or [] if
     /// unset. Default for `configure(extraRedactKeys:)`; an explicit argument wins.
     public static func envRedactKeys() -> [String] {
-        guard let s = ProcessInfo.processInfo.environment["FASTEN_REDACT_KEYS"], !s.isEmpty
-        else { return [] }
-        return s.split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
+        (envRedactSettings()["extra_keys"] as? [Any] ?? []).compactMap { $0 as? String }
     }
 
     /// Redaction replacement token from FASTEN_REDACT_REPLACEMENT, or "***".
     public static func envRedactReplacement() -> String {
-        let s = ProcessInfo.processInfo.environment["FASTEN_REDACT_REPLACEMENT"] ?? ""
-        return s.isEmpty ? "***" : s
+        // "" is fasten-core's default token too.
+        envRedactSettings()["replacement"] as? String ?? ""
     }
 
     /// Whether numbers get the card rule, from FASTEN_REDACT_NUMBERS (1, true,
     /// yes or on), or false if unset. Default for
     /// `configure(redactNumbers:)`; an explicit argument wins.
     public static func envRedactNumbers() -> Bool {
-        let s = ProcessInfo.processInfo.environment["FASTEN_REDACT_NUMBERS"] ?? ""
-        return ["1", "true", "yes", "on"].contains(s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        envRedactSettings()["check_numbers"] as? Bool ?? false
+    }
+
+    // fasten-core reads the redaction environment.
+    private static func envRedactSettings() -> [String: Any] {
+        let text = try? coreText { out, err in fasten_redact_config("{}", out, err) }
+        return text.flatMap { parseJSON($0) as? [String: Any] } ?? [:]
     }
 
     /// Configure fasten. Must be called before `emit()`.
@@ -88,10 +90,10 @@ public enum Fasten {
     ///   - output:    Receives each NDJSON line instead of stdout, one JSON
     ///                object per call without a newline: every line the SDK
     ///                would print, its own events included. It runs on the
-    ///                thread that wrote the row. Don't emit audit rows
-    ///                from it: a sealed line is written on the background
-    ///                writer, and once the queue is full an emit there
-    ///                waits for that same writer. `nil` writes to stdout.
+    ///                thread that wrote the line: the emitting thread for a
+    ///                row, the queue's background threads for its sealed
+    ///                lines and events. An emit from it while the queue is
+    ///                full is stored inline. `nil` writes to stdout.
     public static func configure(
         serviceID: String,
         nodeID: String,
@@ -128,8 +130,8 @@ public enum Fasten {
                                 method: method, severity: severity)
     }
 
-    /// Codes whose detail may hold personal data: `piiInDetail` or retention
-    /// class short.
+    /// Registered codes whose detail may hold personal data: `piiInDetail`
+    /// or retention class short.
     public static func piiCodes() -> [Code] {
         CodeRegistry.shared.piiCodes()
     }

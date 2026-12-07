@@ -6,44 +6,15 @@ import XCTest
 // redactor differs from it.
 final class RedactConformanceTests: FastenTestCase {
 
-    private struct ConformanceCase: Decodable {
+    private struct ConformanceCase {
         let name: String
-        let group: String
-        let check_numbers: Bool?
-        let input: AnyCodable
-        let expected: AnyCodable
+        let checkNumbers: Bool
+        let input: [String: Any]
+        let expected: [String: Any]
     }
 
-    // Decodes arbitrary JSON into Any.
-    private struct AnyCodable: Decodable {
-        let value: Any
-
-        init(from decoder: Decoder) throws {
-            let c = try decoder.singleValueContainer()
-            if let d = try? c.decode([String: AnyCodable].self) {
-                value = d.mapValues { $0.value }
-            } else if let a = try? c.decode([AnyCodable].self) {
-                value = a.map { $0.value }
-            } else if let s = try? c.decode(String.self) {
-                value = s
-            } else if let n = try? c.decode(Double.self), n.rounded() != n {
-                // On Linux decode(Int.self) also accepts a float and drops
-                // its fraction, so the integer paths only see whole numbers.
-                value = n
-            } else if let i = try? c.decode(Int.self) {
-                value = i
-            } else if let u = try? c.decode(UInt64.self) {
-                value = u
-            } else if let n = try? c.decode(Double.self) {
-                value = n
-            } else if let b = try? c.decode(Bool.self) {
-                value = b
-            } else {
-                value = NSNull()
-            }
-        }
-    }
-
+    // Read with the SDK's own JSON reader: JSONDecoder refuses the lone
+    // surrogate escapes some cases hold.
     private func loadCases() throws -> [ConformanceCase] {
         // Walk up from Tests/FastenTests/ to the repo root, then into spec/.
         let here = URL(fileURLWithPath: #file)
@@ -53,9 +24,15 @@ final class RedactConformanceTests: FastenTestCase {
             .deletingLastPathComponent()   // swift/
             .deletingLastPathComponent()   // repo root
             .appendingPathComponent("spec/redact-conformance.json")
-        let data = try Data(contentsOf: specURL)
-        struct Spec: Decodable { let cases: [ConformanceCase] }
-        return try JSONDecoder().decode(Spec.self, from: data).cases
+        let text = String(decoding: try Data(contentsOf: specURL), as: UTF8.self)
+        let spec = try XCTUnwrap(parseJSON(text) as? [String: Any])
+        return try XCTUnwrap(spec["cases"] as? [Any]).compactMap { c in
+            guard let c = c as? [String: Any], let name = c["name"] as? String,
+                  let input = c["input"] as? [String: Any],
+                  let expected = c["expected"] as? [String: Any] else { return nil }
+            return ConformanceCase(name: name, checkNumbers: c["check_numbers"] as? Bool ?? false,
+                                   input: input, expected: expected)
+        }
     }
 
     // Built at runtime so no sk_live_ literal appears in source, which GitHub
@@ -108,14 +85,10 @@ final class RedactConformanceTests: FastenTestCase {
     func testConformance() throws {
         let cases = try loadCases()
 
+        XCTAssertFalse(cases.isEmpty)
         for c in cases {
-            let redactor = Redactor(checkNumbers: c.check_numbers ?? false)
-            guard let input = c.input.value as? [String: Any] else {
-                XCTFail("[\(c.name)] input is not a [String:Any]"); continue
-            }
-            guard let expected = c.expected.value as? [String: Any] else {
-                XCTFail("[\(c.name)] expected is not a [String:Any]"); continue
-            }
+            let redactor = Redactor(checkNumbers: c.checkNumbers)
+            let input = c.input, expected = c.expected
             let got = redactor.redact(input)
             XCTAssert(
                 _equalAny(got, expected),

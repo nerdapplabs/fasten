@@ -12,14 +12,13 @@ final class Engine: @unchecked Sendable {
     private(set) var transport: StdoutTransport = StdoutTransport()
     private(set) var redactor:  Redactor = Redactor()
     private var drainer:        QueueDrainer?
-    private var retiring:       [QueueDrainer] = []   // old drainers a re-init is stopping
+    private var retiring:       [QueueDrainer] = []   // old queues a re-init without one is stopping
     private var strategy:       FailureStrategy = .queue
 
     // Internal so tests can shorten them.
     var installFlushTimeout: TimeInterval = 5.0
     var stopTimeout:         TimeInterval = 1.0
-    var retryInitialMs:      Double       = 100
-    var maxAttempts:         Int          = 50
+    var queueTuning:         [String: Any] = [:]
 
     private let lock        = Lock()
 
@@ -35,17 +34,17 @@ final class Engine: @unchecked Sendable {
         queueCapacity: Int = 500,
         output: (@Sendable (String) -> Void)? = nil
     ) {
-        // Spec §10: build the new drainer and swap it in under the lock, so
-        // no emit sees the slot empty, then flush and stop the old one.
+        // Spec §10: build the new queue and swap it in under the lock, so no
+        // emit sees the slot empty. A new queue retires the one it replaces
+        // in fasten-core, and its flush and close cover the old one.
+        let current = lock.withLock { drainer }
         var next: QueueDrainer? = nil
         if strategy == .queue, let s = store {
             next = QueueDrainer(
                 store:          s,
                 capacity:       queueCapacity,
-                retryInitialMs: retryInitialMs,
-                retryMaxMs:     60_000,
-                retryJitter:    true,
-                maxAttempts:    maxAttempts,
+                tuning:         queueTuning,
+                replacing:      current,
                 sysLog: { [weak self] level, event, fields in
                     self?.log(level: level, event: event, fields: fields)
                 },
@@ -53,9 +52,7 @@ final class Engine: @unchecked Sendable {
                 onInsertError: { [weak self] row, error in self?.reportInsertError(row, error) }
             )
         }
-        // The old drainer's unstored count is read at the swap, so a row
-        // pending then that dead-letters before retire() is still counted.
-        let (old, unstoredBefore): (QueueDrainer?, Int) = lock.withLock {
+        let old: QueueDrainer? = lock.withLock {
             self.serviceID = serviceID
             self.nodeID    = nodeID
             self.tenantID  = tenantID
@@ -65,8 +62,12 @@ final class Engine: @unchecked Sendable {
                                       checkNumbers: redactNumbers)
             let old = drainer
             drainer = next
-            if let old { retiring.append(old) }
-            return (old, old?.unstoredTotal ?? 0)
+            // Left to stop here: no new queue (or one that did not open),
+            // or a re-init on another thread swapped in a queue this one
+            // did not replace.
+            guard let old, next?.id ?? 0 == 0 || old !== current else { return nil }
+            retiring.append(old)
+            return old
         }
         // After the swap: setting it waits for a line being written to
         // stdout, which holds the transport lock and may be waiting for the
@@ -80,18 +81,14 @@ final class Engine: @unchecked Sendable {
                     : "the store does not seal rows (spec 2.1); rows are stored unsealed",
             ])
         }
-        if let old { retire(old, unstoredBefore: unstoredBefore) }
+        if let old { retire(old) }
     }
 
-    // Give the old queue up to 5 s to drain so rows already emitted reach the old store.
-    private func retire(_ old: QueueDrainer, unstoredBefore: Int) {
-        let flushed = old.flush(timeout: installFlushTimeout)
+    // Give the old queue up to 5 s to drain so rows already emitted reach
+    // the old store; rows it then loses are reported lost at stop.
+    private func retire(_ old: QueueDrainer) {
+        old.flush(timeout: installFlushTimeout)
         old.close(timeout: stopTimeout)
-        let unstored = old.unstoredTotal - unstoredBefore
-        if !flushed || unstored > 0 {
-            log(level: "warn", event: "audit_drain_install_incomplete",
-                fields: ["flushed": flushed, "unstored": unstored])
-        }
         lock.withLock { retiring.removeAll { $0 === old } }
     }
 
@@ -111,15 +108,27 @@ final class Engine: @unchecked Sendable {
         let (d, strategy, store) = lock.withLock { (drainer, self.strategy, self.store) }
         if let d {
             transport.emit(row)
-            // A stopped drainer refuses the row; store it here instead.
-            if !d.enqueue(row) { storeInline(row, in: d.store, refused: true) }
+            switch d.submit(row) {
+            case .queued:
+                break
+            case .inline(let token):
+                // fasten-core sends the event for the outcome.
+                do {
+                    writeSealed(try d.store.insert(row))
+                    d.settle(token, nil)
+                } catch {
+                    d.settle(token, error)
+                }
+            case .stopped:
+                storeInline(row, in: d.store)
+            }
         } else if strategy == .raise, let s = store {
             transport.emit(row)
             writeSealed(try s.insert(row))
         } else if let s = store {
             // Queue mode after close().
             transport.emit(row)
-            storeInline(row, in: s, refused: false)
+            storeInline(row, in: s)
         } else {
             transport.emit(row)
         }
@@ -129,8 +138,7 @@ final class Engine: @unchecked Sendable {
     // stderr, redacted as a log line is: it can carry row values or a DSN.
     private func reportInsertError(_ row: AuditRow, _ error: Error) {
         let redactor = lock.withLock { self.redactor }
-        let text = redactor.redactLine(["error": describeError(error)])["error"] as? String
-        transport.warn("fasten: audit row \(row.id) not stored: \(text ?? "<unredactable>")")
+        transport.warn("fasten: audit row \(row.id) not stored: \(redactor.redactText(describeError(error)))")
     }
 
     /// The sealed row as stored, written again (spec 8 phase 2). A row the
@@ -139,29 +147,25 @@ final class Engine: @unchecked Sendable {
         if !stored.hash.isEmpty { transport.emit(stored) }
     }
 
-    private func storeInline(_ row: AuditRow, in store: any AuditStore, refused: Bool) {
+    // No queue is left to send this event: spec §11 has the SDK store a row
+    // a closed queue refuses.
+    private func storeInline(_ row: AuditRow, in store: any AuditStore) {
         do {
             writeSealed(try store.insert(row))
-            if refused {
-                log(level: "info", event: "audit_drain_stored_inline", fields: ["row_id": row.id])
-            }
         } catch {
             log(level: "error", event: "audit_sync_fallback_failed",
                 fields: ["error": describeError(error), "row_id": row.id])
         }
     }
 
-    // fasten-core builds the row: ids, timestamp, defaults from the meta,
-    // the PII passthrough and markers, and the redacted detail under the
-    // size cap. seq and the chain fields come from the store (spec 2.1), so
+    // fasten-core builds the row: the code's meta from its registry, ids,
+    // timestamp, defaults from the meta, the PII passthrough and markers,
+    // and the redacted detail under the size cap. seq and the chain fields come from the store (spec 2.1), so
     // the row has seq 0 and no hash.
     private func makeRow(
         code: Code, target: String, actor: String, actorKind: ActorKind,
         detail: [String: Any], method: Method, severity: Severity?
     ) throws -> AuditRow {
-        guard let meta = CodeRegistry.shared.metaJSON(code) else {
-            throw FastenError("unknown code \(code); call Fasten.register() first")
-        }
         let (serviceID, nodeID, tenantID, redactor) =
             lock.withLock { (self.serviceID, self.nodeID, self.tenantID, self.redactor) }
         var fields: [String: Any] = [
@@ -171,8 +175,8 @@ final class Engine: @unchecked Sendable {
         if let severity { fields["severity"] = severity.rawValue }
         if let tenantID { fields["tenant_id"] = tenantID }
         if let requestID = _currentRequestID() { fields["request_id"] = requestID }
-        let input = jsonText(fields).dropLast() + ",\"meta\":" + meta
-            + ",\"redact\":" + redactor.rowOptions() + ",\"detail\":" + jsonText(detail) + "}"
+        let input = jsonText(fields).dropLast() + ",\"redact\":" + redactor.rowOptions()
+            + ",\"detail\":" + jsonText(detail) + "}"
         do {
             return try AuditRow.fromCore(coreText { out, err in fasten_row_build(input, out, err) })
         } catch let e as CoreError {
@@ -242,7 +246,7 @@ final class Engine: @unchecked Sendable {
                       redact: redactor.redactLine)
     }
 
-    /// Also waits for old drainers a concurrent re-init is still flushing.
+    /// Also waits for old queues a concurrent re-init is still stopping.
     func flush(timeout: TimeInterval) -> Bool {
         let all = lock.withLock { retiring + (drainer.map { [$0] } ?? []) }
         let deadline = Date().addingTimeInterval(timeout)
@@ -253,49 +257,26 @@ final class Engine: @unchecked Sendable {
         return ok
     }
 
-    /// Flushes for up to half of `timeout`, then stops the drainer and any
-    /// old ones a re-init is retiring (spec §10), all within `timeout`.
-    /// Returns false if any of them lost a row. Later emits in queue mode
-    /// write to the store inline.
+    /// Flushes for up to half of `timeout`, then closes the queue and any
+    /// old ones (spec §10), all within `timeout`. Returns false if any of
+    /// them lost a row. Later emits in queue mode write to the store inline.
     func close(timeout: TimeInterval) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
-        let seen = lock.withLock { retiring + (drainer.map { [$0] } ?? []) }
-        // Counted before any drainer stops: a stop can make another one's
-        // row fail its last attempt while close waits on the first.
-        var lostBefore = Dictionary(uniqueKeysWithValues: seen.map { (ObjectIdentifier($0), $0.lostCount) })
         _ = flush(timeout: timeout / 2)
         let all = lock.withLock { () -> [QueueDrainer] in
             let d = drainer
             drainer = nil
             return retiring + (d.map { [$0] } ?? [])
         }
-        // A drainer a re-init installed during the flush starts from now.
-        for d in all where lostBefore[ObjectIdentifier(d)] == nil {
-            lostBefore[ObjectIdentifier(d)] = d.lostCount
-        }
-        // A drainer already retired during the flush is checked too.
-        let checked = seen + all.filter { d in !seen.contains { $0 === d } }
-        // Closed side by side, so they drain in parallel.
         let results = Lock()
         var ok = true
-        // Each from the deadline: with few cores they can run one after another.
+        // Side by side, each from the deadline: with few cores they can run
+        // one after another.
         DispatchQueue.concurrentPerform(iterations: all.count) { i in
             let closed = all[i].close(timeout: max(0, deadline.timeIntervalSinceNow))
             results.withLock { ok = ok && closed }
         }
-        for d in checked where d.lostCount > lostBefore[ObjectIdentifier(d)] ?? 0 {
-            ok = false
-        }
         return ok
-    }
-
-    // Without this, an engine dropped before close() would leave its drain
-    // thread running. It does not wait for the rows.
-    deinit {
-        let timeout = stopTimeout
-        for d in retiring + (drainer.map { [$0] } ?? []) {
-            DispatchQueue.global().async { _ = d.close(timeout: timeout) }
-        }
     }
 
     func reset() {
