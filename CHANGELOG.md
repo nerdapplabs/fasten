@@ -520,7 +520,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `audit_drain_abandoned` and stored at once.
 - C++: queue events name the error type `Store`, or `RowRejected` for a row
   the sink refuses with `InsertRejected`, in place of `insert callback
-  returned non-zero rc=1`.
+  returned non-zero rc=1`. So does `audit_sync_fallback_failed` when `emit`
+  stores a row with no queue running, in an `error_type` field in place of
+  the store's message.
 - C++: `QueueStats` adds `lost_total`, `unstored_total` and
   `events_dropped`.
 - C++: `init()` throws `InitError` for redaction settings fasten-core

@@ -908,11 +908,6 @@ inline bool sys_envelope_key_(const std::string& key) {
            key == "service_id" || key == "timestamp";
 }
 
-// The text before the first newline.
-inline std::string first_line_(const std::string& s) {
-    return s.substr(0, s.find('\n'));
-}
-
 // The JSON text of member `key` of a JSON object, or "" when absent.
 inline std::string json_member_(const std::string& j, const char* key) {
     for (auto& kv : split_json_object_(j)) {
@@ -2372,16 +2367,17 @@ inline Row emit(const std::string& code, Opts&&... opts) {
             } else {
                 // Queue mode with no queue (no sink at init(), or the
                 // queue stopped): there is no queue to report a failure,
-                // so it is reported here (spec drainer-conformance V-9).
+                // so it is reported here (spec drainer-conformance V-9),
+                // with the error types the queue's events name: a store's
+                // message can quote row values.
                 try {
                     sink_copy(row);
-                } catch (const std::exception& e) {
-                    // The first line of the store's error is logged.
+                } catch (const InsertRejected&) {
                     detail_::drainer_sys_log("error", "audit_sync_fallback_failed",
-                        {{"error", detail_::first_line_(e.what())}, {"row_id", row.id}});
+                        {{"error_type", "RowRejected"}, {"row_id", row.id}});
                 } catch (...) {
                     detail_::drainer_sys_log("error", "audit_sync_fallback_failed",
-                        {{"error", "unknown exception"}, {"row_id", row.id}});
+                        {{"error_type", "Store"}, {"row_id", row.id}});
                 }
             }
         }

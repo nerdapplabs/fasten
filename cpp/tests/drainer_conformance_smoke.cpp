@@ -537,7 +537,7 @@ void core_event_fields_unredactable_marker() {
     std::cout << "core event fields unredactable marker: PASS\n";
 }
 
-// The sink's error text is redacted in the sys line.
+// The sys line names the sink's error type, never its message.
 void sync_fallback_error_is_redacted() {
     reset_state();
     const std::string jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1In0.c2lnbmF0dXJl";
@@ -551,6 +551,14 @@ void sync_fallback_error_is_redacted() {
     auto out = err.stop();
     assert(count(out, "audit_sync_fallback_failed") == 1);
     assert(out.find(jwt) == std::string::npos);
+    assert(out.find("insert failed") == std::string::npos);
+    assert(out.find("\"error_type\":\"Store\"") != std::string::npos);
+    fasten::set_audit_sink([](const fasten::Row&) { throw fasten::InsertRejected("id taken"); });
+    err.start();
+    emit_one();
+    out = err.stop();
+    assert(out.find("\"error_type\":\"RowRejected\"") != std::string::npos);
+    assert(out.find("id taken") == std::string::npos);
     for (auto& r : fasten::query_syslog(1000)) {
         for (auto& kv : r) assert(kv.second.find(jwt) == std::string::npos);
     }
