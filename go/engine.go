@@ -665,8 +665,9 @@ func (e *Engine) storeAudit(ctx context.Context, strategy string, row Row, durab
 			return row, nil
 		case res.InsertToken != nil:
 			// The queue refused the row and its event follows the settle.
-			sealed, ferr := e.allocateAndStore(ctx, store, e.out(), row)
+			sealed, write, ferr := e.storeUnwritten(ctx, store, e.out(), row)
 			q.settle(*res.InsertToken, ferr)
+			write()
 			if ferr != nil {
 				e.markWriteLost(store, gen)
 				return row, nil
@@ -1110,31 +1111,43 @@ func (e *Engine) activeDrainer() *auditQueue {
 // allocateAndStore inserts the row through the store's
 // AllocateAndInsertOriginated (spec §2.1) and writes the sealed row to
 // stdout (spec §8).
+func (e *Engine) allocateAndStore(ctx context.Context, store AuditRepository, out sysOut, row Row) (Row, error) {
+	sealed, write, err := e.storeUnwritten(ctx, store, out, row)
+	write()
+	return sealed, err
+}
+
+// storeUnwritten stores row as allocateAndStore does, and returns the
+// writes of its lines instead of making them. A queue settles the row's
+// insert before writing: an Output that emits must not wait on the slot
+// its own row still holds.
 //
 // Falls back to the legacy unallocated Insert for adopter stores that predate
 // the interface, and says so once, because VerifyChain SKIPS hashless rows and
 // would otherwise report verified over a fully unchained table.
-func (e *Engine) allocateAndStore(ctx context.Context, store AuditRepository, out sysOut, row Row) (Row, error) {
+func (e *Engine) storeUnwritten(ctx context.Context, store AuditRepository, out sysOut, row Row) (Row, func(), error) {
 	type allocator interface {
 		AllocateAndInsertOriginated(context.Context, Row) (Row, error)
 	}
 	a, ok := store.(allocator)
 	if !ok {
+		write := func() {}
 		if e.unchainedStoreLogged.CompareAndSwap(false, true) {
 			e.auditChainUnavailable.Store(true)
-			e.sysLogTo(out, "error", "audit_chain_unavailable", map[string]any{
-				"store":  fmt.Sprintf("%T", store),
-				"reason": "store has no AllocateAndInsertOriginated (spec 2.1); rows written unsealed",
-			})
+			write = func() {
+				e.sysLogTo(out, "error", "audit_chain_unavailable", map[string]any{
+					"store":  fmt.Sprintf("%T", store),
+					"reason": "store has no AllocateAndInsertOriginated (spec 2.1); rows written unsealed",
+				})
+			}
 		}
-		return row, store.Insert(ctx, row)
+		return row, write, store.Insert(ctx, row)
 	}
 	sealed, err := a.AllocateAndInsertOriginated(ctx, row)
 	if err != nil {
-		return row, err
+		return row, func() {}, err
 	}
-	e.writeSealed(out, sealed)
-	return sealed, nil
+	return sealed, func() { e.writeSealed(out, sealed) }, nil
 }
 
 // writeSealed writes a row the store sealed to stdout (spec §8).

@@ -2,9 +2,11 @@ package fasten
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -57,7 +59,7 @@ func TestQueueReinitReplacesTheQueueOverACoreStore(t *testing.T) {
 	}
 	select {
 	case <-old.done:
-	case <-time.After(10 * time.Second):
+	case <-time.After(3 * time.Second):
 		t.Fatal("the replaced queue's pump never got closed")
 	}
 	if res := VerifyChain(rows); !res.OK {
@@ -159,4 +161,137 @@ func TestQueueProcessExitWithRowsQueued(t *testing.T) {
 	if err != nil {
 		t.Fatalf("child exit: %v\n%s", err, out)
 	}
+}
+
+// An Output that emits from a row's sealed line, with the queue full: the
+// row's insert is settled before its line is written, so the emit gets the
+// slot that row held.
+func testOutputEmittingFromTheSealedLine(t *testing.T, store AuditRepository) {
+	registerTestCodes(t)
+	resetGlobals(t)
+	sink := &lineSink{}
+	var once sync.Once
+	emitted := make(chan error, 1)
+	output := func(line string) {
+		sink.write(line)
+		var m map[string]any
+		if json.Unmarshal([]byte(line), &m) != nil || m["shape"] != "audit" || m["target"] != "u" || m["hash"] == "" {
+			return
+		}
+		once.Do(func() {
+			_, err := Emit(context.Background(), "USER_CREATED", Target("v"))
+			emitted <- err
+		})
+	}
+	initQueue(t, store, Config{QueueCapacity: 1, Output: output})
+	emitN(t, 1)
+	select {
+	case err := <-emitted:
+		if err != nil {
+			t.Fatalf("Emit from Output: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the emit from Output stalled")
+	}
+	if !Flush(5 * time.Second) {
+		t.Fatal("Flush timed out")
+	}
+	sealed := map[any]bool{}
+	for _, m := range auditLines(t, sink) {
+		if m["hash"] != "" {
+			sealed[m["target"]] = true
+		}
+	}
+	if !sealed["u"] || !sealed["v"] {
+		t.Fatalf("sealed lines for %v; want u and v", sealed)
+	}
+}
+
+func TestQueueOutputEmittingFromTheSealedLineDoesNotStall(t *testing.T) {
+	t.Run("pull", func(t *testing.T) {
+		testOutputEmittingFromTheSealedLine(t, newFlakyStore(t, 0))
+	})
+	t.Run("core", func(t *testing.T) {
+		testOutputEmittingFromTheSealedLine(t,
+			fileSQLiteStore(t, filepath.Join(t.TempDir(), "audit.db"), "fasten_audit"))
+	})
+}
+
+// An idle pump waits for a call that can give it work instead of polling
+// fasten-core, and Flush still returns with the drained rows' events on
+// the sys stream (spec drainer-conformance §7 V-10).
+func TestQueueIdlePumpDoesNotPollAndFlushStillGetsTheEvents(t *testing.T) {
+	registerTestCodes(t)
+	resetGlobals(t)
+	store := newFlakyStore(t, 0)
+	initQueue(t, store, Config{QueueDrainMaxAttempts: 1})
+	q := Default.activeDrainer()
+	emitN(t, 1)
+	if !Flush(2 * time.Second) {
+		t.Fatal("Flush timed out")
+	}
+	time.Sleep(100 * time.Millisecond)
+	before := q.nexts.Load()
+	time.Sleep(500 * time.Millisecond)
+	if n := q.nexts.Load() - before; n > 1 {
+		t.Fatalf("an idle pump called fasten_queue_next %d times in 500 ms", n)
+	}
+	for i := range 3 {
+		store.mu.Lock()
+		store.failIf = func(Row) bool { return true }
+		store.mu.Unlock()
+		r := emitN(t, 1)[0]
+		start := time.Now()
+		if !Flush(2 * time.Second) {
+			t.Fatal("Flush timed out")
+		}
+		if d := time.Since(start); d > time.Second {
+			t.Fatalf("Flush took %v", d)
+		}
+		found := false
+		for _, ev := range sysEvents(t, "audit_drain_dead_letter") {
+			if ev["row_id"] == r.ID {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("round %d: the dead letter event is not on the sys stream when Flush returns", i)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	Close(2 * time.Second)
+}
+
+// Flush waits for the sealed line of a row whose insert is settled.
+func TestQueueFlushWaitsForTheSealedLineOfASettledRow(t *testing.T) {
+	registerTestCodes(t)
+	resetGlobals(t)
+	sink := &lineSink{}
+	gate := make(chan struct{})
+	output := func(line string) {
+		var m map[string]any
+		if json.Unmarshal([]byte(line), &m) == nil && m["shape"] == "audit" && m["hash"] != "" {
+			<-gate
+		}
+		sink.write(line)
+	}
+	store := newFlakyStore(t, 0)
+	initQueue(t, store, Config{Output: output})
+	r := emitN(t, 1)[0]
+	if Flush(300 * time.Millisecond) {
+		t.Fatal("Flush returned before the sealed line was written")
+	}
+	if got := len(store.rows(t)); got != 1 {
+		t.Fatalf("rows = %d, want the row stored", got)
+	}
+	close(gate)
+	if !Flush(2 * time.Second) {
+		t.Fatal("Flush timed out")
+	}
+	for _, m := range auditLines(t, sink) {
+		if m["id"] == r.ID && m["hash"] != "" {
+			return
+		}
+	}
+	t.Fatal("no sealed line once Flush returned")
 }

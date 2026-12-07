@@ -37,21 +37,45 @@ type auditQueue struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	// done is closed once the pump has been handed "closed": the id is
-	// gone and nothing more will be written.
+	// done is closed once the pump has been handed "closed" and every
+	// sealed line is written: the id is gone and nothing more will be
+	// written.
 	done chan struct{}
 	// unstored is the last unstored_total the pump read; once done is
 	// closed it is the queue's final count.
 	unstored atomic.Int64
 
+	// wake gets the pump out of its idle wait: a submit, a settle, a flush
+	// or a close may give core something for it to take.
+	wake    chan struct{}
+	closing atomic.Bool
+	nexts   atomic.Int64 // fasten_queue_next calls made
+	// replaced is closed once the pump of the queue this one replaced is
+	// done; core retires that queue meanwhile and may report on this one.
+	replaced <-chan struct{}
+	// inserts counts the pull-mode inserts handed out whose sealed line is
+	// not written yet.
+	inserts atomic.Int64
+
 	// waiters wait for the pump to find the outbox empty (caughtUp).
+	// sealed is closed once the last insert handed out has written its
+	// sealed line; each insert waits for the one before, so the lines
+	// keep the store's order.
 	waitMu  sync.Mutex
 	waiters []chan struct{}
+	sealed  chan struct{}
 }
 
-// pumpWait is how long one fasten_queue_next waits. Any item wakes it; the
-// bound is how soon a caughtUp call registered meanwhile is answered.
-const pumpWait = 50 * time.Millisecond
+const (
+	// pumpBusyWait is how long one fasten_queue_next waits while rows are
+	// queued or a close runs: a row can finish without an item to wake it,
+	// and a caughtUp call registered meanwhile waits this long at most.
+	pumpBusyWait = 50 * time.Millisecond
+	// pumpIdleWait is how long an idle pump sleeps unless woken. Only a
+	// replaced queue's retirement can send an item without a call that
+	// wakes it, audit_drain_install_incomplete, just as its pump is done.
+	pumpIdleWait = 5 * time.Second
+)
 
 func openQueue(e *Engine, store AuditRepository, config map[string]any, old *auditQueue) (*auditQueue, error) {
 	q := &auditQueue{
@@ -60,10 +84,14 @@ func openQueue(e *Engine, store AuditRepository, config map[string]any, old *aud
 		out:    e.out(),
 		gen:    e.storeGen.Load(),
 		done:   make(chan struct{}),
+		wake:   make(chan struct{}, 1),
+		sealed: make(chan struct{}),
 	}
+	close(q.sealed)
 	var replaces C.uint64_t
 	if old != nil {
 		replaces = old.id
+		q.replaced = old.done
 	}
 	var c *coreAudit
 	switch s := store.(type) {
@@ -102,6 +130,11 @@ func openQueue(e *Engine, store AuditRepository, config map[string]any, old *aud
 		return nil, err
 	}
 	q.ctx, q.cancel = context.WithCancel(context.Background())
+	if old != nil {
+		// Core closes it on a thread of its own, which wakes no pump.
+		old.closing.Store(true)
+		old.poke()
+	}
 	go q.pump()
 	return q, nil
 }
@@ -114,27 +147,70 @@ type queueItem struct {
 	Line  json.RawMessage `json:"line"`
 }
 
+// poke wakes the pump if it is idle.
+func (q *auditQueue) poke() {
+	select {
+	case q.wake <- struct{}{}:
+	default:
+	}
+}
+
+// busy reports whether core may hand the pump an item no call of the
+// engine's wakes it for: a queued row can finish, fail or be retried.
+// Every event a finished row sends is in the outbox before stats stop
+// counting the row queued.
+func (q *auditQueue) busy() bool {
+	if q.closing.Load() || q.inserts.Load() > 0 {
+		return true
+	}
+	if q.replaced != nil {
+		select {
+		case <-q.replaced:
+		default:
+			return true
+		}
+	}
+	s := q.stats()
+	return s == nil || s.Depth > 0
+}
+
 func (q *auditQueue) pump() {
 	defer close(q.done)
 	defer q.cancel()
+	// idle: the last fasten_queue_next found the outbox empty, and began
+	// after busy reported false. Until something wakes the pump, core has
+	// nothing for it.
+	idle := false
 	for {
+		if idle {
+			t := time.NewTimer(pumpIdleWait)
+			select {
+			case <-q.wake:
+			case <-t.C:
+			}
+			t.Stop()
+		}
 		// Waiters registered before this call are answered if it finds the
 		// outbox empty.
 		q.waitMu.Lock()
 		waiting := q.waiters
 		q.waiters = nil
 		q.waitMu.Unlock()
-		wait := pumpWait
-		if len(waiting) > 0 {
+		busy := q.busy()
+		wait := pumpBusyWait
+		if len(waiting) > 0 || !busy {
 			wait = 0
 		}
+		q.nexts.Add(1)
 		text, err := jsonOut(func(out, cerr **C.char) C.FastenErrorCode {
 			return C.fasten_queue_next(q.id, C.uint64_t(wait/time.Millisecond), out, cerr)
 		})
 		var it queueItem
 		if err != nil || json.Unmarshal([]byte(text), &it) != nil {
+			q.waitSealed(time.Time{})
 			return
 		}
+		idle = it.Kind == "timeout" && !busy
 		if it.Kind == "timeout" {
 			for _, w := range waiting {
 				close(w)
@@ -148,8 +224,14 @@ func (q *auditQueue) pump() {
 		case "insert":
 			// Off the pump, so a store that hangs does not hold up the
 			// queue's events; core hands out the next insert only once
-			// this one is settled.
-			go q.insert(it.Token, it.Row)
+			// this one is settled, so one runs at a time.
+			q.inserts.Add(1)
+			q.waitMu.Lock()
+			prev := q.sealed
+			mine := make(chan struct{})
+			q.sealed = mine
+			q.waitMu.Unlock()
+			go q.insert(it.Token, it.Row, prev, mine)
 		case "sys":
 			q.sysLine(it.Line)
 		case "stored":
@@ -158,30 +240,53 @@ func (q *auditQueue) pump() {
 				q.engine.writeSealed(q.out, sealed)
 			}
 		case "closed":
+			q.waitSealed(time.Time{})
 			return
 		}
 	}
 }
 
-// insert writes a row core handed out and settles its token.
-func (q *auditQueue) insert(token C.uint64_t, rowJSON []byte) {
+// insert writes a row core handed out, settles its token, then writes the
+// sealed line once the insert before it has written its own.
+func (q *auditQueue) insert(token C.uint64_t, rowJSON []byte, prev, mine chan struct{}) {
+	defer q.poke()
+	defer q.inserts.Add(-1)
+	defer close(mine)
 	var row Row
 	err := json.Unmarshal(rowJSON, &row)
+	write := func() {}
 	if err == nil {
-		err = q.storeRow(row)
+		write, err = q.storeRow(row)
 	}
 	q.settle(token, err)
+	<-prev
+	write()
 }
 
-// storeRow seals and stores row; a panicking store counts as a failed insert.
-func (q *auditQueue) storeRow(row Row) (err error) {
+// waitSealed waits until every insert handed out has written its sealed
+// line, or until deadline unless it is zero, and reports whether they had.
+func (q *auditQueue) waitSealed(deadline time.Time) bool {
+	q.waitMu.Lock()
+	last := q.sealed
+	q.waitMu.Unlock()
+	if deadline.IsZero() {
+		<-last
+		return true
+	}
+	return waitUntil(last, deadline)
+}
+
+// storeRow seals and stores row, and returns the write of its lines; a
+// panicking store counts as a failed insert.
+func (q *auditQueue) storeRow(row Row) (write func(), err error) {
+	write = func() {}
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("store panicked: %v", r)
 		}
 	}()
-	_, err = q.engine.allocateAndStore(q.ctx, q.store, q.out, row)
-	return err
+	_, write, err = q.engine.storeUnwritten(q.ctx, q.store, q.out, row)
+	return write, err
 }
 
 // settle reports the outcome of an insert token.
@@ -193,6 +298,7 @@ func (q *auditQueue) settle(token C.uint64_t, err error) {
 	_ = errOut(func(cerr **C.char) C.FastenErrorCode {
 		return C.fasten_queue_settle(q.id, token, in, cerr)
 	})
+	q.poke()
 }
 
 // settleResult is the outcome fasten_queue_settle takes for a store error:
@@ -263,6 +369,7 @@ func (q *auditQueue) submit(row Row) (submitResult, error) {
 	text, err := jsonOut(func(out, cerr **C.char) C.FastenErrorCode {
 		return C.fasten_queue_submit(q.id, in, out, cerr)
 	})
+	q.poke()
 	if err != nil {
 		return submitResult{}, err
 	}
@@ -272,17 +379,19 @@ func (q *auditQueue) submit(row Row) (submitResult, error) {
 }
 
 // caughtUp waits until the pump has taken every item core queued before
-// the call, so their events are on the sys stream, or until deadline.
+// the call, so their events are on the sys stream, and the inserts settled
+// before it have written their sealed lines, or until deadline.
 func (q *auditQueue) caughtUp(deadline time.Time) bool {
 	w := make(chan struct{})
 	q.waitMu.Lock()
 	q.waiters = append(q.waiters, w)
 	q.waitMu.Unlock()
+	q.poke()
 	t := time.NewTimer(time.Until(deadline))
 	defer t.Stop()
 	select {
 	case <-w:
-		return true
+		return q.waitSealed(deadline)
 	case <-q.done:
 		return true
 	case <-t.C:
@@ -348,6 +457,8 @@ type closeReport struct {
 // taking the queue's last events until done is closed.
 func (q *auditQueue) close(timeout time.Duration) closeReport {
 	defer q.cancel()
+	q.closing.Store(true)
+	q.poke()
 	ms := C.uint64_t(0)
 	if timeout > 0 {
 		ms = C.uint64_t((timeout + time.Millisecond - 1) / time.Millisecond)
