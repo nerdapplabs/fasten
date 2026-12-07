@@ -1,7 +1,7 @@
 //! Every case in spec/redact-conformance.json through the C ABI:
 //! `fasten_redact`, and `fasten_redact_opts` for a case with
-//! `"check_numbers": true`; every option case through
-//! `fasten_redact_opts_marked`.
+//! `"check_numbers": true`; every case in tests/redact_option_cases.json
+//! through `fasten_redact_opts_marked`.
 //!
 //! The corpus is read with the chain's parser and each input is sent as the
 //! text that holds, so numbers reach the core and compare as written.
@@ -49,14 +49,13 @@ fn redact(input: &str, check_numbers: bool) -> String {
     text
 }
 
-fn corpus() -> Json {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../spec/redact-conformance.json");
+fn corpus(path: &str) -> Json {
     Json::parse(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
 #[test]
 fn every_case_passes() {
-    let spec = corpus();
+    let spec = corpus(concat!(env!("CARGO_MANIFEST_DIR"), "/../spec/redact-conformance.json"));
     let cases = spec.get("cases").and_then(Json::as_array).unwrap();
     assert!(cases.len() > 100, "only {} cases read", cases.len());
     let mut failed = Vec::new();
@@ -83,8 +82,8 @@ fn stripe_live_key() {
 /// The option cases set FASTEN_MAX_DETAIL_BYTES; no other test here reads it.
 #[test]
 fn every_option_case_passes() {
-    let spec = corpus();
-    let cases = spec.get("option_cases").and_then(Json::as_array).unwrap();
+    let spec = corpus(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/redact_option_cases.json"));
+    let cases = spec.get("cases").and_then(Json::as_array).unwrap();
     assert!(cases.len() >= 20, "only {} option cases read", cases.len());
     let mut failed = Vec::new();
     for case in cases {
