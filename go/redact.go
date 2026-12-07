@@ -10,6 +10,10 @@ import (
 	"unicode/utf8"
 )
 
+// MaxDetailBytesDefault is the per-row detail size cap fasten-core applies
+// when FASTEN_MAX_DETAIL_BYTES is unset or malformed.
+const MaxDetailBytesDefault = 64 * 1024
+
 // redactConfig holds the fasten_redact_opts options fasten-core resolved
 // for one Engine's settings, one per kind of value redacted.
 type redactConfig struct {

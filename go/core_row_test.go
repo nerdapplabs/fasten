@@ -358,15 +358,11 @@ func TestEmitCapMarkerCountsUnescapedBytes(t *testing.T) {
 	}
 }
 
-// coreDefaultMaxDetailBytes is fasten-core's cap when FASTEN_MAX_DETAIL_BYTES
-// is unset or unreadable.
-const coreDefaultMaxDetailBytes = 64 * 1024
-
 // A FASTEN_MAX_DETAIL_BYTES core cannot read as a positive int gives the
 // default cap; it never breaks an emit or a log line.
 func TestMaxDetailBytesOutOfRangeIsTheDefault(t *testing.T) {
 	registerTestCodes(t)
-	big := map[string]any{"blob": strings.Repeat("x", coreDefaultMaxDetailBytes)}
+	big := map[string]any{"blob": strings.Repeat("x", MaxDetailBytesDefault)}
 	for _, v := range []string{"18446744073709551616000", "0", "-5", "abc", "64k", "1e3"} {
 		t.Run(v, func(t *testing.T) {
 			t.Setenv("FASTEN_MAX_DETAIL_BYTES", v)
@@ -375,7 +371,7 @@ func TestMaxDetailBytesOutOfRangeIsTheDefault(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Emit: %v", err)
 			}
-			if fmt.Sprint(row.Detail["_max_detail_bytes"]) != fmt.Sprint(coreDefaultMaxDetailBytes) {
+			if fmt.Sprint(row.Detail["_max_detail_bytes"]) != fmt.Sprint(MaxDetailBytesDefault) {
 				t.Errorf("cap = %v, want the default", row.Detail["_max_detail_bytes"])
 			}
 			LogInfo(context.Background(), "tick", "n", 1)

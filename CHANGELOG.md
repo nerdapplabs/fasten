@@ -80,9 +80,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   code whose `PiiInDetail` forces its retention class to short.
 - Go: `Meta` encodes to JSON with the catalog's keys (`id`, `domain`,
   `retention_class`, ...).
-- Go: `MaxDetailBytesDefault` is removed; the size cap is fasten-core's,
-  64 KiB unless `FASTEN_MAX_DETAIL_BYTES` sets it, which may have
-  surrounding whitespace and a leading `+`.
+- Go: the size cap is fasten-core's, `MaxDetailBytesDefault` (64 KiB)
+  unless `FASTEN_MAX_DETAIL_BYTES` sets it, which may have surrounding
+  whitespace and a leading `+`.
 - Go: `Init` fails when `FASTEN_REDACT_KEYS` or `FASTEN_REDACT_REPLACEMENT`
   is not valid UTF-8, and `RedactDetail` before `Init` applies the
   `FASTEN_REDACT_*` variables.
