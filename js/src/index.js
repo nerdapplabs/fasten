@@ -1248,8 +1248,8 @@ export class Engine {
 	}
 
 	// Spec §10: the new queue retires the old one, as fasten-core does a
-	// replaced queue: flushed for up to 5 s, then closed, with
-	// audit_drain_install_incomplete when rows were not stored. Until then
+	// replaced queue: flushed for up to 5 s, then closed, with an
+	// install-incomplete event when rows were not stored. Until then
 	// flush() and close() cover it.
 	_installDrainer(opts) {
 		const old = this._drainer;
