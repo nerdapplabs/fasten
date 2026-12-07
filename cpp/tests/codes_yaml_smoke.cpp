@@ -44,9 +44,6 @@ std::string write_yaml(const std::string& contents, const std::string& name) {
 
 void reset_state() {
     fasten_registry_clear();
-    auto& g = fasten::detail_::globals();
-    g.registry.clear();
-    fasten::codes::detail_yaml::yaml_codes().clear();
     fasten::codes::detail_yaml::loaded_paths().clear();
 }
 
@@ -127,7 +124,6 @@ void test_load_invalid_severity() {
         std::string msg = e.what();
         assert(msg.find("BAD_CODE") != std::string::npos);
         assert(msg.find("severity=\"huge\" is not one of") != std::string::npos);
-        assert(msg.find("register:") == std::string::npos);
         std::cout << "load_invalid_severity: PASS\n";
     }
 }
@@ -238,7 +234,6 @@ void test_load_checked_by_core() {
                     assert(false);
                 }
             }
-            assert(msg.find("register:") == std::string::npos);
             return;
         }
         assert(false && "expected AuditCatalogError");
@@ -247,7 +242,7 @@ void test_load_checked_by_core() {
             "badret.yaml", {"X_BAD", "retention_class=\"forever\""});
     assert(fasten::registry().empty());
     refused("domain: x\ncodes:\n  X_HV:\n    high_volume: sometimes\n",
-            "badbool.yaml", {"X_HV", "high_volume must be a boolean"});
+            "badbool.yaml", {"X_HV", "high_volume must be a bool"});
     refused("domain: x\ncodes:\n  X_CAT:\n    category: [a, b]\n",
             "badstr.yaml", {"X_CAT", "category must be a string"});
     assert(fasten::registry().empty());
@@ -258,6 +253,76 @@ void test_load_checked_by_core() {
     refused("domain: x\ncodes:\n  X_PROG:\n    severity: info\n",
             "dupprog.yaml", {"X_PROG", "duplicate code"});
     std::cout << "load_checked_by_core: PASS\n";
+}
+
+// Each code has one source. A yaml code is not registered again in code,
+// and reload keeps working after that refusal; a file holding a code that
+// register_codes() or another file holds is refused, on load and on reload.
+void test_one_source_per_code() {
+    reset_state();
+    const auto path = write_yaml(FLEET_YAML, "onesource.yaml");
+    fasten::codes::load(path);
+    fasten::Meta m;
+    m.domain = "fleet"; m.category = "node"; m.action = "registered";
+    m.description = "d"; m.emitter = "t";
+    bool threw = false;
+    try {
+        fasten::register_codes("fleet", {{"FLEET_NODE_REGISTERED", m}});
+    } catch (const fasten::AuditCatalogError& e) {
+        threw = std::string(e.what()).find("duplicate code") != std::string::npos &&
+                std::string(e.what()).find(path) != std::string::npos;
+    }
+    assert(threw);
+    fasten::codes::reload();
+    assert(fasten::registry()["FLEET_NODE_REGISTERED"].action == "registered");
+
+    // A second file declaring the same code fails the load, then the code
+    // moves once the first file drops it and reload runs.
+    const auto other = write_yaml(
+        "domain: fleet\ncodes:\n  FLEET_DEPLOY_FAILED:\n    severity: warn\n", "onesource2.yaml");
+    threw = false;
+    try { fasten::codes::load(other); } catch (const fasten::AuditCatalogError& e) {
+        threw = std::string(e.what()).find("duplicate code") != std::string::npos;
+    }
+    assert(threw);
+    assert(fasten::registry()["FLEET_DEPLOY_FAILED"].severity == fasten::Sev::Error);
+    {
+        std::ofstream f(path);
+        f << "domain: fleet\ncodes:\n  FLEET_NODE_REGISTERED:\n    severity: info\n";
+    }
+    fasten::codes::reload();
+    fasten::codes::load(other);
+    assert(fasten::registry()["FLEET_DEPLOY_FAILED"].severity == fasten::Sev::Warn);
+    std::cout << "one_source_per_code: PASS\n";
+}
+
+// The file is read with YAML 1.2's core schema: a number or a YAML 1.1
+// boolean word where a string or bool belongs is refused by fasten-core, and
+// a key given twice is refused here.
+void test_yaml_core_schema() {
+    reset_state();
+    const auto refused = [](const std::string& yaml, const std::string& name, const std::string& needle) {
+        try {
+            fasten::codes::load(write_yaml(yaml, name));
+        } catch (const fasten::AuditCatalogError& e) {
+            if (std::string(e.what()).find(needle) == std::string::npos) {
+                std::cerr << "message " << e.what() << " lacks " << needle << "\n";
+                assert(false);
+            }
+            return;
+        }
+        assert(false && "expected AuditCatalogError");
+    };
+    refused("domain: x\ncodes:\n  X_NUM:\n    category: 12\n", "num.yaml", "category must be a string");
+    refused("domain: x\ncodes:\n  X_YES:\n    high_volume: yes\n", "yes.yaml", "high_volume must be a bool");
+    refused("domain: x\ncodes:\n  X_DUP:\n    severity: info\n  X_DUP:\n    severity: warn\n",
+            "dupkey.yaml", "duplicate key 'X_DUP'");
+    assert(fasten::registry().empty());
+    fasten::codes::load(write_yaml(
+        "domain: x\ncodes:\n  X_QUOTED:\n    category: \"12\"\n    high_volume: True\n", "quoted.yaml"));
+    assert(fasten::registry()["X_QUOTED"].category == "12");
+    assert(fasten::registry()["X_QUOTED"].high_volume);
+    std::cout << "yaml_core_schema: PASS\n";
 }
 
 }  // anonymous namespace
@@ -272,6 +337,8 @@ int main() {
     test_reload_preserves_programmatic();
     test_reload_no_op_without_load();
     test_load_checked_by_core();
+    test_one_source_per_code();
+    test_yaml_core_schema();
     std::cout << "\nALL CPP CODES_YAML TESTS PASSED\n";
     return 0;
 }

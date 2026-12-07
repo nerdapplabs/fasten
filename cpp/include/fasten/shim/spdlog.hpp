@@ -57,11 +57,8 @@ protected:
             ? "spdlog"
             : std::string(msg.logger_name.begin(), msg.logger_name.end());
 
-        fasten::Fields row;
-        row["event"]      = fasten::detail_::redact_event_(event);
-        row["level"]      = level_str;
-        row["logger"]     = logger_name;
-        fasten::detail_::push_sys_row(row);
+        fasten::detail_::push_sys_row(
+            fasten::detail_::redacted_log_row_(level_str, event, logger_name));
 
         detail_::spdlog_sink_active = false;
     }

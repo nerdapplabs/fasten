@@ -12,7 +12,6 @@ namespace {
 void reset_state(const std::string& tenant = "") {
     fasten::detail_::globals().reset_for_tests();
     fasten_registry_clear();
-    fasten::detail_::globals().registry.clear();
     fasten::Meta m;
     m.domain = "user"; m.category = "account"; m.action = "create";
     m.severity = fasten::Sev::Info; m.description = "x"; m.emitter = "t";

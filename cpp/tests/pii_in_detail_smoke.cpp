@@ -14,8 +14,6 @@ namespace {
 
 void reset_state() {
     fasten_registry_clear();
-    auto& g = fasten::detail_::globals();
-    g.registry.clear();
 }
 
 // Capture stderr while running fn().
@@ -48,7 +46,7 @@ void test_register_forces_short() {
     assert(reg.count("PII_FORCE_SHORT") == 1);
     assert(reg["PII_FORCE_SHORT"].retention_class == fasten::Retention::Short);
     assert(warned.find("PII_FORCE_SHORT") != std::string::npos);
-    assert(warned.find("forced to short") != std::string::npos);
+    assert(warned.find("forced to SHORT") != std::string::npos);
     std::cout << "register_forces_short: PASS\n";
 }
 
