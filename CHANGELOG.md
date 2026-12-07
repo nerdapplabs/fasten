@@ -89,6 +89,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   with `audit_drain_stored_inline` or `audit_sync_fallback_failed`.
 - JS: `queueStats()` adds `lost_total`, `unstored_total` and
   `events_dropped`.
+- JS: in a worker thread, `FASTEN_MAX_DETAIL_BYTES` is read from the
+  process environment, not the worker's own `process.env`.
+- JS: the undocumented `registry()` export is removed; use `metaOf()`,
+  `dump()` and `piiCodes()`.
 
 ### Added: an option to send fasten's output lines somewhere other than stdout
 
