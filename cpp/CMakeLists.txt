@@ -81,6 +81,13 @@ if(FASTEN_BUILD_TESTS)
     endif()
     add_test(NAME drainer_conformance_smoke COMMAND drainer_conformance_smoke)
 
+    add_executable(queue_pump_smoke tests/queue_pump_smoke.cpp)
+    target_link_libraries(queue_pump_smoke PRIVATE fasten)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(queue_pump_smoke PRIVATE pthread)
+    endif()
+    add_test(NAME queue_pump_smoke COMMAND queue_pump_smoke)
+
     add_executable(row_fields_smoke tests/row_fields_smoke.cpp)
     target_link_libraries(row_fields_smoke PRIVATE fasten)
     if(UNIX AND NOT APPLE)
