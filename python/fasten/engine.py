@@ -446,14 +446,15 @@ class Engine:
             if dsn:
                 resolved_syslog_store = _stream_store_from_dsn(dsn, "syslog")
 
-        raw_keys = extra_redact_keys or (
-            os.environ.get("FASTEN_REDACT_KEYS", "").split(",")
-            if os.environ.get("FASTEN_REDACT_KEYS") else None
-        )
-        replacement = _pick(redact_replacement, "FASTEN_REDACT_REPLACEMENT", "***")
-        if redact_numbers is None:
-            env_numbers = os.environ.get("FASTEN_REDACT_NUMBERS", "")
-            redact_numbers = env_numbers.strip().lower() in ("1", "true", "yes", "on")
+        # fasten-core resolves the redaction settings over the environment.
+        overrides: dict[str, Any] = {}
+        if extra_redact_keys:
+            overrides["extra_keys"] = list(extra_redact_keys)
+        if redact_replacement is not None:
+            overrides["replacement"] = redact_replacement
+        if redact_numbers is not None:
+            overrides["check_numbers"] = redact_numbers
+        redaction = json.loads(_ffi.redact_config(overrides))
 
         env_strategy = os.environ.get("FASTEN_AUDIT_STORE_FAILURE_STRATEGY")
         strategy = (env_strategy or audit_store_failure_strategy or "queue").lower()
@@ -510,10 +511,10 @@ class Engine:
             audit_store=resolved_store,
             api_store=resolved_api_store,
             syslog_store=resolved_syslog_store,
-            redact_replacement=replacement,
-            redact_numbers=redact_numbers,
+            redact_replacement=redaction["replacement"],
+            redact_numbers=redaction["check_numbers"],
             output=output,
-            extra_redact_keys=[k.strip() for k in raw_keys if k.strip()] if raw_keys else None,
+            extra_redact_keys=redaction["extra_keys"] or None,
             extra_value_redact_patterns=extra_value_redact_patterns,
             audit_store_failure_strategy=strategy,
             queue_capacity=queue_capacity,

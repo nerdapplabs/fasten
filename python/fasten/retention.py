@@ -15,7 +15,8 @@ import threading
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional
 
-from .redact import Redactor, describe_error
+from .errors import describe_error
+from .redact import Redactor
 
 logger = logging.getLogger("fasten.retention")
 

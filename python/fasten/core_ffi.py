@@ -80,11 +80,6 @@ def _configure(lib: ctypes.CDLL) -> None:
         c_char_p, c_char_p, ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p),
     ]
 
-    lib.fasten_catalog_validate.restype  = c_int
-    lib.fasten_catalog_validate.argtypes = [
-        c_char_p, c_char_p, ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p),
-    ]
-
     lib.fasten_mint_id.restype  = c_int
     lib.fasten_mint_id.argtypes = [
         c_char_p, c_char_p, ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p),
@@ -312,16 +307,37 @@ def _rc_to_error(rc: int, msg: str) -> Exception:
     return err
 
 
-def redact_opts(in_json: str, options: dict[str, Any]) -> str:
-    """Redact JSON text with ``fasten_redact_opts`` options."""
-    return _call_out_str(get_lib().fasten_redact_opts, in_json.encode(),
-                         json.dumps(options).encode())
+def redact_opts(in_json: str, options: str) -> tuple[str, int]:
+    """Redact JSON text with ``fasten_redact_opts`` options (JSON text);
+    returns the output and which marker, if any, it is (REDACT_MARKER_*)."""
+    lib, out, err = get_lib(), ctypes.c_char_p(None), ctypes.c_char_p(None)
+    marker = ctypes.c_int32(0)
+    rc = lib.fasten_redact_opts_marked(in_json.encode(), options.encode(), ctypes.byref(out),
+                                       ctypes.byref(marker), ctypes.byref(err))
+    if rc != OK:
+        msg = (err.value.decode("utf-8", errors="replace") if err.value
+               else f"fasten error code {rc}")
+        if err.value:
+            lib.fasten_store_free_str(err)
+        raise _rc_to_error(rc, msg)
+    text = out.value.decode("utf-8") if out.value else ""
+    if out.value:
+        lib.fasten_store_free_str(out)
+    return text, marker.value
 
 
-def catalog_validate(domain: str, codes_json: str) -> str:
-    """The codes as ``fasten_register_codes`` would register them, as a JSON
-    object of Metas; nothing is registered."""
-    return _call_out_str(get_lib().fasten_catalog_validate, domain.encode(), codes_json.encode())
+REDACT_MARKER_NONE = 0
+
+
+def redact_config(overrides: dict[str, Any]) -> str:
+    """The ``fasten_redact_opts`` options for these settings, the rest read
+    from the environment by core."""
+    return _call_out_str(get_lib().fasten_redact_config, json.dumps(overrides).encode())
+
+
+def redact_marker(kind: str) -> str:
+    """The JSON of core's ``kind`` marker ("unredactable" or "truncated")."""
+    return _call_out_str(get_lib().fasten_redact_marker, kind.encode())
 
 
 def mint_id(kind: str, service_id: Optional[str] = "") -> str:

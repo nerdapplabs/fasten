@@ -89,8 +89,11 @@ class LoggingHandler(logging.Handler):
 
             # Apply redaction to scrub secrets from any extras, keeping the
             # line's envelope when the row is over the size cap.
-            from ..transport.stdout import SYS_ENVELOPE, redact_keeping_envelope
-            row = redact_keeping_envelope((self._redactor or _redactor()).redact, row, SYS_ENVELOPE)
+            redactor = self._redactor or _redactor()
+            if hasattr(redactor, "_redact"):
+                row = redactor._redact(row, "sys")
+            else:   # a redactor of the caller's own
+                row = redactor.redact(row)
 
             transport.push_syslog(row)
         except Exception:

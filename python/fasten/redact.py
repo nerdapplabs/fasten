@@ -1,8 +1,9 @@
 """Redaction of secrets in log and audit payloads.
 
 Values are serialised to compact JSON and redacted by fasten-core
-(``fasten_redact_opts``), which also applies the size cap and returns the
-truncation and unredactable markers. What stays here is what core cannot
+(``fasten_redact_opts``), which also reads the redaction settings from the
+environment (``fasten_redact_config``), applies the size cap and returns
+the truncation and unredactable markers. What stays here is what core cannot
 see: Python values JSON cannot encode. A dict with keys JSON cannot encode
 keeps those keys, and each of its values is handed to core with the same
 settings; a value such as datetime is converted with str() first.
@@ -11,35 +12,13 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import sys
-import traceback
 from typing import Any, Callable, Optional
 
 from . import core_ffi
 from .codes import _REDACT_REPLACEMENT
-
-# Per-value size cap. 64 KiB fits the largest real audit rows and keeps 2000
-# ring slots under 128 MiB. Override with FASTEN_MAX_DETAIL_BYTES.
-_MAX_DETAIL_BYTES_DEFAULT = 64 * 1024
-
-
-# Go reads the variable as an int64; a value past it is malformed there too.
-_MAX_DETAIL_BYTES_LIMIT = 2**63 - 1
-
-
-def _max_detail_bytes() -> int:
-    """FASTEN_MAX_DETAIL_BYTES. A missing, malformed, non-positive or out
-    of range value gives the default, so there is always a cap."""
-    raw = os.environ.get("FASTEN_MAX_DETAIL_BYTES", "").strip()
-    if not raw:
-        return _MAX_DETAIL_BYTES_DEFAULT
-    try:
-        n = int(raw)
-    except ValueError:
-        return _MAX_DETAIL_BYTES_DEFAULT
-    return n if 0 < n <= _MAX_DETAIL_BYTES_LIMIT else _MAX_DETAIL_BYTES_DEFAULT
-
+from .errors import describe_error as describe_error  # its import path before fasten.errors
+from .errors import frames
 
 _noted_redact_failures: set[str] = set()
 
@@ -55,34 +34,38 @@ def _note_redact_failure(exc: BaseException) -> None:
     _noted_redact_failures.add(name)
     logging.getLogger("fasten").error(
         "redaction failed (%s); the detail was replaced by the unredactable marker\n%s",
-        name, "\n".join(_frames(exc)))
+        name, "\n".join(frames(exc)))
+
+
+# What a log value becomes when libfasten_core cannot be loaded, so core
+# cannot give its unredactable marker: the same marker, held here.
+_NO_CORE_MARKER = {"_redact_failed": True, "_summary": "<unredactable>"}
+
+
+def _marker_form(marker: dict[str, Any], value: Any) -> Any:
+    """The marker for ``value``: the object for a dict, else its summary."""
+    return dict(marker) if isinstance(value, dict) else marker["_summary"]
 
 
 def _unredactable_marker(value: Any) -> Any:
     """fasten-core's unredactable marker, for a value core never sees (one
-    that cannot be encoded at all, or any value when core cannot be loaded)
-    and for a value whose redaction failed."""
-    marker = {
-        "_redact_failed": True,
-        "_summary": "<unredactable>",
-    }
-    if isinstance(value, dict):
-        return marker
-    return marker["_summary"]
+    that cannot be encoded at all) and for a value whose redaction failed.
+    Raises OSError when libfasten_core can't be loaded."""
+    try:
+        marker = json.loads(core_ffi.redact_marker("unredactable"))
+    except OSError:
+        raise
+    except Exception:  # noqa: BLE001  never fail the caller over the marker
+        marker = _NO_CORE_MARKER
+    return _marker_form(marker, value)
 
 
-_MARKER_KEYS = (
-    frozenset({"_truncated", "_truncated_bytes", "_max_detail_bytes", "_summary"}),
-    frozenset({"_redact_failed", "_summary"}),
-)
-
-
-def _is_marker(out: Any) -> bool:
-    """Whether ``out``, core's result for a dict or list, is a marker rather
-    than the redacted value."""
-    if isinstance(out, dict):
-        return frozenset(out) in _MARKER_KEYS
-    return isinstance(out, str)
+def unredactable_text() -> str:
+    """The unredactable marker for a value that is not a dict."""
+    try:
+        return str(_unredactable_marker(None))
+    except OSError:
+        return str(_NO_CORE_MARKER["_summary"])
 
 
 def _safe_str(value: Any) -> str:
@@ -189,8 +172,8 @@ def _warn_no_core(exc: OSError) -> None:
         return
     _warned_no_core = True
     try:
-        sys.stderr.write(
-            f"fasten: {exc}; log values are replaced by <unredactable> until it loads\n")
+        sys.stderr.write(f"fasten: {exc}; log values are replaced by "
+                         f"{_NO_CORE_MARKER['_summary']} until it loads\n")
     except Exception:  # noqa: BLE001  stderr is None under pythonw, or closed
         pass
 
@@ -203,6 +186,14 @@ _STRUCTLOG_SKIP = frozenset({
 })
 
 
+# What a redaction is for, as the fasten_redact_config settings it adds:
+# a value, an audit row's detail, or a sys or api line kept with its
+# envelope when over the cap.
+_KINDS: dict[str, dict[str, Any]] = {
+    "plain": {}, "detail": {"detail": True}, "sys": {"envelope": "sys"}, "api": {"envelope": "api"},
+}
+
+
 class Redactor:
     def __init__(
         self,
@@ -212,42 +203,48 @@ class Redactor:
         check_numbers: bool = False,
     ) -> None:
         self._extra_keys  = extra_keys or []
-        # Numbers with no fractional part get the card rule too.
         self._check_numbers = check_numbers
         self._replacement = replacement or _REDACT_REPLACEMENT
         # (name, pattern, repl) to (pattern, repl); the name is only a label.
         self._extra_vp: list[tuple[str, str]] = [
             (pat, repl) for (_name, pat, repl) in (extra_value_patterns or [])
         ]
-        opts: dict[str, Any] = {}
+        overrides: dict[str, Any] = {"replacement": self._replacement,
+                                     "check_numbers": self._check_numbers}
         if self._extra_keys:
-            opts["extra_keys"] = self._extra_keys
-        if self._replacement != _REDACT_REPLACEMENT:
-            opts["replacement"] = self._replacement
+            overrides["extra_keys"] = self._extra_keys
         if self._extra_vp:
-            opts["extra_value_patterns"] = [
+            overrides["extra_value_patterns"] = [
                 {"pattern": p, "replacement": r} for (p, r) in self._extra_vp]
-        if self._check_numbers:
-            opts["check_numbers"] = True
-        self._opts = opts
+        self._overrides = overrides
+        # fasten_redact_config's options per kind, resolved on first use so
+        # building a Redactor does not need libfasten_core.
+        self._resolved: dict[str, str] = {}
         # The core compiles the patterns (Rust regex syntax, not Python's), so
         # it checks them here. Otherwise a bad one surfaces in redact(), whose
         # catch-all turns every detail into the unredactable marker unnoticed.
         if self._extra_vp:
             try:
-                core_ffi.redact_opts("{}", opts)
+                self._options("plain")
             except RuntimeError as e:
                 raise ValueError(f"fasten: extra_value_redact_patterns: {e}") from None
+
+    def _options(self, kind: str) -> str:
+        opts = self._resolved.get(kind)
+        if opts is None:
+            opts = core_ffi.redact_config({**self._overrides, **_KINDS[kind]})
+            self._resolved[kind] = opts
+        return opts
 
     def core_options(self, *, detail: bool = False) -> dict[str, Any]:
         """This Redactor's settings as ``fasten_redact_opts`` options, with
         the size cap and the unredactable marker. ``detail`` is for an audit
         row's detail."""
-        return {**self._opts, "max_bytes": _max_detail_bytes(),
-                "unredactable_marker": True, "detail": detail}
+        return dict(json.loads(self._options("detail" if detail else "plain")))
 
-    def _core(self, in_json: str, options: Optional[dict[str, Any]] = None) -> Any:
-        return json.loads(core_ffi.redact_opts(in_json, self._opts if options is None else options))
+    def _core(self, in_json: str, kind: str = "plain") -> tuple[Any, int]:
+        text, marker = core_ffi.redact_opts(in_json, self._options(kind))
+        return json.loads(text), marker
 
     def _redact_native(self, value: Any) -> Any:
         """Redact a value json.dumps cannot encode as it is: a dict with keys
@@ -261,30 +258,33 @@ class Redactor:
                 except TypeError:  # a nested dict has a key JSON cannot encode
                     pass
                 else:
-                    return self._core(in_json)
+                    return self._core(in_json)[0]
             # Core matches the text keys: under each one it redacts, the
             # probe value 0 becomes the replacement.
-            probe = self._core(_compact({k: 0 for k in value if isinstance(k, str)}))
+            probe = self._core(_compact({k: 0 for k in value if isinstance(k, str)}))[0]
             return {k: self._replacement if isinstance(k, str) and probe[k] != 0
                     else self._redact_native(v)
                     for k, v in value.items()}
         if isinstance(value, (list, tuple)):
             return [self._redact_native(v) for v in value]
         # In a list, which has no keys, so only value shapes apply.
-        return self._core(_compact([value], default=_safe_str))[0]
+        return self._core(_compact([value], default=_safe_str))[0][0]
 
     def redact(self, value: Any, *, detail: bool = False) -> Any:
         """Return a redacted copy of a dict, list or scalar.
 
-        Values over FASTEN_MAX_DETAIL_BYTES (default 64 KiB) as compact JSON
-        are replaced by a truncation marker, and values the core cannot
+        Values over the size cap (64 KiB by default; see the README) as
+        compact JSON are replaced by a truncation marker, and values the core cannot
         redact (e.g. nesting deeper than 128, or than 127 with ``detail``)
-        by an ``<unredactable>`` marker, rather than raising. The original
+        by the unredactable marker, rather than raising. The original
         value is never returned in either case. ``detail`` is for
         an audit row's detail, which sits one level down inside its row.
 
         Raises OSError when libfasten_core can't be loaded.
         """
+        return self._redact(value, "detail" if detail else "plain")
+
+    def _redact(self, value: Any, kind: str) -> Any:
         try:
             in_json = _compact(value)
             # json.dumps turns int keys into strings; keep them as they are.
@@ -298,10 +298,11 @@ class Redactor:
                 return _unredactable_marker(value)
             native = True
         try:
-            out = self._core(in_json, self.core_options(detail=detail))
+            out, marker = self._core(in_json, kind)
             # Core sized and checked the value as JSON text; a value within
             # the cap and the depth is redacted again with its keys kept.
-            if native and isinstance(value, (dict, list, tuple)) and not _is_marker(out):
+            if (native and isinstance(value, (dict, list, tuple))
+                    and marker == core_ffi.REDACT_MARKER_NONE):
                 return self._redact_native(value)
             return out
         except OSError:  # libfasten_core didn't load
@@ -310,15 +311,16 @@ class Redactor:
             _note_redact_failure(e)
             return _unredactable_marker(value)
 
-    def _redact_for_log(self, value: Any) -> Any:
+    def _redact_for_log(self, value: Any, kind: str = "plain") -> Any:
         """redact() for a log line, which must not raise: when
         libfasten_core can't be loaded, the value becomes the unredactable
-        marker and stderr gets one warning."""
+        marker and stderr gets one warning. ``kind`` "sys" or "api" keeps
+        that line's envelope beside the truncation marker."""
         try:
-            return self.redact(value)
+            return self._redact(value, kind)
         except OSError as exc:
             _warn_no_core(exc)
-            return _unredactable_marker(value)
+            return _marker_form(_NO_CORE_MARKER, value)
 
     def with_extra_keys(self, keys: Optional[list[str]]) -> "Redactor":
         """Copy of this Redactor with ``keys`` added to the key patterns."""
@@ -349,58 +351,6 @@ class Redactor:
         return _processor
 
 
-# Exceptions in a chain that describe_error() prints.
-_MAX_CHAIN = 5
-
-
-def _redact_text(exc: BaseException, redactor: Optional[Redactor]) -> str:
-    try:
-        text = str(exc)
-    except Exception:  # noqa: BLE001
-        return "<str failed>"
-    try:
-        out = (redactor or Redactor()).redact([text])
-        msg = out[0] if isinstance(out, list) else out
-    except Exception:  # noqa: BLE001
-        msg = None
-    return msg if isinstance(msg, str) else "<unredactable>"
-
-
-def _frames(exc: BaseException) -> list[str]:
-    try:
-        return [f"  {f.filename}:{f.lineno} in {f.name}"
-                for f in traceback.extract_tb(exc.__traceback__)]
-    except Exception:  # noqa: BLE001
-        return ["  <traceback failed>"]
-
-
-def describe_error(exc: BaseException, redactor: Optional[Redactor] = None) -> str:
-    """``type: message`` with the message redacted, then the traceback
-    frames as ``file:line in function``, for ``exc`` and the exceptions it
-    was raised from or during. No source lines or locals. A message the
-    core can't redact is the unredactable marker. Never raises."""
-    lines: list[str] = []
-    seen: set[int] = set()
-    cur: Optional[BaseException] = exc
-    while cur is not None and id(cur) not in seen and len(seen) < _MAX_CHAIN:
-        seen.add(id(cur))
-        lines.append(f"{type(cur).__name__}: {_redact_text(cur, redactor)}")
-        lines.extend(_frames(cur))
-        if cur.__cause__ is not None:
-            cur, link = cur.__cause__, "caused by"
-        elif cur.__context__ is not None and not cur.__suppress_context__:
-            cur, link = cur.__context__, "during handling of"
-        else:
-            cur = None
-        if cur is not None:
-            lines.append(link + ":")
-    if cur is not None:
-        lines.pop()     # the link to an exception not printed
-        if id(cur) not in seen:
-            lines.append(f"  ... (chain cut at {_MAX_CHAIN})")
-    return "\n".join(lines)
-
-
 def redacted_json(raw: Any, redactor: Optional[Redactor] = None) -> str:
     """A JSON payload, redacted, for a log line. Not JSON, or not
     redactable: a placeholder. Never raises."""
@@ -411,4 +361,4 @@ def redacted_json(raw: Any, redactor: Optional[Redactor] = None) -> str:
     try:
         return json.dumps((redactor or Redactor()).redact(value), default=str)
     except Exception:  # noqa: BLE001
-        return "<unredactable>"
+        return unredactable_text()
