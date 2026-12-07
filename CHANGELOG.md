@@ -71,6 +71,34 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `audit_queue_events_dropped` event also reports.
 - Rust: `queue_stats()` also reports `lost_total` and `unstored_total`.
 
+### Changed: Python's redaction, code catalog and audit queue run in fasten-core
+
+- Python: `FASTEN_REDACT_KEYS`, `FASTEN_REDACT_REPLACEMENT`,
+  `FASTEN_REDACT_NUMBERS` and `FASTEN_MAX_DETAIL_BYTES` are read by
+  fasten-core. A `Redactor` built without `extra_keys` also redacts the
+  keys in `FASTEN_REDACT_KEYS`, and a `FASTEN_MAX_DETAIL_BYTES` from 2^63 to
+  2^64 - 1 is the cap.
+- Python: `fasten.codes.register()` names a field of the wrong type as
+  `register: code "X": <field> must be ...`, and refuses a code a catalog
+  file holds with `register: duplicate code "X" (already loaded from
+  <file>)`.
+- Python: a catalog file whose top-level `emitter` is not a string is
+  refused, and an empty `emitter:` is `""`.
+- Python: the audit queue is a fasten-core queue in pull mode. Rows are
+  stored on a `fasten-queue` thread, and the sys events of a failed insert
+  carry the exception's class name as the error.
+- Python: at stop each row still queued gets one more try, and a row that
+  try does not store is reported with `audit_drain_lost_at_stop`.
+- Python: `audit_drain_install_incomplete` comes from the queue that
+  replaced the old one, with its config, and can follow `init()`.
+- Python: a row emitted after its queue has closed is stored inline with no
+  `audit_drain_abandoned` event; a failed flush is logged to the `fasten`
+  logger.
+- Python: `fasten.queue_stats()` also reports `lost_total`,
+  `unstored_total` and `events_dropped`.
+- Python: `fasten.redact.redacted_json` is removed, and `describe_error`
+  is in `fasten.errors` (`fasten.redact.describe_error` still works).
+
 ### Added: an option to send fasten's output lines somewhere other than stdout
 
 - All SDKs: a new option takes a function that receives each NDJSON line
