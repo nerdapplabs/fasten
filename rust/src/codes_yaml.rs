@@ -8,231 +8,44 @@
 //! fasten::codes::reload()?;
 //! ```
 //!
-//! `reload()` re-reads every loaded file and validates it before swapping
-//! the catalog under the registry write lock, so readers see the old or the
-//! new catalog, never a mix. On error the old catalog stays. Codes removed
-//! from the yaml are dropped; codes added with `register()` are kept.
+//! fasten-core applies the file format: defaults, validation, one file per
+//! code, and the atomic swap. `reload()` re-reads every loaded file and swaps
+//! the catalog in one step, so readers see the old or the new catalog, never
+//! a mix. On error the old catalog stays. Codes removed from the yaml are
+//! dropped; codes added with `register()` are kept.
 
-use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use serde::{Deserialize, Deserializer};
-
-use super::{
-    registry, Domain, Error, Meta, RetentionClass, Severity,
-};
-
-fn is_upper_snake(s: &str) -> bool {
-    let mut chars = s.chars();
-    match chars.next() {
-        Some(c) if c.is_ascii_uppercase() => {}
-        _ => return false,
-    }
-    chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-}
+use super::{global_registry, log_catalog_warnings, Error};
 
 static LOADED_PATHS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
-static YAML_CODES: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
-#[derive(Deserialize)]
-struct YamlFile {
-    domain: String,
-    #[serde(default)]
-    emitter: String,
-    #[serde(default)]
-    codes: HashMap<String, YamlCodeEntry>,
+/// `path` read and parsed as a catalog document, with the source name
+/// fasten-core gives in its messages.
+fn read_doc(path: &Path) -> Result<(String, serde_json::Value), Error> {
+    let text = fs::read_to_string(path)
+        .map_err(|e| Error::YamlInvalid(format!("reading {}: {e}", path.display())))?;
+    let doc = serde_yaml::from_str(&text)
+        .map_err(|e| Error::YamlInvalid(format!("parsing {}: {e}", path.display())))?;
+    Ok((path.display().to_string(), doc))
 }
 
-#[derive(Deserialize, Default)]
-struct YamlCodeEntry {
-    #[serde(default)]
-    domain: String,
-    #[serde(default)]
-    category: String,
-    #[serde(default)]
-    action: String,
-    #[serde(default)]
-    severity: String,
-    #[serde(default)]
-    description: String,
-    #[serde(default)]
-    emitter: String,
-    #[serde(default)]
-    retention_class: String,
-    #[serde(default)]
-    high_volume: bool,
-    #[serde(default)]
-    pii_in_detail: bool,
-    /// Detail keys kept when `pii_in_detail` is set. `None` when the key is
-    /// absent; a null value is `Some(Null)`, so it can be refused.
-    #[serde(default, deserialize_with = "present")]
-    detail_passthrough_keys: Option<serde_yaml::Value>,
-}
-
-fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<serde_yaml::Value>, D::Error> {
-    serde_yaml::Value::deserialize(d).map(Some)
-}
-
-/// The passthrough keys: none when absent, else a list of strings. Null, an
-/// empty value or a non-string item is `None`, as in the other SDKs.
-fn passthrough_keys(v: Option<serde_yaml::Value>) -> Option<Vec<String>> {
-    match v {
-        None => Some(Vec::new()),
-        Some(serde_yaml::Value::Sequence(items)) => items
-            .into_iter()
-            .map(|i| match i {
-                serde_yaml::Value::String(s) => Some(s),
-                _ => None,
-            })
-            .collect(),
-        Some(_) => None,
-    }
-}
-
-fn parse_severity(s: &str) -> Result<Severity, Error> {
-    Ok(match s {
-        "" | "info" => Severity::Info,
-        "debug" => Severity::Debug,
-        "warn" => Severity::Warn,
-        "error" => Severity::Error,
-        "critical" => Severity::Critical,
-        other => {
-            return Err(Error::YamlInvalid(format!(
-                "severity={other:?} is not one of {{debug,info,warn,error,critical}}"
-            )))
-        }
-    })
-}
-
-fn parse_retention(s: &str) -> Result<RetentionClass, Error> {
-    Ok(match s {
-        "" | "medium" => RetentionClass::Medium,
-        "short" => RetentionClass::Short,
-        "long" => RetentionClass::Long,
-        other => {
-            return Err(Error::YamlInvalid(format!(
-                "retention_class={other:?} is not one of {{short,medium,long}}"
-            )))
-        }
-    })
-}
-
-fn build_from_paths(paths: &[PathBuf]) -> Result<HashMap<String, Meta>, Error> {
-    let mut fresh: HashMap<String, Meta> = HashMap::new();
-
-    for path in paths {
-        let text = fs::read_to_string(path)
-            .map_err(|e| Error::YamlInvalid(format!("reading {}: {e}", path.display())))?;
-        let doc: YamlFile = serde_yaml::from_str(&text)
-            .map_err(|e| Error::YamlInvalid(format!("parsing {}: {e}", path.display())))?;
-
-        if doc.domain.is_empty() {
-            return Err(Error::YamlInvalid(format!(
-                "{}: top-level 'domain' is required",
-                path.display()
-            )));
-        }
-
-        for (code, raw) in doc.codes {
-            if !is_upper_snake(&code) {
-                return Err(Error::YamlInvalid(format!(
-                    "{}:{code}: code key must be UPPER_SNAKE_CASE",
-                    path.display()
-                )));
-            }
-            if fresh.contains_key(&code) {
-                return Err(Error::YamlInvalid(format!(
-                    "{}:{code}: duplicate code in yaml",
-                    path.display()
-                )));
-            }
-            let sev = parse_severity(&raw.severity).map_err(|e| {
-                Error::YamlInvalid(format!("{}:{code}: {e}", path.display()))
-            })?;
-            let mut rc = parse_retention(&raw.retention_class).map_err(|e| {
-                Error::YamlInvalid(format!("{}:{code}: {e}", path.display()))
-            })?;
-            let passthrough =
-                passthrough_keys(raw.detail_passthrough_keys.clone()).ok_or_else(|| {
-                    Error::YamlInvalid(format!(
-                        "{}:{code}: detail_passthrough_keys must be a list of strings",
-                        path.display()
-                    ))
-                })?;
-            // As in register(): a pii_in_detail code is always short retention.
-            if raw.pii_in_detail && rc != crate::RetentionClass::Short {
-                eprintln!(
-                    "fasten: code {code} has pii_in_detail=true; retention_class forced to SHORT (was {rc})."
-                );
-                rc = crate::RetentionClass::Short;
-            }
-            if !raw.domain.is_empty() && raw.domain != doc.domain {
-                return Err(Error::YamlInvalid(format!(
-                    "{}:{code}: domain={:?} disagrees with file-level domain={:?}",
-                    path.display(),
-                    raw.domain,
-                    doc.domain
-                )));
-            }
-            let emitter = if raw.emitter.is_empty() {
-                doc.emitter.clone()
-            } else {
-                raw.emitter
-            };
-            let id = code.clone();
-            fresh.insert(
-                code,
-                Meta {
-                    id,
-                    domain: doc.domain.clone() as Domain,
-                    category: raw.category,
-                    action: raw.action,
-                    severity: sev,
-                    description: raw.description,
-                    emitter,
-                    retention_class: rc,
-                    high_volume: raw.high_volume,
-                    pii_in_detail: raw.pii_in_detail,
-                    detail_passthrough_keys: passthrough,
-                    declared_unused: false,
-                },
-            );
-        }
-    }
-    Ok(fresh)
+fn catalog_err(e: fasten_core::Error) -> Error {
+    Error::YamlInvalid(e.to_string())
 }
 
 /// Load a yaml catalog file and add its codes to the registry.
 ///
 /// [`reload`] re-reads every path passed to `load`. A yaml code can't
-/// replace one added with `register()`.
+/// replace one added with `register()` or loaded from another file.
 pub fn load(path: impl Into<PathBuf>) -> Result<(), Error> {
     let path = path.into();
-    let fresh = build_from_paths(std::slice::from_ref(&path))?;
-
-    let yaml_codes_arc = YAML_CODES.lock().expect("yaml_codes poisoned");
-    let mut yaml_codes_guard = yaml_codes_arc;
-    let yaml_codes = yaml_codes_guard.get_or_insert_with(HashSet::new);
-
-    {
-        let mut reg = registry().write().expect("registry poisoned");
-        for code in fresh.keys() {
-            if reg.contains_key(code) && !yaml_codes.contains(code) {
-                return Err(Error::YamlInvalid(format!(
-                    "{}:{code}: duplicate code (already registered programmatically)",
-                    path.display()
-                )));
-            }
-        }
-        for (code, meta) in fresh {
-            reg.insert(code.clone(), meta);
-            yaml_codes.insert(code);
-        }
-    }
-
-    let mut paths = LOADED_PATHS.lock().expect("loaded_paths poisoned");
+    let (source, doc) = read_doc(&path)?;
+    let mut paths = LOADED_PATHS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let outcome = global_registry().load_doc(&source, &doc).map_err(catalog_err)?;
+    log_catalog_warnings(&outcome.warnings);
     if !paths.contains(&path) {
         paths.push(path);
     }
@@ -244,42 +57,26 @@ pub fn load(path: impl Into<PathBuf>) -> Result<(), Error> {
 /// On error the previous catalog stays. Codes removed from the yaml are
 /// dropped; codes added with `register()` are kept.
 pub fn reload() -> Result<(), Error> {
-    let paths_snapshot: Vec<PathBuf> = {
-        let paths = LOADED_PATHS.lock().expect("loaded_paths poisoned");
-        if paths.is_empty() {
-            return Ok(());
-        }
-        paths.clone()
-    };
-
-    let fresh = build_from_paths(&paths_snapshot)?;
-
-    let mut yaml_codes_guard = YAML_CODES.lock().expect("yaml_codes poisoned");
-    let mut reg = registry().write().expect("registry poisoned");
-
-    let prev_yaml_codes = yaml_codes_guard.take().unwrap_or_default();
-    let new_keys: HashSet<String> = fresh.keys().cloned().collect();
-
-    // Drop entries that came from yaml in the previous load.
-    reg.retain(|k, _| !prev_yaml_codes.contains(k));
-    // Insert fresh yaml-derived entries.
-    for (code, meta) in fresh {
-        reg.insert(code, meta);
+    let paths = LOADED_PATHS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if paths.is_empty() {
+        return Ok(());
     }
-
-    *yaml_codes_guard = Some(new_keys);
+    let docs = paths.iter().map(|p| read_doc(p)).collect::<Result<Vec<_>, _>>()?;
+    let outcome = global_registry().reload(&docs).map_err(catalog_err)?;
+    log_catalog_warnings(&outcome.warnings);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Meta, RetentionClass, Severity};
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
 
-    // The registry, LOADED_PATHS and YAML_CODES are global, so these tests
-    // run one at a time.
+    // fasten-core's registry and LOADED_PATHS are global, so these tests run
+    // one at a time.
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn fleet_yaml() -> &'static str {
@@ -331,11 +128,15 @@ codes:
         TempYaml::new(contents)
     }
 
+    /// Drops every yaml code from fasten-core's registry. Codes other tests
+    /// register stay, since those tests run at the same time.
     fn reset_yaml_state() {
-        YAML_CODES.lock().unwrap().take();
         LOADED_PATHS.lock().unwrap().clear();
-        let mut reg = registry().write().unwrap();
-        reg.retain(|k, _| !k.starts_with("FLEET_") && !k.starts_with("EXTRA_"));
+        global_registry().reload(&[]).unwrap();
+    }
+
+    fn fleet_codes() -> usize {
+        global_registry().all().keys().filter(|k| k.starts_with("FLEET_")).count()
     }
 
     #[test]
@@ -446,7 +247,7 @@ codes:
         reset_yaml_state();
         let f = write_yaml(fleet_yaml());
         load(f.path()).expect("load");
-        let before_size = registry().read().unwrap().len();
+        let before_size = fleet_codes();
 
         // Corrupt the yaml.
         std::fs::write(
@@ -457,7 +258,7 @@ codes:
         assert!(reload().is_err());
 
         // Live registry untouched.
-        assert_eq!(registry().read().unwrap().len(), before_size);
+        assert_eq!(fleet_codes(), before_size);
         assert!(super::super::meta_of("FLEET_NODE_REGISTERED").is_some());
         assert!(super::super::meta_of("FLEET_DEPLOY_FAILED").is_some());
     }

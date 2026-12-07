@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub mod engine;
@@ -439,46 +439,30 @@ pub fn seal_row(prev_hash: &str, row: &Row, monotonic_seq: u64) -> Result<Row, E
     })
 }
 
-pub(crate) fn registry() -> &'static RwLock<HashMap<String, Meta>> {
-    static REG: OnceLock<RwLock<HashMap<String, Meta>>> = OnceLock::new();
-    REG.get_or_init(|| RwLock::new(HashMap::new()))
+fn global_registry() -> std::sync::MutexGuard<'static, fasten_core::CodeRegistry> {
+    fasten_core::GLOBAL_REGISTRY.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Register a batch of codes for a domain.
-///
-/// The codes are validated by `fasten_core::catalog::check_codes` so the
-/// rules live in one place, then added to this SDK's registry.
-/// Nothing is added if any code fails.
+/// Register a batch of codes for a domain in fasten-core's registry, which
+/// validates them. Nothing is added if any code fails. A warning for a code
+/// whose `pii_in_detail` forced its retention class goes to stderr.
 pub fn register<I>(domain: Domain, codes: I) -> Result<(), Error>
 where
     I: IntoIterator<Item = (String, Meta)>,
 {
-    let codes: Vec<(String, Meta)> = codes.into_iter().collect();
-
-    // fasten-core's checks, without its global registry.
-    fasten_core::catalog::check_codes(&domain, codes.iter().map(|(id, m)| (id.clone(), to_core_meta(m))))
+    let codes = codes.into_iter().map(|(id, m)| (id, to_core_meta(&m)));
+    let outcome = global_registry()
+        .register_from(&domain, codes, fasten_core::catalog::REGISTER_SOURCE)
         .map_err(map_core_catalog_err)?;
-
-    // Reject codes registered by earlier calls.
-    let mut guard = registry().write().expect("registry poisoned");
-    for (id, _) in &codes {
-        if guard.contains_key(id.as_str()) {
-            return Err(Error::DuplicateCode(id.clone()));
-        }
-    }
-
-    for (id, mut meta) in codes {
-        if meta.id.is_empty() { meta.id = id.clone(); }
-        if meta.pii_in_detail && meta.retention_class != RetentionClass::Short {
-            eprintln!(
-                "fasten: code {} has pii_in_detail=true; retention_class forced to SHORT (was {}).",
-                id, meta.retention_class
-            );
-            meta.retention_class = RetentionClass::Short;
-        }
-        guard.insert(id, meta);
-    }
+    log_catalog_warnings(&outcome.warnings);
     Ok(())
+}
+
+pub(crate) fn log_catalog_warnings(warnings: &[fasten_core::catalog::Warning]) {
+    use std::io::Write as _;
+    for w in warnings {
+        let _ = writeln!(std::io::stderr().lock(), "{}", w.message);
+    }
 }
 
 fn to_core_meta(m: &Meta) -> fasten_core::catalog::Meta {
@@ -498,6 +482,35 @@ fn to_core_meta(m: &Meta) -> fasten_core::catalog::Meta {
     }
 }
 
+fn from_core_meta(m: &fasten_core::catalog::Meta) -> Meta {
+    let severity = match m.severity.as_str() {
+        "debug" => Severity::Debug,
+        "warn" => Severity::Warn,
+        "error" => Severity::Error,
+        "critical" => Severity::Critical,
+        _ => Severity::Info,
+    };
+    let retention_class = match m.retention_class.as_str() {
+        "short" => RetentionClass::Short,
+        "long" => RetentionClass::Long,
+        _ => RetentionClass::Medium,
+    };
+    Meta {
+        id: m.id.clone(),
+        domain: m.domain.clone(),
+        category: m.category.clone(),
+        action: m.action.clone(),
+        severity,
+        description: m.description.clone(),
+        emitter: m.emitter.clone(),
+        retention_class,
+        high_volume: m.high_volume,
+        pii_in_detail: m.pii_in_detail,
+        detail_passthrough_keys: m.detail_passthrough_keys.clone(),
+        declared_unused: m.declared_unused,
+    }
+}
+
 fn map_core_catalog_err(e: fasten_core::error::Error) -> Error {
     use fasten_core::error::Error as CE;
     match e {
@@ -505,43 +518,26 @@ fn map_core_catalog_err(e: fasten_core::error::Error) -> Error {
         CE::IdMismatch { key, id } => Error::IdMismatch { key, got: id },
         CE::DomainMismatch { key, declared, registered } =>
             Error::DomainMismatch { code: key, got: declared, want: registered },
-        CE::DuplicateCode(k) => Error::DuplicateCode(k),
+        CE::DuplicateCode(k) | CE::DuplicateFrom(k, _) => Error::DuplicateCode(k),
         other => Error::YamlInvalid(other.to_string()),
     }
 }
 
 /// Look up Meta by code.
 pub fn meta_of(code: &str) -> Option<Meta> {
-    registry().read().expect("registry poisoned").get(code).cloned()
+    global_registry().meta_of(code).map(from_core_meta)
 }
 
 /// Codes whose rows may carry personal data: `pii_in_detail`, or retention
 /// class Short. Sorted.
 pub fn pii_codes() -> Vec<String> {
-    let guard = registry().read().expect("registry poisoned");
-    let mut out: Vec<String> = guard
-        .iter()
-        .filter(|(_, m)| m.pii_in_detail || m.retention_class == RetentionClass::Short)
-        .map(|(id, _)| id.clone())
-        .collect();
-    out.sort();
-    out
+    global_registry().pii_codes()
 }
 
 /// `id,domain,severity`, sorted, one per line. Used by the cross-language
 /// consistency check.
 pub fn dump() -> String {
-    let guard = registry().read().expect("registry poisoned");
-    // Sort by stringified severity so we don't need Ord on the codegen enum.
-    let mut rows: Vec<(String, Domain, String)> = guard
-        .values()
-        .map(|m| (m.id.clone(), m.domain.clone(), m.severity.to_string()))
-        .collect();
-    rows.sort();
-    rows.into_iter()
-        .map(|(id, dom, sev)| format!("{},{},{}", id, dom, sev))
-        .collect::<Vec<_>>()
-        .join("\n")
+    global_registry().dump()
 }
 
 // The request id lives in a thread-local, set by `with_request_id` for the
@@ -688,39 +684,26 @@ pub mod log {
     }
 }
 
-pub(crate) fn redact_value(
-    v: &serde_json::Value,
-    extra: Option<&[String]>,
-    replacement: Option<&str>,
-    numbers: bool,
-) -> serde_json::Value {
-    use fasten_core::redact::{Redactor, REDACTOR};
-    // An empty replacement means the built-in "***". Build a custom Redactor
-    // only when there are extra keys, a custom replacement or numbers to check.
-    let repl = replacement.unwrap_or("");
-    let has_extra = extra.is_some_and(|k| !k.is_empty());
-    if has_extra || !repl.is_empty() || numbers {
-        let refs: Vec<&str> = extra
-            .map(|k| k.iter().map(String::as_str).collect())
-            .unwrap_or_default();
-        Redactor::new(&refs, repl).with_check_numbers(numbers).redact_value(v)
-    } else {
-        REDACTOR.redact_value(v)
+/// fasten-core's redaction options for `cfg`: its explicit settings over the
+/// environment, and `envelope` for a sys or api row.
+pub(crate) fn redact_options(cfg: Option<&Config>, envelope: Option<&str>) -> Result<String, Error> {
+    let mut o = serde_json::Map::new();
+    if let Some(c) = cfg {
+        if let Some(keys) = &c.extra_redact_keys {
+            o.insert("extra_keys".into(), keys.clone().into());
+        }
+        if let Some(r) = &c.redact_replacement {
+            o.insert("replacement".into(), r.clone().into());
+        }
+        if let Some(n) = c.redact_numbers {
+            o.insert("check_numbers".into(), n.into());
+        }
     }
-}
-
-#[cfg(test)]
-fn redact_detail(
-    detail: HashMap<String, serde_json::Value>,
-    extra: Option<&[String]>,
-    replacement: Option<&str>,
-    numbers: bool,
-) -> HashMap<String, serde_json::Value> {
-    let v = serde_json::Value::Object(detail.into_iter().collect());
-    match redact_value(&v, extra, replacement, numbers) {
-        serde_json::Value::Object(map) => map.into_iter().collect(),
-        _ => unreachable!("redact_value on Object always returns Object"),
+    if let Some(e) = envelope {
+        o.insert("envelope".into(), e.into());
     }
+    fasten_core::redact::redact_config_from_env(Some(&serde_json::Value::Object(o).to_string()))
+        .map_err(|e| Error::InvalidConfig(e.to_string()))
 }
 
 /// Adopter-supplied store. Sync trait so the core compiles without tokio.
@@ -958,13 +941,15 @@ pub struct Config {
     pub service_id: String,
     pub node_id: String,
     pub tenant_id: Option<String>,
+    /// Extra key patterns to redact. None or empty uses the environment's
+    /// list, as fasten-core reads it (see the README).
     pub extra_redact_keys: Option<Vec<String>>,
-    /// Custom redaction replacement token (None means the built-in "***").
-    /// `config_from_env` reads it from FASTEN_REDACT_REPLACEMENT.
+    /// Custom redaction replacement token. None uses the environment's, and
+    /// without one the built-in "***".
     pub redact_replacement: Option<String>,
     /// Check numbers with no fractional part (integers and whole-number
     /// floats) against the card rule: a match becomes `"***CC***"`. None
-    /// reads `FASTEN_REDACT_NUMBERS` (1, true, yes or on); off by default.
+    /// uses the environment's setting; off by default.
     pub redact_numbers: Option<bool>,
     /// Receives each NDJSON line instead of stdout: audit rows and the sys
     /// and api lines written through fasten, one JSON object per call
@@ -1032,21 +1017,10 @@ pub fn config_from_env() -> Result<Config, Error> {
     if service_id.is_empty() || node_id.is_empty() {
         return Err(Error::NotInitialised);
     }
-    let extra = std::env::var("FASTEN_REDACT_KEYS").ok().map(|s| {
-        s.split(',')
-            .map(|x| x.trim().to_string())
-            .filter(|x| !x.is_empty())
-            .collect::<Vec<_>>()
-    });
-    let replacement = std::env::var("FASTEN_REDACT_REPLACEMENT")
-        .ok()
-        .filter(|s| !s.is_empty());
     Ok(Config {
         service_id,
         node_id,
         tenant_id: std::env::var("FASTEN_TENANT_ID").ok().filter(|s| !s.is_empty()),
-        extra_redact_keys: extra,
-        redact_replacement: replacement,
         retention_pii: std::env::var("FASTEN_RETENTION_PII").ok().filter(|s| !s.is_empty()),
         ..Default::default()
     })
@@ -1132,10 +1106,10 @@ impl EmitBuilder {
     }
 
     /// Build the row and send it to the configured store. In `queue` mode
-    /// it goes to the drainer; in `raise` mode it is inserted synchronously
-    /// and errors are wrapped in [`AuditStoreError`]. In `queue` mode, a row
-    /// the drainer can't take is inserted synchronously; if that fails,
-    /// `audit_sync_fallback_failed` is emitted and the row is still returned.
+    /// it goes to fasten-core's queue; in `raise` mode it is inserted
+    /// synchronously and errors are wrapped in [`AuditStoreError`]. In
+    /// `queue` mode, a row the queue can't take is inserted synchronously;
+    /// if that fails, a sys event reports it and the row is still returned.
     ///
     /// The row is written to stdout (`{"shape":"audit",...}`) in either
     /// mode before it goes to the store, unsealed. A store that seals rows
@@ -1167,28 +1141,7 @@ impl EmitBuilder {
             .as_deref()
             .unwrap_or("queue");
         if strategy == "queue" {
-            if let Some(d) = engine.active_drainer() {
-                let core_row = crate::engine::sdk_row_to_core(&row);
-                if !d.enqueue(core_row) {
-                    // The drainer is stopping (a re-init or shutdown), so
-                    // store the row here. With no store (a re-init to a
-                    // config without one) stdout has the row, as it does
-                    // on the no-store path.
-                    if let Some(s) = cfg.audit_store.as_ref() {
-                        return Ok(engine.store_inline(&**s, row));
-                    }
-                }
-            } else if let Some(s) = cfg.audit_store.as_ref() {
-                // No drainer installed; insert synchronously rather than
-                // drop the row.
-                return Ok(match crate::engine::store_row(&**s, &row, cfg.output.as_ref()) {
-                    Ok(stored) => stored,
-                    Err(e) => {
-                        engine.fallback_failed(&row, e);
-                        row
-                    }
-                });
-            }
+            return Ok(engine.submit_queued(&cfg, row));
         } else if let Some(s) = cfg.audit_store.as_ref() {
             return crate::engine::store_row(&**s, &row, cfg.output.as_ref())
                 .map_err(|e| AuditStoreError { source: e });
@@ -1197,9 +1150,9 @@ impl EmitBuilder {
     }
 
     pub(crate) fn build_row(self, cfg: &Config) -> Result<Row, Error> {
-        let meta = meta_of(&self.code).ok_or_else(|| Error::UnknownCode(self.code.clone()))?;
-        // fasten-core builds the row as every SDK does: ids, timestamp, the
-        // PII passthrough and redaction.
+        let redact: serde_json::Value = serde_json::from_str(&redact_options(Some(cfg), None)?)?;
+        // fasten-core builds the row as every SDK does: the registered Meta,
+        // ids, timestamp, the PII passthrough and redaction.
         let input = serde_json::json!({
             "code": self.code,
             "target": self.target,
@@ -1211,18 +1164,13 @@ impl EmitBuilder {
             "service_id": cfg.service_id,
             "source_node_id": cfg.node_id,
             "tenant_id": cfg.tenant_id,
-            "meta": to_core_meta(&meta),
-            "redact": {
-                "extra_keys": cfg.extra_redact_keys.clone().unwrap_or_default(),
-                "replacement": cfg.redact_replacement.clone().unwrap_or_default(),
-                "check_numbers": cfg.redact_numbers == Some(true),
-                // An emit never fails on its detail.
-                "unredactable_marker": true,
-            },
+            "redact": redact,
             "detail": self.detail,
         });
-        let built = fasten_core::row::build(&input.to_string())
-            .map_err(|e| Error::InvalidConfig(format!("emit: {e}")))?;
+        let built = fasten_core::row::build(&input.to_string()).map_err(|e| match e {
+            fasten_core::Error::UnknownCode(code) => Error::UnknownCode(code),
+            e => Error::InvalidConfig(format!("emit: {e}")),
+        })?;
         parse_built_row(&built).map_err(|e| Error::InvalidConfig(format!("emit: {e}")))
     }
 
@@ -1271,7 +1219,7 @@ impl EmitBuilder {
 /// The row fasten-core built, read a detail member at a time: serde's
 /// nesting limit counts from where it starts reading, and a detail as deep
 /// as fasten-core redacts is one level past it inside the row.
-fn parse_built_row(built: &str) -> Result<Row, Box<dyn std::error::Error>> {
+pub(crate) fn parse_built_row(built: &str) -> Result<Row, Box<dyn std::error::Error>> {
     use fasten_core::chain::Json;
     let members = Json::object_members(built)?;
     let mut fields: Vec<&str> = members.iter().filter(|(k, _)| **k != *"detail").map(|(_, (m, _))| *m).collect();
@@ -1325,6 +1273,21 @@ mod tests {
             detail_passthrough_keys: Vec::new(),
             declared_unused: false,
         }
+    }
+
+    fn redact_detail(
+        detail: HashMap<String, serde_json::Value>,
+        extra: Option<&[String]>,
+        replacement: Option<&str>,
+        numbers: bool,
+    ) -> serde_json::Map<String, serde_json::Value> {
+        let cfg = Config {
+            extra_redact_keys: extra.map(<[String]>::to_vec),
+            redact_replacement: replacement.map(Into::into),
+            redact_numbers: Some(numbers),
+            ..Default::default()
+        };
+        engine::redact_map(detail.into_iter().collect(), Some(&cfg), "sys")
     }
 
     #[test]
@@ -1831,7 +1794,7 @@ mod tests {
         assert!(verify_chain(&store.chain()).ok);
 
         // A row the stopped drainer refuses is stored inline and returned sealed.
-        e.active_drainer().unwrap().stop(Duration::from_secs(2));
+        e.active_queue().unwrap().close(Duration::from_secs(2));
         let inline = EmitBuilder::new("SEAL_QUEUE", "t").submit_to(&e).expect("submit");
         assert_eq!((inline.monotonic_seq, &inline.prev_hash), (2, &stored.hash));
         assert_eq!(audit_lines(&inline.id).len(), 2);
@@ -2383,6 +2346,18 @@ mod tests {
             .collect()
     }
 
+    /// `sys_lines`, once there is one, waiting up to 10 s.
+    fn wait_for_sys_lines(service_id: &str, event: &str) -> Vec<serde_json::Value> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let lines = sys_lines(service_id, event);
+            if !lines.is_empty() || std::time::Instant::now() > deadline {
+                return lines;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn queue_config(service_id: &str, store: Arc<dyn AuditStore>) -> Config {
         Config {
             service_id: service_id.into(),
@@ -2392,20 +2367,19 @@ mod tests {
         }
     }
 
-    // A row the stopped drainer refuses is stored inline.
+    // A row a closed queue refuses is stored inline, quietly.
     #[test]
     fn submit_stores_inline_when_drainer_stopped() {
         register("inline".into(), [("INLINE_EVENT".into(), plain_meta("inline"))]).unwrap();
         let store = Arc::new(IdStore::default());
         let e = Engine::new();
         e.init(queue_config("svc-inline", store.clone())).unwrap();
-        e.active_drainer().unwrap().stop(Duration::from_secs(2));
+        e.active_queue().unwrap().close(Duration::from_secs(2));
 
         let row = EmitBuilder::new("INLINE_EVENT", "t").submit_to(&e).expect("submit");
         assert_eq!(*store.ids.lock().unwrap(), vec![row.id.clone()]);
-        let lines = sys_lines("svc-inline", "audit_drain_stored_inline");
-        assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0]["row_id"], serde_json::json!(row.id));
+        assert!(sys_lines("svc-inline", "audit_sync_fallback_failed").is_empty());
+        assert!(!e.audit_degraded());
         e.reset_for_tests();
     }
 
@@ -2417,7 +2391,7 @@ mod tests {
         let store = Arc::new(IdStore { fail: true, ..Default::default() });
         let e = Engine::new();
         e.init(queue_config("svc-inline-fail", store)).unwrap();
-        e.active_drainer().unwrap().stop(Duration::from_secs(2));
+        e.active_queue().unwrap().close(Duration::from_secs(2));
 
         let row = EmitBuilder::new("INLINE_FAIL", "t").submit_to(&e).expect("submit");
         let lines = sys_lines("svc-inline-fail", "audit_sync_fallback_failed");
@@ -2500,7 +2474,8 @@ mod tests {
         EmitBuilder::new("REINIT_EVENT", "t").submit_to(&e).expect("submit");
         e.init(cfg).unwrap();
 
-        let lines = sys_lines("svc-reinit", "audit_drain_install_incomplete");
+        // fasten-core retires the old queue in the background.
+        let lines = wait_for_sys_lines("svc-reinit", "audit_drain_install_incomplete");
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0]["level"], "warn");
         assert_eq!(lines[0]["flushed"], true);
@@ -2515,6 +2490,8 @@ mod tests {
         let e = Engine::new();
         e.init(queue_config("svc-reinit-ok", store.clone())).unwrap();
         e.init(queue_config("svc-reinit-ok", store)).unwrap();
+        assert!(e.flush(Duration::from_secs(5)));
+        e.uninstall_drainer();
         assert!(sys_lines("svc-reinit-ok", "audit_drain_install_incomplete").is_empty());
         e.reset_for_tests();
     }
@@ -2550,7 +2527,7 @@ mod tests {
         register("store_gone".into(), [("STORE_GONE".into(), plain_meta("store_gone"))]).unwrap();
         let e = Engine::new();
         e.init(queue_config("svc-store-gone", Arc::new(IdStore::default()))).unwrap();
-        e.active_drainer().unwrap().stop(Duration::from_secs(2));
+        e.active_queue().unwrap().close(Duration::from_secs(2));
         e.config.lock().unwrap().as_mut().unwrap().audit_store = None;
 
         EmitBuilder::new("STORE_GONE", "t").submit_to(&e).expect("submit");
@@ -2626,11 +2603,141 @@ mod tests {
             store.release();
             let row = blocked.expect("blocked submit returned").expect("submit");
             assert!(store.ids.lock().unwrap().contains(&row.id), "row was dropped");
-            let inline = sys_lines("svc-reinit-blocked", "audit_drain_stored_inline");
+            let inline = wait_for_sys_lines("svc-reinit-blocked", "audit_drain_stored_inline");
             assert!(inline.iter().any(|l| l["row_id"] == serde_json::json!(row.id)));
         });
         assert!(store.ids.lock().unwrap().contains(&first.id));
         e.reset_for_tests();
+    }
+
+    // A close whose deadline passes while the store holds a row returns by
+    // its deadline and reports the row lost; the store finishing it later is
+    // reported as recovered, by the pump of the closed queue.
+    #[test]
+    fn close_while_an_insert_hangs_returns_by_its_deadline() {
+        register("close_hang".into(), [("CLOSE_HANG".into(), plain_meta("close_hang"))]).unwrap();
+        let store = Arc::new(GateStore::default());
+        let e = Engine::new();
+        e.init(queue_config("svc-close-hang", store.clone())).unwrap();
+        let row = EmitBuilder::new("CLOSE_HANG", "t").submit_to(&e).expect("submit");
+        while !store.started.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let started = std::time::Instant::now();
+        assert!(!e.close(Duration::from_millis(200)));
+        assert!(started.elapsed() < Duration::from_secs(2), "close overran: {:?}", started.elapsed());
+        assert!(e.audit_degraded());
+        store.release();
+        let recovered = wait_for_sys_lines("svc-close-hang", "audit_drain_recovered_at_stop");
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0]["row_ids"], serde_json::json!([row.id]));
+        assert!(store.ids.lock().unwrap().contains(&row.id));
+    }
+
+    // A store that panics costs the row, which is dead-lettered, and not
+    // the queue: the next row is still stored.
+    #[test]
+    fn a_panicking_store_dead_letters_the_row() {
+        #[derive(Default)]
+        struct PanicOnce {
+            panicked: std::sync::atomic::AtomicBool,
+            ids: std::sync::Mutex<Vec<String>>,
+        }
+        impl AuditStore for PanicOnce {
+            fn insert(&self, row: &Row) -> Result<(), Error> {
+                if !self.panicked.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    panic!("store bug");
+                }
+                self.ids.lock().unwrap().push(row.id.clone());
+                Ok(())
+            }
+        }
+        register("store_panic".into(), [("STORE_PANIC".into(), plain_meta("store_panic"))]).unwrap();
+        let store = Arc::new(PanicOnce::default());
+        let e = Engine::new();
+        e.init(queue_config("svc-store-panic", store.clone())).unwrap();
+        let lost = EmitBuilder::new("STORE_PANIC", "t").submit_to(&e).expect("submit");
+        let kept = EmitBuilder::new("STORE_PANIC", "t").submit_to(&e).expect("submit");
+        assert!(e.flush(Duration::from_secs(5)));
+        assert_eq!(*store.ids.lock().unwrap(), vec![kept.id.clone()]);
+        assert_eq!(e.queue_stats().unwrap().dead_lettered_total, 1);
+        assert!(e.audit_degraded());
+        let dead = wait_for_sys_lines("svc-store-panic", "audit_drain_dead_letter");
+        assert_eq!(dead[0]["row_id"], serde_json::json!(lost.id));
+        e.reset_for_tests();
+    }
+
+    // Dropping an engine with rows queued stores them before it returns.
+    #[test]
+    fn dropping_an_engine_stores_its_queued_rows() {
+        struct Slow(std::sync::Mutex<Vec<String>>);
+        impl AuditStore for Slow {
+            fn insert(&self, row: &Row) -> Result<(), Error> {
+                std::thread::sleep(Duration::from_millis(20));
+                self.0.lock().unwrap().push(row.id.clone());
+                Ok(())
+            }
+        }
+        register("drop_queued".into(), [("DROP_QUEUED".into(), plain_meta("drop_queued"))]).unwrap();
+        let store = Arc::new(Slow(std::sync::Mutex::new(Vec::new())));
+        let e = Engine::new();
+        e.init(queue_config("svc-drop-queued", store.clone())).unwrap();
+        let ids: Vec<String> =
+            (0..5).map(|_| EmitBuilder::new("DROP_QUEUED", "t").submit_to(&e).expect("submit").id).collect();
+        drop(e);
+        assert_eq!(*store.0.lock().unwrap(), ids);
+    }
+
+    // A queue a re-init replaced, or a close ended, is gone from fasten-core
+    // once its pump has drained it, and a stale handle is refused.
+    #[test]
+    fn replaced_and_closed_queues_are_released() {
+        let store: Arc<dyn AuditStore> = Arc::new(IdStore::default());
+        let e = Engine::new();
+        let gone = |id: u64| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while fasten_core::queue::lookup(id).is_ok() {
+                assert!(std::time::Instant::now() < deadline, "queue {id} was not released");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        e.init(queue_config("svc-queue-release", store.clone())).unwrap();
+        let first = e.active_queue().unwrap();
+        e.init(queue_config("svc-queue-release", store)).unwrap();
+        let second = e.active_queue().unwrap();
+        assert_ne!(first.id(), second.id());
+        let row = serde_json::to_string(&Row { id: "evt-stale".into(), ..Default::default() }).unwrap();
+        gone(first.id());
+        assert!(matches!(first.submit(&row), Err(fasten_core::Error::DrainerStopped)));
+        assert!(e.close(Duration::from_secs(2)));
+        gone(second.id());
+        assert!(matches!(second.submit(&row), Err(fasten_core::Error::DrainerStopped)));
+        assert!(e.queue_stats().is_none());
+    }
+
+    // Emit and log lines take FASTEN_MAX_DETAIL_BYTES, 64 KiB unset: a detail
+    // over it is the truncation marker, and a log line over it keeps its
+    // envelope beside the marker.
+    #[test]
+    fn oversized_detail_and_log_lines_are_truncated() {
+        register("oversize".into(), [("OVERSIZE".into(), plain_meta("oversize"))]).unwrap();
+        let cfg = Config { service_id: "svc-oversize".into(), node_id: "n".into(), ..Default::default() };
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&redact_options(Some(&cfg), None).unwrap()).unwrap()["max_bytes"], "env");
+        let big = "x".repeat(70 * 1024);
+        let row = EmitBuilder::new("OVERSIZE", "t")
+            .detail(HashMap::from([("blob".to_string(), serde_json::json!(big))]))
+            .build_row(&cfg)
+            .unwrap();
+        assert_eq!(row.detail["_truncated"], true);
+        assert!(!row.detail.contains_key("blob"));
+
+        let e = Engine::new();
+        e.init(cfg).unwrap();
+        e.log_sys("info", "huge_line", serde_json::json!({ "blob": big }));
+        let line = sys_lines("svc-oversize", "huge_line").pop().expect("envelope keeps the event");
+        assert_eq!(line["_truncated"], true);
+        assert_eq!(line["level"], "info");
+        assert!(line.get("blob").is_none());
     }
 
     #[test]
