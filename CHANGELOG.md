@@ -376,9 +376,12 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   through fasten), one JSON object per call without a newline. Without it,
   lines go to stdout as before. If the function throws (or panics, in Go
   and Rust, or returns a promise that rejects, in JS), only that line is
-  lost; the row is still stored. Except in Go, the function must not emit
-  audit rows: a sealed line is written on the background writer, and once
-  the queue is full an emit there would wait for that same writer.
+  lost; the row is still stored. In Rust and Swift the function must not
+  emit audit rows: a sealed line is written on a background writer, and
+  once the queue is full an emit there waits for that same writer. Go
+  writes a row's sealed line once its insert is settled, so its function
+  may emit; in Python an emit from it on the queue's thread while the queue
+  is full is stored inline.
 - Python `fasten.init(output=...)`, Go `Config.Output`, JS
   `init({ output })`, Rust `Config::output`, C++ `Config::output`, Swift
   `Fasten.configure(output:)`. SDK self-reports stay on stderr, except in
