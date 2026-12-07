@@ -58,6 +58,16 @@ fn cfg(capacity: usize, retry: Duration) -> DrainerConfig {
 }
 
 /// Run `f` on a thread and fail the test if it takes longer than `limit`.
+/// Waits for the drainer's first insert attempt, so the row is in backoff
+/// whatever the machine's speed.
+fn first_attempt_done(attempts: &AtomicUsize) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while attempts.load(Ordering::SeqCst) == 0 {
+        assert!(std::time::Instant::now() < deadline, "no insert attempt within 10s");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn within<T: Send + 'static>(limit: Duration, f: impl FnOnce() -> T + Send + 'static) -> T {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || tx.send(f()).ok());
@@ -124,7 +134,7 @@ fn no_retry_after_stop() {
     };
     let d = Drainer::with_hooks(Box::new(store), cfg(4, Duration::from_secs(10)), DrainerHooks { sys_log: Some(sink), ..DrainerHooks::default() });
     d.enqueue(row("r-1"));
-    thread::sleep(Duration::from_millis(50)); // first attempt failed, now backing off
+    first_attempt_done(&attempts);
     within(Duration::from_secs(5), {
         let d = d.clone();
         move || d.stop(Duration::from_secs(2))
@@ -151,7 +161,7 @@ fn no_retry_after_a_bounded_stop_returns() {
     let attempts = store.attempts.clone();
     let d = Drainer::new(Box::new(store), cfg(4, Duration::from_secs(10)));
     d.enqueue(row("r-1"));
-    thread::sleep(Duration::from_millis(50)); // first attempt failed, now backing off
+    first_attempt_done(&attempts);
     let report = d.stop_within(Duration::ZERO);
     thread::sleep(Duration::from_millis(300));
     assert_eq!(attempts.load(Ordering::SeqCst), 1, "retried after stop: {report:?}");
