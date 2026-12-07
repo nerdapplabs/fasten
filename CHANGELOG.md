@@ -71,6 +71,27 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `audit_queue_events_dropped` event also reports.
 - Rust: `queue_stats()` also reports `lost_total` and `unstored_total`.
 
+### Changed: JS redaction, catalog and audit queue run in fasten-core
+
+- JS: `extraRedactKeys: []` reads `FASTEN_REDACT_KEYS` as leaving it out
+  does, and each key is trimmed, empty ones dropped, as in the other SDKs.
+- JS: a log line, api row or sys row with a field JSON cannot write (a
+  cycle) keeps its other fields, with that field as the unredactable
+  marker.
+- JS: `register()` and `codes.load()` refuse with fasten-core's messages,
+  always as `AuditCatalogError`; a yaml file's read `<file>: register: code
+  "X": ...` or `<file>:X: ...`. The pii retention warning reads `fasten:
+  code X has pii_in_detail=True; retention_class forced to SHORT (was
+  LONG).`, as in the other SDKs.
+- JS: `codes.load()` refuses a code another loaded file declares, and
+  loading a file again drops the codes it no longer has.
+- JS: `audit_queue_high_water`, `audit_queue_near_full` and
+  `audit_drain_abandoned` are logged just after the `emit()` that caused
+  them returns. A row `emit()` hands a closing queue is stored at once,
+  with `audit_drain_stored_inline` or `audit_sync_fallback_failed`.
+- JS: `queueStats()` adds `lost_total`, `unstored_total` and
+  `events_dropped`.
+
 ### Added: an option to send fasten's output lines somewhere other than stdout
 
 - All SDKs: a new option takes a function that receives each NDJSON line

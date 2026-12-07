@@ -15,8 +15,8 @@ npm install fasten-sdk
 
 Requires Node 24 or later (uses `AsyncLocalStorage`, `node:test`, ESM).
 
-Rows, redaction, catalog checks and the stores are fasten-core's (the Rust
-library in
+Rows, redaction and its settings, the code catalog, the audit queue and the
+stores are fasten-core's (the Rust library in
 [`fasten-core/`](https://github.com/nerdapplabs/fasten/tree/main/fasten-core)),
 through a native addon, so `register`, `codes.load`, `emit`, `mintSentinel`,
 the log lines and the api and sys rows need it as much as a store does. The npm package carries a prebuilt addon for Linux
@@ -98,9 +98,9 @@ curl http://localhost:8080/users/u-42
 
 ## Audit-store failure handling
 
-`fasten.emit()` defaults to **queue mode**: rows go onto fasten-core's
-in-memory queue, and its drain thread hands them to the store's `insert()`,
-which runs on the JS thread, retrying with exponential
+`fasten.emit()` defaults to **queue mode**: rows go onto a fasten-core
+in-memory queue, whose pump thread hands each one to the store's `insert()`
+on the JS thread; fasten-core retries a failed insert with exponential
 backoff (100 ms to 60 s, plus or minus 20 % jitter). Sink failures stay off
 the request path. Set `auditStoreFailureStrategy: 'raise'` for synchronous
 writes that throw `AuditStoreError`. With an async store such as
@@ -113,8 +113,8 @@ reported as `audit_drain_lost_at_stop`, and `close()` resolves false.
 Re-`init()` flushes the old drainer for up to 5 s, then stops it the same
 way, also when the new config is raise mode or has no store. `flush()` and
 `close()` wait for it, rows it could not store are reported with
-`audit_drain_install_incomplete`, and the next `close()` resolves false if
-it lost rows. `close()` also waits, within its timeout, for api and sys
+`audit_drain_install_incomplete`, and a `close()` while it is still stopping
+resolves false if it lost rows. `close()` also waits, within its timeout, for api and sys
 rows still being written to their stores (those of streams a re-init
 replaced included), resolves false if they did not finish, and then closes
 the stores it opened from `FASTEN_*_DSN` (a later `init()` opens them
@@ -160,7 +160,8 @@ not a string, a row field that is not a string or holds an unpaired
 surrogate, a `severity` outside `debug`, `info`, `warn`, `error`,
 `critical`, or a `detail` that is not an object: no store could take such a
 row. A `detail` JSON cannot write (a cycle) is stored as the unredactable
-marker, as is one nested deeper than 127 levels. A store that refuses a row
+marker, as is one nested deeper than 127 levels. In a log line or an api or
+sys row, a field JSON cannot write is that marker and the rest is kept. A store that refuses a row
 throws `AuditRowRejectedError`, and the drainer dead-letters it without
 retrying.
 
