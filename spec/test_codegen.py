@@ -1,5 +1,6 @@
 """The hand-written list checks in codegen.py: a list that is wrong must not
-pass. Covers the redaction key lists and the C ABI error codes.
+pass. Covers the redaction key lists, the C ABI error codes and the
+fasten-core logic SDK source must not repeat.
 
 Run: python3 -m unittest spec/test_codegen.py
 """
@@ -311,6 +312,145 @@ class RepoErrorCodes(unittest.TestCase):
             with mock.patch.object(codegen, "ROOT", root), \
                     mock.patch.object(codegen, "ERROR_CODE_COPIES", []):
                 self.assertEqual(codegen.check_error_codes(), 1)
+
+
+# (file, literal, why the SDK keeps it). Each entry must still occur.
+LOGIC_ALLOWLIST = [
+    ("python/fasten/engine.py", "audit_sync_fallback_failed",
+     "inline store with no queue: no core queue exists to report it (spec V-9, V-12)"),
+    ("go/engine.go", "audit_sync_fallback_failed",
+     "storeFailed, an inline store outside any queue: no core queue exists to report it"),
+    ("js/src/index.js", "audit_sync_fallback_failed",
+     "inline store when no queue takes the row: no core queue exists to report it"),
+    ("swift/Sources/Fasten/Engine.swift", "audit_sync_fallback_failed",
+     "storeInline after the queue closed: no core queue exists to report it"),
+    ("cpp/include/fasten.hpp", "audit_sync_fallback_failed",
+     "queue mode with no queue: no core queue exists to report it"),
+    ("rust/src/engine.rs", "audit_sync_fallback_failed",
+     "store_unqueued: no core queue exists to report it"),
+    ("go/engine.go", "audit_drain_abandoned",
+     "storeRefused: a row no queue took, with no core queue to report it"),
+    ("go/engine.go", "audit_drain_stored_inline",
+     "storeRefused: a row no queue took, with no core queue to report it"),
+    ("python/fasten/engine.py", "audit_drain_fork_during_insert",
+     "fork handling exists only in the host; fasten-core has no fork hook"),
+    ("python/fasten/engine.py", "audit_drain_reinstall_failed",
+     "reopening the queue after fork failed: no core queue exists in the child"),
+    ("python/fasten/redact.py", "_redact_failed",
+     "_NO_CORE_MARKER: the marker when libfasten_core cannot be loaded"),
+    ("python/fasten/redact.py", "<unredactable>",
+     "_NO_CORE_MARKER: the marker when libfasten_core cannot be loaded"),
+    ("cpp/include/fasten.hpp", "_truncated",
+     "is_core_marker_/field_json_value_: Fields hold strings, so core's marker is typed back"),
+    ("cpp/include/fasten.hpp", "_truncated_bytes",
+     "is_core_marker_/field_json_value_: Fields hold strings, so core's marker is typed back"),
+    ("cpp/include/fasten.hpp", "_redact_failed",
+     "is_core_marker_/field_json_value_: Fields hold strings, so core's marker is typed back"),
+    ("python/fasten/codes.py", "retention_class: RetentionClass = RetentionClass.MEDIUM",
+     "public Meta dataclass default; core applies the catalog rules on register"),
+    ("swift/Sources/Fasten/Codes.swift", "retentionClass: RetentionClass = .medium",
+     "public Meta init default; core applies the catalog rules on register"),
+    ("cpp/include/fasten.hpp", "retention_class = Retention::Medium",
+     "public Meta struct default; core applies the catalog rules on register"),
+    ("cpp/include/fasten.hpp", "retention_class = Retention::Long",
+     "declares fasten's own audit_row_redacted code, which core registers"),
+    ("rust/src/lib.rs", "duplicate code",
+     "Error::DuplicateCode display text for core's refusal"),
+]
+
+
+class SdkLogicInCore(unittest.TestCase):
+    """SDK source holds no redaction, catalog or queue logic fasten-core
+    implements, past LOGIC_ALLOWLIST."""
+
+    def test_no_core_logic_in_sdk_source(self) -> None:
+        found = codegen.logic_findings()
+        allowed = {(f, lit) for f, lit, _ in LOGIC_ALLOWLIST}
+        extra = [f"{f}:{line}: {rule}: {lit!r}" for f, line, rule, lit in found
+                 if (f, lit) not in allowed]
+        self.assertEqual(extra, [], "SDK source repeats fasten-core logic; move it to "
+                         "fasten-core or allowlist it with the reason")
+
+    def test_allowlist_entries_still_occur(self) -> None:
+        seen = {(f, lit) for f, _, _, lit in codegen.logic_findings()}
+        stale = [(f, lit) for f, lit, _ in LOGIC_ALLOWLIST if (f, lit) not in seen]
+        self.assertEqual(stale, [], "remove allowlist entries that no longer occur")
+
+    def test_allowlist_has_no_duplicates(self) -> None:
+        keys = [(f, lit) for f, lit, _ in LOGIC_ALLOWLIST]
+        self.assertEqual(len(keys), len(set(keys)))
+
+
+class StripSource(unittest.TestCase):
+    """What the logic rules see of a source file."""
+
+    def rules(self, text: str, lang: str) -> list[str]:
+        code = codegen.strip_source(text, lang)
+        return [m.groupdict().get("lit") or m.group(0)
+                for _, rx in codegen.LOGIC_RULES for m in rx.finditer(code)]
+
+    def test_comments_do_not_count(self) -> None:
+        for lang, text in [
+            ("go", '// "audit_drain_failed"\n/* os.Getenv("FASTEN_REDACT_KEYS") */\nx := 1'),
+            ("js", "// audit_queue_full\n/** forced to SHORT */\nconst x = 1;"),
+            ("rs", "/// duplicate code\n/* /* nested */ _redact_failed */ let x = 1;"),
+            ("swift", "/// `_truncated`\n/* /* a */ audit_drain_failed */ let x = 1"),
+            ("hpp", "// env FASTEN_REDACT_KEYS\nint x = 1; /* audit_drain_failed */"),
+        ]:
+            with self.subTest(lang=lang):
+                self.assertEqual(self.rules(text, lang), [])
+
+    def test_python_comments_and_docstrings_do_not_count(self) -> None:
+        text = 'def f():\n    """Emits audit_drain_failed."""\n    return 1  # forced to\n'
+        self.assertEqual(self.rules(text, "py"), [])
+
+    def test_strings_count(self) -> None:
+        self.assertEqual(self.rules('x = "a // b"; y = "audit_drain_failed"', "go"),
+                         ["audit_drain_failed"])
+        self.assertEqual(self.rules("let s = r#\"_truncated\"#; let c = '\"';", "rs"),
+                         ["_truncated"])
+        self.assertEqual(self.rules('f(R"(duplicate code)");', "hpp"), ["duplicate code"])
+
+    def test_env_reads_count(self) -> None:
+        for lang, text in [
+            ("py", 'v = os.environ.get("FASTEN_REDACT_KEYS")\n'),
+            ("go", 'v, ok := os.LookupEnv("FASTEN_MAX_DETAIL_BYTES")'),
+            ("js", "const v = process.env.FASTEN_REDACT_REPLACEMENT;"),
+            ("swift", 'let v = ProcessInfo.processInfo.environment["FASTEN_REDACT_KEYS"]'),
+            ("hpp", 'auto v = std::getenv("FASTEN_REDACT_NUMBERS");'),
+            ("rs", 'let v = std::env::var("FASTEN_MAX_DETAIL_BYTES");'),
+        ]:
+            with self.subTest(lang=lang):
+                self.assertEqual(len(self.rules(text, lang)), 1)
+
+    def test_rust_test_modules_do_not_count(self) -> None:
+        text = ('fn a() {}\n#[cfg(test)]\nmod tests {\n    fn b() { let _ = "}"; '
+                'c("audit_drain_failed"); }\n}\nfn d() { e("audit_queue_full"); }\n')
+        self.assertEqual(self.rules(text, "rs"), ["audit_queue_full"])
+
+    def test_generated_blocks_do_not_count(self) -> None:
+        text = (f"// {codegen.MARK_B} x\nconst A = \"duplicate code\";\n"
+                f"// {codegen.MARK_E}\nconst B = 1;\n")
+        self.assertEqual(self.rules(text, "js"), [])
+
+    def test_envelope_copy(self) -> None:
+        sys_list = '["timestamp", "level", "event", "service_id", "node_id", "request_id", "logger"]'
+        self.assertEqual(len(self.rules(f"x = {sys_list}\n", "py")), 1)
+        self.assertTrue(codegen._envelope_copy(sys_list))
+        self.assertFalse(codegen._envelope_copy('"request_id", "timestamp", "level", "service_id"'))
+        self.assertFalse(codegen._envelope_copy('"timestamp", "level", "logger"'))
+
+    def test_retention_default(self) -> None:
+        for lang, text, hits in [
+            ("py", "    retention_class: RetentionClass = RetentionClass.MEDIUM\n", 1),
+            ("py", 'c = m.get("retention_class", "medium")\n', 1),
+            ("js", 'const c = opts.retentionClass ?? "long";', 1),
+            ("py", "Meta(retention_class=RetentionClass.LONG)\n", 0),
+            ("rs", "let m = Meta { retention_class: RetentionClass::Long };", 0),
+        ]:
+            with self.subTest(text=text):
+                got = [r for r in self.rules(text, lang) if "etention" in r]
+                self.assertEqual(len(got), hits)
 
 
 class StoreSchema(unittest.TestCase):
