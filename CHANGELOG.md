@@ -45,8 +45,6 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - fasten-core: `fasten_redact_opts_marked` reports which marker, if any,
   the output is, and `fasten_redact_marker` returns the unredactable marker
   and the `"<truncated>"` envelope event.
-- `spec/redact-conformance.json` has `option_cases` for the envelope and
-  the `FASTEN_MAX_DETAIL_BYTES` cap.
 
 ### Added: fasten-core catalog documents, reload and register results
 
