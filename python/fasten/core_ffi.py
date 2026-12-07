@@ -141,6 +141,21 @@ def _configure(lib: ctypes.CDLL) -> None:
     u32, u64 = ctypes.c_uint32, ctypes.c_uint64
     out, err = ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p)
     for name, args in (
+        ("fasten_redact_config", [c_char_p, out, err]),
+        ("fasten_redact_opts_marked",
+         [c_char_p, c_char_p, out, ctypes.POINTER(ctypes.c_int32), err]),
+        ("fasten_redact_marker", [c_char_p, out, err]),
+        ("fasten_register_codes_ex", [c_char_p, c_char_p, c_char_p, out, err]),
+        ("fasten_catalog_load_doc", [c_char_p, c_char_p, out, err]),
+        ("fasten_catalog_reload", [c_char_p, out, err]),
+        ("fasten_registry_pii_codes", [out, err]),
+        ("fasten_queue_open_pull", [c_char_p, u64, ctypes.POINTER(u64), err]),
+        ("fasten_queue_submit", [u64, c_char_p, out, err]),
+        ("fasten_queue_next", [u64, u64, out, err]),
+        ("fasten_queue_settle", [u64, u64, c_char_p, err]),
+        ("fasten_queue_flush", [u64, u64, ctypes.POINTER(c_int), err]),
+        ("fasten_queue_stats_json", [u64, out, err]),
+        ("fasten_queue_close", [u64, u64, out, err]),
         ("fasten_store_connect", [c_char_p, c_char_p, c_char_p, c_char_p, ctypes.POINTER(vp), err]),
         ("fasten_store_insert_returning", [vp, c_char_p, out, err]),
         ("fasten_store_insert_replicated", [vp, c_char_p, err]),
@@ -319,10 +334,30 @@ def row_build(input_json: str) -> str:
     return _call_out_str(get_lib().fasten_row_build, input_json.encode())
 
 
-def register_codes(domain: str, codes_json: str) -> None:
-    """Validate and register a JSON dict of codes in fasten-core's registry."""
-    lib = get_lib()
-    _call_no_out(lib.fasten_register_codes, domain.encode(), codes_json.encode())
+def register_codes(domain: str, codes_json: str, source: Optional[str] = None) -> dict[str, Any]:
+    """Register a JSON dict of codes in fasten-core's registry; returns
+    ``{"codes", "warnings", "removed"}``."""
+    return cast(dict[str, Any], json.loads(_call_out_str(
+        get_lib().fasten_register_codes_ex, domain.encode(), codes_json.encode(),
+        source.encode() if source is not None else None)))
+
+
+def catalog_load_doc(source: str, doc_json: str) -> dict[str, Any]:
+    """Load one parsed catalog document; returns ``{"codes", "warnings",
+    "removed"}``."""
+    return cast(dict[str, Any], json.loads(_call_out_str(
+        get_lib().fasten_catalog_load_doc, source.encode(), doc_json.encode())))
+
+
+def catalog_reload(docs_json: str) -> dict[str, Any]:
+    """Replace every document code at once; returns ``{"codes", "warnings",
+    "removed"}``."""
+    return cast(dict[str, Any], json.loads(_call_out_str(
+        get_lib().fasten_catalog_reload, docs_json.encode())))
+
+
+def registry_pii_codes() -> list[str]:
+    return cast(list[str], json.loads(_call_out_str(get_lib().fasten_registry_pii_codes)))
 
 
 def registry_clear() -> None:

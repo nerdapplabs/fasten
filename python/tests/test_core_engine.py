@@ -247,7 +247,7 @@ def test_register_refuses_a_value_outside_the_spec(field, value, drop_codes):
     ("detail_passthrough_keys", ("tenant", 1), "detail_passthrough_keys must be a list of strings"),
 ])
 def test_register_names_the_code_and_field_of_a_wrong_type(field, value, message):
-    with pytest.raises(AuditCatalogError, match=f"^CORE_BAD_TYPE: {message}$"):
+    with pytest.raises(AuditCatalogError, match=f'^register: code "CORE_BAD_TYPE": {message}$'):
         register("core", {"CORE_BAD_TYPE": _core_meta(**{field: value})})
     assert fasten.codes.meta_of("CORE_BAD_TYPE") is None
 
