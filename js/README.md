@@ -98,8 +98,9 @@ curl http://localhost:8080/users/u-42
 
 ## Audit-store failure handling
 
-`fasten.emit()` defaults to **queue mode**: rows go onto an in-memory queue,
-and a drainer writes them to the sink with exponential
+`fasten.emit()` defaults to **queue mode**: rows go onto fasten-core's
+in-memory queue, and its drain thread hands them to the store's `insert()`,
+which runs on the JS thread, retrying with exponential
 backoff (100 ms to 60 s, plus or minus 20 % jitter). Sink failures stay off
 the request path. Set `auditStoreFailureStrategy: 'raise'` for synchronous
 writes that throw `AuditStoreError`. With an async store such as

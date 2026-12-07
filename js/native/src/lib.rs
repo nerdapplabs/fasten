@@ -25,6 +25,7 @@ use napi::bindgen_prelude::{BigInt, ToNapiValue};
 use napi::{check_status, sys, Env, JsError, JsUnknown, NapiRaw};
 use napi_derive::napi;
 
+mod drainer;
 mod pool;
 
 // Links fasten-core, whose C ABI the declarations below name.
@@ -242,6 +243,7 @@ fn env_alive(raw: sys::napi_env) -> napi::Result<Alive> {
             closable(&mut map, key)
         };
         close_all(done);
+        drainer::env_gone(key);
         drop(alive);
     })?;
     map.insert(key, alive.clone());

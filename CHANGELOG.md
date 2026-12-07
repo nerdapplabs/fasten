@@ -545,6 +545,14 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   put everything in the connection string. `sslmode=require` checks the
   server certificate and host name, as `verify-full` does.
 
+### Changed: JS's audit queue is fasten-core's drainer
+
+- JS: in queue mode, rows are queued, retried and dead-lettered by
+  fasten-core's drainer on its own thread, as in the other SDKs. The
+  store's `insert()`, a store of your own included, still runs on the JS
+  thread, and the queue's options, `queueStats()`, `flush()`, `close()` and
+  sys events are unchanged.
+
 ### Changed: JS's stores are fasten-core's
 
 - JS: `SqliteStore`, `PostgresStore`, `SqliteStreamStore` and

@@ -852,10 +852,7 @@ export class Engine {
 				// caller changing the returned row (its detail, say) must not
 				// change what is stored, or undo its redaction.
 				const queued = structuredClone(row);
-				const d = this._drainer;
-				if (d) {
-					d.put(queued);
-				} else {
+				if (!this._drainer?.put(queued)) {
 					const failed = (err) => {
 						this.#auditWriteSwallowed = true;
 						this._drainerSysLog("error", "audit_sync_fallback_failed", {
