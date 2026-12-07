@@ -2,12 +2,115 @@
 
 use std::os::raw::c_char;
 
-use super::util::{read_req, set_error, write_to_buf, write_err_to_buf};
+use super::util::{read_opt, read_req, set_error, write_to_buf, write_err_to_buf};
 use super::guarded;
 use crate::{
-    catalog::{parse_codes, GLOBAL_REGISTRY},
-    error::FastenErrorCode,
+    catalog::{parse_codes, Outcome, GLOBAL_REGISTRY, REGISTER_SOURCE},
+    error::{Error, FastenErrorCode},
 };
+
+fn registry() -> std::sync::MutexGuard<'static, crate::catalog::CodeRegistry> {
+    GLOBAL_REGISTRY.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Hand a JSON result or an error to the caller's slots.
+unsafe fn finish(
+    r: Result<String, (FastenErrorCode, String)>,
+    out: *mut *mut c_char,
+    out_err: *mut *mut c_char,
+) -> FastenErrorCode {
+    match r {
+        Ok(json) => {
+            set_error(out, &json);
+            FastenErrorCode::Ok
+        }
+        Err((code, msg)) => {
+            set_error(out_err, &msg);
+            code
+        }
+    }
+}
+
+fn outcome_json(o: &Outcome) -> Result<String, Error> {
+    Ok(serde_json::to_string(o)?)
+}
+
+/// `fasten_register_codes` in one call with its result: the codes as
+/// stored and the warnings. See `fasten_core.h`.
+#[no_mangle]
+pub unsafe extern "C" fn fasten_register_codes_ex(
+    domain:          *const c_char,
+    codes_json:      *const c_char,
+    source:          *const c_char,
+    out_result_json: *mut *mut c_char,
+    out_err:         *mut *mut c_char,
+) -> FastenErrorCode {
+    let r = guarded(|| {
+        let domain_str = read_req(domain)?;
+        let json_str   = read_req(codes_json)?;
+        let source_str = match read_opt(source)? {
+            None => REGISTER_SOURCE,
+            Some("") => return Err(Error::NullArg),
+            Some(s) => s,
+        };
+        let codes = parse_codes(json_str)?;
+        outcome_json(&registry().register_from(domain_str, codes, source_str)?)
+    });
+    finish(r, out_result_json, out_err)
+}
+
+/// Load one catalog document into the global registry. See `fasten_core.h`.
+#[no_mangle]
+pub unsafe extern "C" fn fasten_catalog_load_doc(
+    source_path:     *const c_char,
+    doc_json:        *const c_char,
+    out_result_json: *mut *mut c_char,
+    out_err:         *mut *mut c_char,
+) -> FastenErrorCode {
+    let r = guarded(|| {
+        let source = read_req(source_path)?;
+        if source.is_empty() {
+            return Err(Error::NullArg);
+        }
+        let doc: serde_json::Value = serde_json::from_str(read_req(doc_json)?)?;
+        outcome_json(&registry().load_doc(source, &doc)?)
+    });
+    finish(r, out_result_json, out_err)
+}
+
+/// Replace every document-loaded code in one step. See `fasten_core.h`.
+#[no_mangle]
+pub unsafe extern "C" fn fasten_catalog_reload(
+    docs_json:       *const c_char,
+    out_result_json: *mut *mut c_char,
+    out_err:         *mut *mut c_char,
+) -> FastenErrorCode {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Doc {
+        source: String,
+        doc:    serde_json::Value,
+    }
+    let r = guarded(|| {
+        let docs: Vec<Doc> = serde_json::from_str(read_req(docs_json)?)?;
+        if docs.iter().any(|d| d.source.is_empty()) {
+            return Err(Error::CatalogDoc("reload: a document's source is empty".to_owned()));
+        }
+        let docs: Vec<(String, serde_json::Value)> = docs.into_iter().map(|d| (d.source, d.doc)).collect();
+        outcome_json(&registry().reload(&docs)?)
+    });
+    finish(r, out_result_json, out_err)
+}
+
+/// The codes whose rows may carry personal data. See `fasten_core.h`.
+#[no_mangle]
+pub unsafe extern "C" fn fasten_registry_pii_codes(
+    out_json: *mut *mut c_char,
+    out_err:  *mut *mut c_char,
+) -> FastenErrorCode {
+    let r = guarded(|| Ok(serde_json::to_string(&registry().pii_codes())?));
+    finish(r, out_json, out_err)
+}
 
 /// Register a batch of audit codes for a domain.
 ///

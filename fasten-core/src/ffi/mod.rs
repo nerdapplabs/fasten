@@ -14,6 +14,7 @@ mod util;
 pub(crate) mod catalog;
 pub(crate) mod chain;
 pub(crate) mod drainer;
+pub(crate) mod queue;
 pub(crate) mod reader;
 pub(crate) mod redact;
 pub(crate) mod stream;
