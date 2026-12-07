@@ -28,7 +28,9 @@ final class CodesTests: FastenTestCase {
                               store: store, strategy: .raise)
         XCTAssertThrowsError(
             try Fasten.emit("UNKNOWN_CODE", target: "res", actor: "admin")
-        )
+        ) {
+            XCTAssertEqual(($0 as? FastenError)?.message, "unknown code UNKNOWN_CODE; call Fasten.register() first")
+        }
     }
 }
 

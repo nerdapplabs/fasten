@@ -78,8 +78,6 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   fasten-core's warning to stderr when another class was given.
 - Swift: `Fasten.piiCodes()` lists every code fasten-core holds whose detail
   may carry personal data.
-- Swift: an emit with a code not registered throws `FastenError` with
-  fasten-core's message.
 - Swift: the queue's sys events are written on its pump thread, so a store
   that hangs holds none of them up, and `flush` and `close` write the
   events they waited for before they return.

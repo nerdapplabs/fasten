@@ -180,6 +180,11 @@ final class Engine: @unchecked Sendable {
         do {
             return try AuditRow.fromCore(coreText { out, err in fasten_row_build(input, out, err) })
         } catch let e as CoreError {
+            // fasten-core's message names its "meta" input, which Swift has no
+            // way to pass; looked up only once the build has failed.
+            if CodeRegistry.shared.metaJSON(code) == nil {
+                throw FastenError("unknown code \(code); call Fasten.register() first")
+            }
             throw FastenError(e.message)
         }
     }
