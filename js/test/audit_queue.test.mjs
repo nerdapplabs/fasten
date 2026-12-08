@@ -426,6 +426,59 @@ test('public flush blocks until drained', async () => {
     assert.equal(store.rows.length, 5);
 });
 
+test('flush(Infinity) waits until drained', async () => {
+    const store = new SlowStore(30);
+    _initQueue(store);
+    for (let i = 0; i < 3; i++) emit({ code: 'USER_CREATED', target: `u-${i}` });
+    assert.equal(await flush(Infinity), true);
+    assert.equal(store.rows.length, 3);
+});
+
+test('a timeout too long for a deadline means no deadline', async () => {
+    const store = new RecordingStore();
+    _initQueue(store);
+    emit({ code: 'USER_CREATED', target: 'u-1' });
+    assert.equal(await flush(Number.MAX_VALUE), true);
+    assert.equal(await uninstallDrainer(Number.MAX_VALUE), true);
+    assert.equal(store.rows.length, 1);
+});
+
+test('flush waits for the rows queued at its call, not later ones', async () => {
+    const store = new SlowStore(20);
+    _initQueue(store, { queueCapacity: 1000 });
+    for (let i = 0; i < 5; i++) emit({ code: 'USER_CREATED', target: `u-${i}` });
+    const flushed = flush(1500);
+    // Rows keep arriving faster than they drain, so the queue never empties.
+    const until = Date.now() + 1000;
+    let n = 0;
+    while (Date.now() < until) {
+        emit({ code: 'USER_CREATED', target: `late-${n++}` });
+        await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.equal(await flushed, true);
+});
+
+test('queueDrainMaxAttempts Infinity retries past the default', async () => {
+    const store = new FlakyStore(60);
+    _initQueue(store, {
+        queueRetryInitialMs: 1, queueRetryMaxMs: 1, queueRetryJitter: false,
+        queueDrainMaxAttempts: Infinity,
+    });
+    emit({ code: 'USER_CREATED', target: 'u-1' });
+    assert.equal(await flush(10000), true);
+    assert.equal(store.success, 1);
+    assert.equal(queueStats().dead_lettered_total, 0);
+});
+
+test('queueDrainMaxAttempts past u32 is the u32 maximum, not an error', async () => {
+    for (const v of [2 ** 32, Number.MAX_SAFE_INTEGER]) {
+        await defaultEngine.resetForTests();
+        _initQueue(new RecordingStore(), { queueDrainMaxAttempts: v });
+        emit({ code: 'USER_CREATED', target: 'u-1' });
+        assert.equal(await flush(1000), true);
+    }
+});
+
 test('public flush is no-op in raise mode', async () => {
     const store = new RecordingStore();
     _initRaise(store);
@@ -1027,8 +1080,9 @@ test('a worker torn down while the drain thread waits on it', async () => {
             // Terminated while blocked, then one that ends on its own.
             for (const keep of [true, false]) {
                 const w = new Worker(${JSON.stringify(worker)}, { workerData: { keep }, execArgv: [] });
-                await new Promise((r) => w.once('message', r));
+                // Before the message: a worker that already ended emits exit in the same turn.
                 const exited = new Promise((r) => w.once('exit', r));
+                await new Promise((r) => w.once('message', r));
                 if (keep) await w.terminate();
                 await exited;
             }

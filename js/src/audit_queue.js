@@ -123,7 +123,8 @@ class AuditQueueDrainer {
 				retry_initial_ms: ms(retryInitialMs),
 				retry_max_ms: ms(retryMaxMs),
 				retry_jitter: Boolean(retryJitter),
-				max_attempts: ms(maxAttempts),
+				// Infinity retries without end, as the u32 maximum does in core.
+				max_attempts: Math.min(ms(maxAttempts), 2 ** 32 - 1),
 				on_full: "warn_only",
 			}),
 			replaces?._h ?? null,

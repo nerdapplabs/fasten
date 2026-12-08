@@ -625,6 +625,7 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   ("fasten: emit: ...") when fasten-core refuses to build the row.
   Redaction options fasten-core refuses still give a row with every detail
   value replaced and a `redact_failed` line.
+
 ### Changed: JS builds its rows and checks its catalog through fasten-core
 
 - JS: `emit` builds its rows with `fasten_row_build`, `register` and
