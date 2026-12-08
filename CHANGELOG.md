@@ -83,22 +83,27 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 - Swift: `Fasten.envRedactKeys()`, `envRedactReplacement()` and
   `envRedactNumbers()` return fasten-core's reading of the environment.
+  When fasten-core refuses those settings (a value that is not UTF-8),
+  they return the defaults and write the reason to stderr, and
+  `Fasten.configure` throws `FastenError` with nothing changed.
 - Swift: `Meta.retentionClass` holds the class it is given.
   `Fasten.register` makes a `piiInDetail` code short retention and writes
   fasten-core's warning to stderr when another class was given.
 - Swift: `Fasten.piiCodes()` lists every code fasten-core holds whose detail
   may carry personal data.
 - Swift: the queue's sys events are written on its pump thread, so a store
-  that hangs holds none of them up, and `flush` and `close` write the
-  events they waited for before they return.
+  that hangs holds none of them up. `flush` and `close` write the events
+  they waited for, and the rows' sealed lines, within their timeout;
+  `flush` returns false when one is still being written.
 - Swift: drain events name the store error's type, such as `FastenError`,
   `RowRejectedError` or `CoreError`, in `error`, `last_error` and
   `error_type`.
 - Swift: re-running `configure` returns without waiting for the old queue,
   which drains into its store in the background; `flush` and `close` wait
   for it. A re-run that drops the queue (the raise strategy or no store)
-  flushes and closes the old one and reports each row it could not store
-  with `audit_drain_lost_at_stop`.
+  flushes and closes the old one, reports each row it could not store
+  with `audit_drain_lost_at_stop`, and logs `audit_drain_install_incomplete`
+  when the flush timed out or a row was not stored.
 - Swift: an emit from the output on the queue's pump thread while the queue
   is full is stored inline, after `audit_drain_abandoned` with reason
   `queue_full_on_pump_thread`.
