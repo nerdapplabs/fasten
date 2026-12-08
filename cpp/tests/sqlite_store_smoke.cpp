@@ -370,7 +370,7 @@ void test_text_with_a_nul_byte_is_kept_whole() {
 
 void test_minted_ids_do_not_repeat() {
     std::vector<std::string> ids;
-    for (int i = 0; i < 20000; ++i) ids.push_back(fasten::detail_::mint_id_bytes(10));
+    for (int i = 0; i < 20000; ++i) ids.push_back(fasten::detail_::mint_core_id_("event"));
     std::sort(ids.begin(), ids.end());
     assert(std::adjacent_find(ids.begin(), ids.end()) == ids.end());
     std::cout << "  test_minted_ids_do_not_repeat: PASS\n";
@@ -379,24 +379,24 @@ void test_minted_ids_do_not_repeat() {
 #ifndef _WIN32
 // A child forked after ids were minted draws different ids from its parent.
 void test_forked_child_mints_different_ids() {
-    fasten::detail_::mint_id_bytes(10);
+    fasten::detail_::mint_core_id_("event");
     int fds[2];
     { int rc = pipe(fds); assert(rc == 0); (void)rc; }
     const pid_t pid = fork();
     if (pid == 0) {
-        const std::string id = fasten::detail_::mint_id_bytes(10);
+        const std::string id = fasten::detail_::mint_core_id_("event");
         ssize_t n = write(fds[1], id.data(), id.size());
         _exit(n == static_cast<ssize_t>(id.size()) ? 0 : 1);
     }
     close(fds[1]);
-    const std::string parent = fasten::detail_::mint_id_bytes(10);
+    const std::string parent = fasten::detail_::mint_core_id_("event");
     char buf[32] = {};
     ssize_t n = read(fds[0], buf, sizeof(buf));
     close(fds[0]);
     int status = 0;
     waitpid(pid, &status, 0);
-    assert(n == 20 && WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    assert(std::string(buf, 20) != parent);
+    assert(n == 24 && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    assert(std::string(buf, 24) != parent);
     std::cout << "  test_forked_child_mints_different_ids: PASS\n";
 }
 #endif

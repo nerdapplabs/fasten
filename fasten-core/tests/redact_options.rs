@@ -167,6 +167,28 @@ fn envelope_repeated_key_keeps_the_last() {
     assert!(out.starts_with(r#"{"event":"last","_truncated":true,"#), "{out}");
 }
 
+/// A sys or api row core cannot redact keeps its envelope beside the
+/// unredactable marker, as an oversize one does beside the truncation marker.
+#[test]
+fn envelope_kept_beside_the_unredactable_marker() {
+    let _env = env_lock();
+    let row = r#"{"timestamp":"2026-12-07T10:00:00Z","level":"warn","event":"tick","service_id":"svc","took":NaN,"status":NaN,"path":"/x","method":"GET","password":"p"}"#;
+    let marker = r#""_redact_failed":true,"_summary":"<unredactable>"}"#;
+    let opts = r#"{"unredactable_marker":true,"envelope":"sys"}"#;
+    let sys = format!(r#"{{"timestamp":"2026-12-07T10:00:00Z","level":"warn","event":"tick","service_id":"svc",{marker}"#);
+    assert_eq!(redact(row, opts), (FastenErrorCode::Ok, sys.clone()));
+    assert_eq!(redact_marked(row, opts), (FastenErrorCode::Ok, sys, 2));
+    let (code, out, m) = redact_marked(row, r#"{"unredactable_marker":true,"envelope":"api"}"#);
+    assert_eq!(
+        (code, out, m),
+        (FastenErrorCode::Ok, format!(r#"{{"timestamp":"2026-12-07T10:00:00Z","method":"GET","path":"/x",{marker}"#), 2)
+    );
+    let (_, out, m) = redact_marked(row, r#"{"unredactable_marker":true,"envelope":["_redact_failed","event","status","password"]}"#);
+    assert_eq!((out, m), (format!(r#"{{"event":"tick","password":"***",{marker}"#), 2));
+    let (_, out, _) = redact_marked(r#"{"event":NaN}"#, opts);
+    assert_eq!(out, format!(r#"{{"event":"<truncated>",{marker}"#));
+}
+
 #[test]
 fn opts_marked_reports_each_marker() {
     let _env = env_lock();
