@@ -1405,10 +1405,11 @@ export class Engine {
 
 	// Redacted copy of obj, through fasten-core. A value over the size cap is
 	// the truncation marker, and one JSON cannot write or fasten-core cannot
-	// redact is the unredactable marker.
+	// redact is the unredactable marker. Parsed one level down, as a stream
+	// store parses its row, so a line too deep to store is the marker too.
 	_redact(obj) {
 		return JSON.parse(
-			redactText(jsonText(obj), this._redactOptions()),
+			redactText(jsonText(obj), { ...this._redactOptions(), detail: true }),
 			bigintReviver,
 		);
 	}
