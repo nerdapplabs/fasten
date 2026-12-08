@@ -174,8 +174,13 @@ class StdoutTransport:
             return
         if self._boot_request_id is not None and not self._boot_over:
             row["request_id"] = self._boot_request_id
-        else:
+            return
+        try:
             row["request_id"] = mint_sentinel("orphan", self._service_id)
+        except OSError:
+            # libfasten_core didn't load, so the row cannot be redacted
+            # either and becomes the unredactable marker, id and all.
+            pass
 
     def write_syslog(self, row: dict[str, Any]) -> None:
         """Redact, buffer, store if configured, and write to stdout."""

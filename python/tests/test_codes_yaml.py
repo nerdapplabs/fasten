@@ -13,6 +13,9 @@ from fasten.codes import (
     reload,
 )
 
+from .conftest import sync_core_registry
+
+_BAD_PASS = r"bad\.codes\.yaml:BAD_PASS: detail_passthrough_keys must be a list of strings$"
 
 # pyyaml is required for these tests; skip the whole module if missing.
 yaml = pytest.importorskip("yaml")
@@ -56,6 +59,7 @@ def clean_yaml_paths():
     for code in list(_registry):
         if code.startswith(("FLEET_", "EXTRA_")):
             del _registry[code]
+    sync_core_registry()
     yield
     _loaded_paths.clear()
     _loaded_paths.extend(saved_paths)
@@ -69,6 +73,7 @@ def clean_yaml_paths():
     for k, v in saved_registry.items():
         if k not in _registry:
             _registry[k] = v
+    sync_core_registry()
 
 
 def test_load_round_trip(fasten_yaml, clean_yaml_paths):
@@ -108,7 +113,7 @@ def test_load_passthrough_keys_must_be_strings(tmp_path, clean_yaml_paths):
           BAD_PASS:
             detail_passthrough_keys: tenant
     """))
-    with pytest.raises(AuditCatalogError, match="detail_passthrough_keys"):
+    with pytest.raises(AuditCatalogError, match=_BAD_PASS):
         load(str(p))
 
 
@@ -120,7 +125,7 @@ def test_load_invalid_severity_raises(tmp_path, clean_yaml_paths):
           BAD_CODE:
             severity: huge
     """))
-    with pytest.raises(AuditCatalogError, match="severity='huge'"):
+    with pytest.raises(AuditCatalogError, match='severity="huge" is not one of'):
         load(str(p))
 
 
@@ -292,7 +297,7 @@ def test_reload_no_op_without_load(clean_yaml_paths):
 def test_load_passthrough_keys_null_empty_or_non_string(tmp_path, clean_yaml_paths, value):
     p = tmp_path / "bad.codes.yaml"
     p.write_text(f"domain: x\ncodes:\n  BAD_PASS:\n    detail_passthrough_keys: {value}\n")
-    with pytest.raises(AuditCatalogError, match="BAD_PASS: detail_passthrough_keys"):
+    with pytest.raises(AuditCatalogError, match=_BAD_PASS):
         load(str(p))
 
 
