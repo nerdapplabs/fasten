@@ -16,7 +16,6 @@ import codegen  # noqa: E402
 
 RUST = ("fasten-core", "static REDACT_PATTERNS: &[&str] = &[", "];",
         codegen._RUST_STR, codegen._plain)
-SWIFT = ("swift", "let specs = [", "]", codegen._SWIFT_STR, codegen._swift_pattern)
 
 
 def read(kind: tuple, body: str) -> list[str]:
@@ -30,22 +29,15 @@ def read(kind: tuple, body: str) -> list[str]:
 class ReadPatternList(unittest.TestCase):
     def test_reads_each_language(self) -> None:
         self.assertEqual(read(RUST, '    r"token",\n    r"[_-]pwd$",'), ["token", "[_-]pwd$"])
-        self.assertEqual(read(SWIFT, '"token", "[_-]pwd\\\\z",'), ["token", "[_-]pwd$"])
 
     def test_two_patterns_on_a_line(self) -> None:
         self.assertEqual(read(RUST, '    r"token", r"cookie",'), ["token", "cookie"])
 
     def test_a_pattern_only_in_a_comment_does_not_count(self) -> None:
         self.assertEqual(read(RUST, '    r"session[_-]?id", // r"cookie",'), ["session[_-]?id"])
-        self.assertEqual(read(SWIFT, '"[_-]pwd\\\\z", // "passphrase",'), ["[_-]pwd$"])
 
     def test_block_comments_do_not_count(self) -> None:
         self.assertEqual(read(RUST, '    /* r"token", */ r"cookie",'), ["cookie"])
-        self.assertEqual(read(SWIFT, '/*\n"token",\n*/ "cookie",'), ["cookie"])
-
-    def test_swift_must_write_z_not_dollar(self) -> None:
-        with self.assertRaises(ValueError):
-            read(SWIFT, '"dsn$",')
 
     def test_opening_line_must_appear_once(self) -> None:
         _, opens, closes, token, convert = RUST

@@ -636,6 +636,47 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   Redaction options fasten-core refuses still give a row with every detail
   value replaced and a `redact_failed` line.
 
+### Changed: Swift builds its rows and checks its catalog through fasten-core
+
+- Swift: `emit` builds its rows with `fasten_row_build`, `Fasten.register`
+  checks codes with `fasten_catalog_validate` and registers them in
+  fasten-core, `Redactor` and log lines redact with `fasten_redact_opts`,
+  and the `.queue` strategy runs fasten-core's drainer, so Swift writes
+  what Rust writes.
+- Swift: audit row timestamps have microsecond precision
+  (`2026-06-15T10:30:45.123456Z`) and come from fasten-core's clock.
+- Swift: rows carry `pii_in_detail`, on stdout and in the store, and
+  `AuditRow` has a `piiInDetail` field.
+- Swift: a detail nested 128 levels deep, or holding NaN or an infinite
+  number, is stored as the unredactable marker
+  (`{"_redact_failed":true,"_summary":"<unredactable>"}`).
+- Swift: a detail or log field value with no JSON form, such as a `Date`,
+  is written as its description. `Int64`, `UInt64`, `Float`, `CGFloat`
+  and other number types are written as numbers, not `null`.
+- Swift: nested dictionaries whose keys are not strings are written with
+  each key as text, and two keys that are the same as text keep one value.
+- Swift: `_truncated_bytes` counts the detail as compact JSON, in UTF-8.
+- Swift: `Fasten.register` refuses a code that is already registered, as
+  the other SDKs do, and keeps the first `Meta`; the reason goes to stderr.
+- Swift: `emit` throws `FastenError` when the service id or node id is
+  empty.
+- Swift: `Redactor` extra value patterns use fasten-core's regex syntax
+  (Rust's `regex` crate). A pattern it refuses, such as one with a
+  lookbehind, fails closed: the reason goes to stderr and every string
+  value that `Redactor` redacts becomes the pattern's replacement.
+- Swift: drainer events and `last_error` hold the error's type, as
+  spec/drainer-conformance.md asks: a failed store insert reads
+  `insert callback returned non-zero rc=1` (`rc=-1` for a
+  `RowRejectedError`), and `audit_drain_lost_at_stop` has `error_type`
+  `CallbackFailed` or `stop_timeout`. The store's error, type and
+  message, goes to stderr, redacted, on each failed insert.
+- Swift: a custom `AuditStore` receives the row the queue holds as
+  fasten-core wrote it, so its detail values are JSON values (`Int`,
+  `Double`, `String`, `Bool`, `NSNull`, arrays and dictionaries).
+- Swift: a log line whose fields fasten-core cannot redact keeps its
+  envelope beside the unredactable marker, as it does beside the
+  truncation marker.
+
 ### Changed: JS builds its rows and checks its catalog through fasten-core
 
 - JS: `emit` builds its rows with `fasten_row_build`, `register` and
