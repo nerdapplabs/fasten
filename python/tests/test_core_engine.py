@@ -6,6 +6,7 @@ import importlib.util
 import json
 import re
 import textwrap
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -160,6 +161,17 @@ def test_an_empty_method_is_stored_as_sdk(initialized, mem_store):
 @pytest.mark.parametrize("detail", [{1: "a", "1": "b"}, {"n": {True: 1, "true": 2}},
                                     {"l": [{None: 1, "null": 2}]}])
 def test_a_detail_with_keys_equal_as_text_is_refused(detail):
+    fasten.init(service_id="svc", node_id="n")
+    with pytest.raises(ValueError, match=r"^emit: detail has two keys that are both"):
+        fasten.emit(code="USER_CREATED", target="u-1", detail=detail)
+
+
+@pytest.mark.parametrize("detail", [
+    {1: "a", "1": "b", "at": datetime(2026, 1, 1)},
+    {"n": {1: "a", "1": "b", "at": datetime(2026, 1, 1)}},
+    {"l": [{None: 1, "None": 2, "at": object()}]},
+])
+def test_keys_equal_as_text_are_refused_when_a_value_needs_str(detail):
     fasten.init(service_id="svc", node_id="n")
     with pytest.raises(ValueError, match=r"^emit: detail has two keys that are both"):
         fasten.emit(code="USER_CREATED", target="u-1", detail=detail)

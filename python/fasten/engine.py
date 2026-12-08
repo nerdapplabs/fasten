@@ -33,7 +33,14 @@ from .canonical_ts import canonical_now
 from .chain import ChainInputError, ChainVerifyResult, seal, verify_chain
 from .codes import Meta, Severity, _meta_to_dict, meta_of
 from .context import current_request_id
-from .redact import Redactor, describe_error, encode_detail, equal_text_key, redacted_json
+from .redact import (
+    EqualTextKeys,
+    Redactor,
+    describe_error,
+    encode_detail,
+    equal_text_key,
+    redacted_json,
+)
 from .transport.stdout import StdoutTransport
 
 # The chain helpers live in fasten.chain; re-exported here for existing imports.
@@ -857,8 +864,12 @@ class Engine:
         request_id = current_request_id()
         if request_id:
             fields["request_id"] = request_id
-        detail_json = encode_detail(detail)
-        key = equal_text_key(detail, detail_json)
+        try:
+            detail_json = encode_detail(detail)
+        except EqualTextKeys as e:
+            key: Optional[str] = e.key
+        else:
+            key = equal_text_key(detail, detail_json)
         if key is not None:
             raise ValueError(f"emit: detail has two keys that are both {key!r} as text")
         # Spliced in as text: core reads the detail as written.
