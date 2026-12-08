@@ -67,7 +67,7 @@ func TestOnlyScalarEnvelopeValuesArePutBack(t *testing.T) {
 	redact := func(m map[string]any) map[string]any {
 		b, _ := json.Marshal(m)
 		if len(b) > 1000 {
-			return truncatedMarker(len(b), 1000)
+			return map[string]any{"_truncated": true, "_truncated_bytes": len(b), "_max_detail_bytes": 1000}
 		}
 		return m
 	}

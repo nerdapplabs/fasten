@@ -69,8 +69,7 @@ public:
         }
 
         fasten::Fields row;
-        row["event"]  = fasten::detail_::redact(
-            fasten::Fields{{"event", formatted_message}})["event"];
+        row["event"]  = fasten::detail_::redact_event_(formatted_message);
         row["level"]      = level_str;
         row["logger"]     = "boost_log";
         fasten::detail_::push_sys_row(row);
