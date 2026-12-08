@@ -85,6 +85,11 @@ pub struct QueueStats {
     pub dead_lettered_total: usize,
     pub dead_letter_depth: usize,
     pub capacity_semantics: &'static str,
+    /// Rows reported with `audit_drain_lost_at_stop`.
+    pub lost_total: usize,
+    /// Rows dead-lettered or lost at stop: `dead_lettered_total` plus
+    /// `lost_total`.
+    pub unstored_total: usize,
 }
 
 /// Occupied slots. With `block`, `acquire` waits while all `capacity` are
@@ -107,6 +112,15 @@ impl Sem {
             n = cv_wait_or_recover(&self.cv, n);
         }
         *n += 1;
+    }
+    /// Take a slot without waiting: false when `block` and all are taken.
+    fn try_acquire(&self) -> bool {
+        let mut n = lock_or_recover(&self.used);
+        if self.block && *n >= self.capacity {
+            return false;
+        }
+        *n += 1;
+        true
     }
     fn release(&self) {
         let mut n = lock_or_recover(&self.used);
@@ -171,6 +185,7 @@ struct DrainerInner {
     stats: Mutex<InternalStats>,
     sys_log: Option<SysLog>,
     on_stored: Option<StoredRow>,
+    on_late_stored: Option<LateStored>,
     /// FFI calls still using this drainer; see `begin_call`.
     calls: Mutex<usize>,
     calls_cv: Condvar,
@@ -178,6 +193,9 @@ struct DrainerInner {
     /// finished. Set under the queue lock, so a stop that empties the queue
     /// under that lock sees every row it does not hold.
     in_flight: Mutex<Option<String>>,
+    /// An earlier deadline for a running [`Drainer::stop_within`], set by
+    /// [`Drainer::hasten_stop`].
+    stop_by: Mutex<Option<Instant>>,
     /// Set by a stop that gave up waiting for the drain thread. Hooks are
     /// called under the read lock, so once it is set under the write lock
     /// no hook runs or starts.
@@ -186,6 +204,9 @@ struct DrainerInner {
     /// hold it there.
     #[cfg(test)]
     before_attempt: Mutex<Option<Box<dyn Fn() + Send>>>,
+    /// Run by the drain thread before it reports a row lost or dead.
+    #[cfg(test)]
+    before_report: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 /// What [`Drainer::stop_within`] did.
@@ -211,12 +232,27 @@ pub type SysLog = Arc<dyn Fn(&str) + Send + Sync>;
 /// exactly.
 pub type StoredRow = Arc<dyn Fn(&Row, &str) + Send + Sync>;
 
+/// Receives the id of a row a bounded stop reported lost and left in its
+/// store call, when that call stores it after all. Called from the drain
+/// thread, after [`Drainer::stop_within`] has returned.
+pub type LateStored = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Why [`Drainer::offer_text`] did not queue a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Offer {
+    /// Every slot was taken and the offer was not to wait.
+    Full,
+    /// The drainer is stopping.
+    Stopped,
+}
+
 /// Where the drainer reports: sys events (stderr when `None`), and each
 /// stored row (written through `Store::insert_stored` when set).
 #[derive(Default, Clone)]
 pub struct DrainerHooks {
     pub sys_log: Option<SysLog>,
     pub on_stored: Option<StoredRow>,
+    pub on_late_stored: Option<LateStored>,
 }
 
 // SAFETY: `Box<dyn Store>` is `Send` (Store trait requires `Send`).
@@ -270,12 +306,16 @@ impl Drainer {
             stats: Mutex::new(InternalStats::default()),
             sys_log: hooks.sys_log,
             on_stored: hooks.on_stored,
+            on_late_stored: hooks.on_late_stored,
             calls: Mutex::new(0),
             calls_cv: Condvar::new(),
             in_flight: Mutex::new(None),
+            stop_by: Mutex::new(None),
             detached: RwLock::new(false),
             #[cfg(test)]
             before_attempt: Mutex::new(None),
+            #[cfg(test)]
+            before_report: Mutex::new(None),
         });
         let inner2 = inner.clone();
         #[allow(clippy::expect_used)]
@@ -300,24 +340,37 @@ impl Drainer {
     }
 
     fn push(&self, item: Queued) -> bool {
-        let row = &item.row;
+        let Err((_, item)) = self.offer(item, true) else { return true };
+        self.inner.sys_event("error", "audit_drain_abandoned", &serde_json::json!({
+            "reason": "drainer_stopped",
+            "row_id": item.row.id,
+        }));
+        false
+    }
+
+    /// [`Drainer::enqueue_text`] without the `audit_drain_abandoned` event
+    /// for a row not queued; with `wait` false, a full queue in
+    /// [`OnFull::Block`] refuses the row instead of waiting. A row not
+    /// queued comes back with the reason.
+    pub fn offer_text(&self, row: Row, detail: String, wait: bool) -> Result<(), Box<(Offer, Row, String)>> {
+        self.offer(Queued { row, detail: Some(detail) }, wait)
+            .map_err(|(why, q)| Box::new((why, q.row, q.detail.unwrap_or_default())))
+    }
+
+    fn offer(&self, item: Queued, wait: bool) -> Result<(), (Offer, Box<Queued>)> {
         if self.inner.stop.load(Ordering::SeqCst) {
-            self.inner.sys_event("error", "audit_drain_abandoned", &serde_json::json!({
-                "reason": "drainer_stopped",
-                "row_id": row.id,
-            }));
-            return false;
+            return Err((Offer::Stopped, Box::new(item)));
         }
         // Blocks while the queue is full, unless on_full is warn_only.
-        self.inner.slots.acquire();
+        if wait {
+            self.inner.slots.acquire();
+        } else if !self.inner.slots.try_acquire() {
+            return Err((Offer::Full, Box::new(item)));
+        }
         if self.inner.stop.load(Ordering::SeqCst) {
             // Shutdown raced us; release and abandon.
             self.inner.slots.release();
-            self.inner.sys_event("error", "audit_drain_abandoned", &serde_json::json!({
-                "reason": "drainer_stopped",
-                "row_id": row.id,
-            }));
-            return false;
+            return Err((Offer::Stopped, Box::new(item)));
         }
         // High-water mark and threshold events. The event goes out after the
         // stats lock is released.
@@ -357,15 +410,11 @@ impl Drainer {
         if self.inner.stop.load(Ordering::SeqCst) {
             drop(q);
             self.inner.slots.release();
-            self.inner.sys_event("error", "audit_drain_abandoned", &serde_json::json!({
-                "reason": "drainer_stopped",
-                "row_id": row.id,
-            }));
-            return false;
+            return Err((Offer::Stopped, Box::new(item)));
         }
         q.push_back(item);
         self.inner.queue_cv.notify_one();
-        true
+        Ok(())
     }
 
     /// Block until all rows currently queued have been drained (or timeout).
@@ -422,6 +471,8 @@ impl Drainer {
             dead_lettered_total: st.dead_lettered_total,
             dead_letter_depth: st.dlq.len(),
             capacity_semantics: self.inner.cfg.on_full.capacity_semantics(),
+            lost_total: st.lost_at_stop_total,
+            unstored_total: st.dead_lettered_total + st.lost_at_stop_total,
         }
     }
 
@@ -463,6 +514,7 @@ impl Drainer {
                 if self.inner.exited.load(Ordering::SeqCst) {
                     break true;
                 }
+                let deadline = lock_or_recover(&self.inner.stop_by).map_or(deadline, |by| by.min(deadline));
                 let rem = deadline.saturating_duration_since(Instant::now());
                 if rem.is_zero() {
                     break false;
@@ -484,6 +536,19 @@ impl Drainer {
             }
         }
         StopReport { stopped, lost_row_ids }
+    }
+
+    /// Bring the deadline of a [`Drainer::stop_within`] running on another
+    /// thread, or one called later, forward to `deadline` if that is
+    /// earlier.
+    pub fn hasten_stop(&self, deadline: Instant) {
+        {
+            let mut by = lock_or_recover(&self.inner.stop_by);
+            *by = Some(by.map_or(deadline, |b| b.min(deadline)));
+        }
+        // Under the lock stop_within waits with, so the wakeup is not missed.
+        let _st = lock_or_recover(&self.inner.stats);
+        self.inner.flush_cv.notify_all();
     }
 
     /// Whether the drain thread has returned.
@@ -520,12 +585,16 @@ impl Drainer {
     /// Leave the drain thread to finish its store call alone: report the
     /// rows it will not get to, stop its hooks, and drop the join handle.
     fn detach(&self) {
+        // The row in flight is read under the write lock, under whose read
+        // lock the drain thread settles a row and clears it: a row is either
+        // settled by the drain thread or reported here, never both.
         let (queued, in_flight) = {
+            let mut detached = self.inner.detached.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            *detached = true;
             let mut q = lock_or_recover(&self.inner.queue);
             let queued: Vec<Queued> = q.drain(..).collect();
             (queued, lock_or_recover(&self.inner.in_flight).clone())
         };
-        *self.inner.detached.write().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
         let ids = in_flight.into_iter().chain(queued.into_iter().map(|q| q.row.id));
         for id in ids {
             self.inner.emit("error", "audit_drain_lost_at_stop", &serde_json::json!({
@@ -600,23 +669,38 @@ fn drain_rows(inner: &Arc<DrainerInner>) {
             }
             // Don't let a panicking Store impl kill the thread.
             let call = panic::catch_unwind(panic::AssertUnwindSafe(|| store_row(inner, &item)));
+            let detached = inner.detached.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *detached {
+                // A bounded stop reported this row lost meanwhile.
+                drop(detached);
+                if matches!(call, Ok(Ok(_))) {
+                    if let Some(hook) = &inner.on_late_stored {
+                        let _ = panic::catch_unwind(panic::AssertUnwindSafe(|| hook(&row.id)));
+                    }
+                }
+                break;
+            }
+            // A row given up on is reported and counted before it leaves
+            // `in_flight` and the guard goes: detach, waiting on the guard,
+            // then finds it in the stats instead of reporting nothing.
             let Ok(result) = call else {
                 if in_shutdown || inner.stop.load(Ordering::Acquire) {
                     on_lost_at_stop(inner, row, "panic");
                 } else {
                     on_dead_letter(inner, &item, attempt + 1, "store.insert panicked");
                 }
+                *lock_or_recover(&inner.in_flight) = None;
+                drop(detached);
                 break;
             };
             match result {
                 Ok(stored) => {
+                    *lock_or_recover(&inner.in_flight) = None;
                     if let (Some(hook), Some((stored, detail))) = (&inner.on_stored, stored) {
-                        let detached = inner.detached.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if !*detached {
-                            // A panicking host hook must not take the drain thread down.
-                            let _ = panic::catch_unwind(panic::AssertUnwindSafe(|| hook(&stored, &detail)));
-                        }
+                        // A panicking host hook must not take the drain thread down.
+                        let _ = panic::catch_unwind(panic::AssertUnwindSafe(|| hook(&stored, &detail)));
                     }
+                    drop(detached);
                     on_success(inner);
                     break;
                 }
@@ -627,12 +711,17 @@ fn drain_rows(inner: &Arc<DrainerInner>) {
                     // a row the store rejected.
                     if in_shutdown || inner.stop.load(Ordering::Acquire) {
                         on_lost_at_stop(inner, row, &error_type(&e));
+                        *lock_or_recover(&inner.in_flight) = None;
+                        drop(detached);
                         break;
                     }
                     if attempt >= inner.cfg.max_attempts || rejected(&e, row) {
                         on_dead_letter(inner, &item, attempt, &msg);
+                        *lock_or_recover(&inner.in_flight) = None;
+                        drop(detached);
                         break;
                     }
+                    drop(detached);
                     // Sleep the backoff on_failure reported, in short steps so
                     // stop() takes effect quickly.
                     let backoff = on_failure(inner, &msg, attempt);
@@ -710,7 +799,7 @@ pub(crate) fn sqlite_rejects_row(e: &rusqlite::Error) -> bool {
 /// Rust SDK's `AuditStoreRejected`. One built in this crate carries a
 /// message, which can name rows and nodes, so it is recorded by the
 /// variant name.
-fn error_type(e: &Error) -> String {
+pub(crate) fn error_type(e: &Error) -> String {
     let debug = format!("{e:?}");
     let variant = debug.split(['(', ' ', '{']).next().unwrap_or_default();
     match e {
@@ -811,9 +900,15 @@ fn on_failure(inner: &DrainerInner, msg: &str, attempt: usize) -> Duration {
     backoff
 }
 
+/// Called holding the `detached` read guard, which found it false, so the
+/// event goes out without taking the guard again.
 fn on_dead_letter(inner: &DrainerInner, item: &Queued, attempts: usize, msg: &str) {
+    #[cfg(test)]
+    if let Some(hook) = &*lock_or_recover(&inner.before_report) {
+        hook();
+    }
     // As in on_success, the event goes out before the row counts as handled.
-    inner.sys_event("error", "audit_drain_dead_letter", &serde_json::json!({
+    inner.emit("error", "audit_drain_dead_letter", &serde_json::json!({
         "row_id": item.row.id,
         "attempt_count": attempts,
         "last_error": msg,
@@ -834,8 +929,13 @@ fn on_dead_letter(inner: &DrainerInner, item: &Queued, attempts: usize, msg: &st
     inner.flush_cv.notify_all();
 }
 
+/// Called holding the `detached` read guard, as [`on_dead_letter`] is.
 fn on_lost_at_stop(inner: &DrainerInner, row: &Row, error_type: &str) {
-    inner.sys_event("error", "audit_drain_lost_at_stop", &serde_json::json!({
+    #[cfg(test)]
+    if let Some(hook) = &*lock_or_recover(&inner.before_report) {
+        hook();
+    }
+    inner.emit("error", "audit_drain_lost_at_stop", &serde_json::json!({
         "error_type": error_type,
         "row_id": row.id,
     }));
@@ -938,7 +1038,7 @@ impl Drainer {
     }
 }
 
-fn sys_line(level: &str, event: &str, fields: &serde_json::Value) -> String {
+pub(crate) fn sys_line(level: &str, event: &str, fields: &serde_json::Value) -> String {
     let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let mut obj = serde_json::json!({
         "shape": "sys",
@@ -1343,4 +1443,70 @@ mod stop_tests {
         }
     }
 
+    struct GateStore {
+        entered: Arc<AtomicBool>,
+        release: Arc<AtomicBool>,
+    }
+
+    impl Store for GateStore {
+        fn insert(&self, _: &Row) -> Result<(), crate::error::Error> {
+            self.entered.store(true, Ordering::SeqCst);
+            while !self.release.load(Ordering::SeqCst) {
+                std::hint::spin_loop();
+            }
+            Err(crate::error::Error::Store("PgError".into()))
+        }
+        fn ping(&self) -> Result<(), crate::error::Error> { Ok(()) }
+        fn query(&self, _: &Filter) -> Result<Vec<Row>, crate::error::Error> { Ok(vec![]) }
+        fn count(&self, _: &Filter) -> Result<u64, crate::error::Error> { Ok(0) }
+        fn list_unshipped(&self, _: u32) -> Result<Vec<Row>, crate::error::Error> { Ok(vec![]) }
+        fn mark_shipped(&self, _: &[String]) -> Result<(), crate::error::Error> { Ok(()) }
+        fn purge(&self, _: &str, _: bool) -> Result<u64, crate::error::Error> { Ok(0) }
+        fn max_monotonic_seq(&self) -> Result<u64, crate::error::Error> { Ok(0) }
+    }
+
+    /// A bounded stop that gives up just as the row in flight fails still
+    /// accounts for it: lost in the report with its event, or dead-lettered
+    /// with its event, never neither.
+    #[test]
+    fn a_row_failing_as_a_bounded_stop_gives_up_is_reported() {
+        for round in 0..200 {
+            let (entered, release) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+            let events = Arc::new(Mutex::new(Vec::<String>::new()));
+            let sink = Arc::clone(&events);
+            let d = Drainer::with_hooks(
+                Box::new(GateStore { entered: Arc::clone(&entered), release: Arc::clone(&release) }),
+                DrainerConfig { max_attempts: 1, ..DrainerConfig::default() },
+                DrainerHooks {
+                    sys_log: Some(Arc::new(move |l: &str| lock_or_recover(&sink).push(l.to_owned()))),
+                    ..DrainerHooks::default()
+                },
+            );
+            *lock_or_recover(&d.inner.before_report) = Some(Box::new(|| thread::sleep(Duration::from_millis(2))));
+            assert!(d.enqueue(Row { id: "r-1".into(), ..Row::default() }));
+            while !entered.load(Ordering::SeqCst) {
+                thread::yield_now();
+            }
+            release.store(true, Ordering::SeqCst);
+            if round % 2 == 1 {
+                thread::sleep(Duration::from_micros(200));
+            }
+            let report = d.stop_within(Duration::ZERO);
+            let t0 = Instant::now();
+            while !d.finished() {
+                assert!(t0.elapsed() < Duration::from_secs(5), "the drain thread did not finish");
+                thread::sleep(Duration::from_millis(1));
+            }
+            let events = lock_or_recover(&events).clone();
+            let count = |e: &str| events.iter().filter(|l| l.contains(e)).count();
+            let (lost, dead) = (count("audit_drain_lost_at_stop"), count("audit_drain_dead_letter"));
+            assert_eq!(lost + dead, 1, "round {round}: {events:?}");
+            if lost == 1 {
+                assert_eq!(report.lost_row_ids, vec!["r-1".to_owned()], "round {round}");
+            } else {
+                assert!(report.lost_row_ids.is_empty(), "round {round}");
+                assert_eq!(d.stats().dead_lettered_total, 1, "round {round}");
+            }
+        }
+    }
 }

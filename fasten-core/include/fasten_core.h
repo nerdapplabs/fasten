@@ -1845,6 +1845,225 @@ FastenErrorCode fasten_drainer_close_within(
     char**       out_err
 );
 
+/* Queues by id (spec/drainer-conformance.md section 11) */
+
+/*
+ * A queue is a drainer addressed by a uint64_t id instead of a store
+ * handle, over a fasten-core store or, in pull mode, over a store in the
+ * host language. A queue never calls into the host: its sys events, stored
+ * rows and, in pull mode, the inserts to perform wait in the queue's outbox
+ * until the host's pump thread takes them with fasten_queue_next(). An id
+ * is never reused. Once the pump has been handed {"kind":"closed"} the id
+ * names no queue, and every fasten_queue_* call on it is
+ * FASTEN_ERR_DRAINER_STOPPED, as is a call on an id never issued. Every
+ * call is safe from any thread, and a close on one thread never frees what
+ * a call on another is using.
+ *
+ * The outbox holds at most 10000 sys and stored items. Stored rows, and
+ * sys lines that are errors, name rows or are
+ * audit_drain_install_incomplete, are kept over other lines: past the
+ * bound the oldest other line is dropped, else a new other line, else the
+ * oldest item. The pump's next item is then an audit_queue_events_dropped
+ * sys event with "dropped" (how many) and, when kept items were dropped,
+ * the rows they named: "stored_row_ids" for items that say the row is
+ * stored (a stored row, audit_drain_stored_inline,
+ * audit_drain_recovered_at_stop), "row_ids" for the others. Each list
+ * carries at most 100 ids; "row_ids_omitted" and "stored_row_ids_omitted"
+ * count the ids left out. fasten_queue_stats_json() counts dropped items
+ * in "events_dropped". Strings returned through out_* parameters are freed
+ * with fasten_store_free_str().
+ */
+
+/**
+ * Open a queue over a fasten-core store.
+ *
+ * @param store        Non-null handle from fasten_store_connect() or
+ *                     fasten_store_from_callback(). The queue shares its
+ *                     store; close the queue before the handle.
+ * @param config_json  NULL for the defaults, or the object
+ *                     fasten_drainer_start() takes plus "notify_stored":
+ *                     true to hand each stored row to the pump as
+ *                     {"kind":"stored","row":{...}}, the row as
+ *                     fasten_store_insert_returning() returns it. A
+ *                     callback store holds no rows to return, so
+ *                     notify_stored there is FASTEN_ERR_BACKEND. A bad
+ *                     value or unknown key is FASTEN_ERR_BAD_JSON.
+ * @param replaces_id  0, or the id of a queue this one replaces. That
+ *                     queue, if still open, is flushed for up to 5 s and
+ *                     then closed within 2 s on a thread of its own, and
+ *                     this queue's pump gets audit_drain_install_incomplete
+ *                     if it could not drain. Until then fasten_queue_flush()
+ *                     and fasten_queue_close() on this queue cover it too.
+ *                     An id that names no queue is ignored. The old queue's
+ *                     pump keeps pumping it until it gets "closed".
+ * @param out_id       Non-null; set to the new queue's id.
+ * @param out_err      Set on error; may be NULL.
+ */
+FastenErrorCode fasten_queue_open(
+    FastenStore* store,
+    const char*  config_json,
+    uint64_t     replaces_id,
+    uint64_t*    out_id,
+    char**       out_err
+);
+
+/**
+ * Open a pull-mode queue: rows go to a store in the host language.
+ *
+ * Each insert reaches the pump as {"kind":"insert","token":N,"row":{...}};
+ * the host writes the row and reports the outcome with
+ * fasten_queue_settle(). The drainer waits for that settle before its next
+ * insert, and keeps retry, backoff, dead-letter and the drain events, as
+ * for a core store. config_json is as for fasten_queue_open() without
+ * "notify_stored", which is FASTEN_ERR_BAD_JSON here; replaces_id, out_id
+ * and out_err are as there.
+ */
+FastenErrorCode fasten_queue_open_pull(
+    const char* config_json,
+    uint64_t    replaces_id,
+    uint64_t*   out_id,
+    char**      out_err
+);
+
+/**
+ * Submit a row. row_json is checked as fasten_drainer_enqueue() checks it.
+ *
+ * out_result_json is set to one of:
+ *   {"queued":true}
+ *   {"queued":false,"stored":true,"row":{...}}
+ *   {"queued":false,"stored":false,"error_type":"<type>"}
+ *   {"queued":false,"insert_token":N}
+ *
+ * A row is refused when the queue is closing, or, in pull mode, when it is
+ * full in "block" mode and this is the pump thread, which the drainer is
+ * waiting on. A refused row gets audit_drain_abandoned (reason
+ * "drainer_stopped" or "queue_full_on_pump_thread"). Over a core store it
+ * is then stored inline: audit_drain_stored_inline and "stored":true, or
+ * audit_sync_fallback_failed and "stored":false. In pull mode it comes back
+ * as "insert_token": the caller stores the row itself and settles the
+ * token, which sends the matching event. Submit blocks while a "block"
+ * queue is full, on any other thread. Once the close has finished a submit
+ * is FASTEN_ERR_DRAINER_STOPPED and emits nothing; the caller stores the
+ * row itself.
+ *
+ * @param out_result_json  Non-null, as a refusal's token is only there;
+ *                         NULL is FASTEN_ERR_NULL_ARG and does nothing.
+ */
+FastenErrorCode fasten_queue_submit(
+    uint64_t    id,
+    const char* row_json,
+    char**      out_result_json,
+    char**      out_err
+);
+
+/**
+ * Take the pump's next item, waiting up to timeout_ms (0 returns at once).
+ *
+ * out_item_json is set to one of:
+ *   {"kind":"insert","token":N,"row":{...}}   pull mode: store, then settle
+ *   {"kind":"sys","line":{...}}               a sys event to log
+ *   {"kind":"stored","row":{...}}             notify_stored: a stored row
+ *   {"kind":"timeout"}
+ *   {"kind":"closed"}
+ *
+ * An insert goes out ahead of other items. "closed" comes once the queue's
+ * close has finished, every item is taken, every token is settled, no
+ * refused submit is still storing its row inline, a queue this one replaced
+ * has finished retiring and the drain thread has exited; the id is gone
+ * from then on. One pump per
+ * queue: a call while another thread is in fasten_queue_next() on the same
+ * queue is FASTEN_ERR_NULL_ARG.
+ *
+ * @param out_item_json  Non-null.
+ */
+FastenErrorCode fasten_queue_next(
+    uint64_t id,
+    uint64_t timeout_ms,
+    char**   out_item_json,
+    char**   out_err
+);
+
+/**
+ * Report the outcome of an insert token, from fasten_queue_next() or a
+ * refused fasten_queue_submit().
+ *
+ * @param result_json  {"ok":true} or {"ok":false, ...} with any of
+ *                     "error_type" (the store error's type, recorded in
+ *                     sys events), "sqlstate", "sqlite_code", "rejected"
+ *                     (true: the store refused the row itself) and
+ *                     "message" (accepted and never recorded: a driver
+ *                     message can quote row values). The row is rejected
+ *                     and dead-lettered without retry when "rejected" is
+ *                     true, the SQLSTATE class is 22, 23 or 54, or
+ *                     sqlite_code & 0xff is 19 (SQLITE_CONSTRAINT) or 20
+ *                     (SQLITE_MISMATCH). Other keys are ignored.
+ *
+ * A result_json that is NULL or cannot be read is FASTEN_ERR_NULL_ARG or
+ * FASTEN_ERR_BAD_JSON, and still settles the token as a store error
+ * ("SettleUnreadable"), so the drainer retries the row.
+ *
+ * A token settled already, or never issued, is FASTEN_ERR_NULL_ARG. A
+ * token whose insert a bounded close reported lost may still be settled:
+ * success sends audit_drain_recovered_at_stop, failure changes nothing.
+ */
+FastenErrorCode fasten_queue_settle(
+    uint64_t    id,
+    uint64_t    token,
+    const char* result_json,
+    char**      out_err
+);
+
+/**
+ * Wait until the rows queued now, and those of a queue this one replaced
+ * and is still retiring, are stored or dead-lettered.
+ *
+ * @param timeout_ms        0 waits without limit.
+ * @param out_fully_drained Set to 1 if drained, 0 on timeout; may be NULL.
+ */
+FastenErrorCode fasten_queue_flush(
+    uint64_t id,
+    uint64_t timeout_ms,
+    int*     out_fully_drained,
+    char**   out_err
+);
+
+/**
+ * Queue stats: the fasten_drainer_stats_json() object, plus "lost_total"
+ * (rows reported with audit_drain_lost_at_stop), "unstored_total"
+ * (dead-lettered plus lost) and "events_dropped".
+ *
+ * @param out_json  Non-null.
+ */
+FastenErrorCode fasten_queue_stats_json(
+    uint64_t id,
+    char**   out_json,
+    char**   out_err
+);
+
+/**
+ * Close a queue within timeout_ms (0 does not wait), as
+ * fasten_drainer_close_within() closes a drainer: each queued row gets one
+ * more attempt, and rows not stored by the deadline are reported lost. In
+ * pull mode an insert the pump never took is withdrawn, and one it holds
+ * may still be settled (see fasten_queue_settle()). A queue this one is
+ * retiring is closed within the same deadline, and the rows it loses are in
+ * the report. A second close brings the first's deadline forward to its
+ * own if that is earlier, and returns the first's report.
+ *
+ * The id stays valid for the pump until it is handed "closed"; keep
+ * pumping after close to take the remaining events.
+ *
+ * @param out_report_json  {"stopped":bool,"lost_row_ids":[...]} as
+ *                         fasten_drainer_close_within() reports; may be
+ *                         NULL.
+ */
+FastenErrorCode fasten_queue_close(
+    uint64_t id,
+    uint64_t timeout_ms,
+    char**   out_report_json,
+    char**   out_err
+);
+
 /* Stream stores */
 
 /**

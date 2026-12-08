@@ -61,6 +61,7 @@ pub mod chain_pages;
 pub mod checkpoint;
 pub mod drainer;
 pub mod error;
+pub mod queue;
 pub mod redact;
 pub mod replication;
 pub mod row;

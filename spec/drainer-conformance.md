@@ -178,6 +178,7 @@ early warning again. A dip into the 50 to 80 % band re-arms neither flag.
 | `audit_drain_lost_at_stop` | `error` | Row not stored at shutdown (§10) |
 | `audit_drain_recovered_at_stop` | `info` | Rows the drainer still held at shutdown were stored after it stopped |
 | `audit_drain_stored_inline` | `info` | A row the drainer refused is stored synchronously by the SDK |
+| `audit_queue_events_dropped` | `warn` | A fasten-core queue's outbox dropped its oldest items (§11) |
 
 **Errors.** `error` and `last_error` SHOULD name the error type only, not
 its message: a driver message can carry row values, SQL or the database
@@ -227,6 +228,9 @@ logger (stderr for Swift), redacted.
 ```json
 { "reason": "drainer_stopped", "row_id": "<string|null>" }
 ```
+
+A fasten-core queue also sends `"reason": "queue_full_on_pump_thread"`
+(§11).
 
 **`audit_drain_stop_slow` fields:**
 
@@ -315,6 +319,10 @@ these fields:
 
 `dead_letter_depth` is bounded by an internal ring of 10 entries. Once the
 ring is full, the oldest entry is dropped.
+
+fasten-core's drainer and queues also report `lost_total` (rows reported
+with `audit_drain_lost_at_stop`) and `unstored_total` (`dead_lettered_total`
+plus `lost_total`), and a queue adds `events_dropped` (§11).
 
 ---
 
@@ -577,3 +585,97 @@ stored.
 This order means no in-flight rows are dropped during re-init.
 Closing the drainer also waits for an old drainer that a concurrent
 re-install is still stopping.
+
+---
+
+## §11 Queues by id
+
+fasten-core exposes its drainer to SDKs as queues addressed by a `u64` id
+(`fasten_queue_*` in `fasten_core.h`), over a fasten-core store or, in pull
+mode, over a store in the host language. Retry, backoff, dead-letter, the
+§4 events, flush (§6) and the shutdown protocol (§10) are the drainer's,
+whichever the store.
+
+**No calls into the host.** Sys events, stored rows (`notify_stored`) and,
+in pull mode, inserts wait in the queue's outbox until the host's pump
+thread takes them with `fasten_queue_next`. One pump per queue: a second
+concurrent `next` is refused. An insert goes out ahead of other items.
+
+**Ids.** An id is never reused. It names its queue until the pump is
+handed `closed`, which comes once the close has finished, every item is
+taken, every token is settled, no refused submit is still storing its row
+inline, a queue this one replaced has finished retiring, and the drain
+thread has exited. Every call on an id that names no queue fails with
+`FASTEN_ERR_DRAINER_STOPPED`.
+
+**Outbox bound.** The outbox holds at most 10000 sys and stored items. A
+stored row, and a sys line that is an error, names rows (`row_id`,
+`row_ids`) or is `audit_drain_install_incomplete`, is kept over other
+lines. Past the bound the oldest other line is dropped; with none left a
+new other line is dropped; with only kept items the oldest is dropped and
+its row ids are named. The pump's next item is then
+`audit_queue_events_dropped`, so a loss is never missed:
+
+```json
+{ "dropped": <int>,
+  "row_ids": ["<id>", ...], "row_ids_omitted": <int>,
+  "stored_row_ids": ["<id>", ...], "stored_row_ids_omitted": <int> }
+```
+
+`stored_row_ids` are the rows of dropped items that say the row is
+stored (a stored row, `audit_drain_stored_inline`,
+`audit_drain_recovered_at_stop`); `row_ids` are the rows of the other
+dropped items. Each list carries at most 100 ids, and its `_omitted`
+field counts the ids left out. A field is present only when it is not
+empty or zero. `events_dropped` in the queue's stats counts every item
+dropped.
+
+**Pull mode.** Each insert reaches the pump with a token. The host writes
+the row and settles the token with `{"ok":true}` or `{"ok":false, ...}`,
+and the drainer waits for that settle before its next insert. A failure is
+a rejection (§3), dead-lettered without retry, when `rejected` is true, its
+`sqlstate` class is 22, 23 or 54, or `sqlite_code & 0xff` is 19
+(`SQLITE_CONSTRAINT`) or 20 (`SQLITE_MISMATCH`). Its `error_type` is
+recorded, `RowRejected` or `Store` when it names none; its `message` is
+never recorded. Keys the settle does not know are ignored. A settle that
+cannot be read fails its token as a store error, `SettleUnreadable`, so
+the drainer retries the row, and the call still fails with
+`FASTEN_ERR_BAD_JSON`. A token settled twice, or never issued, is refused.
+
+**Refused submits.** A queue refuses a row while it is closing and, in pull
+mode, when it is full in `block` mode and the caller is the pump thread,
+which the drainer is waiting on. The row gets `audit_drain_abandoned` with
+reason `drainer_stopped` or `queue_full_on_pump_thread`. Over a core store
+fasten-core then stores it inline: `audit_drain_stored_inline`, or
+`audit_sync_fallback_failed` when that fails. In pull mode the submit
+returns an insert token instead; the caller stores the row and settles the
+token, and the settle sends the same event. A submit with no result
+pointer is refused with `FASTEN_ERR_NULL_ARG` before anything happens, as
+the token would be lost with the result. Once the close has finished,
+submit fails with `FASTEN_ERR_DRAINER_STOPPED` and emits nothing, and the
+SDK stores the row itself.
+
+**Close** is bounded, as `fasten_drainer_close_within` is (§10). In pull
+mode, at the deadline, an insert the pump never took is withdrawn and
+reported lost; one the pump holds is reported lost and may still be
+settled, a success sending `audit_drain_recovered_at_stop` and a failure
+nothing. Over a core store, a store call left behind that stores its row
+sends `audit_drain_recovered_at_stop` too. A row the drain thread gives up
+on as the deadline passes is reported lost or dead-lettered, with its
+event, before the close can report it, so it is in one or the other. A
+second close brings the first close's deadline forward to its own when
+that is earlier, and both return the first close's report.
+
+**Replace.** A queue opened with `replaces_id` retires the old queue on a
+thread of its own as §10 re-installs do: flush for up to 5 s, then close
+within 2 s, and `audit_drain_install_incomplete` from the new queue when
+the flush timed out or rows were not stored. Until then flush and close on
+the new queue cover the old one within the same deadline, and the close
+report names the rows the old queue loses; a close of the new queue also
+ends the old one's flush. The old queue's pump keeps pumping it until it
+gets `closed`.
+
+The §7 vectors run against queues in `fasten-core/tests/queue.rs`. V-2,
+V-3 and V-6 are about the raise strategy, which has no queue; a stale id
+and a flush of an empty queue stand in for them.
+
