@@ -205,6 +205,20 @@ inline std::unordered_map<std::string, Meta> build_from_paths(
     return fresh;
 }
 
+// core checked `fresh` against registered codes before reg_mu was taken; a
+// register_codes() since then is only in the registry, so check again.
+inline void refuse_registered(const std::unordered_map<std::string, Meta>& fresh,
+                              const std::unordered_map<std::string, Meta>& registry,
+                              const std::string& where) {
+    const auto& yc = yaml_codes();
+    for (const auto& kv : fresh) {
+        if (registry.count(kv.first) && !yc.count(kv.first)) {
+            throw AuditCatalogError(where + kv.first +
+                ": duplicate code (already registered programmatically)");
+        }
+    }
+}
+
 }  // namespace detail_yaml
 
 // Add the codes in `path` to the catalog and remember the path for
@@ -215,6 +229,7 @@ inline void load(const std::string& path) {
 
     auto& g = ::fasten::detail_::globals();
     std::lock_guard<std::mutex> rlk(g.reg_mu);
+    detail_yaml::refuse_registered(fresh, g.registry, path + ":");
 
     auto& yc = detail_yaml::yaml_codes();
     for (auto& kv : fresh) {
@@ -243,6 +258,7 @@ inline void reload() {
     std::lock_guard<std::mutex> ylk(detail_yaml::yaml_mu());
     auto& g = ::fasten::detail_::globals();
     std::lock_guard<std::mutex> rlk(g.reg_mu);
+    detail_yaml::refuse_registered(fresh, g.registry, "reload: ");
 
     auto& yc = detail_yaml::yaml_codes();
     for (const auto& code : yc) {

@@ -12,7 +12,9 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <chrono>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -260,6 +262,60 @@ void test_load_checked_by_core() {
     std::cout << "load_checked_by_core: PASS\n";
 }
 
+// A register_codes() that lands after core checked a yaml file, before the
+// file's codes are written, keeps its code and the load is refused.
+void test_register_during_load_is_refused() {
+    reset_state();
+    auto path = write_yaml("domain: race\ncodes:\n  RACE_X:\n    severity: info\n", "race.yaml");
+    fasten::Meta m;
+    m.domain = "race"; m.category = "c"; m.action = "a"; m.description = "prog"; m.emitter = "t";
+    auto& g = fasten::detail_::globals();
+    std::string msg;
+    {
+        std::unique_lock<std::mutex> lk(g.reg_mu);
+        std::thread loader([&] {
+            try {
+                fasten::codes::load(path);
+            } catch (const fasten::AuditCatalogError& e) {
+                msg = e.what();
+            }
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        // What register_codes() does: core first, then the registry under reg_mu.
+        char* err = nullptr;
+        const std::string codes_json =
+            "{\"RACE_X\":" + fasten::detail_::meta_to_codes_json_entry("RACE_X", m) + "}";
+        assert(fasten_register_codes("race", codes_json.c_str(), &err) == 0);
+        fasten::detail_::take_core_str_(err);
+        g.registry["RACE_X"] = m;
+        lk.unlock();
+        loader.join();
+    }
+    if (msg.find("already registered programmatically") == std::string::npos) {
+        std::cerr << "load gave: " << (msg.empty() ? "no error" : msg) << "\n";
+        assert(false);
+    }
+    assert(fasten::registry()["RACE_X"].description == "prog");
+    assert(fasten::codes::detail_yaml::yaml_codes().count("RACE_X") == 0);
+
+    // reload has the same window: a code new to the file, registered since.
+    reset_state();
+    path = write_yaml("domain: race\ncodes:\n  RACE_A:\n    severity: info\n", "race2.yaml");
+    fasten::codes::load(path);
+    write_yaml("domain: race\ncodes:\n  RACE_A:\n    severity: info\n  RACE_B:\n    severity: info\n",
+               "race2.yaml");
+    g.registry["RACE_B"] = m;
+    try {
+        fasten::codes::reload();
+        assert(false && "expected AuditCatalogError");
+    } catch (const fasten::AuditCatalogError& e) {
+        assert(std::string(e.what()).find("RACE_B: duplicate code") != std::string::npos);
+    }
+    assert(fasten::registry()["RACE_B"].description == "prog");
+    assert(fasten::registry().count("RACE_A") == 1);
+    std::cout << "register_during_load_is_refused: PASS\n";
+}
+
 }  // anonymous namespace
 
 int main() {
@@ -272,6 +328,7 @@ int main() {
     test_reload_preserves_programmatic();
     test_reload_no_op_without_load();
     test_load_checked_by_core();
+    test_register_during_load_is_refused();
     std::cout << "\nALL CPP CODES_YAML TESTS PASSED\n";
     return 0;
 }
