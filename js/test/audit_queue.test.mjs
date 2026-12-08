@@ -913,6 +913,22 @@ test('close keeps to its timeout while a re-init is stopping the old drainer', a
     assert.equal(closed, false);
 });
 
+test('close keeps the retired queues inside its timeout when the new store hangs too', async () => {
+    const hung = () => ({ insert: () => new Promise(() => {}) });
+    let closed;
+    await captureSys(async () => {
+        _initQueue(hung());
+        emit({ code: 'USER_CREATED', target: 'u-1' });
+        _initQueue(hung());
+        emit({ code: 'USER_CREATED', target: 'u-2' });
+        await new Promise(r => setTimeout(r, 20));
+        const t0 = Date.now();
+        closed = await close(300);
+        assert.ok(Date.now() - t0 < 360, `close(300) took ${Date.now() - t0} ms`);
+    });
+    assert.equal(closed, false);
+});
+
 // Idle drainer
 
 test('an idle drainer lets the process exit', async () => {

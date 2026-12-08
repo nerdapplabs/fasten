@@ -307,8 +307,8 @@ function _ensureRedactionCode() {
 }
 
 const RETENTION_CHECK_MS = 3_600_000;
-// What close() gives the current queue past its timeout, for fasten-core
-// to report a retired queue's loss through it.
+// What close() keeps of its timeout for the current queue after the queues
+// a re-init is retiring, for fasten-core to report their loss through it.
 const RETIRE_REPORT_MS = 100;
 
 // --- Engine ---------------------------------------------------------------
@@ -1144,8 +1144,14 @@ export class Engine {
 			// first: fasten-core reports what it lost from the queue that
 			// replaced it, which waits for that report.
 			const retiring = [...this._retiring];
-			ok = await Promise.all(retiring.map((d) => this._stopRetired(d, left())));
-			ok.push(await this._uninstallDrainer(Math.max(left(), RETIRE_REPORT_MS)));
+			const reserve =
+				retiring.length > 0 && this._drainer
+					? Math.min(RETIRE_REPORT_MS, left() / 2)
+					: 0;
+			ok = await Promise.all(
+				retiring.map((d) => this._stopRetired(d, left() - reserve)),
+			);
+			ok.push(await this._uninstallDrainer(left()));
 		}
 		const settled = await this._settleStreams(left());
 		// Retention would go on purging and redacting stores closed here.
