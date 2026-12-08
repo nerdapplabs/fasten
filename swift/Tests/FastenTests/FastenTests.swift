@@ -92,6 +92,25 @@ final class RedactorTests: FastenTestCase {
         }
     }
 
+    // fasten-core refuses the whole environment config for one bad value;
+    // configure must not go on without the keys it names.
+    func testRefusedEnvRedactionFailsConfigureAndKeepsPatterns() throws {
+        setenv("FASTEN_REDACT_KEYS", "customer", 1)
+        let bad: [CChar] = [CChar(bitPattern: 0xFF), CChar(bitPattern: 0xFE), 0]
+        setenv("FASTEN_REDACT_REPLACEMENT", bad, 1)
+        defer {
+            unsetenv("FASTEN_REDACT_KEYS")
+            unsetenv("FASTEN_REDACT_REPLACEMENT")
+            Fasten._resetForTests()
+        }
+        XCTAssertThrowsError(try Fasten.configure(serviceID: "svc", nodeID: "node")) { error in
+            let message = (error as? FastenError)?.message ?? "\(error)"
+            XCTAssertTrue(message.contains("FASTEN_REDACT_REPLACEMENT"), message)
+        }
+        let r = Redactor(extraValuePatterns: [("ord", #"ORD-[0-9]{4}"#, "***ORD***")])
+        XCTAssertEqual(r.redact(["note": "ORD-1234"])["note"] as? String, "***ORD***")
+    }
+
     func testNestedRedaction() {
         let r = Redactor()
         let out = r.redact(["meta": ["token": "xyz", "ok": "visible"] as [String: Any]])

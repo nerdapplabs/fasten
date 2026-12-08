@@ -66,10 +66,20 @@ public enum Fasten {
         envRedactSettings()["check_numbers"] as? Bool ?? false
     }
 
-    // fasten-core reads the redaction environment.
+    // fasten-core reads the redaction environment. Settings it refuses, such
+    // as a value that is not UTF-8, give the defaults here, with the reason
+    // on stderr, and make configure() throw.
     private static func envRedactSettings() -> [String: Any] {
-        let text = try? coreText { out, err in fasten_redact_config("{}", out, err) }
-        return text.flatMap { parseJSON($0) as? [String: Any] } ?? [:]
+        do {
+            return parseJSON(try envRedactConfig()) as? [String: Any] ?? [:]
+        } catch {
+            fputs("fasten: redaction settings from the environment refused: \(error.localizedDescription)\n", stderr)
+            return [:]
+        }
+    }
+
+    private static func envRedactConfig() throws -> String {
+        try coreText { out, err in fasten_redact_config("{}", out, err) }
     }
 
     /// Configure fasten. Must be called before `emit()`.
@@ -96,6 +106,10 @@ public enum Fasten {
     ///                full waits for a free slot when called for a sealed
     ///                line, and is stored inline when called for an event.
     ///                `nil` writes to stdout.
+    /// - Throws: `FastenError` when fasten-core refuses the redaction
+    ///   settings in the environment (`FASTEN_REDACT_KEYS`,
+    ///   `FASTEN_REDACT_REPLACEMENT`, `FASTEN_REDACT_NUMBERS`), with
+    ///   nothing changed.
     public static func configure(
         serviceID: String,
         nodeID: String,
@@ -108,6 +122,11 @@ public enum Fasten {
         redactNumbers: Bool = Fasten.envRedactNumbers(),
         output: (@Sendable (String) -> Void)? = nil
     ) throws {
+        do {
+            _ = try envRedactConfig()
+        } catch {
+            throw FastenError("redaction settings from the environment refused: \(error.localizedDescription)")
+        }
         _defaultEngine.configure(
             serviceID: serviceID, nodeID: nodeID, tenantID: tenantID,
             store: store, extraRedactKeys: extraRedactKeys,
