@@ -1859,10 +1859,18 @@ FastenErrorCode fasten_drainer_close_within(
  * call is safe from any thread, and a close on one thread never frees what
  * a call on another is using.
  *
- * The outbox holds at most 10000 sys and stored items; past that the
- * oldest is dropped, the pump's next item is an audit_queue_events_dropped
- * sys event naming how many, and fasten_queue_stats_json() counts them in
- * "events_dropped". Strings returned through out_* parameters are freed
+ * The outbox holds at most 10000 sys and stored items. Stored rows, and
+ * sys lines that are errors, name rows or are
+ * audit_drain_install_incomplete, are kept over other lines: past the
+ * bound the oldest other line is dropped, else a new other line, else the
+ * oldest item. The pump's next item is then an audit_queue_events_dropped
+ * sys event with "dropped" (how many) and, when kept items were dropped,
+ * the rows they named: "stored_row_ids" for items that say the row is
+ * stored (a stored row, audit_drain_stored_inline,
+ * audit_drain_recovered_at_stop), "row_ids" for the others. Each list
+ * carries at most 100 ids; "row_ids_omitted" and "stored_row_ids_omitted"
+ * count the ids left out. fasten_queue_stats_json() counts dropped items
+ * in "events_dropped". Strings returned through out_* parameters are freed
  * with fasten_store_free_str().
  */
 
@@ -1938,7 +1946,8 @@ FastenErrorCode fasten_queue_open_pull(
  * is FASTEN_ERR_DRAINER_STOPPED and emits nothing; the caller stores the
  * row itself.
  *
- * @param out_result_json  Set on success; may be NULL.
+ * @param out_result_json  Non-null, as a refusal's token is only there;
+ *                         NULL is FASTEN_ERR_NULL_ARG and does nothing.
  */
 FastenErrorCode fasten_queue_submit(
     uint64_t    id,
@@ -1958,8 +1967,10 @@ FastenErrorCode fasten_queue_submit(
  *   {"kind":"closed"}
  *
  * An insert goes out ahead of other items. "closed" comes once the queue's
- * close has finished, every item is taken, every token is settled and the
- * drain thread has exited; the id is gone from then on. One pump per
+ * close has finished, every item is taken, every token is settled, no
+ * refused submit is still storing its row inline, a queue this one replaced
+ * has finished retiring and the drain thread has exited; the id is gone
+ * from then on. One pump per
  * queue: a call while another thread is in fasten_queue_next() on the same
  * queue is FASTEN_ERR_NULL_ARG.
  *
@@ -1985,8 +1996,11 @@ FastenErrorCode fasten_queue_next(
  *                     and dead-lettered without retry when "rejected" is
  *                     true, the SQLSTATE class is 22, 23 or 54, or
  *                     sqlite_code & 0xff is 19 (SQLITE_CONSTRAINT) or 20
- *                     (SQLITE_MISMATCH). Any other key is
- *                     FASTEN_ERR_BAD_JSON.
+ *                     (SQLITE_MISMATCH). Other keys are ignored.
+ *
+ * A result_json that is NULL or cannot be read is FASTEN_ERR_NULL_ARG or
+ * FASTEN_ERR_BAD_JSON, and still settles the token as a store error
+ * ("SettleUnreadable"), so the drainer retries the row.
  *
  * A token settled already, or never issued, is FASTEN_ERR_NULL_ARG. A
  * token whose insert a bounded close reported lost may still be settled:
@@ -2033,8 +2047,8 @@ FastenErrorCode fasten_queue_stats_json(
  * pull mode an insert the pump never took is withdrawn, and one it holds
  * may still be settled (see fasten_queue_settle()). A queue this one is
  * retiring is closed within the same deadline, and the rows it loses are in
- * the report. A second close waits for the first, up to its own deadline,
- * and returns its report.
+ * the report. A second close brings the first's deadline forward to its
+ * own if that is earlier, and returns the first's report.
  *
  * The id stays valid for the pump until it is handed "closed"; keep
  * pumping after close to take the remaining events.

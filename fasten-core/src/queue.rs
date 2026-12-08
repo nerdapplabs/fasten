@@ -25,9 +25,16 @@ use crate::error::Error;
 use crate::row::Row;
 use crate::store::{Filter, Store};
 
-/// Sys events and stored-row notices an outbox holds before it drops the
-/// oldest, so a pump that stops pulling costs bounded memory.
+/// Sys events and stored-row notices an outbox holds before it drops one,
+/// so a pump that stops pulling costs bounded memory.
 const OUTBOX_LIMIT: usize = 10_000;
+
+/// Row ids of each kind one `audit_queue_events_dropped` carries; past it
+/// they are counted, so a pump that stops pulling costs bounded memory.
+const DROPPED_IDS_LIMIT: usize = 100;
+
+/// How often a retirement's flush checks whether the new queue is closing.
+const RETIRE_STEP: Duration = Duration::from_millis(50);
 
 /// How long a replaced queue may take to drain before it is closed, and how
 /// long that close may take (spec §10).
@@ -114,9 +121,9 @@ impl Submitted {
     }
 }
 
-/// The outcome of a host insert, as `fasten_queue_settle` takes it.
+/// The outcome of a host insert, as `fasten_queue_settle` takes it. Keys
+/// it does not know are ignored, so a host may add its own.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Settle {
     pub ok: bool,
     /// The row as stored. Not read: the host writes its own sealed line.
@@ -137,6 +144,12 @@ pub struct Settle {
 }
 
 impl Settle {
+    /// The outcome recorded for a settle that could not be read: a store
+    /// error, so the drainer retries the row instead of waiting forever.
+    pub fn unreadable() -> Settle {
+        Settle { ok: false, error_type: Some("SettleUnreadable".into()), ..Settle::default() }
+    }
+
     /// Whether retrying cannot store the row (spec §3).
     pub fn rejects_row(&self) -> bool {
         self.rejected
@@ -175,14 +188,89 @@ struct Attempt {
     result: Option<Result<(), Error>>,
 }
 
+/// An outbox item, and whether it is kept when the outbox is full.
+struct Entry {
+    item: Item,
+    keep: bool,
+}
+
+/// A stored row, or a sys line that names rows or is an error, is kept
+/// over other lines when the outbox is full: it is what a loss is told by.
+fn keeps(item: &Item) -> bool {
+    match item {
+        Item::Sys(line) => serde_json::from_str::<serde_json::Value>(line).is_ok_and(|v| {
+            v.get("level").and_then(|l| l.as_str()) == Some("error")
+                || v.get("row_id").is_some()
+                || v.get("row_ids").is_some()
+                || v.get("event").and_then(|e| e.as_str()) == Some("audit_drain_install_incomplete")
+        }),
+        _ => true,
+    }
+}
+
+/// The row ids an item names, and whether it says they are stored: a
+/// stored row, `audit_drain_stored_inline` or `audit_drain_recovered_at_stop`.
+fn row_ids(item: &Item) -> (Vec<String>, bool) {
+    let (Item::Sys(json) | Item::Stored(json)) = item else { return (Vec::new(), false) };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else { return (Vec::new(), false) };
+    let one = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_owned);
+    if let Item::Stored(_) = item {
+        return (one("id").into_iter().collect(), true);
+    }
+    let mut ids: Vec<String> = one("row_id").into_iter().collect();
+    if let Some(many) = v.get("row_ids").and_then(|x| x.as_array()) {
+        ids.extend(many.iter().filter_map(|x| x.as_str().map(str::to_owned)));
+    }
+    let stored = matches!(one("event").as_deref(), Some("audit_drain_stored_inline" | "audit_drain_recovered_at_stop"));
+    (ids, stored)
+}
+
+/// Row ids named by dropped items, up to [`DROPPED_IDS_LIMIT`], and how
+/// many more there were.
+#[derive(Default)]
+struct DroppedIds {
+    ids: Vec<String>,
+    omitted: u64,
+}
+
+impl DroppedIds {
+    fn add(&mut self, ids: Vec<String>) {
+        for id in ids {
+            if self.ids.len() < DROPPED_IDS_LIMIT {
+                self.ids.push(id);
+            } else {
+                self.omitted += 1;
+            }
+        }
+    }
+
+    /// Put the ids in `fields` as `key`, with `key_omitted` when any were
+    /// left out, and start again.
+    fn take_into(&mut self, fields: &mut serde_json::Value, key: &str) {
+        let DroppedIds { ids, omitted } = std::mem::take(self);
+        if !ids.is_empty() {
+            fields[key] = ids.into();
+        }
+        if omitted > 0 {
+            fields[format!("{key}_omitted")] = omitted.into();
+        }
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     /// Sys and stored items, oldest first.
-    items: VecDeque<Item>,
+    items: VecDeque<Entry>,
+    /// Items in `items` not kept over others.
+    droppable: usize,
     /// The insert waiting for the pump, as (token, row); the drainer has
     /// at most one, and it goes out ahead of `items`.
     insert: Option<(u64, String)>,
     dropped: u64,
+    /// Rows named by kept items dropped since the pump last heard: those
+    /// the items say are stored, and the others.
+    dropped_stored_ids: DroppedIds,
+    dropped_row_ids: DroppedIds,
     dropped_total: u64,
     next_token: u64,
     attempt: Option<Attempt>,
@@ -190,6 +278,8 @@ struct Inner {
     late: HashMap<u64, String>,
     /// Inline inserts a refused submit handed back, by token: the row id.
     inline: HashMap<u64, String>,
+    /// Refused submits storing their row inline in a core store now.
+    inline_busy: usize,
     /// A bounded close gave up: inserts fail without reaching the pump.
     abandoned: bool,
     /// The queue's close has finished.
@@ -200,13 +290,40 @@ struct Inner {
 }
 
 impl Inner {
+    /// Add an item. When full, the oldest item not kept goes, else the new
+    /// one if it is not kept, else the oldest, whose row ids the pump's
+    /// `audit_queue_events_dropped` then names.
     fn push(&mut self, item: Item) {
+        let keep = keeps(&item);
         if self.items.len() >= OUTBOX_LIMIT {
-            self.items.pop_front();
             self.dropped += 1;
             self.dropped_total += 1;
+            if self.droppable > 0 {
+                if let Some(i) = self.items.iter().position(|e| !e.keep) {
+                    self.items.remove(i);
+                    self.droppable -= 1;
+                }
+            } else if !keep {
+                return;
+            } else if let Some(e) = self.items.pop_front() {
+                match row_ids(&e.item) {
+                    (ids, true) => self.dropped_stored_ids.add(ids),
+                    (ids, false) => self.dropped_row_ids.add(ids),
+                }
+            }
         }
-        self.items.push_back(item);
+        if !keep {
+            self.droppable += 1;
+        }
+        self.items.push_back(Entry { item, keep });
+    }
+
+    fn pop(&mut self) -> Option<Item> {
+        let e = self.items.pop_front()?;
+        if !e.keep {
+            self.droppable -= 1;
+        }
+        Some(e.item)
     }
 
     fn issue(&mut self) -> u64 {
@@ -216,7 +333,7 @@ impl Inner {
 
     fn drained(&self) -> bool {
         self.closed && self.items.is_empty() && self.insert.is_none() && self.dropped == 0 && self.attempt.is_none()
-            && self.late.is_empty() && self.inline.is_empty()
+            && self.late.is_empty() && self.inline.is_empty() && self.inline_busy == 0
     }
 }
 
@@ -349,6 +466,9 @@ pub struct Queue {
     block: bool,
     state: Mutex<CloseState>,
     state_cv: Condvar,
+    /// When the close under way must finish; a later close with an
+    /// earlier deadline brings it forward.
+    close_by: Mutex<Option<Instant>>,
     /// Queues this one replaced that are still being retired.
     retiring: Mutex<Vec<Arc<Queue>>>,
     retiring_cv: Condvar,
@@ -425,6 +545,7 @@ impl Queue {
             block,
             state: Mutex::new(CloseState::Open),
             state_cv: Condvar::new(),
+            close_by: Mutex::new(None),
             retiring: Mutex::new(Vec::new()),
             retiring_cv: Condvar::new(),
         });
@@ -448,7 +569,18 @@ impl Queue {
 
     fn retire(&self, old: &Arc<Queue>) {
         let before = old.drainer.unstored_total();
-        let flushed = old.drainer.flush(RETIRE_FLUSH);
+        // In steps, so a close of this queue, which closes `old` itself,
+        // does not wait out the whole flush.
+        let until = Instant::now() + RETIRE_FLUSH;
+        let flushed = loop {
+            let rem = until.saturating_duration_since(Instant::now());
+            if old.drainer.flush(rem.min(RETIRE_STEP)) {
+                break true;
+            }
+            if rem <= RETIRE_STEP || !matches!(*lock(&self.state), CloseState::Open) {
+                break false;
+            }
+        };
         old.close(RETIRE_CLOSE);
         let unstored = old.drainer.unstored_total().saturating_sub(before);
         if !flushed || unstored > 0 {
@@ -458,6 +590,7 @@ impl Queue {
         }
         lock(&self.retiring).retain(|o| !Arc::ptr_eq(o, old));
         self.retiring_cv.notify_all();
+        self.shared.cv.notify_all();
     }
 
     fn on_pump_thread(&self) -> bool {
@@ -504,7 +637,17 @@ impl Queue {
             self.shared.cv.notify_all();
             return Ok(Submitted::Insert { token });
         };
-        self.shared.sys("error", "audit_drain_abandoned", &abandoned);
+        {
+            // Counted, so the pump is not handed `Closed`, and the host does
+            // not free the store, while this call is still using it.
+            let mut g = lock(&self.shared.m);
+            if g.done {
+                return Err(Error::DrainerStopped);
+            }
+            g.inline_busy += 1;
+            g.push(Item::Sys(sys_line("error", "audit_drain_abandoned", &abandoned)));
+        }
+        self.shared.cv.notify_all();
         let stored = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             if *returns_rows {
                 let (stored, text) = store.insert_stored_text(&row, &detail)?;
@@ -514,21 +657,27 @@ impl Queue {
                 crate::ffi::row_with_detail(&row, &detail)
             }
         }));
-        match stored {
-            Ok(Ok(json)) => {
-                self.shared.sys("info", "audit_drain_stored_inline", &serde_json::json!({ "row_id": row.id }));
-                Ok(Submitted::Stored(json))
-            }
-            Ok(Err(e)) => Ok(self.fallback_failed(&row.id, error_type(&e))),
-            Err(_) => Ok(self.fallback_failed(&row.id, "panic".to_owned())),
+        let failed = |error_type: String| {
+            let line = sys_line("error", "audit_sync_fallback_failed", &serde_json::json!({
+                "error_type": error_type, "row_id": row.id,
+            }));
+            (Submitted::Failed { error_type }, line)
+        };
+        let (submitted, line) = match stored {
+            Ok(Ok(json)) => (
+                Submitted::Stored(json),
+                sys_line("info", "audit_drain_stored_inline", &serde_json::json!({ "row_id": row.id })),
+            ),
+            Ok(Err(e)) => failed(error_type(&e)),
+            Err(_) => failed("panic".to_owned()),
+        };
+        {
+            let mut g = lock(&self.shared.m);
+            g.push(Item::Sys(line));
+            g.inline_busy -= 1;
         }
-    }
-
-    fn fallback_failed(&self, row_id: &str, error_type: String) -> Submitted {
-        self.shared.sys("error", "audit_sync_fallback_failed", &serde_json::json!({
-            "error_type": error_type, "row_id": row_id,
-        }));
-        Submitted::Failed { error_type }
+        self.shared.cv.notify_all();
+        Ok(submitted)
     }
 
     /// The next item for the pump, waiting up to `timeout`. One pump at a
@@ -556,7 +705,10 @@ impl Queue {
         let item = loop {
             if g.dropped > 0 {
                 let n = std::mem::take(&mut g.dropped);
-                break Item::Sys(sys_line("warn", "audit_queue_events_dropped", &serde_json::json!({ "dropped": n })));
+                let mut fields = serde_json::json!({ "dropped": n });
+                g.dropped_row_ids.take_into(&mut fields, "row_ids");
+                g.dropped_stored_ids.take_into(&mut fields, "stored_row_ids");
+                break Item::Sys(sys_line("warn", "audit_queue_events_dropped", &fields));
             }
             if let Some((token, row)) = g.insert.take() {
                 if let Some(a) = g.attempt.as_mut().filter(|a| a.token == token) {
@@ -564,12 +716,13 @@ impl Queue {
                 }
                 break Item::Insert { token, row };
             }
-            if let Some(item) = g.items.pop_front() {
+            if let Some(item) = g.pop() {
                 break item;
             }
             // A store call a bounded close left behind may still report
-            // its row recovered; the drainer signals no exit, so poll.
-            let drained = g.drained();
+            // its row recovered; the drainer signals no exit, so poll. A
+            // queue being retired may still report it could not finish.
+            let drained = g.drained() && lock(&self.retiring).is_empty();
             if drained && self.drainer.finished() {
                 g.done = true;
                 break Item::Closed;
@@ -641,18 +794,24 @@ impl Queue {
         drained
     }
 
-    /// Stats as [`Drainer::stats`] gives them.
     pub fn stats(&self) -> QueueStats {
         self.drainer.stats()
     }
 
-    /// [`Queue::stats`] as JSON, with `events_dropped`.
+    /// Sys and stored items the outbox has dropped since the queue opened.
+    pub fn events_dropped(&self) -> u64 {
+        lock(&self.shared.m).dropped_total
+    }
+
+    /// [`Queue::stats`] and [`Queue::events_dropped`] as one JSON object.
     pub fn stats_json(&self) -> Result<String, Error> {
-        let mut v = serde_json::to_value(self.stats())?;
-        if let Some(o) = v.as_object_mut() {
-            o.insert("events_dropped".into(), lock(&self.shared.m).dropped_total.into());
+        #[derive(serde::Serialize)]
+        struct Stats {
+            #[serde(flatten)]
+            drainer: QueueStats,
+            events_dropped: u64,
         }
-        Ok(v.to_string())
+        Ok(serde_json::to_string(&Stats { drainer: self.stats(), events_dropped: self.events_dropped() })?)
     }
 
     /// Close within `timeout`: each queued row gets one more attempt, then
@@ -660,34 +819,46 @@ impl Queue {
     /// insert the pump still holds is settled late; a success is reported
     /// with `audit_drain_recovered_at_stop`. Queues this one is retiring
     /// are closed within the same deadline, and the rows they lose are in
-    /// the report. A second close waits for the first, up to its own
-    /// deadline, and returns its report.
+    /// the report. A second close brings the first's deadline forward to
+    /// its own if that is earlier, and returns the first's report.
     pub fn close(&self, timeout: Duration) -> StopReport {
         let timeout = timeout.min(MAX_WAIT);
         let deadline = Instant::now() + timeout;
-        {
+        // Taken as the state goes to Closing: a retirement that finishes
+        // meanwhile leaves `retiring`, and a second close of its queue
+        // returns the report with the rows it lost.
+        let retiring = {
             let mut st = lock(&self.state);
-            loop {
-                match &*st {
-                    CloseState::Open => break,
-                    CloseState::Closed(r) => return r.clone(),
-                    CloseState::Closing => {}
+            match &*st {
+                CloseState::Open => {
+                    *st = CloseState::Closing;
+                    let mut by = lock(&self.close_by);
+                    *by = Some(by.map_or(deadline, |b| b.min(deadline)));
+                    lock(&self.retiring).clone()
                 }
-                let rem = deadline.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    return StopReport { stopped: false, lost_row_ids: Vec::new() };
+                CloseState::Closed(r) => return r.clone(),
+                CloseState::Closing => {
+                    drop(st);
+                    self.hasten(deadline);
+                    // Not bounded by `deadline` itself: the first close now
+                    // finishes by it, apart from handing over what it holds,
+                    // and its report is the only one with every lost row.
+                    let mut st = lock(&self.state);
+                    loop {
+                        if let CloseState::Closed(r) = &*st {
+                            return r.clone();
+                        }
+                        st = self.state_cv.wait(st).unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
                 }
-                st = self.state_cv.wait_timeout(st, rem).unwrap_or_else(std::sync::PoisonError::into_inner).0;
             }
-            *st = CloseState::Closing;
-        }
+        };
         let mut report = self.drainer.stop_within(timeout);
         if self.core.is_none() {
             self.shared.abandon();
         }
-        let retiring = lock(&self.retiring).clone();
         for old in retiring {
-            for id in old.close(deadline.saturating_duration_since(Instant::now())).lost_row_ids {
+            for id in old.close(self.remaining()).lost_row_ids {
                 if !report.lost_row_ids.contains(&id) {
                     report.lost_row_ids.push(id);
                 }
@@ -696,7 +867,7 @@ impl Queue {
         {
             let mut r = lock(&self.retiring);
             while !r.is_empty() {
-                let rem = deadline.saturating_duration_since(Instant::now());
+                let rem = self.remaining();
                 if rem.is_zero() {
                     report.stopped = false;
                     break;
@@ -709,5 +880,89 @@ impl Queue {
         *lock(&self.state) = CloseState::Closed(report.clone());
         self.state_cv.notify_all();
         report
+    }
+
+    fn remaining(&self) -> Duration {
+        lock(&self.close_by).map_or(Duration::ZERO, |by| by.saturating_duration_since(Instant::now()))
+    }
+
+    /// Bring the close under way, and those of the queues this one is
+    /// retiring, forward to `deadline`.
+    fn hasten(&self, deadline: Instant) {
+        {
+            let mut by = lock(&self.close_by);
+            *by = Some(by.map_or(deadline, |b| b.min(deadline)));
+        }
+        self.drainer.hasten_stop(deadline);
+        let retiring = lock(&self.retiring).clone();
+        for old in retiring {
+            old.hasten(deadline);
+        }
+        let _r = lock(&self.retiring);
+        self.retiring_cv.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(level: &str, fields: &serde_json::Value) -> Item {
+        Item::Sys(sys_line(level, "e", fields))
+    }
+
+    /// A full outbox drops a line that names no row before one that does,
+    /// then the new line if it names none, then the oldest, by row id.
+    #[test]
+    fn full_outbox_drops_what_tells_no_loss_first() {
+        let mut g = Inner::default();
+        g.push(line("error", &serde_json::json!({ "row_id": "kept" })));
+        for _ in 1..OUTBOX_LIMIT {
+            g.push(line("info", &serde_json::json!({})));
+        }
+        g.push(Item::Stored(r#"{"id":"s"}"#.into()));
+        assert_eq!((g.items.len(), g.dropped, g.droppable), (OUTBOX_LIMIT, 1, OUTBOX_LIMIT - 2));
+        assert!(matches!(&g.items[0].item, Item::Sys(l) if l.contains("kept")));
+        while g.droppable > 0 {
+            g.push(line("warn", &serde_json::json!({ "row_ids": ["r"] })));
+        }
+        g.push(line("info", &serde_json::json!({})));
+        assert!(g.items.iter().all(|e| e.keep));
+        assert!(g.dropped_row_ids.ids.is_empty());
+        g.push(line("warn", &serde_json::json!({ "row_ids": ["r2"] })));
+        g.push(line("warn", &serde_json::json!({ "row_ids": ["r3"] })));
+        assert_eq!(g.dropped_row_ids.ids, ["kept"]);
+        assert_eq!(g.dropped_stored_ids.ids, ["s"]);
+        assert_eq!(g.items.len(), OUTBOX_LIMIT);
+    }
+
+    /// Dropped items carry at most `DROPPED_IDS_LIMIT` row ids of each kind
+    /// into the event and count the rest; ids of stored rows go apart.
+    #[test]
+    fn dropped_row_ids_are_bounded_and_kept_apart() {
+        let mut g = Inner::default();
+        let n = OUTBOX_LIMIT + 6 * DROPPED_IDS_LIMIT;
+        for i in 0..n {
+            let item = match i % 3 {
+                0 => Item::Stored(format!(r#"{{"id":"s{i}"}}"#)),
+                1 => Item::Sys(sys_line("info", "audit_drain_stored_inline", &serde_json::json!({ "row_id": format!("i{i}") }))),
+                _ => Item::Sys(sys_line("error", "audit_drain_dead_letter", &serde_json::json!({ "row_id": format!("d{i}") }))),
+            };
+            g.push(item);
+        }
+        let dropped = n - OUTBOX_LIMIT;
+        assert_eq!(g.dropped as usize, dropped);
+        assert_eq!(g.dropped_row_ids.ids.len() + g.dropped_row_ids.omitted as usize, dropped / 3);
+        assert_eq!(g.dropped_stored_ids.ids.len() + g.dropped_stored_ids.omitted as usize, 2 * dropped / 3);
+        assert_eq!(g.dropped_row_ids.ids.len(), DROPPED_IDS_LIMIT);
+        assert_eq!(g.dropped_stored_ids.ids.len(), DROPPED_IDS_LIMIT);
+        assert!(g.dropped_row_ids.ids.iter().all(|id| id.starts_with('d')));
+        assert!(g.dropped_stored_ids.ids.iter().all(|id| !id.starts_with('d')));
+        let mut fields = serde_json::json!({});
+        g.dropped_row_ids.take_into(&mut fields, "row_ids");
+        g.dropped_stored_ids.take_into(&mut fields, "stored_row_ids");
+        assert_eq!(fields["row_ids_omitted"], dropped / 3 - DROPPED_IDS_LIMIT);
+        assert_eq!(fields["stored_row_ids_omitted"], 2 * dropped / 3 - DROPPED_IDS_LIMIT);
+        assert!(g.dropped_row_ids.ids.is_empty() && g.dropped_stored_ids.omitted == 0);
     }
 }
