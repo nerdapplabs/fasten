@@ -12,7 +12,7 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `FASTEN_MAX_DETAIL_BYTES` at each call (an optional `+` and digits for 1
   to 2^64 - 1 after trimming whitespace; anything else is 65536), and
   `"envelope"` (`"sys"`, `"api"` or a list of fields), which keeps a sys
-  or api row's envelope beside the truncation marker as
+  or api row's envelope beside the truncation or unredactable marker as
   `spec/persistent-streams.md` section 1.3 has it.
 - fasten-core: `fasten_redact_config` resolves a host's explicit
   redaction settings over `FASTEN_REDACT_KEYS`,
@@ -28,8 +28,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 - fasten-core: `fasten_catalog_load_doc` and `fasten_catalog_reload` take
   catalog documents (a codes yaml file parsed to JSON) and apply the file
-  format: a required top-level `domain`, file and per-entry defaults, and
-  refusal of a code declared in two files or in a file and a register call.
+  format: a required top-level `domain`, file and per-entry defaults (a
+  null field, entry or `codes` takes them as if absent), and refusal of a
+  code declared in two files, in a file and a register call, or moved to
+  another file in one reload.
   A reload swaps every file code in one step, keeps register codes, drops
   codes no longer in any file, and on error keeps the catalog it had.
 - fasten-core: `fasten_register_codes_ex` registers and returns the codes as
@@ -530,6 +532,45 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   than fasten-core redacts is the unredactable marker, and the emit goes
   through.
 
+### Changed: Python builds its rows and checks its catalog through fasten-core
+
+- Python: `emit` builds its rows with `fasten_row_build`, `register` and
+  `fasten.codes.load` check codes with `fasten_catalog_validate`, sentinel
+  request ids come from `fasten_mint_id`, and redaction takes its size cap
+  and markers from `fasten_redact_opts`, so Python writes what Rust writes.
+- Python: rows of a `pii_in_detail` code carry `pii_in_detail: true`, on
+  stdout and in the store. `AuditRow` has a `pii_in_detail` field.
+- Python: `_truncated_bytes` counts the value as compact JSON, with
+  non-ASCII text in UTF-8, and the size cap compares that count.
+- Python: an unsealed row carries empty `prev_hash` and `hash` and no
+  `canonical_form_id`, on stdout and in the row `emit` returns. `AuditRow`
+  defaults both fields to `""`.
+- Python: `register` and `fasten.codes.load` raise `AuditCatalogError` for a
+  `severity` outside `debug`, `info`, `warn`, `error`, `critical` or a
+  `retention_class` outside `short`, `medium`, `long`, and a catalog file's
+  errors carry fasten-core's message.
+- Python: `emit` raises `ValueError` for a `severity` outside that set or a
+  `detail` other than a dict or `None` (`[]`, `""` and `0` included).
+- Python: the row `emit` returns holds its detail as stored: keys as text,
+  and a value JSON cannot encode as its `str()`. A detail with two keys
+  that are the same as text (`1` and `"1"`) raises `ValueError`.
+- Python: a lone surrogate in `target`, `actor`, `actor_kind`, `method`,
+  the request id, `node_id` or `tenant_id` (as `os.fsdecode` gives) is
+  written as U+FFFD, so the row is kept.
+- Python: the audit row timestamp comes from fasten-core's clock, so
+  libraries that freeze or fake Python's time do not change it.
+- Python: a `register` or catalog file field of the wrong type, such as a
+  `detail_passthrough_keys` that is not a list of strings, raises
+  `AuditCatalogError` naming the code and field (and the file).
+- Python: a `FASTEN_MAX_DETAIL_BYTES` past the 64-bit signed range gives
+  the default cap, as in Go.
+- Python: `fasten.go()` raises `OSError` in the caller, and starts no
+  thread, when it needs a sentinel request id and libfasten_core can't be
+  loaded.
+- Python: a value fasten-core cannot redact (NaN, Infinity, nesting past the
+  limit) becomes the unredactable marker without an error on the `fasten`
+  logger, which reports failures inside the redaction path only.
+
 ### Changed: Go builds its rows and checks its catalog through fasten-core
 
 - Go: `Emit` builds its rows with `fasten_row_build`, `Load` and `Reload`
@@ -554,6 +595,42 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   and code, a field of the wrong type names its code, field and line, and
   `Reload` refuses a file that now holds a code added with `Register`, as
   `Load` does.
+
+### Changed: C++ builds its rows and checks its catalog through fasten-core
+
+- C++: `emit` builds its rows with `fasten_row_build`, `codes::load` and
+  `codes::reload` check yaml codes with `fasten_catalog_validate`, request
+  and sentinel ids come from `fasten_mint_id`, and log lines and details are
+  redacted by `fasten_redact_opts` with its size cap and markers, so C++
+  writes what Rust writes. The audit timestamp comes from fasten-core's
+  clock.
+- C++: a `detail`, or a log line with its message and fields, over
+  `FASTEN_MAX_DETAIL_BYTES` (default 64 KiB) is written as the truncation
+  marker (`_truncated`, `_truncated_bytes`, `_max_detail_bytes`,
+  `_summary`), with its JSON types in the row `emit` returns and in
+  `Row::to_json()`. A log line keeps its envelope beside the marker, its
+  message cut to 256 code points, and a message over the cap on its own
+  through `fasten::log` or the spdlog, glog or Boost.Log shim is
+  `"<truncated>"`. A missing, malformed, non-positive or
+  past-int64 value gives the default. The cap holds when fasten-core
+  refuses the redaction options.
+- C++: the message of a `fasten::log` line is redacted, as a shim's is.
+- C++: a log line whose fields fasten-core cannot redact (nesting past its
+  limit) is the unredactable marker (`_redact_failed`, `_summary`) with its
+  envelope.
+- C++: the stdout audit line carries empty `prev_hash` and `hash` and a
+  null `shipped_at`, with its keys sorted and `detail` last.
+- C++: `method("")` stores `"sdk"`.
+- C++: `scheduler::job_run()` mints `sched-<service_id>-<12 hex>`, the form
+  spec/persistent-streams.md section 7 gives.
+- C++: `codes::load` and `codes::reload` errors carry fasten-core's message
+  after the file name (for example `severity="huge" is not one of
+  {debug,info,warn,error,critical}`), and a yaml field of the wrong type is
+  an `AuditCatalogError` naming the file, code and field.
+- C++: `emit` throws `std::invalid_argument` or `std::runtime_error`
+  ("fasten: emit: ...") when fasten-core refuses to build the row.
+  Redaction options fasten-core refuses still give a row with every detail
+  value replaced and a `redact_failed` line.
 
 ### Fixed: fasten-core redaction keeps number tokens and strings as written
 

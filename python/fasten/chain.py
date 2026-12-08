@@ -7,8 +7,7 @@ with the same code.
 
 Rows cross as ``json.dumps(row.to_dict(), default=str)``, which renders each
 value as Python always rendered it for hashing; core hashes each number token
-and string as written. ``pii_in_detail`` is not an AuditRow field, so it is
-never hashed.
+and string as written. Core never hashes ``pii_in_detail``.
 """
 from __future__ import annotations
 

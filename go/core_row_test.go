@@ -249,6 +249,7 @@ func TestEmitOptionCannotSetCoreFields(t *testing.T) {
 		r.ID, r.OriginID, r.Action, r.Category = "evt-forged", "evt-forged", "forged", "forged"
 		r.Timestamp = time.Date(2001, 1, 1, 0, 0, 0, 0, time.UTC)
 		r.Hash = "forged"
+		r.Code = "USER_DELETED"
 	}
 	row, err := Emit(context.Background(), "USER_CREATED", forge)
 	if err != nil {
@@ -257,7 +258,7 @@ func TestEmitOptionCannotSetCoreFields(t *testing.T) {
 	if !regexp.MustCompile(`^evt-[0-9a-f]{20}$`).MatchString(row.ID) || row.OriginID != row.ID {
 		t.Errorf("id, origin_id = %q, %q; want a minted event id twice", row.ID, row.OriginID)
 	}
-	if row.Action != "create" || row.Category != "account" || row.Hash != "" || row.Timestamp.Year() == 2001 {
+	if row.Code != "USER_CREATED" || row.Action != "create" || row.Category != "account" || row.Hash != "" || row.Timestamp.Year() == 2001 {
 		t.Errorf("an option overrode a core field: %+v", row)
 	}
 }

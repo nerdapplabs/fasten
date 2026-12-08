@@ -515,6 +515,8 @@ func (e *Engine) emitRow(ctx context.Context, code Code, durable bool, opts ...E
 	for _, opt := range opts {
 		opt(&in)
 	}
+	// Core checks the code against the Meta, so an option must not change it.
+	in.Code = code
 	row, line, err := e.buildRow(in, m, metaJSON)
 	if err != nil {
 		return Row{}, err
@@ -554,29 +556,22 @@ func (e *Engine) buildRow(in Row, m Meta, metaJSON string) (Row, map[string]any,
 		}
 		meta = b
 	}
-	fields := map[string]any{
-		"code":           string(in.Code),
-		"target":         in.Target,
-		"actor":          in.Actor,
-		"actor_kind":     in.ActorKind,
-		"service_id":     in.ServiceID,
-		"source_node_id": in.SourceNodeID,
-		"meta":           meta,
-		"redact":         json.RawMessage(e.redaction().detail),
-	}
-	// Core's defaults apply only to an absent field, and the spec has no
-	// empty method.
-	if in.Method != "" {
-		fields["method"] = in.Method
-	}
-	if in.Severity != "" {
-		fields["severity"] = string(in.Severity)
-	}
-	if in.RequestID != "" {
-		fields["request_id"] = in.RequestID
-	}
-	if in.TenantID != nil {
-		fields["tenant_id"] = *in.TenantID
+	// A struct rather than a map: encoding a map sorts its keys, which costs
+	// allocations on every emit. Core's defaults apply only to an absent
+	// field, and the spec has no empty method.
+	fields := rowBuildInput{
+		Code:         string(in.Code),
+		Target:       in.Target,
+		Actor:        in.Actor,
+		ActorKind:    in.ActorKind,
+		ServiceID:    in.ServiceID,
+		SourceNodeID: in.SourceNodeID,
+		Meta:         meta,
+		Redact:       json.RawMessage(e.redaction().detail),
+		Method:       in.Method,
+		Severity:     string(in.Severity),
+		RequestID:    in.RequestID,
+		TenantID:     in.TenantID,
 	}
 	b, err := encodeJSON(fields)
 	if err != nil {
@@ -593,15 +588,84 @@ func (e *Engine) buildRow(in Row, m Meta, metaJSON string) (Row, map[string]any,
 		}
 		return Row{}, nil, err
 	}
-	var row Row
-	if err := json.Unmarshal([]byte(out), &row); err != nil {
-		return Row{}, nil, fmt.Errorf("fasten: emit: %w", err)
-	}
 	line, err := decodeDetail([]byte(out))
 	if err != nil {
 		return Row{}, nil, fmt.Errorf("fasten: emit: %w", err)
 	}
+	row, err := rowFromCoreMap(line)
+	if err != nil {
+		return Row{}, nil, fmt.Errorf("fasten: emit: %w", err)
+	}
 	return row, line, nil
+}
+
+// rowFromCoreMap is the Row in m, fasten_row_build's output decoded with
+// decodeDetail, so one decode serves both the Row and its stdout line.
+func rowFromCoreMap(m map[string]any) (Row, error) {
+	str := func(k string) string { s, _ := m[k].(string); return s }
+	r := Row{
+		WireVersion:      str("wire_version"),
+		ID:               str("id"),
+		OriginID:         str("origin_id"),
+		Code:             Code(str("code")),
+		Action:           str("action"),
+		Severity:         Severity(str("severity")),
+		ServiceID:        str("service_id"),
+		SourceNodeID:     str("source_node_id"),
+		Actor:            str("actor"),
+		ActorKind:        str("actor_kind"),
+		Target:           str("target"),
+		Category:         str("category"),
+		Domain:           Domain(str("domain")),
+		Method:           str("method"),
+		RequestID:        str("request_id"),
+		CanonicalFormID:  str("canonical_form_id"),
+		PrevHash:         str("prev_hash"),
+		Hash:             str("hash"),
+		DetailSalt:       str("detail_salt"),
+		DetailCommitment: str("detail_commitment"),
+	}
+	r.PiiInDetail, _ = m["pii_in_detail"].(bool)
+	r.Detail, _ = m["detail"].(map[string]any)
+	if t, ok := m["tenant_id"].(string); ok {
+		r.TenantID = &t
+	}
+	if n, ok := m["monotonic_seq"].(json.Number); ok {
+		seq, err := n.Int64()
+		if err != nil {
+			return Row{}, fmt.Errorf("monotonic_seq: %w", err)
+		}
+		r.MonotonicSeq = seq
+	}
+	ts, err := time.Parse(time.RFC3339Nano, str("timestamp"))
+	if err != nil {
+		return Row{}, err
+	}
+	r.Timestamp = ts
+	if s, ok := m["shipped_at"].(string); ok {
+		t, err := time.Parse(time.RFC3339Nano, s)
+		if err != nil {
+			return Row{}, err
+		}
+		r.ShippedAt = &t
+	}
+	return r, nil
+}
+
+// rowBuildInput is fasten_row_build's input, less the detail.
+type rowBuildInput struct {
+	Code         string          `json:"code"`
+	Target       string          `json:"target"`
+	Actor        string          `json:"actor"`
+	ActorKind    string          `json:"actor_kind"`
+	ServiceID    string          `json:"service_id"`
+	SourceNodeID string          `json:"source_node_id"`
+	Meta         json.RawMessage `json:"meta"`
+	Redact       json.RawMessage `json:"redact"`
+	Method       string          `json:"method,omitempty"`
+	Severity     string          `json:"severity,omitempty"`
+	RequestID    string          `json:"request_id,omitempty"`
+	TenantID     *string         `json:"tenant_id,omitempty"`
 }
 
 // detailForCore is d as JSON text for fasten_row_build. For a PII code
