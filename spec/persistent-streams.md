@@ -86,6 +86,10 @@ cap again or not fit its column. An `event` that is over the cap on its own,
 or is not a scalar, becomes `"<truncated>"`. The marker's fields win over an
 envelope field of the same name.
 
+A row redaction cannot read (a NaN, a value nested past the depth limit)
+becomes the unredactable marker (`_redact_failed`, `_summary`); its envelope
+comes back beside that marker the same way.
+
 ---
 
 ## §2 Table schema

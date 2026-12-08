@@ -103,6 +103,7 @@ def _row(row_id: str, ts: datetime, detail: dict | None = None) -> AuditRow:
         actor="alice", actor_kind="user", target="order/42",
         category="order", domain="sales", method="http",
         request_id="req-xyz", detail=detail or {"qty": 3, "sku": "WIDGET"},
+        prev_hash="genesis",
     )
 
 

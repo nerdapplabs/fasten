@@ -1051,7 +1051,8 @@ FastenErrorCode fasten_redact_full(
  *     "check_numbers":        true,
  *     "max_bytes":            65536,
  *     "unredactable_marker":  true,
- *     "detail":               true
+ *     "detail":               true,
+ *     "envelope":             "sys"
  *   }
  *
  * check_numbers (default false) checks numbers with no fractional part
@@ -1069,6 +1070,11 @@ FastenErrorCode fasten_redact_full(
  * (on one line, fields in that order), where N is the input's size and CAP
  * is max_bytes; for any other input it is the string
  * "<truncated N bytes; cap CAP>". Input of exactly max_bytes is redacted.
+ * max_bytes "env" reads FASTEN_MAX_DETAIL_BYTES at each call: after
+ * trimming whitespace, an optional '+' then ASCII digits for 1 to
+ * 18446744073709551615; anything else (unset, empty, zero, negative, out
+ * of range, "64k", "1_000", not UTF-8) is 65536, so a bad value never
+ * fails a redaction.
  *
  * unredactable_marker (default false): input that cannot be redacted (not
  * JSON, nested deeper than 128, or holding NaN, Infinity or a number past
@@ -1088,11 +1094,31 @@ FastenErrorCode fasten_redact_full(
  * fasten_row_build redacts a detail the same way. Without it the limit is
  * 128, for JSON that is not a row's detail, such as a whole stream row.
  *
+ * envelope (default none) is for a sys or api row redacted whole
+ * (spec/persistent-streams.md section 1.3): an array of field names, or
+ * "sys" (timestamp, level, event, service_id, node_id, request_id, logger)
+ * or "api" (timestamp, method, path, status, duration_ms, request_id).
+ * When in_json is an object over max_bytes, or an object that gives the
+ * unredactable marker (a NaN, a value nested past the depth limit), each
+ * listed field the row has is redacted on its own, as {"field": value}
+ * with these same options, and put back before the marker: text cut to
+ * 256 code points (an unpaired surrogate counts as one), a number, boolean
+ * or null as it is, anything else, or a field that is itself over
+ * max_bytes or cannot be redacted, left out. An "event" left out is
+ * "<truncated>". Fields come in the order listed, then the marker's own
+ * fields, which win over a listed field of the same name. A field nested
+ * past the depth limit does not cost the row its envelope. The option
+ * changes nothing for input that redacts within max_bytes, input that is
+ * not an object, or text whose members cannot be read (unredactable
+ * marker alone).
+ *
  * An unknown field is an error.
  *
  * The patterns built for a set of options are kept, for up to 16 sets, so a
  * caller that redacts every event with the same options compiles them once.
  * fasten_redact_full shares that store.
+ *
+ * Thread-safe; the environment is read only for max_bytes "env".
  *
  * @param in_json      NUL-terminated UTF-8 JSON.
  * @param options_json Optional: the options object. NULL = defaults.
@@ -1105,6 +1131,141 @@ FastenErrorCode fasten_redact_full(
 FastenErrorCode fasten_redact_opts(
     const char* in_json,
     const char* options_json,
+    char**      out_json,
+    char**      out_err
+);
+
+/* Redaction: settings, markers and the marked result */
+
+/** fasten_redact_opts_marked: out_json is the redacted input. */
+#define FASTEN_REDACT_MARKER_NONE         0
+/** fasten_redact_opts_marked: out_json is the truncation marker (with an
+ *  envelope when one was asked for). */
+#define FASTEN_REDACT_MARKER_TRUNCATED    1
+/** fasten_redact_opts_marked: out_json is the unredactable marker (with
+ *  an envelope when one was asked for). */
+#define FASTEN_REDACT_MARKER_UNREDACTABLE 2
+
+/**
+ * fasten_redact_opts(), also telling the caller which marker, if any,
+ * out_json is, so a caller never inspects the output for marker keys: an
+ * input that holds "_truncated" or "_redact_failed" itself is reported as
+ * FASTEN_REDACT_MARKER_NONE.
+ *
+ * Thread-safe, as fasten_redact_opts().
+ *
+ * @param in_json      NUL-terminated UTF-8 JSON.
+ * @param options_json Optional: the options object. NULL = defaults.
+ * @param out_json     On success: heap-allocated redacted JSON.
+ *                     Free with fasten_store_free_str(). May be NULL.
+ * @param out_marker   On success: one of FASTEN_REDACT_MARKER_*. May be
+ *                     NULL. Left unchanged on error.
+ * @param out_err      Set on error; may be NULL. Free with
+ *                     fasten_store_free_str().
+ *
+ * @return as fasten_redact_opts(): FASTEN_OK; FASTEN_ERR_NULL_ARG for a
+ *   NULL or non-UTF-8 in_json or options_json; FASTEN_ERR_BAD_JSON for
+ *   input that cannot be redacted (without unredactable_marker) or bad
+ *   options; FASTEN_ERR_UNKNOWN for an internal panic.
+ */
+FastenErrorCode fasten_redact_opts_marked(
+    const char* in_json,
+    const char* options_json,
+    char**      out_json,
+    int32_t*    out_marker,
+    char**      out_err
+);
+
+/**
+ * The fasten_redact_opts() options for a host's redaction settings, so no
+ * SDK reads the redaction environment itself. overrides_json is an object
+ * of explicit settings, every field optional:
+ *
+ *   {
+ *     "extra_keys":           ["acct"],
+ *     "replacement":          "[gone]",
+ *     "check_numbers":        true,
+ *     "max_bytes":            65536,
+ *     "extra_value_patterns": [{"pattern":"<regex>","replacement":"***X***"}],
+ *     "unredactable_marker":  true,
+ *     "detail":               true,
+ *     "envelope":             "sys"
+ *   }
+ *
+ * An explicit setting wins over the environment:
+ *   extra_keys: a non-empty array wins; absent, null or [] reads
+ *     FASTEN_REDACT_KEYS, split on ','. Either way each key is trimmed of
+ *     whitespace and empty keys are dropped.
+ *   replacement: a string wins, "" meaning "***"; absent or null reads
+ *     FASTEN_REDACT_REPLACEMENT, unset or empty meaning "***".
+ *   check_numbers: a boolean wins; absent or null reads
+ *     FASTEN_REDACT_NUMBERS, on for 1, true, yes or on (trimmed, any case).
+ *   max_bytes: an integer of 1 or more, or "env", wins; absent or null is
+ *     "env", so FASTEN_MAX_DETAIL_BYTES is read at each redaction (see
+ *     fasten_redact_opts()).
+ *   extra_value_patterns: explicit only. Each pattern is compiled here,
+ *     and the redactor for the settings is built and kept, so the first
+ *     redaction does not compile it.
+ *   unredactable_marker: default true, as every SDK redacts. detail and
+ *     envelope are passed through, checked, so a host can resolve one
+ *     options string per kind of call (detail, sys line, api line).
+ *
+ * out_options_json holds every resolved field: extra_keys, replacement,
+ * extra_value_patterns, check_numbers, max_bytes, unredactable_marker, and
+ * detail (when true) and envelope (when given, as the field list). Pass it
+ * to fasten_redact_opts() or fasten_redact_opts_marked() as it is.
+ *
+ * Thread-safe. Reads the process environment, so a host that changes it
+ * concurrently from another thread races as with getenv().
+ *
+ * @param overrides_json   Optional: the object above. NULL or empty = {}.
+ * @param out_options_json Required: on success, heap-allocated options
+ *                         JSON. Free with fasten_store_free_str().
+ * @param out_err          Set on error; may be NULL. Free with
+ *                         fasten_store_free_str().
+ *
+ * @return FASTEN_OK; FASTEN_ERR_BAD_JSON when overrides_json is not that
+ *   object (an unknown field, a field of the wrong type, a string with an
+ *   unpaired surrogate escape, a pattern that does not compile, an
+ *   envelope other than an array of names, "sys" or "api") or when
+ *   FASTEN_REDACT_REPLACEMENT or FASTEN_REDACT_KEYS is not valid UTF-8;
+ *   the message names the field or variable. FASTEN_ERR_NULL_ARG for a
+ *   NULL out_options_json or non-UTF-8 overrides_json; FASTEN_ERR_UNKNOWN
+ *   for an internal panic.
+ */
+FastenErrorCode fasten_redact_config(
+    const char* overrides_json,
+    char**      out_options_json,
+    char**      out_err
+);
+
+/**
+ * The JSON of a marker a host writes itself, for a value redaction never
+ * saw:
+ *   "unredactable"  {"_redact_failed":true,"_summary":"<unredactable>"},
+ *                   the marker for a value the host cannot encode as JSON
+ *                   (its "_summary" is the form for a value that is not an
+ *                   object), byte for byte the one fasten_redact_opts()
+ *                   gives;
+ *   "truncated"     "<truncated>", what an envelope event over the cap
+ *                   becomes.
+ * The truncation marker proper carries the input's size, so only
+ * fasten_redact_opts() writes it.
+ *
+ * Thread-safe; no state.
+ *
+ * @param kind     Required: "unredactable" or "truncated".
+ * @param out_json Required: on success, heap-allocated JSON. Free with
+ *                 fasten_store_free_str().
+ * @param out_err  Set on error; may be NULL. Free with
+ *                 fasten_store_free_str().
+ *
+ * @return FASTEN_OK; FASTEN_ERR_NULL_ARG for a NULL or non-UTF-8 kind, a
+ *   NULL out_json, or another kind; FASTEN_ERR_UNKNOWN for an internal
+ *   panic.
+ */
+FastenErrorCode fasten_redact_marker(
+    const char* kind,
     char**      out_json,
     char**      out_err
 );
