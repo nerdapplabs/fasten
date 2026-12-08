@@ -16,7 +16,6 @@ import sys
 from typing import Any, Callable, Optional
 
 from . import core_ffi
-from .codes import _REDACT_REPLACEMENT
 from .errors import describe_error as describe_error  # its import path before fasten.errors
 from .errors import frames
 
@@ -209,19 +208,24 @@ class Redactor:
     def __init__(
         self,
         extra_keys: list[str] | None = None,
-        replacement: str = _REDACT_REPLACEMENT,
+        replacement: Optional[str] = None,
         extra_value_patterns: Optional[list[tuple[str, str, str]]] = None,
-        check_numbers: bool = False,
+        check_numbers: Optional[bool] = None,
     ) -> None:
+        # A setting left as None (or extra_keys empty) is read by fasten-core
+        # from its FASTEN_REDACT_* variable.
         self._extra_keys  = extra_keys or []
         self._check_numbers = check_numbers
-        self._replacement = replacement or _REDACT_REPLACEMENT
+        self._replacement = replacement
         # (name, pattern, repl) to (pattern, repl); the name is only a label.
         self._extra_vp: list[tuple[str, str]] = [
             (pat, repl) for (_name, pat, repl) in (extra_value_patterns or [])
         ]
-        overrides: dict[str, Any] = {"replacement": self._replacement,
-                                     "check_numbers": self._check_numbers}
+        overrides: dict[str, Any] = {}
+        if replacement is not None:
+            overrides["replacement"] = replacement
+        if check_numbers is not None:
+            overrides["check_numbers"] = check_numbers
         if self._extra_keys:
             overrides["extra_keys"] = self._extra_keys
         if self._extra_vp:
@@ -273,7 +277,8 @@ class Redactor:
             # Core matches the text keys: under each one it redacts, the
             # probe value 0 becomes the replacement.
             probe = self._core(_compact({k: 0 for k in value if isinstance(k, str)}))[0]
-            return {k: self._replacement if isinstance(k, str) and probe[k] != 0
+            replacement = self.core_options()["replacement"]
+            return {k: replacement if isinstance(k, str) and probe[k] != 0
                     else self._redact_native(v)
                     for k, v in value.items()}
         if isinstance(value, (list, tuple)):
@@ -334,11 +339,16 @@ class Redactor:
             return _marker_form(_NO_CORE_MARKER, value)
 
     def with_extra_keys(self, keys: Optional[list[str]]) -> "Redactor":
-        """Copy of this Redactor with ``keys`` added to the key patterns."""
+        """Copy of this Redactor with ``keys`` added to the key patterns.
+        Raises OSError when libfasten_core can't be loaded and this Redactor
+        takes its keys from FASTEN_REDACT_KEYS."""
         if not keys:
             return self
+        # Explicit keys stop core reading FASTEN_REDACT_KEYS, so the keys
+        # this one took from it are carried over.
+        base = self._extra_keys or self.core_options()["extra_keys"]
         return Redactor(
-            extra_keys=[*self._extra_keys, *keys],
+            extra_keys=[*base, *keys],
             replacement=self._replacement,
             extra_value_patterns=[("", pat, repl) for pat, repl in self._extra_vp],
             check_numbers=self._check_numbers,
