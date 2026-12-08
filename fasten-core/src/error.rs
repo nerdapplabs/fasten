@@ -192,6 +192,15 @@ pub enum Error {
     /// open takes.
     #[error("open options: {0}")]
     BadOption(String),
+
+    /// `fasten_redact_config` refused its overrides or the environment:
+    /// the message names the field or variable.
+    #[error("redact config: {0}")]
+    RedactConfig(String),
+
+    /// `fasten_redact_marker` was asked for a kind it does not have.
+    #[error("unknown marker kind {0:?}: expected \"unredactable\" or \"truncated\"")]
+    UnknownMarkerKind(String),
 }
 
 impl From<crate::chain::ChainError> for Error {
@@ -280,6 +289,8 @@ impl From<&Error> for FastenErrorCode {
             Error::Random(_)           => FastenErrorCode::ErrBackend,
             // An invalid argument, like a NULL or non-UTF-8 one.
             Error::UnknownIdKind(_)    => FastenErrorCode::ErrNullArg,
+            Error::RedactConfig(_)     => FastenErrorCode::ErrBadJson,
+            Error::UnknownMarkerKind(_) => FastenErrorCode::ErrNullArg,
             // A row the database can never take (a constraint, a data
             // error, a size limit): refused, not retried, as the drainer
             // treats it.

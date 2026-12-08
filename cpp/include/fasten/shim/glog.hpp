@@ -59,7 +59,7 @@ public:
         std::string logger_name = base_filename ? std::string(base_filename) : "glog";
 
         fasten::Fields row;
-        row["event"]      = fasten::detail_::redact(fasten::Fields{{"event", event}})["event"];
+        row["event"]      = fasten::detail_::redact_event_(event);
         row["level"]      = level_str;
         row["logger"]     = logger_name;
         fasten::detail_::push_sys_row(row);

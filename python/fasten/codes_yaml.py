@@ -30,27 +30,12 @@ become unknown to emit(). Stored rows with that code are still readable.
 from __future__ import annotations
 
 import contextlib
-import logging
 import os
-import re
 import threading
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
-from .codes import (
-    AuditCatalogError,
-    Meta,
-    RetentionClass,
-    Severity,
-    _lock,
-    _registry,
-)
-
-_logger = logging.getLogger(__name__)
-
-# Same as CODE_KEY_RE in fasten-core/src/catalog.rs.
-_CODE_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
-
+from .codes import AuditCatalogError, Meta, _check, _field_type_error, _lock, _registry
 
 # Paths passed to load(); reload() re-reads all of them.
 _loaded_paths: list[Path] = []
@@ -105,77 +90,38 @@ def _yaml_loader() -> Any:
     return yaml
 
 
-def _parse_meta(
+def _entry(
     file_path: str,
     file_domain: str,
     file_emitter: str,
     code: str,
-    raw: dict[str, Any],
-) -> Meta:
-    """Parse one yaml entry into a Meta. Errors name the file and key."""
-    if not _CODE_KEY_RE.match(code):
-        raise AuditCatalogError(
-            f"{file_path}: code key {code!r} must be UPPER_SNAKE_CASE"
-        )
+    raw: Any,
+) -> dict[str, Any]:
+    """One yaml entry as the Meta dict fasten-core checks, with the file's
+    defaults filled in. Raises AuditCatalogError naming the file, code and
+    field for a field of the wrong type."""
     if not isinstance(raw, dict):
         raise AuditCatalogError(
             f"{file_path}:{code}: entry must be a mapping, got {type(raw).__name__}"
         )
-
-    sev_raw = raw.get("severity", "info")
-    try:
-        severity = Severity(sev_raw)
-    except ValueError as e:
-        valid = ", ".join(s.value for s in Severity)
-        raise AuditCatalogError(
-            f"{file_path}:{code}: severity={sev_raw!r} is not one of {{{valid}}}"
-        ) from e
-
-    rc_raw = raw.get("retention_class", "medium")
-    try:
-        retention = RetentionClass(rc_raw)
-    except ValueError as e:
-        valid = ", ".join(r.value for r in RetentionClass)
-        raise AuditCatalogError(
-            f"{file_path}:{code}: retention_class={rc_raw!r} is not one of {{{valid}}}"
-        ) from e
-
-    code_domain = raw.get("domain", file_domain)
-    if code_domain != file_domain:
-        raise AuditCatalogError(
-            f"{file_path}:{code}: domain={code_domain!r} disagrees with "
-            f"file-level domain={file_domain!r}"
-        )
-
-    pii = bool(raw.get("pii_in_detail", False))
-    # As in register(): a pii_in_detail code is always short retention.
-    if pii and retention is not RetentionClass.SHORT:
-        _logger.warning(
-            "fasten: code %s has pii_in_detail=True; "
-            "retention_class forced to SHORT (was %s).",
-            code, retention.value.upper(),
-        )
-        retention = RetentionClass.SHORT
-    passthrough = raw.get("detail_passthrough_keys", [])
-    if not isinstance(passthrough, list) or not all(isinstance(k, str) for k in passthrough):
-        raise AuditCatalogError(
-            f"{file_path}:{code}: detail_passthrough_keys must be a list of strings"
-        )
-
-    return Meta(
-        domain=file_domain,
-        category=str(raw.get("category", "")),
-        action=str(raw.get("action", "")),
-        severity=severity,
-        description=str(raw.get("description", "")),
-        emitter=str(raw.get("emitter", file_emitter)),
-        id=code,
-        retention_class=retention,
-        high_volume=bool(raw.get("high_volume", False)),
-        pii_in_detail=pii,
-        detail_passthrough_keys=tuple(passthrough),
-        declared_unused=bool(raw.get("declared_unused", False)),
-    )
+    entry = {
+        "domain": raw.get("domain", file_domain),
+        "category": raw.get("category", ""),
+        "action": raw.get("action", ""),
+        "severity": raw.get("severity", "info"),
+        "description": raw.get("description", ""),
+        "emitter": raw.get("emitter", file_emitter),
+        "id": code,
+        "retention_class": raw.get("retention_class", "medium"),
+        "high_volume": raw.get("high_volume", False),
+        "pii_in_detail": raw.get("pii_in_detail", False),
+        "declared_unused": raw.get("declared_unused", False),
+        "detail_passthrough_keys": raw.get("detail_passthrough_keys", []),
+    }
+    err = _field_type_error(entry)
+    if err is not None:
+        raise AuditCatalogError(f"{file_path}:{code}: {err}")
+    return entry
 
 
 def _build_registry_from_paths(
@@ -208,14 +154,21 @@ def _build_registry_from_paths(
         if not isinstance(codes_block, dict):
             raise AuditCatalogError(f"{path}: 'codes' must be a mapping")
 
+        entries: dict[str, dict[str, Any]] = {}
         for code, raw in codes_block.items():
+            code = str(code)
             if code in fresh:
                 raise AuditCatalogError(
                     f"{path}:{code}: duplicate code "
                     f"(already declared in {origins[code]})"
                 )
-            fresh[code] = _parse_meta(str(path), file_domain, file_emitter, str(code), raw)
-            origins[code] = path
+            entries[code] = _entry(str(path), file_domain, file_emitter, code, raw)
+        try:
+            checked = _check(file_domain, entries)
+        except AuditCatalogError as e:
+            raise AuditCatalogError(f"{path}: {e}") from None
+        fresh.update(checked)
+        origins.update({code: path for code in checked})
 
     return fresh, origins
 
