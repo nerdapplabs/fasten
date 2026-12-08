@@ -33,16 +33,8 @@ final class StdoutTransport: @unchecked Sendable {
     }()
 
     private func encode(_ row: AuditRow) throws -> String {
-        guard let stored = row.storedDetailJSON else {
-            return String(decoding: try encoder.encode(row), as: UTF8.self)
-        }
-        // Keys are sorted and every key before "detail" holds a string, so
-        // the first match is the row's own detail.
-        let body = String(decoding: try encoder.encode(row.withDetail([:])), as: UTF8.self)
-        guard let r = body.range(of: #""detail":{}"#) else {
-            throw FastenError("no detail in the encoded row")
-        }
-        return body.replacingCharacters(in: r, with: "\"detail\":" + stored)
+        if let text = row.rowJSON { return text }
+        return try wireJSON(row, encoder: encoder)
     }
 
     func emit(_ row: AuditRow) {
@@ -50,7 +42,7 @@ final class StdoutTransport: @unchecked Sendable {
         do {
             body = try encode(row)
         } catch {
-            // e.g. a NaN or infinite number in detail, which JSON cannot hold.
+            // e.g. a custom store's row with a NaN in its detail.
             warn("fasten: audit row \(row.id) not written to stdout: \(error)")
             return
         }
@@ -76,7 +68,7 @@ final class StdoutTransport: @unchecked Sendable {
 
         // The whole line, as the other SDKs do: a secret can be in the event.
         var out = redact(obj)
-        if out["_truncated"] as? Bool == true {
+        if isMarker(out) {
             out = keepEnvelope(of: obj, beside: out, redact: redact)
         }
         // shape names the stream, so a caller field cannot replace it (as in Go).
@@ -96,8 +88,14 @@ final class StdoutTransport: @unchecked Sendable {
     }
 }
 
+/// Whether `obj` is fasten-core's truncation or unredactable marker.
+func isMarker(_ obj: [String: Any]) -> Bool {
+    obj["_truncated"] as? Bool == true || obj["_redact_failed"] as? Bool == true
+}
+
 /// The fields a sys line keeps beside the truncation marker when the whole
-/// line is over the size cap (spec persistent-streams §1.3).
+/// line is over the size cap (spec persistent-streams §1.3), or beside the
+/// unredactable marker.
 let sysEnvelope = ["timestamp", "level", "event", "service_id", "node_id", "request_id", "logger"]
 let envelopeTextMax = 256
 
@@ -111,7 +109,7 @@ func keepEnvelope(of row: [String: Any], beside marker: [String: Any],
     for key in sysEnvelope {
         guard let value = row[key] else { continue }
         let r = redact([key: value])
-        if r["_truncated"] as? Bool != true, let v = r[key] {
+        if !isMarker(r), let v = r[key] {
             if let s = v as? String {
                 head[key] = String(String.UnicodeScalarView(s.unicodeScalars.prefix(envelopeTextMax)))
                 continue

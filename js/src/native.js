@@ -1,6 +1,5 @@
 // @ts-check
-// fasten-core's native addon, built from js/native, loaded on first use so
-// code that never calls into core runs without it.
+// fasten-core's native addon, built from js/native, loaded on first use.
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
