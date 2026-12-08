@@ -3,9 +3,18 @@
 Audit and correlation SDK for C++14 and later. v1.0.0-beta.
 
 The SDK is header-only. The audit store, which seals each row into the hash
-chain, the audit queue's drainer, redaction and the code catalog live in
-`libfasten_core` (the Rust library in [`fasten-core/`](../fasten-core)), so
-programs must link with `-lfasten_core`.
+chain, the audit queue's drainer, redaction, the code catalog and its
+checks, row building and id minting live in `libfasten_core` (the Rust
+library in [`fasten-core/`](../fasten-core)), so programs must link with
+`-lfasten_core`.
+
+A `detail` or log line whose fields are over `FASTEN_MAX_DETAIL_BYTES`
+(default 64 KiB) is written as a truncation marker (`_truncated`,
+`_truncated_bytes`, `_max_detail_bytes`, `_summary`) instead. `Fields`
+values are strings, so a detail holding a marker's keys (`_summary` with
+`_truncated` `"true"` and the two byte counts as digits, or `_summary` with
+`_redact_failed` `"true"`) is written with those values as a JSON boolean
+and numbers, as the marker is.
 
 ## Install
 

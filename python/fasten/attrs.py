@@ -31,7 +31,7 @@ class AuditRow:
     service_id and source_node_id."""
 
     # ordering / identity
-    id: str            # UUID4-based event id, prefixed "evt-"
+    id: str            # "evt-" and 20 hex digits
     origin_id: str     # origin service row id; dedup key when rows replicate upstream
     monotonic_seq: int # per-node counter; resolves same-ms ties
 
@@ -73,18 +73,23 @@ class AuditRow:
     shipped_at: Optional[datetime] = None
 
     # Hash form this row was sealed with. seal() stamps the current form
-    # ("2"); the default only applies to unsealed rows. See fasten.chain.
-    canonical_form_id: str = "1"
+    # ("2"); empty on an unsealed row, and then left out of to_dict(), since
+    # the wire reads an absent form as "1". See fasten.chain.
+    canonical_form_id: str = ""
 
     # prev_hash: hash of the previous row from the same source_node_id, or
     # "genesis" for the first. hash: sha256 of this row in its canonical form.
-    prev_hash: str = "genesis"
+    # Both empty on an unsealed row.
+    prev_hash: str = ""
     hash: str = ""
 
     # Form "2" hashes detail_commitment instead of detail (spec 1.4).
     # detail_salt is cleared on redaction; both are None on form "1" rows.
     detail_salt: Optional[str] = None
     detail_commitment: Optional[str] = None
+
+    # The code's pii_in_detail, so retention finds the row. Never hashed.
+    pii_in_detail: bool = False
 
     def __post_init__(self) -> None:
         if not self.code:
@@ -101,7 +106,33 @@ class AuditRow:
         d["timestamp"] = canonical_ts(self.timestamp)
         if self.shipped_at is not None:
             d["shipped_at"] = canonical_ts(self.shipped_at)
+        if not self.canonical_form_id:
+            del d["canonical_form_id"]
         return d
+
+    @classmethod
+    def from_wire(cls, d: dict[str, Any]) -> "AuditRow":
+        """A row from its wire JSON, as fasten-core writes it."""
+        from .canonical_ts import parse_canonical
+        return cls(
+            id=d["id"], origin_id=d["origin_id"], monotonic_seq=d["monotonic_seq"],
+            timestamp=parse_canonical(d["timestamp"]),
+            code=d["code"], action=d["action"], severity=d["severity"],
+            service_id=d["service_id"], source_node_id=d["source_node_id"],
+            tenant_id=d.get("tenant_id"),
+            actor=d["actor"], actor_kind=d["actor_kind"], target=d["target"],
+            category=d["category"], domain=d["domain"], method=d["method"],
+            request_id=d["request_id"], detail=d["detail"],
+            wire_version=d.get("wire_version") or "1",
+            shipped_at=parse_canonical(d["shipped_at"]) if d.get("shipped_at") else None,
+            canonical_form_id=d.get("canonical_form_id") or "",
+            prev_hash=d.get("prev_hash") or "",
+            hash=d.get("hash") or "",
+            # '' (what the stores write, and what redaction leaves) is none.
+            detail_salt=d.get("detail_salt") or None,
+            detail_commitment=d.get("detail_commitment") or None,
+            pii_in_detail=bool(d.get("pii_in_detail")),
+        )
 
     def to_cloud_event(self) -> dict[str, Any]:
         """The row as a CloudEvents 1.0 dict."""

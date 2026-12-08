@@ -142,7 +142,8 @@ struct BuildInput {
     source_node_id: String,
     #[serde(default)]
     tenant_id: Option<String>,
-    meta: crate::catalog::Meta,
+    #[serde(default)]
+    meta: Option<crate::catalog::Meta>,
     #[serde(default)]
     redact: crate::redact::RedactOptions,
 }
@@ -166,8 +167,9 @@ const PII_MARKER: &str = crate::redact::DEFAULT_REPLACEMENT;
 /// tokens and strings are kept as written.
 ///
 /// `input` is a JSON object: `code`, `target`, `service_id`,
-/// `source_node_id` and `meta` (the code's Meta, as `fasten_meta_of` returns
-/// it) are required; `actor` (default `"system"`), `actor_kind`
+/// and `source_node_id` are required; `meta` (the code's Meta, as
+/// `fasten_meta_of` returns it) is looked up in [`crate::GLOBAL_REGISTRY`] by
+/// `code` when absent; `actor` (default `"system"`), `actor_kind`
 /// (`"service"`), `method` (`"sdk"`), `severity` (the meta's when absent),
 /// `request_id` (12 hex digits are minted when absent or empty),
 /// `tenant_id`, `detail` (an object; absent or null is `{}`) and `redact`
@@ -185,7 +187,8 @@ const PII_MARKER: &str = crate::redact::DEFAULT_REPLACEMENT;
 /// `Error::Json` or `Error::BadRow` for input that is not that object: a
 /// field of the wrong type, a string with an unpaired surrogate outside
 /// `detail`, an unknown or repeated key, a detail that is not an object, an
-/// empty `code`, `service_id` or `source_node_id`. `Error::IdMismatch` when
+/// empty `code`, `service_id` or `source_node_id`. `Error::UnknownCode` for
+/// no `meta` and a code not registered. `Error::IdMismatch` when
 /// the meta's `id` names another code. `Error::InvalidMetaValue` for a
 /// severity outside the spec's set. A redaction error as from
 /// `fasten_redact_opts`, and `Error::Random` when no id can be drawn.
@@ -202,10 +205,19 @@ pub fn build(input: &str) -> Result<String, Error> {
             return Err(Error::BadRow(format!("row field {field:?} is empty")));
         }
     }
-    if !b.meta.id.is_empty() && b.meta.id != b.code {
-        return Err(Error::IdMismatch { key: b.code, id: b.meta.id });
+    let meta = match b.meta {
+        Some(meta) => meta,
+        None => crate::catalog::GLOBAL_REGISTRY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .meta_of(&b.code)
+            .cloned()
+            .ok_or_else(|| Error::UnknownCode(b.code.clone()))?,
+    };
+    if !meta.id.is_empty() && meta.id != b.code {
+        return Err(Error::IdMismatch { key: b.code, id: meta.id });
     }
-    let severity = b.severity.unwrap_or_else(|| b.meta.severity.clone());
+    let severity = b.severity.unwrap_or_else(|| meta.severity.clone());
     if !crate::catalog::SEVERITIES.contains(&severity.as_str()) {
         return Err(Error::InvalidMetaValue(b.code, "severity", severity, "debug,info,warn,error,critical"));
     }
@@ -220,8 +232,8 @@ pub fn build(input: &str) -> Result<String, Error> {
         Err(_) if detail_text.starts_with('{') => None,
         Err(e) => return Err(e.into()),
     };
-    let detail_text = if b.meta.pii_in_detail {
-        let passthrough = |k: &crate::chain::JsonString| k.as_str().is_some_and(|k| b.meta.detail_passthrough_keys.iter().any(|p| p == k));
+    let detail_text = if meta.pii_in_detail {
+        let passthrough = |k: &crate::chain::JsonString| k.as_str().is_some_and(|k| meta.detail_passthrough_keys.iter().any(|p| p == k));
         let kept = if let Some(Json::Object(mut kept)) = detail {
             kept.retain(|k, _| passthrough(k));
             plain_json(&Json::Object(kept))
@@ -256,7 +268,7 @@ pub fn build(input: &str) -> Result<String, Error> {
         monotonic_seq: 0,
         timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
         code: b.code,
-        action: b.meta.action,
+        action: meta.action,
         severity,
         service_id: b.service_id,
         source_node_id: b.source_node_id,
@@ -264,12 +276,12 @@ pub fn build(input: &str) -> Result<String, Error> {
         actor: b.actor,
         actor_kind: b.actor_kind,
         target: b.target,
-        category: b.meta.category,
-        domain: b.meta.domain,
+        category: meta.category,
+        domain: meta.domain,
         method: b.method,
         request_id,
         detail: serde_json::Value::Null,
-        pii_in_detail: b.meta.pii_in_detail,
+        pii_in_detail: meta.pii_in_detail,
         shipped_at: None,
         prev_hash: Some(String::new()),
         hash: Some(String::new()),
