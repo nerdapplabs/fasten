@@ -236,6 +236,41 @@ def test_an_oversize_line_from_the_logging_bridge_keeps_its_envelope():
     assert row["timestamp"]
 
 
+def test_a_logging_handler_with_a_redactor_of_its_own_keeps_the_envelope():
+    import logging
+
+    from fasten.shim.stdlib import LoggingHandler
+
+    class Own:
+        def __init__(self):
+            self._inner = Redactor(extra_keys=["note"])
+
+        def redact(self, value):
+            return self._inner.redact(value)
+
+    fasten.init(service_id="svc", node_id="n")
+    log = logging.getLogger("app.own")
+    log.propagate = False
+    handler = LoggingHandler(redactor=Own())
+    log.addHandler(handler)
+    try:
+        with fasten.with_request_id("req-own"):
+            log.warning("big.line", extra={"blob": "x" * 100_000, "note": "n"})
+            log.warning("e" * 1000, extra={"blob": "x" * 100_000})
+            log.warning("e" * 100_000)
+    finally:
+        log.removeHandler(handler)
+    # Newest first.
+    huge_event, long_event, row = fasten.transport().query_syslog()[:3]
+    assert row["_truncated"] is True and "blob" not in row
+    assert (row["event"], row["level"], row["logger"], row["request_id"]) == (
+        "big.line", "warning", "app.own", "req-own")
+    assert row["timestamp"]
+    assert long_event["_truncated"] is True
+    assert long_event["event"] == "e" * 256
+    assert huge_event["_truncated"] is True and huge_event["event"] == "<truncated>"
+
+
 def test_only_scalar_envelope_values_are_put_back(capsys):
     """A list or dict in an envelope field would carry the line past the cap
     again, or not fit its column: it is left out."""
