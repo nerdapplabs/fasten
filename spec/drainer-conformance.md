@@ -623,7 +623,10 @@ a rejection (§3), dead-lettered without retry, when `rejected` is true, its
 `sqlstate` class is 22, 23 or 54, or `sqlite_code & 0xff` is 19
 (`SQLITE_CONSTRAINT`) or 20 (`SQLITE_MISMATCH`). Its `error_type` is
 recorded, `RowRejected` or `Store` when it names none; its `message` is
-never recorded. A token settled twice, or never issued, is refused.
+never recorded. Keys the settle does not know are ignored. A settle that
+cannot be read fails its token as a store error, `SettleUnreadable`, so
+the drainer retries the row, and the call still fails with
+`FASTEN_ERR_BAD_JSON`. A token settled twice, or never issued, is refused.
 
 **Refused submits.** A queue refuses a row while it is closing and, in pull
 mode, when it is full in `block` mode and the caller is the pump thread,
@@ -632,7 +635,9 @@ reason `drainer_stopped` or `queue_full_on_pump_thread`. Over a core store
 fasten-core then stores it inline: `audit_drain_stored_inline`, or
 `audit_sync_fallback_failed` when that fails. In pull mode the submit
 returns an insert token instead; the caller stores the row and settles the
-token, and the settle sends the same event. Once the close has finished,
+token, and the settle sends the same event. A submit with no result
+pointer is refused with `FASTEN_ERR_NULL_ARG` before anything happens, as
+the token would be lost with the result. Once the close has finished,
 submit fails with `FASTEN_ERR_DRAINER_STOPPED` and emits nothing, and the
 SDK stores the row itself.
 

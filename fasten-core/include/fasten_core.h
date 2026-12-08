@@ -1624,7 +1624,8 @@ FastenErrorCode fasten_queue_open_pull(
  * is FASTEN_ERR_DRAINER_STOPPED and emits nothing; the caller stores the
  * row itself.
  *
- * @param out_result_json  Set on success; may be NULL.
+ * @param out_result_json  Non-null, as a refusal's token is only there;
+ *                         NULL is FASTEN_ERR_NULL_ARG and does nothing.
  */
 FastenErrorCode fasten_queue_submit(
     uint64_t    id,
@@ -1671,8 +1672,11 @@ FastenErrorCode fasten_queue_next(
  *                     and dead-lettered without retry when "rejected" is
  *                     true, the SQLSTATE class is 22, 23 or 54, or
  *                     sqlite_code & 0xff is 19 (SQLITE_CONSTRAINT) or 20
- *                     (SQLITE_MISMATCH). Any other key is
- *                     FASTEN_ERR_BAD_JSON.
+ *                     (SQLITE_MISMATCH). Other keys are ignored.
+ *
+ * A result_json that is NULL or cannot be read is FASTEN_ERR_NULL_ARG or
+ * FASTEN_ERR_BAD_JSON, and still settles the token as a store error
+ * ("SettleUnreadable"), so the drainer retries the row.
  *
  * A token settled already, or never issued, is FASTEN_ERR_NULL_ARG. A
  * token whose insert a bounded close reported lost may still be settled:

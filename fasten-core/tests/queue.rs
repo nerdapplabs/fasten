@@ -650,9 +650,6 @@ fn settle_misuse_is_refused() {
     submit(id, &row("a")).unwrap();
     let item = next(id, 1000).unwrap();
     let token = item["token"].as_u64().unwrap();
-    let bad = CString::new(r#"{"ok":true,"surprise":1}"#).unwrap();
-    assert_ne!(unsafe { fasten_queue_settle(id, token, bad.as_ptr(), null_mut()) }, FastenErrorCode::Ok);
-    assert_eq!(unsafe { fasten_queue_settle(id, token, null(), null_mut()) }, FastenErrorCode::ErrNullArg);
     settle(id, token, &ok()).unwrap();
     let (code, msg) = settle(id, token, &ok()).unwrap_err();
     assert_eq!(code, FastenErrorCode::ErrNullArg);
@@ -661,6 +658,50 @@ fn settle_misuse_is_refused() {
     assert_eq!(stats(id).unwrap()["drained_total"], 1);
     close(id, 1000).unwrap();
     drain_items(id);
+}
+
+/// A settle with keys it does not know is read; one that cannot be read
+/// fails its token as a store error, so the drainer retries the row and
+/// flush and close finish.
+#[test]
+fn settle_takes_unknown_keys_and_fails_an_unreadable_one() {
+    let id = open_pull(FAST);
+    submit(id, &row("a")).unwrap();
+    let mut skipped = Vec::new();
+    let item = next_insert(id, &mut skipped);
+    settle(id, item["token"].as_u64().unwrap(), &json!({ "ok": true, "elapsed_ms": 3 })).unwrap();
+    assert!(flush(id, 1000).unwrap());
+
+    for bad in [Some("not json"), Some(r#"{"ok":"yes"}"#), None] {
+        submit(id, &row("b")).unwrap();
+        let item = next_insert(id, &mut skipped);
+        let token = item["token"].as_u64().unwrap();
+        let bad = bad.map(|b| CString::new(b).unwrap());
+        let code = unsafe { fasten_queue_settle(id, token, bad.as_ref().map_or(null(), |b| b.as_ptr()), null_mut()) };
+        assert_eq!(code, if bad.is_some() { FastenErrorCode::ErrBadJson } else { FastenErrorCode::ErrNullArg });
+        assert!(settle(id, token, &ok()).unwrap_err().1.contains("not outstanding"));
+        let retry = next_insert(id, &mut skipped);
+        assert_eq!(retry["row"]["id"], "b");
+        settle(id, retry["token"].as_u64().unwrap(), &ok()).unwrap();
+        assert!(flush(id, 1000).unwrap());
+    }
+    let failed: Vec<_> = sys_events(&skipped).into_iter().filter(|(e, _)| e == "audit_drain_failed").collect();
+    assert!(failed.iter().all(|(_, l)| l["error"] == "SettleUnreadable"), "{failed:?}");
+    assert_eq!(stats(id).unwrap()["drained_total"], 4);
+    close(id, 1000).unwrap();
+    drain_items(id);
+}
+
+/// A submit with nowhere to put its result is refused before it does
+/// anything: a pull-mode refusal's token would be lost with the result.
+#[test]
+fn submit_without_a_result_pointer_is_refused() {
+    let id = open_pull(FAST);
+    let r = CString::new(row("a")).unwrap();
+    assert_eq!(unsafe { fasten_queue_submit(id, r.as_ptr(), null_mut(), null_mut()) }, FastenErrorCode::ErrNullArg);
+    assert_eq!(stats(id).unwrap()["depth"], 0);
+    assert_eq!(close(id, 1000).unwrap(), json!({ "stopped": true, "lost_row_ids": [] }));
+    assert!(drain_items(id).is_empty());
 }
 
 #[test]

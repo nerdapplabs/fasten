@@ -114,9 +114,9 @@ impl Submitted {
     }
 }
 
-/// The outcome of a host insert, as `fasten_queue_settle` takes it.
+/// The outcome of a host insert, as `fasten_queue_settle` takes it. Keys
+/// it does not know are ignored, so a host may add its own.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Settle {
     pub ok: bool,
     /// The row as stored. Not read: the host writes its own sealed line.
@@ -137,6 +137,12 @@ pub struct Settle {
 }
 
 impl Settle {
+    /// The outcome recorded for a settle that could not be read: a store
+    /// error, so the drainer retries the row instead of waiting forever.
+    pub fn unreadable() -> Settle {
+        Settle { ok: false, error_type: Some("SettleUnreadable".into()), ..Settle::default() }
+    }
+
     /// Whether retrying cannot store the row (spec §3).
     pub fn rejects_row(&self) -> bool {
         self.rejected
