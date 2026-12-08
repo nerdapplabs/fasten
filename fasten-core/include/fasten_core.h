@@ -932,8 +932,10 @@ FastenErrorCode fasten_mint_id(
  *     "service_id": "api",           required, non-empty
  *     "source_node_id": "n1",        required, non-empty
  *     "tenant_id": "t1",             optional
- *     "meta": {...},                 required: the code's Meta as
- *                                    fasten_meta_of() returns it
+ *     "meta": {...},                 optional: the code's Meta as
+ *                                    fasten_meta_of() returns it; when
+ *                                    absent, the global registry's Meta
+ *                                    for code
  *     "redact": {...},               optional: fasten_redact_opts() options
  *     "detail": {...}                optional object; absent or null is {}
  *   }
@@ -963,8 +965,9 @@ FastenErrorCode fasten_mint_id(
  *   (a field of the wrong type, a string with an unpaired surrogate outside
  *   detail, an unknown or repeated key, a detail that is not an object, an
  *   empty code, service_id or source_node_id, a severity outside debug, info,
- *   warn, error, critical) or a redaction option fasten_redact_opts()
- *   refuses; FASTEN_ERR_ID_MISMATCH when meta.id names another code;
+ *   warn, error, critical, no meta and a code not registered: "row: code
+ *   \"X\" is not registered; register it or pass \"meta\"") or a redaction
+ *   option fasten_redact_opts() refuses; FASTEN_ERR_ID_MISMATCH when meta.id names another code;
  *   FASTEN_ERR_NULL_ARG for a NULL input; FASTEN_ERR_BACKEND when the random
  *   source fails.
  */
@@ -1295,9 +1298,14 @@ FastenErrorCode fasten_redact_marker(
  *   FASTEN_ERR_DUPLICATE_CODE   code was already registered, or its key is
  *                               given twice in codes_json
  *   FASTEN_ERR_BAD_JSON         codes_json is not an object of Meta objects,
- *                               or a severity outside debug, info, warn,
- *                               error, critical, or a retention_class outside
- *                               short, medium, long (spec/row-schema.json)
+ *                               a Meta lacks a required field or has one of
+ *                               the wrong type ("register: code \"X\":
+ *                               severity must be a string", "... must be a
+ *                               bool", "... must be a list of strings",
+ *                               "... is required"), or a severity outside
+ *                               debug, info, warn, error, critical, or a
+ *                               retention_class outside short, medium,
+ *                               long (spec/row-schema.json)
  *
  * A batch with any code refused registers none. Codes are checked in sorted
  * key order, so a batch with several faults always reports the same one.
@@ -1333,6 +1341,151 @@ FastenErrorCode fasten_catalog_validate(
     const char* codes_json,
     char**      out_normalized_json,
     char**      out_err
+);
+
+/**
+ * fasten_register_codes() with its result in the same call: the codes are
+ * checked and registered under one lock, so no other call sees them part
+ * way.
+ *
+ * @param domain     As for fasten_register_codes().
+ * @param codes_json As for fasten_register_codes().
+ * @param source     Optional: the tag the codes carry for duplicate
+ *                   messages, "register" when NULL, or a catalog file path
+ *                   for codes an SDK registers from one. Codes registered
+ *                   with any source stay until fasten_registry_clear();
+ *                   fasten_catalog_reload() never drops them. "" is
+ *                   FASTEN_ERR_NULL_ARG.
+ * @param out_result_json  On success: heap-allocated JSON
+ *                   {"codes": {...}, "warnings": [...], "removed": []}.
+ *                   "codes" maps each code key, sorted, to its Meta as
+ *                   fasten_meta_of() returns it. "warnings" holds
+ *                   {"code": "X", "message": "..."} for each code whose
+ *                   pii_in_detail forced a retention_class other than
+ *                   "short" to "short", message "fasten: code X has
+ *                   pii_in_detail=True; retention_class forced to SHORT
+ *                   (was LONG)." Free with fasten_store_free_str(). May be
+ *                   NULL.
+ * @param out_err    Set on error; may be NULL. Free with
+ *                   fasten_store_free_str().
+ *
+ * Error codes are those of fasten_register_codes(). A code already held
+ * under another source, or loaded from a catalog document, is
+ * FASTEN_ERR_DUPLICATE_CODE with "register: duplicate code \"X\" (already
+ * loaded from <source>)". A batch with any code refused registers none.
+ * Thread-safe.
+ */
+FastenErrorCode fasten_register_codes_ex(
+    const char* domain,
+    const char* codes_json,
+    const char* source,
+    char**      out_result_json,
+    char**      out_err
+);
+
+/*
+ * Catalog documents. An SDK parses a codes yaml file to JSON and hands the
+ * document to core, which applies the file format:
+ *
+ *   {"domain": "fleet",              required, a non-empty string
+ *    "emitter": "fleet-service",     optional string, default ""
+ *    "codes": {                      optional object, default {}
+ *      "FLEET_NODE_REGISTERED": {"category": "node", "action": "registered"}}}
+ *
+ * A null document, "codes" or entry is {}, and a null field is taken as
+ * absent. An entry is an object; an absent field takes
+ * domain and emitter from the file, category, action and description "",
+ * severity "info", retention_class "medium", the bools false and
+ * detail_passthrough_keys []. id is always the key. Unknown fields are
+ * ignored. Entries are then checked as fasten_register_codes() checks them
+ * for the file's domain.
+ *
+ * Every code has one source: a register call or one document. A code is
+ * never moved between sources: a document declaring a code a register call
+ * or another document holds is refused (FASTEN_ERR_DUPLICATE_CODE), on load
+ * and on reload alike, and a register call for a document's code is refused
+ * too. To move a code, take it out of one source and reload, then add it to
+ * the other.
+ *
+ * Messages, <src> the document's source:
+ *   <src>: top-level must be a mapping                     BAD_JSON
+ *   <src>: top-level 'domain' is required (string)          BAD_JSON
+ *   <src>: top-level 'emitter' must be a string             BAD_JSON
+ *   <src>: 'codes' must be a mapping                        BAD_JSON
+ *   <src>:<CODE>: entry must be a mapping, got <type>       BAD_JSON
+ *   <src>:<CODE>: <field> must be a string|bool|list of strings  BAD_JSON
+ *   <src>: <fasten_register_codes() message>                its code
+ *   <src>:<CODE>: duplicate code (already loaded from <other>)       DUPLICATE_CODE
+ *   <src>:<CODE>: duplicate code (already declared in <other>)       DUPLICATE_CODE
+ *   <src>:<CODE>: duplicate code (already registered programmatically)
+ *                                                           DUPLICATE_CODE
+ */
+
+/**
+ * Load one catalog document into the global registry.
+ *
+ * @param source_path  NUL-terminated source, the file's path; names the
+ *                     document in messages. "" is FASTEN_ERR_NULL_ARG.
+ * @param doc_json     NUL-terminated JSON document (see above). JSON that
+ *                     does not parse is FASTEN_ERR_BAD_JSON.
+ * @param out_result_json  On success: heap-allocated JSON
+ *                     {"codes": {...}, "warnings": [...], "removed": [...]}
+ *                     as for fasten_register_codes_ex(): the document's
+ *                     codes, and in "removed" the codes an earlier load of
+ *                     the same source gave that this one does not. Free
+ *                     with fasten_store_free_str(). May be NULL.
+ * @param out_err      Set on error; may be NULL. Free with
+ *                     fasten_store_free_str().
+ *
+ * Loading a source again replaces the codes it gave before. On error the
+ * registry is unchanged. Thread-safe.
+ */
+FastenErrorCode fasten_catalog_load_doc(
+    const char* source_path,
+    const char* doc_json,
+    char**      out_result_json,
+    char**      out_err
+);
+
+/**
+ * Replace every code loaded from documents with the codes of docs_json, in
+ * one step under the registry lock: no reader sees a code missing part way.
+ *
+ * @param docs_json  NUL-terminated JSON array of
+ *                   {"source": "<path>", "doc": {...}}, in load order. An
+ *                   empty source, or one given twice, is FASTEN_ERR_BAD_JSON.
+ *                   [] drops every document code.
+ * @param out_result_json  On success: heap-allocated JSON
+ *                   {"codes": {...}, "warnings": [...], "removed": [...]}:
+ *                   every document code now held, the warnings for all of
+ *                   them, and the document codes dropped. Free with
+ *                   fasten_store_free_str(). May be NULL.
+ * @param out_err    Set on error; may be NULL. Free with
+ *                   fasten_store_free_str().
+ *
+ * Codes from register calls are kept. A code in two documents, held by a
+ * register call, or loaded before from another document, fails the reload.
+ * On any error the registry keeps the catalog it had. Thread-safe.
+ */
+FastenErrorCode fasten_catalog_reload(
+    const char* docs_json,
+    char**      out_result_json,
+    char**      out_err
+);
+
+/**
+ * The codes whose rows may carry personal data in detail: those with
+ * pii_in_detail true or retention_class "short", from any source.
+ *
+ * @param out_json  On success: heap-allocated sorted JSON array of code
+ *                  keys. Free with fasten_store_free_str(). May be NULL.
+ * @param out_err   Set on error; may be NULL.
+ *
+ * Thread-safe.
+ */
+FastenErrorCode fasten_registry_pii_codes(
+    char** out_json,
+    char** out_err
 );
 
 /**
