@@ -430,6 +430,27 @@ test('flush waits for the rows queued at its call, not later ones', async () => 
     assert.equal(await flushed, true);
 });
 
+test('queueDrainMaxAttempts Infinity retries past the default', async () => {
+    const store = new FlakyStore(60);
+    _initQueue(store, {
+        queueRetryInitialMs: 1, queueRetryMaxMs: 1, queueRetryJitter: false,
+        queueDrainMaxAttempts: Infinity,
+    });
+    emit({ code: 'USER_CREATED', target: 'u-1' });
+    assert.equal(await flush(10000), true);
+    assert.equal(store.success, 1);
+    assert.equal(queueStats().dead_lettered_total, 0);
+});
+
+test('queueDrainMaxAttempts past u32 is the u32 maximum, not an error', async () => {
+    for (const v of [2 ** 32, Number.MAX_SAFE_INTEGER]) {
+        await defaultEngine.resetForTests();
+        _initQueue(new RecordingStore(), { queueDrainMaxAttempts: v });
+        emit({ code: 'USER_CREATED', target: 'u-1' });
+        assert.equal(await flush(1000), true);
+    }
+});
+
 test('public flush is no-op in raise mode', async () => {
     const store = new RecordingStore();
     _initRaise(store);
