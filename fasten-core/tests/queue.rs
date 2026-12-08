@@ -625,12 +625,15 @@ fn untaken_insert_is_withdrawn_at_close() {
 #[test]
 fn close_with_zero_deadline_returns_at_once() {
     let id = open_pull(FAST);
-    let pump = Pump::spawn(id, |_, _| {
+    let taken = Arc::new(AtomicBool::new(false));
+    let t = Arc::clone(&taken);
+    let pump = Pump::spawn(id, move |_, _| {
+        t.store(true, Ordering::SeqCst);
         thread::sleep(Duration::from_millis(200));
         ok()
     });
     submit(id, &row("a")).unwrap();
-    thread::sleep(Duration::from_millis(20));
+    wait_until("the pump to take the insert", || taken.load(Ordering::SeqCst));
     let t0 = Instant::now();
     let report = close(id, 0).unwrap();
     assert!(t0.elapsed() < Duration::from_millis(100));
