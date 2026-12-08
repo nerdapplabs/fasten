@@ -107,6 +107,11 @@ pub unsafe extern "C" fn fasten_queue_submit(
     out_err: *mut *mut c_char,
 ) -> FastenErrorCode {
     let r = guarded(|| {
+        // A pull-mode refusal hands back a token only in the result, and
+        // nothing could settle a token dropped here.
+        if out_result_json.is_null() {
+            return Err(Error::NullArg);
+        }
         let row = read_req(row_json)?;
         Ok(lookup(id)?.submit(row)?.to_json())
     });
@@ -140,8 +145,15 @@ pub unsafe extern "C" fn fasten_queue_settle(
     out_err: *mut *mut c_char,
 ) -> FastenErrorCode {
     let r = guarded(|| {
-        let outcome: Settle = serde_json::from_str(read_req(result_json)?)?;
-        lookup(id)?.settle(token, outcome)
+        let q = lookup(id)?;
+        let outcome = read_req(result_json).and_then(|json| Ok(serde_json::from_str::<Settle>(json)?));
+        match outcome {
+            Ok(outcome) => q.settle(token, outcome),
+            Err(e) => {
+                q.settle(token, Settle::unreadable())?;
+                Err(e)
+            }
+        }
     });
     finish(r, out_err, |()| ())
 }
