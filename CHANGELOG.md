@@ -451,8 +451,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   number, is stored as the unredactable marker
   (`{"_redact_failed":true,"_summary":"<unredactable>"}`).
 - Swift: a detail or log field value with no JSON form, such as a `Date`,
-  is written as its description. `Int64`, `UInt64`, `Float` and other
-  number types are written as numbers, not `null`.
+  is written as its description. `Int64`, `UInt64`, `Float`, `CGFloat`
+  and other number types are written as numbers, not `null`.
 - Swift: nested dictionaries whose keys are not strings are written with
   each key as text, and two keys that are the same as text keep one value.
 - Swift: `_truncated_bytes` counts the detail as compact JSON, in UTF-8.

@@ -1516,10 +1516,10 @@ final class CoreRowTests: FastenTestCase {
         engine.configure(serviceID: "svc", nodeID: "node")
         try engine.emit(code: "USER_CREATED", target: "u", actor: "a",
                         detail: ["e16": 1e16, "whole": 75.0, "i64": Int64(-7), "u64": UInt64.max,
-                                 "f": Float(0.1), "flag": true, "none": NSNull()])
+                                 "f": Float(0.1), "cg": CGFloat(1.5), "flag": true, "none": NSNull()])
         let line = try XCTUnwrap(lock.withLock { lines }.first { $0.contains("USER_CREATED") })
         for token in [#""e16":1e+16"#, #""whole":75.0"#, #""i64":-7"#, #""u64":18446744073709551615"#,
-                      #""f":0.1"#, #""flag":true"#, #""none":null"#] {
+                      #""f":0.1"#, #""cg":1.5"#, #""flag":true"#, #""none":null"#] {
             XCTAssertTrue(line.contains(token), "\(token) in \(line)")
         }
     }
