@@ -286,12 +286,20 @@ def test_reload_no_op_without_load(clean_yaml_paths):
     reload()  # must not raise
 
 
-@pytest.mark.parametrize("value", ["null", "", "[1, true]", "tenant", "[tenant, 1.5]"])
-def test_load_passthrough_keys_null_empty_or_non_string(tmp_path, clean_yaml_paths, value):
+@pytest.mark.parametrize("value", ["[1, true]", "tenant", "[tenant, 1.5]"])
+def test_load_passthrough_keys_non_string(tmp_path, clean_yaml_paths, value):
     p = tmp_path / "bad.codes.yaml"
     p.write_text(f"domain: x\ncodes:\n  BAD_PASS:\n    detail_passthrough_keys: {value}\n")
     with pytest.raises(AuditCatalogError, match=_BAD_PASS):
         load(str(p))
+
+
+@pytest.mark.parametrize("value", ["null", ""])
+def test_load_passthrough_keys_null_is_absent(tmp_path, clean_yaml_paths, value):
+    p = tmp_path / "null.codes.yaml"
+    p.write_text(f"domain: x\ncodes:\n  NULL_PASS:\n    detail_passthrough_keys: {value}\n")
+    load(str(p))
+    assert registry()["NULL_PASS"].detail_passthrough_keys == ()
 
 
 def test_load_passthrough_keys_through_an_anchor(tmp_path, clean_yaml_paths):

@@ -228,7 +228,11 @@ def test_a_non_json_float_is_the_marker_without_a_log(caplog, capsys, value):
     capsys.readouterr()
     fasten.log.info("e", x=value)
     lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
-    assert [{k: v for k, v in x.items() if k != "shape"} for x in lines] == [_MARKER]
+    assert len(lines) == 1
+    # The line keeps its envelope beside the marker.
+    assert {k: v for k, v in lines[0].items() if k in _MARKER} == _MARKER
+    assert (lines[0]["event"], lines[0]["level"], lines[0]["service_id"]) == ("e", "info", "svc")
+    assert "x" not in lines[0]
     assert not [r for r in caplog.records if r.name == "fasten"]
 
 
