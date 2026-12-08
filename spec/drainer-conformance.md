@@ -13,10 +13,11 @@ backoff on insert failures, and sys events that report its state.
 
 - The shared `fasten-core` C ABI (`libfasten_core.so` / `.dylib`) provides
   the implementation.
-- Python, Go and C++ bind to it over FFI (ctypes, cgo, `extern "C"`).
+- Python, Go, C++ and Swift bind to it over FFI (ctypes, cgo,
+  `extern "C"`, a Swift C module).
 - Rust implements it natively and is the reference implementation.
-- JS and Swift each run their own in-process drainer loop in the host
-  language, conforming to this spec, over fasten-core's stores.
+- JS runs its own in-process drainer loop, conforming to this spec, over
+  fasten-core's stores.
 
 This document is the single source of truth for the externally visible
 drainer contract. Where an SDK differs from it, the spec wins.
@@ -188,12 +189,11 @@ store error's name (its class name when it has none, or when a custom
 store's driver names it a bare `error`) in place of fasten-core's
 callback text, and `TimeoutError` in place of `stop_timeout`; the Rust SDK
 records the variant of its error, such as
-`AuditStoreInsert` or `AuditStoreRejected`. Python, Go and C++ drain
-through fasten-core over the C ABI, where the insert callback returns only
-a code, so their events carry fasten-core's `insert callback returned non-zero
-rc=<n>` in place of a type; the exception itself goes to their own logger,
-redacted. The Swift drainer does not follow this yet: it writes
-`"<Type>: <message>"`.
+`AuditStoreInsert` or `AuditStoreRejected`. Python, Go, C++ and Swift
+drain through fasten-core over the C ABI, where the insert callback returns
+only a code, so their events carry fasten-core's `insert callback returned
+non-zero rc=<n>` in place of a type; the exception itself goes to their own
+logger (stderr for Swift), redacted.
 
 **`audit_drain_failed` fields:**
 

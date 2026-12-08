@@ -71,6 +71,17 @@ private final class TestStore: AuditStore, @unchecked Sendable {
     var insertCalls: Int { lock.withLock { calls } }
 }
 
+private final class SlowStore: AuditStore, @unchecked Sendable {
+    private let delay: TimeInterval
+    init(delay: TimeInterval) { self.delay = delay }
+    func insert(_ row: AuditRow) throws -> AuditRow {
+        Thread.sleep(forTimeInterval: delay)
+        return row
+    }
+    func ping() throws {}
+    func maxMonotonicSeq(sourceNodeID: String?) -> Int { 0 }
+}
+
 private func waitUntil(_ timeout: TimeInterval = 5, _ cond: () -> Bool) -> Bool {
     let deadline = Date().addingTimeInterval(timeout)
     while Date() < deadline {
@@ -338,8 +349,32 @@ final class DrainerConformanceTests: FastenTestCase {
 
         let lost = log.named("audit_drain_lost_at_stop")
         XCTAssertEqual(lost.count, 1, "\(log.events)")
-        XCTAssertEqual(lost.first?["error_type"] as? String, "FastenError")
+        XCTAssertEqual(lost.first?["error_type"] as? String, "CallbackFailed")
         XCTAssertNotNil(lost.first?["row_id"] as? String)
+    }
+
+    // §6: rows emitted after flush() is called do not move its target.
+    func testFlushIgnoresRowsQueuedAfterTheCall() {
+        let drainer = QueueDrainer(store: SlowStore(delay: 0.01), capacity: 10_000)
+        defer { drainer.close(timeout: 0.5) }
+        let lock = Lock()
+        var queued = 0
+        var stopped = false
+        let producer = expectation(description: "producer stops")
+        // Faster than the store drains, so a target retaken later is never met.
+        DispatchQueue.global().async {
+            let deadline = Date().addingTimeInterval(5)
+            while !lock.withLock({ stopped }) && Date() < deadline {
+                drainer.enqueue(row("r\(lock.withLock { queued })"))
+                lock.withLock { queued += 1 }
+                Thread.sleep(forTimeInterval: 0.002)
+            }
+            producer.fulfill()
+        }
+        XCTAssertTrue(waitUntil { lock.withLock { queued } >= 30 })
+        XCTAssertTrue(drainer.flush(timeout: 1.5), drainer.statsJSON)
+        lock.withLock { stopped = true }
+        wait(for: [producer], timeout: 10)
     }
 
     // §6: a dead-lettered row counts toward flush().
@@ -395,10 +430,10 @@ final class DrainerConformanceTests: FastenTestCase {
         let drain = log.events.filter { $0.hasPrefix("audit_drain_") }
         XCTAssertEqual(drain, ["audit_drain_failed", "audit_drain_degraded", "audit_drain_recovered"])
         XCTAssertEqual(log.named("audit_drain_failed").first?["error"] as? String,
-                       "FastenError: insert failed")
+                       "insert callback returned non-zero rc=1")
         let degraded = log.named("audit_drain_degraded").first
         XCTAssertEqual(degraded?["retry_count"] as? Int, 5)
-        XCTAssertEqual(degraded?["last_error"] as? String, "FastenError: insert failed")
+        XCTAssertEqual(degraded?["last_error"] as? String, "insert callback returned non-zero rc=1")
         XCTAssertNotNil(degraded?["in_backoff_seconds"] as? Double)
         let after = log.named("audit_drain_recovered").first?["recovery_after_seconds"] as? Double
         XCTAssertGreaterThan(after ?? 0, 0)
@@ -424,7 +459,7 @@ final class DrainerStopTests: FastenTestCase {
         XCTAssertEqual(dead.count, 1)
         XCTAssertEqual(dead.first?["row_id"] as? String, "r1")
         XCTAssertEqual(dead.first?["attempt_count"] as? Int, 3)
-        XCTAssertEqual(dead.first?["last_error"] as? String, "FastenError: insert failed")
+        XCTAssertEqual(dead.first?["last_error"] as? String, "insert callback returned non-zero rc=1")
     }
 
     func testEnqueueAfterCloseIsRefusedAndReported() {
