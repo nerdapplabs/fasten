@@ -22,6 +22,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nerdapplabs/fasten/go/fastenctx"
@@ -292,17 +293,35 @@ func metaOf(c Code) (Meta, bool) {
 	return m, ok
 }
 
-// metaWithJSON is metaOf, and the Meta's JSON as core gave it.
+// metaWithJSON is metaOf, and the Meta's JSON as core gave it. Its Meta's
+// slices are shared with later calls and must not be written.
 func metaWithJSON(c Code) (Meta, string, bool) {
 	text, _ := coreMetaOfJSON(string(c))
 	if text == "" || text == "{}" {
 		return Meta{}, "", false
 	}
+	// Decoding the Meta on every emit costs a dozen allocations; it changes
+	// only when core's JSON for the code does.
+	if v, ok := decodedMetas.Load(c); ok {
+		if d := v.(*decodedMeta); d.text == text {
+			return d.meta, text, true
+		}
+	}
 	var m coreMeta
 	if err := json.Unmarshal([]byte(text), &m); err != nil {
 		return Meta{}, "", false
 	}
+	decodedMetas.Store(c, &decodedMeta{text: text, meta: Meta(m)})
 	return Meta(m), text, true
+}
+
+// decodedMetas maps a Code to its last decodedMeta.
+var decodedMetas sync.Map
+
+// decodedMeta is a Meta and the JSON it was decoded from.
+type decodedMeta struct {
+	text string
+	meta Meta
 }
 
 // The request id helpers below call package fastenctx, which has no cgo.
