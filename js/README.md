@@ -15,9 +15,11 @@ npm install fasten-sdk
 
 Requires Node 24 or later (uses `AsyncLocalStorage`, `node:test`, ESM).
 
-The stores are fasten-core's (the Rust library in
+Rows, redaction, catalog checks and the stores are fasten-core's (the Rust
+library in
 [`fasten-core/`](https://github.com/nerdapplabs/fasten/tree/main/fasten-core)),
-through a native addon. The npm package carries a prebuilt addon for Linux
+through a native addon, so `register`, `codes.load`, `emit`, `mintSentinel`,
+the log lines and the api and sys rows need it as much as a store does. The npm package carries a prebuilt addon for Linux
 x64 and arm64 (glibc 2.34 or later, and musl) and macOS x64 and arm64. From
 a source checkout, build it first (needs Rust):
 
@@ -96,8 +98,9 @@ curl http://localhost:8080/users/u-42
 
 ## Audit-store failure handling
 
-`fasten.emit()` defaults to **queue mode**: rows go onto an in-memory queue,
-and a drainer writes them to the sink with exponential
+`fasten.emit()` defaults to **queue mode**: rows go onto fasten-core's
+in-memory queue, and its drain thread hands them to the store's `insert()`,
+which runs on the JS thread, retrying with exponential
 backoff (100 ms to 60 s, plus or minus 20 % jitter). Sink failures stay off
 the request path. Set `auditStoreFailureStrategy: 'raise'` for synchronous
 writes that throw `AuditStoreError`. With an async store such as
@@ -153,8 +156,11 @@ row at once. A retry of a row whose id is already stored returns the
 stored row.
 
 `emit()` throws `ChainError` at once, in both modes, for a `target` that is
-not a string or a row field that is not a string or holds an unpaired
-surrogate: no store could seal such a row. A store that refuses a row
+not a string, a row field that is not a string or holds an unpaired
+surrogate, a `severity` outside `debug`, `info`, `warn`, `error`,
+`critical`, or a `detail` that is not an object: no store could take such a
+row. A `detail` JSON cannot write (a cycle) is stored as the unredactable
+marker, as is one nested deeper than 127 levels. A store that refuses a row
 throws `AuditRowRejectedError`, and the drainer dead-letters it without
 retrying.
 
@@ -394,8 +400,7 @@ if (!result.ok) {
 
 `ok` covers only what was checked: `sealedRows` rows, and with checkpoints
 `checkpointsChecked` of them that had a row at their seq. It is also true
-when nothing was checked. `verifyChain` runs in fasten-core, through the
-native addon, so it needs the addon even with no store open. It throws
+when nothing was checked. `verifyChain` runs in fasten-core. It throws
 `ChainError` for a row it cannot read. On its own it cannot tell that rows were deleted from the end
 of a chain, that the start of a chain was deleted (that looks like a
 purge), or that a whole chain was sealed again; checkpoints catch the
