@@ -1,8 +1,8 @@
 package fasten
 
 import (
+	"bytes"
 	"encoding/json"
-	"fmt"
 	"os"
 	"strconv"
 )
@@ -77,79 +77,68 @@ func redactKeepingEnvelope(redact func(map[string]any) map[string]any, row map[s
 	return head
 }
 
-// redactDetail returns a redacted copy of d using fasten-core and this
-// Engine's extra keys and replacement.
+// redactDetail returns a redacted copy of d through fasten_redact_opts with
+// this Engine's extra keys, replacement and number rule. An audit row's
+// detail is redacted by fasten_row_build instead (Engine.buildRow).
 //
-// Input over the byte cap (FASTEN_MAX_DETAIL_BYTES) is replaced with a
-// truncation marker before the core call, and a core failure (e.g.
-// serde_json's 128-depth limit) gives an unredactable marker. Neither path
-// returns the original map.
+// Input over the byte cap (FASTEN_MAX_DETAIL_BYTES) comes back as core's
+// truncation marker, and input core cannot redact (e.g. nested past its
+// limit) as its unredactable marker. Neither path returns the original map.
 func (e *Engine) redactDetail(d map[string]any) map[string]any {
-	return e.redact(d, false)
-}
-
-// redactAuditDetail is redactDetail for an audit row's detail. Numbers come
-// back as json.Number, so the row is sealed and stored with the digits the
-// caller passed: a float64 would round an integer above 2^53. A detail
-// nested deeper than its row holds gives the unredactable marker.
-func (e *Engine) redactAuditDetail(d map[string]any) map[string]any {
-	return e.redact(d, true)
-}
-
-func (e *Engine) redact(d map[string]any, audit bool) map[string]any {
 	if d == nil {
 		return nil
 	}
-	b, err := json.Marshal(d)
+	b, err := encodeJSON(d)
 	if err != nil {
 		return unredactableMarker()
 	}
-	maxBytes := maxDetailBytes()
-	if len(b) > maxBytes {
-		return truncatedMarker(len(b), maxBytes)
+	opts, err := json.Marshal(e.redactOptions(false))
+	if err != nil {
+		return unredactableMarker()
 	}
-	e.redactMu.RLock()
-	extra := e.redactExtraKeysJSON
-	repl := e.redactReplacement
-	numbers := e.redactNumbers
-	e.redactMu.RUnlock()
-
-	var out string
-	if numbers || audit {
-		out, err = coreRedactJSONOpts(string(b), extra, repl, numbers, audit)
-	} else if extra != "" || repl != "" {
-		out, err = coreRedactJSONFull(string(b), extra, repl)
-	} else {
-		out, err = coreRedactJSON(string(b))
-	}
+	out, err := coreRedactOpts(string(b), string(opts))
 	if err != nil {
 		return unredactableMarker()
 	}
 	var result map[string]any
-	if audit {
-		result, err = decodeDetail([]byte(out))
-	} else {
-		err = json.Unmarshal([]byte(out), &result)
-	}
-	if err != nil {
+	if err := json.Unmarshal([]byte(out), &result); err != nil {
 		return unredactableMarker()
 	}
 	return result
 }
 
-// truncatedMarker replaces an oversize payload. It never includes the
-// original bytes.
-func truncatedMarker(size, maxBytes int) map[string]any {
-	return map[string]any{
-		"_truncated":        true,
-		"_truncated_bytes":  size,
-		"_max_detail_bytes": maxBytes,
-		"_summary":          fmt.Sprintf("<truncated %d bytes; cap %d>", size, maxBytes),
+// redactOptions is this Engine's fasten_redact_opts options object.
+func (e *Engine) redactOptions(detail bool) map[string]any {
+	e.redactMu.RLock()
+	defer e.redactMu.RUnlock()
+	opts := map[string]any{
+		"replacement":         e.redactReplacement,
+		"check_numbers":       e.redactNumbers,
+		"max_bytes":           maxDetailBytes(),
+		"unredactable_marker": true,
+		"detail":              detail,
 	}
+	if e.redactExtraKeysJSON != "" {
+		opts["extra_keys"] = json.RawMessage(e.redactExtraKeysJSON)
+	}
+	return opts
 }
 
-// unredactableMarker replaces a payload that couldn't be redacted (deep
-// nesting, invalid UTF-8, marshal failure). It never includes the original.
+// encodeJSON is json.Marshal without HTML escaping, so the bytes the size
+// cap counts are the ones every SDK counts: '<' is one byte, not "\u003c".
+func encodeJSON(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+// unredactableMarker is fasten-core's unredactable marker, for a value
+// core never sees because Go cannot encode it (a NaN, a channel, a map
+// with keys JSON has no form for).
 func unredactableMarker() map[string]any {
 	return map[string]any{
 		"_redact_failed": true,

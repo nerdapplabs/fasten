@@ -52,11 +52,16 @@ func TestRedactConformance(t *testing.T) {
 	for _, c := range cases {
 		c := c
 		t.Run(c.Name, func(t *testing.T) {
-			// The audit detail path returns numbers as json.Number, so
-			// both sides compare by the digits as written.
+			// Through the emit path, which returns numbers as json.Number,
+			// so both sides compare by the digits as written.
 			e := &Engine{}
 			e.configureRedaction(nil, "", &c.CheckNumbers)
-			got := e.redactAuditDetail(c.Input)
+			row, _, err := e.buildRow(Row{Code: "CONFORMANCE", ServiceID: "s", SourceNodeID: "n", Detail: c.Input},
+				Meta{Domain: "d", Category: "c", Action: "a", Severity: SevInfo, Description: "d", Emitter: "e"})
+			if err != nil {
+				t.Fatalf("buildRow: %v", err)
+			}
+			got := row.Detail
 			gotJSON, _ := json.Marshal(got)
 			wantJSON, _ := json.Marshal(c.Expected)
 			gotV, wantV := _decodeNumbers(t, gotJSON), _decodeNumbers(t, wantJSON)

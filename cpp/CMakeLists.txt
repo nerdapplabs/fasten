@@ -140,6 +140,15 @@ if(FASTEN_BUILD_TESTS)
     endif()
     add_test(NAME redact_conformance_smoke COMMAND redact_conformance_smoke)
 
+    add_executable(core_rows_smoke tests/core_rows_smoke.cpp)
+    target_link_libraries(core_rows_smoke PRIVATE fasten)
+    target_compile_definitions(core_rows_smoke PRIVATE
+        FASTEN_SPEC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../spec")
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(core_rows_smoke PRIVATE pthread)
+    endif()
+    add_test(NAME core_rows_smoke COMMAND core_rows_smoke)
+
     # The store tests read the database files with sqlite3 themselves; the
     # stores are fasten-core's. FindSQLite3 names its target SQLite::SQLite3.
     find_package(SQLite3 QUIET)

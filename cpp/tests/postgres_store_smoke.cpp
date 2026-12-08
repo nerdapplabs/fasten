@@ -352,7 +352,9 @@ void test_text_with_a_nul_byte_is_rejected(const std::string& dsn) {
 void test_refused_row_is_rejected(const std::string& dsn) {
     fasten::PostgresStore store(dsn, "audit_log_cpp_refused");
     auto row = make_row("evt-cpp-pg-refused-001", "TEST_REFUSED");
-    row.request_id = fasten::detail_::mint_id_bytes(5000);  // 10000 random hex chars
+    // 10000 random hex chars, which do not compress under the index limit.
+    row.request_id.clear();
+    while (row.request_id.size() < 10000) row.request_id += fasten::mint_id();
     bool rejected = false;
     try {
         store.insert(row);

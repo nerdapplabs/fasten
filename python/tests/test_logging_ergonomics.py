@@ -252,13 +252,12 @@ def test_structlog_configure_before_init_uses_init_redaction(mem_store, monkeypa
 
 # Meta.id is optional; register() fills it from the dict key
 
-def test_register_dict_form_fills_id_from_key():
-    from fasten.codes import register, Meta, Severity, RetentionClass, registry, _registry
+def test_register_dict_form_fills_id_from_key(drop_codes):
+    from fasten.codes import register, Meta, Severity, RetentionClass, registry
 
     # Use a domain unlikely to clash with session-registered codes
     code = "DICT_FORM_FILLED"
-    if code in _registry:
-        del _registry[code]
+    drop_codes(code)
 
     register("dict_form", {
         code: Meta(
@@ -271,13 +270,11 @@ def test_register_dict_form_fills_id_from_key():
     assert m.id == code   # filled by register()
 
 
-def test_register_dict_form_explicit_id_must_match():
-    from fasten.codes import register, Meta, Severity, AuditCatalogError, _registry
+def test_register_dict_form_explicit_id_must_match(drop_codes):
+    from fasten.codes import register, Meta, Severity, AuditCatalogError
 
-    # Use a unique key to avoid duplicate-collision with prior runs
     code = "DICT_FORM_MISMATCH"
-    if code in _registry:
-        del _registry[code]
+    drop_codes(code)
 
     with pytest.raises(AuditCatalogError, match="disagrees with Meta.id"):
         register("dict_form_b", {
