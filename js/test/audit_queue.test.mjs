@@ -1009,8 +1009,9 @@ test('a worker torn down while the drain thread waits on it', async () => {
             // Terminated while blocked, then one that ends on its own.
             for (const keep of [true, false]) {
                 const w = new Worker(${JSON.stringify(worker)}, { workerData: { keep }, execArgv: [] });
-                await new Promise((r) => w.once('message', r));
+                // Before the message: a worker that already ended emits exit in the same turn.
                 const exited = new Promise((r) => w.once('exit', r));
+                await new Promise((r) => w.once('message', r));
                 if (keep) await w.terminate();
                 await exited;
             }
