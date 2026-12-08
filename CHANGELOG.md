@@ -679,6 +679,39 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   envelope beside the unredactable marker, as it does beside the
   truncation marker.
 
+### Changed: JS builds its rows and checks its catalog through fasten-core
+
+- JS: `emit` builds its rows with `fasten_row_build`, `register` and
+  `codes.load` check codes with `fasten_catalog_validate`, sentinel request
+  ids come from `fasten_mint_id`, and the log lines are redacted with their
+  size cap and markers by `fasten_redact_opts`, all through the native
+  addon, so JS writes what Rust writes. `register`, `codes.load`, `emit`,
+  `mintSentinel`, the log lines and the api and sys rows (`writeApi`,
+  `pushApi`, `pushSyslog`) need the addon, as the stores do.
+- JS: row timestamps carry microseconds.
+- JS: detail keys are sorted by code point, in the row `emit` returns, on
+  stdout and in the store, and the fields of a sys or api line after its
+  `shape` are sorted too.
+- JS: the row `emit` returns carries `prev_hash` and `hash` as `""` and
+  `shipped_at` as `null`, and the unsealed stdout line carries
+  `shipped_at: null`.
+- JS: a `null` detail is stored as `{}`.
+- JS: `emit` throws `ChainError` for a `detail` that is not an object (an
+  array, a string, a number, a boolean) and for a `severity` outside
+  `debug`, `info`, `warn`, `error`, `critical`.
+- JS: an empty `method` is stored as `sdk`.
+- JS: a detail nested deeper than 127 levels, or one JSON cannot write
+  (a cycle), is the unredactable marker and the emit goes through. A log
+  line nested deeper than 128 levels or holding a cycle is the marker
+  beside its envelope fields.
+- JS: `register` and `codes.load` throw `AuditCatalogError` for a
+  `severity` outside that set, a `retention_class` outside `short`,
+  `medium`, `long`, or a field of the wrong type, naming the code and the
+  field. A catalog file's errors are `AuditCatalogError` carrying
+  fasten-core's message after the file's path.
+- JS: a `FASTEN_MAX_DETAIL_BYTES` above 18446744073709551615 keeps the
+  default cap of 65536 bytes.
+
 ### Fixed: fasten-core redaction keeps number tokens and strings as written
 
 - fasten-core: `fasten_redact`, `fasten_redact_full`, `fasten_redact_opts`
@@ -754,6 +787,14 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   or `service=`, and refuses libpq-only parameters such as `sslrootcert`:
   put everything in the connection string. `sslmode=require` checks the
   server certificate and host name, as `verify-full` does.
+
+### Changed: JS's audit queue is fasten-core's drainer
+
+- JS: in queue mode, rows are queued, retried and dead-lettered by
+  fasten-core's drainer on its own thread, as in the other SDKs. The
+  store's `insert()`, a store of your own included, still runs on the JS
+  thread, and the queue's options, `queueStats()`, `flush()`, `close()` and
+  sys events are unchanged.
 
 ### Changed: JS's stores are fasten-core's
 

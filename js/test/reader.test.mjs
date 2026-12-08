@@ -551,10 +551,17 @@ describe('doctor', () => {
     });
 
     test('queue errors show their type only', async () => {
-        const store = new MemoryAuditStore();
+        class PgError extends Error { name = 'PgError'; }
+        const store = { insert() { throw new PgError('duplicate key value (id)=(secret)'); } };
         const e = new Engine();
-        await captureLines(() => e.init({ serviceId: 'svc', nodeId: 'n1', auditStore: store }));
-        e._drainer._lastError = 'PgError: duplicate key value (id)=(secret)';
+        await captureLines(async () => {
+            e.init({ serviceId: 'svc', nodeId: 'n1', auditStore: store, queueRetryInitialMs: 60_000 });
+            e.emit({ code: 'USER_CREATED', target: 'u-1' });
+            const deadline = Date.now() + 5000;
+            while (!e.queueStats().last_error && Date.now() < deadline) {
+                await new Promise((r) => setTimeout(r, 10));
+            }
+        });
         await serve(reader({ auth: 'none', engine: e }), async (get) => {
             const r = await get('/audit/doctor');
             assert.equal(r.body.queue.last_error, 'PgError');

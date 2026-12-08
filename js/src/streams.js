@@ -1,8 +1,8 @@
 // The api and sys streams: in-memory rings, the store write-through, and
 // what the stream stores share (spec persistent-streams.md).
-import { randomUUID } from "node:crypto";
 import { errorType } from "./audit_queue.js";
 import { bigintReplacer, bigintReviver } from "./chain.js";
+import { mintSentinelId } from "./core.js";
 
 export const SENTINEL_KINDS = Object.freeze([
 	"boot",
@@ -14,7 +14,7 @@ export const SENTINEL_KINDS = Object.freeze([
 
 /**
  * A sentinel request_id such as "orphan-svc-ab12cd34ef56" (spec §7), for
- * rows written outside a request.
+ * rows written outside a request, minted by fasten-core.
  */
 export function mintSentinel(kind, serviceId = "") {
 	if (!SENTINEL_KINDS.includes(kind)) {
@@ -22,8 +22,7 @@ export function mintSentinel(kind, serviceId = "") {
 			`unknown sentinel kind ${JSON.stringify(kind)}; expected one of ${SENTINEL_KINDS.join(", ")}`,
 		);
 	}
-	const id = randomUUID().replace(/-/g, "").slice(0, 12);
-	return `${kind}-${serviceId || "svc"}-${id}`;
+	return mintSentinelId(kind, serviceId);
 }
 
 /** True when requestId starts with a sentinel prefix such as "boot-". */

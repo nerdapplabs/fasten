@@ -120,11 +120,14 @@ which a retry can outlast. Connection and resource errors are retried too.
 Over the shared C ABI, an insert callback signals a rejected row by
 returning a negative code (`FASTEN_INSERT_REJECTED`); any positive code is
 retried as usual. fasten-core's native stores, the Rust SDK's Postgres
-store and store adapter, and the Python, Go and JS drainers apply these
-rules, and so do the C++ drainer for a row its store or sink refuses
-(`InsertRejected`, returned to fasten-core as `FASTEN_INSERT_REJECTED`) and
+store and store adapter, and the Python and Go drainers apply these
+rules, and so do the JS queue for a row its store refuses
+(`AuditRowRejectedError` or a SQLSTATE or SQLite code above, returned to
+fasten-core as `FASTEN_INSERT_REJECTED`), the C++ drainer for a row its
+store or sink refuses (`InsertRejected`, returned the same way) and
 the Swift queue for a row its store refuses (`RowRejectedError`, settled
-with `"rejected": true`, §11). Where they differ:
+with `"rejected": true`, §11). Where
+they differ:
 
 - Python also takes any DB-API `DataError` or `IntegrityError` as a
   rejected row, whatever its SQLSTATE.
@@ -183,15 +186,18 @@ early warning again. A dip into the 50 to 80 % band re-arms neither flag.
 **Errors.** `error` and `last_error` SHOULD name the error type only, not
 its message: a driver message can carry row values, SQL or the database
 host.
-The JS drainer records the error's name (its class name when it has none,
-or when a custom store's driver names it a bare `error`); the Rust SDK records the variant of its error, such as
-`AuditStoreInsert` or `AuditStoreRejected`. Swift settles each insert of
-its fasten-core queue (§11) with the error's type name, such as
-`FastenError` or `RowRejectedError`, and writes the message to stderr,
-redacted. Python, Go and C++ drain through fasten-core over the C ABI,
-where the insert callback returns only a code, so their events carry
-fasten-core's `insert callback returned non-zero rc=<n>` in place of a
-type; the exception itself goes to their own logger, redacted.
+JS drains through fasten-core too, and its events and `last_error` name the
+store error's name (its class name when it has none, or when a custom
+store's driver names it a bare `error`) in place of fasten-core's
+callback text, and `TimeoutError` in place of `stop_timeout`; the Rust SDK
+records the variant of its error, such as
+`AuditStoreInsert` or `AuditStoreRejected`. Python, Go and C++
+drain through fasten-core over the C ABI, where the insert callback returns
+only a code, so their events carry fasten-core's `insert callback returned
+non-zero rc=<n>` in place of a type; the exception itself goes to their own
+logger, redacted. Swift settles each insert of its fasten-core queue (§11)
+with the error's type name, such as `FastenError` or `RowRejectedError`,
+and writes the message to stderr, redacted.
 
 **`audit_drain_failed` fields:**
 
