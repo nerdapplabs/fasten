@@ -333,6 +333,16 @@ class _StoreCall:
         self.done.acquire()
 
 
+def _well_formed(text: str) -> str:
+    """``text`` with each lone surrogate (os.fsdecode makes them) as U+FFFD,
+    since core refuses a row whose text fields have no UTF-8 form."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    return text
+
+
 class Engine:
     """One fasten runtime: service identity, redactor, stores, transport and
     the audit queue drainer."""
@@ -864,6 +874,9 @@ class Engine:
         request_id = current_request_id()
         if request_id:
             fields["request_id"] = request_id
+        for name, value in fields.items():
+            if isinstance(value, str):
+                fields[name] = _well_formed(value)
         try:
             detail_json = encode_detail(detail)
         except EqualTextKeys as e:

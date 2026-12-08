@@ -458,6 +458,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - Python: the row `emit` returns holds its detail as stored: keys as text,
   and a value JSON cannot encode as its `str()`. A detail with two keys
   that are the same as text (`1` and `"1"`) raises `ValueError`.
+- Python: a lone surrogate in `target`, `actor`, `actor_kind`, `method`,
+  the request id, `node_id` or `tenant_id` (as `os.fsdecode` gives) is
+  written as U+FFFD, so the row is kept.
 - Python: the audit row timestamp comes from fasten-core's clock, so
   libraries that freeze or fake Python's time do not change it.
 - Python: a `register` or catalog file field of the wrong type, such as a
