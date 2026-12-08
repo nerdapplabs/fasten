@@ -964,35 +964,67 @@ fn replace_of_a_draining_queue_is_quiet() {
 // --- Outbox bound -----------------------------------------------------------
 
 /// A pump that stops pulling costs bounded memory. Dead letters are kept
-/// over other events, and when only they are left the oldest go with
-/// their row ids in `audit_queue_events_dropped`: every row is accounted.
+/// over other events, and when only they are left the oldest go, with up
+/// to 100 of their row ids in `audit_queue_events_dropped` and the rest
+/// counted: every row is accounted.
 #[test]
 fn outbox_full_of_dead_letters_names_the_rows_it_drops() {
     let gate = Arc::new(Gate::default());
     gate.open();
     let store = Arc::new(GateStore { gate, fail: true, stored: Mutex::default() });
-    let drainer = DrainerConfig { capacity: 20_000, max_attempts: 1, ..DrainerConfig::default() };
+    let drainer = DrainerConfig { capacity: 100_000, max_attempts: 1, ..DrainerConfig::default() };
     let q = Queue::open(Backing::Core { store, returns_rows: false }, QueueConfig { drainer, notify_stored: false }, None).unwrap();
     let id = q.id();
-    for i in 0..10_050 {
+    let rows: u64 = 10_300;
+    for i in 0..rows {
         submit(id, &row(&format!("r{i}"))).unwrap();
     }
     assert!(flush(id, 30_000).unwrap());
     let dropped = stats(id).unwrap()["events_dropped"].as_u64().unwrap();
-    assert!(dropped >= 50, "{dropped}");
+    assert!(dropped >= 300, "{dropped}");
     assert_eq!(q.events_dropped(), dropped);
+    assert_eq!(q.stats().dead_lettered_total as u64, rows);
     let first = next(id, 0).unwrap();
-    assert_eq!(first["line"]["event"], "audit_queue_events_dropped");
-    assert_eq!(first["line"]["dropped"], dropped);
-    let mut seen: HashSet<String> = first["line"]["row_ids"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_owned()).collect();
+    let line = &first["line"];
+    assert_eq!(line["event"], "audit_queue_events_dropped");
+    assert_eq!(line["dropped"], dropped);
+    assert!(line.get("stored_row_ids").is_none(), "{line}");
+    let ids = line["row_ids"].as_array().unwrap();
+    assert_eq!(ids.len(), 100);
+    let omitted = line["row_ids_omitted"].as_u64().unwrap();
+    assert!(omitted >= 200, "{omitted}");
+    let mut seen: HashSet<String> = ids.iter().map(|v| v.as_str().unwrap().to_owned()).collect();
     close(id, 1000).unwrap();
     let rest = drain_items(id);
     assert!(rest.len() <= 10_000, "{}", rest.len());
     seen.extend(sys_events(&rest).into_iter().filter(|(e, _)| e == "audit_drain_dead_letter")
         .map(|(_, l)| l["row_id"].as_str().unwrap().to_owned()));
-    for i in 0..10_050 {
-        assert!(seen.contains(&format!("r{i}")), "r{i} is in no event");
+    assert_eq!(seen.len() as u64 + omitted, rows);
+}
+
+/// Stored rows dropped from a full outbox are named apart from rows whose
+/// loss was dropped.
+#[test]
+fn dropped_stored_rows_are_named_apart() {
+    let (backend, conn, table) = (CString::new("sqlite").unwrap(), CString::new(":memory:").unwrap(), CString::new("audit_log").unwrap());
+    let mut store = null_mut();
+    assert_eq!(unsafe { fasten_store_connect(backend.as_ptr(), conn.as_ptr(), table.as_ptr(), null(), &mut store, null_mut()) }, FastenErrorCode::Ok);
+    let cfg = CString::new(r#"{"capacity":100000,"notify_stored":true}"#).unwrap();
+    let mut id = 0;
+    out(|_, e| unsafe { fasten_queue_open(store, cfg.as_ptr(), 0, &mut id, e) }).unwrap();
+    for _ in 0..10_150 {
+        submit(id, &build_row("o")).unwrap();
     }
+    assert!(flush(id, 30_000).unwrap());
+    let line = next(id, 0).unwrap()["line"].clone();
+    assert_eq!(line["event"], "audit_queue_events_dropped");
+    assert_eq!(line["dropped"], 150);
+    assert!(line.get("row_ids").is_none(), "{line}");
+    assert_eq!(line["stored_row_ids"].as_array().unwrap().len(), 100);
+    assert_eq!(line["stored_row_ids_omitted"], 50);
+    close(id, 1000).unwrap();
+    drain_items(id);
+    unsafe { fasten_store_close(store) };
 }
 
 // --- Stress -----------------------------------------------------------------

@@ -74,7 +74,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   sys events dropped once 10000 are waiting for the pump, which the
   `audit_queue_events_dropped` event also reports. Lines that name rows,
   errors and stored rows are dropped last, and the event names the rows of
-  any it drops.
+  any it drops: stored rows in `stored_row_ids`, the others in `row_ids`,
+  at most 100 of each, with `row_ids_omitted` and `stored_row_ids_omitted`
+  counting the rest.
 - Rust: `queue_stats()` also reports `lost_total` and `unstored_total`.
 
 ### Added: an option to send fasten's output lines somewhere other than stdout

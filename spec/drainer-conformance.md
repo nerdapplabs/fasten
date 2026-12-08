@@ -617,11 +617,18 @@ its row ids are named. The pump's next item is then
 `audit_queue_events_dropped`, so a loss is never missed:
 
 ```json
-{ "dropped": <int>, "row_ids": ["<id>", ...] }
+{ "dropped": <int>,
+  "row_ids": ["<id>", ...], "row_ids_omitted": <int>,
+  "stored_row_ids": ["<id>", ...], "stored_row_ids_omitted": <int> }
 ```
 
-`row_ids` is present only when a kept item was dropped. `events_dropped`
-in the queue's stats counts every item dropped.
+`stored_row_ids` are the rows of dropped items that say the row is
+stored (a stored row, `audit_drain_stored_inline`,
+`audit_drain_recovered_at_stop`); `row_ids` are the rows of the other
+dropped items. Each list carries at most 100 ids, and its `_omitted`
+field counts the ids left out. A field is present only when it is not
+empty or zero. `events_dropped` in the queue's stats counts every item
+dropped.
 
 **Pull mode.** Each insert reaches the pump with a token. The host writes
 the row and settles the token with `{"ok":true}` or `{"ok":false, ...}`,

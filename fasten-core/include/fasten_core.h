@@ -1864,9 +1864,13 @@ FastenErrorCode fasten_drainer_close_within(
  * audit_drain_install_incomplete, are kept over other lines: past the
  * bound the oldest other line is dropped, else a new other line, else the
  * oldest item. The pump's next item is then an audit_queue_events_dropped
- * sys event with "dropped" (how many) and, when a kept item was dropped,
- * "row_ids" (the rows it named); fasten_queue_stats_json() counts them in
- * "events_dropped". Strings returned through out_* parameters are freed
+ * sys event with "dropped" (how many) and, when kept items were dropped,
+ * the rows they named: "stored_row_ids" for items that say the row is
+ * stored (a stored row, audit_drain_stored_inline,
+ * audit_drain_recovered_at_stop), "row_ids" for the others. Each list
+ * carries at most 100 ids; "row_ids_omitted" and "stored_row_ids_omitted"
+ * count the ids left out. fasten_queue_stats_json() counts dropped items
+ * in "events_dropped". Strings returned through out_* parameters are freed
  * with fasten_store_free_str().
  */
 

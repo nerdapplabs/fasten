@@ -29,6 +29,10 @@ use crate::store::{Filter, Store};
 /// so a pump that stops pulling costs bounded memory.
 const OUTBOX_LIMIT: usize = 10_000;
 
+/// Row ids of each kind one `audit_queue_events_dropped` carries; past it
+/// they are counted, so a pump that stops pulling costs bounded memory.
+const DROPPED_IDS_LIMIT: usize = 100;
+
 /// How often a retirement's flush checks whether the new queue is closing.
 const RETIRE_STEP: Duration = Duration::from_millis(50);
 
@@ -204,19 +208,53 @@ fn keeps(item: &Item) -> bool {
     }
 }
 
-/// The row ids an item names.
-fn row_ids(item: &Item) -> Vec<String> {
-    let (Item::Sys(json) | Item::Stored(json)) = item else { return Vec::new() };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else { return Vec::new() };
+/// The row ids an item names, and whether it says they are stored: a
+/// stored row, `audit_drain_stored_inline` or `audit_drain_recovered_at_stop`.
+fn row_ids(item: &Item) -> (Vec<String>, bool) {
+    let (Item::Sys(json) | Item::Stored(json)) = item else { return (Vec::new(), false) };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else { return (Vec::new(), false) };
     let one = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_owned);
-    let mut ids: Vec<String> = match item {
-        Item::Stored(_) => one("id").into_iter().collect(),
-        _ => one("row_id").into_iter().collect(),
-    };
+    if let Item::Stored(_) = item {
+        return (one("id").into_iter().collect(), true);
+    }
+    let mut ids: Vec<String> = one("row_id").into_iter().collect();
     if let Some(many) = v.get("row_ids").and_then(|x| x.as_array()) {
         ids.extend(many.iter().filter_map(|x| x.as_str().map(str::to_owned)));
     }
-    ids
+    let stored = matches!(one("event").as_deref(), Some("audit_drain_stored_inline" | "audit_drain_recovered_at_stop"));
+    (ids, stored)
+}
+
+/// Row ids named by dropped items, up to [`DROPPED_IDS_LIMIT`], and how
+/// many more there were.
+#[derive(Default)]
+struct DroppedIds {
+    ids: Vec<String>,
+    omitted: u64,
+}
+
+impl DroppedIds {
+    fn add(&mut self, ids: Vec<String>) {
+        for id in ids {
+            if self.ids.len() < DROPPED_IDS_LIMIT {
+                self.ids.push(id);
+            } else {
+                self.omitted += 1;
+            }
+        }
+    }
+
+    /// Put the ids in `fields` as `key`, with `key_omitted` when any were
+    /// left out, and start again.
+    fn take_into(&mut self, fields: &mut serde_json::Value, key: &str) {
+        let DroppedIds { ids, omitted } = std::mem::take(self);
+        if !ids.is_empty() {
+            fields[key] = ids.into();
+        }
+        if omitted > 0 {
+            fields[format!("{key}_omitted")] = omitted.into();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -229,8 +267,10 @@ struct Inner {
     /// at most one, and it goes out ahead of `items`.
     insert: Option<(u64, String)>,
     dropped: u64,
-    /// Row ids named by kept items dropped since the pump last heard.
-    dropped_row_ids: Vec<String>,
+    /// Rows named by kept items dropped since the pump last heard: those
+    /// the items say are stored, and the others.
+    dropped_stored_ids: DroppedIds,
+    dropped_row_ids: DroppedIds,
     dropped_total: u64,
     next_token: u64,
     attempt: Option<Attempt>,
@@ -266,7 +306,10 @@ impl Inner {
             } else if !keep {
                 return;
             } else if let Some(e) = self.items.pop_front() {
-                self.dropped_row_ids.extend(row_ids(&e.item));
+                match row_ids(&e.item) {
+                    (ids, true) => self.dropped_stored_ids.add(ids),
+                    (ids, false) => self.dropped_row_ids.add(ids),
+                }
             }
         }
         if !keep {
@@ -662,11 +705,9 @@ impl Queue {
         let item = loop {
             if g.dropped > 0 {
                 let n = std::mem::take(&mut g.dropped);
-                let ids = std::mem::take(&mut g.dropped_row_ids);
                 let mut fields = serde_json::json!({ "dropped": n });
-                if !ids.is_empty() {
-                    fields["row_ids"] = ids.into();
-                }
+                g.dropped_row_ids.take_into(&mut fields, "row_ids");
+                g.dropped_stored_ids.take_into(&mut fields, "stored_row_ids");
                 break Item::Sys(sys_line("warn", "audit_queue_events_dropped", &fields));
             }
             if let Some((token, row)) = g.insert.take() {
@@ -887,10 +928,41 @@ mod tests {
         }
         g.push(line("info", &serde_json::json!({})));
         assert!(g.items.iter().all(|e| e.keep));
-        assert!(g.dropped_row_ids.is_empty());
+        assert!(g.dropped_row_ids.ids.is_empty());
         g.push(line("warn", &serde_json::json!({ "row_ids": ["r2"] })));
         g.push(line("warn", &serde_json::json!({ "row_ids": ["r3"] })));
-        assert_eq!(g.dropped_row_ids, ["kept", "s"]);
+        assert_eq!(g.dropped_row_ids.ids, ["kept"]);
+        assert_eq!(g.dropped_stored_ids.ids, ["s"]);
         assert_eq!(g.items.len(), OUTBOX_LIMIT);
+    }
+
+    /// Dropped items carry at most `DROPPED_IDS_LIMIT` row ids of each kind
+    /// into the event and count the rest; ids of stored rows go apart.
+    #[test]
+    fn dropped_row_ids_are_bounded_and_kept_apart() {
+        let mut g = Inner::default();
+        let n = OUTBOX_LIMIT + 6 * DROPPED_IDS_LIMIT;
+        for i in 0..n {
+            let item = match i % 3 {
+                0 => Item::Stored(format!(r#"{{"id":"s{i}"}}"#)),
+                1 => Item::Sys(sys_line("info", "audit_drain_stored_inline", &serde_json::json!({ "row_id": format!("i{i}") }))),
+                _ => Item::Sys(sys_line("error", "audit_drain_dead_letter", &serde_json::json!({ "row_id": format!("d{i}") }))),
+            };
+            g.push(item);
+        }
+        let dropped = n - OUTBOX_LIMIT;
+        assert_eq!(g.dropped as usize, dropped);
+        assert_eq!(g.dropped_row_ids.ids.len() + g.dropped_row_ids.omitted as usize, dropped / 3);
+        assert_eq!(g.dropped_stored_ids.ids.len() + g.dropped_stored_ids.omitted as usize, 2 * dropped / 3);
+        assert_eq!(g.dropped_row_ids.ids.len(), DROPPED_IDS_LIMIT);
+        assert_eq!(g.dropped_stored_ids.ids.len(), DROPPED_IDS_LIMIT);
+        assert!(g.dropped_row_ids.ids.iter().all(|id| id.starts_with('d')));
+        assert!(g.dropped_stored_ids.ids.iter().all(|id| !id.starts_with('d')));
+        let mut fields = serde_json::json!({});
+        g.dropped_row_ids.take_into(&mut fields, "row_ids");
+        g.dropped_stored_ids.take_into(&mut fields, "stored_row_ids");
+        assert_eq!(fields["row_ids_omitted"], dropped / 3 - DROPPED_IDS_LIMIT);
+        assert_eq!(fields["stored_row_ids_omitted"], 2 * dropped / 3 - DROPPED_IDS_LIMIT);
+        assert!(g.dropped_row_ids.ids.is_empty() && g.dropped_stored_ids.omitted == 0);
     }
 }
