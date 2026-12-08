@@ -265,6 +265,27 @@ fn load_applies_the_file_defaults() {
     assert_eq!(out["warnings"][0]["code"], "USER_PII_SEEN");
 }
 
+// yaml gives `KEY:` with nothing after it as null.
+#[test]
+fn load_takes_a_null_as_absent() {
+    let _held = fresh();
+    ok(load("empty.codes.yaml", &json!({"domain": "x", "emitter": null, "codes": null})));
+    assert_eq!(dump(), "");
+    let doc = json!({"domain": "fleet", "emitter": "fleet-service", "codes": {
+        "FLEET_A": null,
+        "FLEET_B": {"description": null, "emitter": null, "severity": null, "retention_class": null,
+                    "high_volume": null, "detail_passthrough_keys": null, "category": "c"}}});
+    ok(load("fleet.codes.yaml", &doc));
+    let bare = json!({"domain": "fleet", "category": "", "action": "", "severity": "info", "description": "",
+                      "emitter": "fleet-service", "id": "FLEET_A", "retention_class": "medium", "high_volume": false,
+                      "pii_in_detail": false, "declared_unused": false, "detail_passthrough_keys": []});
+    assert_eq!(meta_of("FLEET_A"), bare);
+    let mut b = bare;
+    b["id"] = json!("FLEET_B");
+    b["category"] = json!("c");
+    assert_eq!(meta_of("FLEET_B"), b);
+}
+
 #[test]
 fn load_refuses_a_bad_document() {
     let _held = fresh();
@@ -274,14 +295,14 @@ fn load_refuses_a_bad_document() {
         (json!({"domain": ""}), FastenErrorCode::ErrBadJson, "bad.codes.yaml: top-level 'domain' is required (string)"),
         (json!({"domain": 1}), FastenErrorCode::ErrBadJson, "bad.codes.yaml: top-level 'domain' is required (string)"),
         (json!({"domain": "x", "emitter": 3}), FastenErrorCode::ErrBadJson, "bad.codes.yaml: top-level 'emitter' must be a string"),
-        (json!({"domain": "x", "codes": null}), FastenErrorCode::ErrBadJson, "bad.codes.yaml: 'codes' must be a mapping"),
-        (json!({"domain": "x", "codes": {"BAD": null}}), FastenErrorCode::ErrBadJson, "bad.codes.yaml:BAD: entry must be a mapping, got null"),
+        (json!({"domain": "x", "codes": []}), FastenErrorCode::ErrBadJson, "bad.codes.yaml: 'codes' must be a mapping"),
+        (json!({"domain": "x", "codes": {"BAD": "x"}}), FastenErrorCode::ErrBadJson, "bad.codes.yaml:BAD: entry must be a mapping, got string"),
+        (json!({"domain": "x", "codes": {"BAD_SEV": {"severity": 3}}}), FastenErrorCode::ErrBadJson,
+         "bad.codes.yaml:BAD_SEV: severity must be a string"),
         (json!({"domain": "x", "codes": {"BAD_PASS": {"detail_passthrough_keys": "tenant"}}}), FastenErrorCode::ErrBadJson,
          "bad.codes.yaml:BAD_PASS: detail_passthrough_keys must be a list of strings"),
         (json!({"domain": "x", "codes": {"BAD_HV": {"high_volume": "yes"}}}), FastenErrorCode::ErrBadJson,
          "bad.codes.yaml:BAD_HV: high_volume must be a bool"),
-        (json!({"domain": "x", "codes": {"BAD_SEV": {"severity": null}}}), FastenErrorCode::ErrBadJson,
-         "bad.codes.yaml:BAD_SEV: severity must be a string"),
         (json!({"domain": "x", "codes": {"BAD_CODE": {"severity": "huge"}}}), FastenErrorCode::ErrBadJson,
          "bad.codes.yaml: register: code \"BAD_CODE\": severity=\"huge\" is not one of {debug,info,warn,error,critical}"),
         (json!({"domain": "x", "codes": {"lowercase_bad": {}}}), FastenErrorCode::ErrInvalidKey,
@@ -368,6 +389,7 @@ fn a_failed_reload_keeps_the_old_catalog() {
     let bogus = json!({"domain": "fleet", "codes": {"FLEET_NODE_REGISTERED": {"severity": "completely_bogus"}}});
     let other = json!({"domain": "fleet", "codes": {"FLEET_NODE_REGISTERED": {}}});
     let takes_registered = json!({"domain": "extra", "codes": {"EXTRA_PROG": {}}});
+    let without_registered = json!({"domain": "fleet", "codes": {"FLEET_DEPLOY_FAILED": {}}});
     type Case<'a> = (Vec<(&'a str, &'a Value)>, FastenErrorCode, String);
     let cases: Vec<Case> = vec![
         (vec![("fleet.codes.yaml", &bogus)], FastenErrorCode::ErrBadJson,
@@ -376,6 +398,10 @@ fn a_failed_reload_keeps_the_old_catalog() {
          "fleet-v2.codes.yaml:FLEET_NODE_REGISTERED: duplicate code (already declared in fleet.codes.yaml)".into()),
         (vec![("fleet.codes.yaml", &good), ("extra.codes.yaml", &takes_registered)], FastenErrorCode::ErrDuplicateCode,
          "extra.codes.yaml:EXTRA_PROG: duplicate code (already registered programmatically)".into()),
+        (vec![("fleet.codes.yaml", &without_registered), ("fleet-v2.codes.yaml", &other)], FastenErrorCode::ErrDuplicateCode,
+         "fleet-v2.codes.yaml:FLEET_NODE_REGISTERED: duplicate code (already loaded from fleet.codes.yaml)".into()),
+        (vec![("fleet-v2.codes.yaml", &other)], FastenErrorCode::ErrDuplicateCode,
+         "fleet-v2.codes.yaml:FLEET_NODE_REGISTERED: duplicate code (already loaded from fleet.codes.yaml)".into()),
         (vec![("fleet.codes.yaml", &good), ("fleet.codes.yaml", &good)], FastenErrorCode::ErrBadJson,
          "reload: source \"fleet.codes.yaml\" is given twice".into()),
     ];
@@ -389,6 +415,12 @@ fn a_failed_reload_keeps_the_old_catalog() {
     let j = c(r#"{"source": "a", "doc": {}}"#);
     assert_eq!(unsafe { fasten_catalog_reload(j.as_ptr(), null_mut(), null_mut()) }, FastenErrorCode::ErrBadJson);
     assert_eq!(dump(), before);
+
+    // A code moves between documents in two reloads: out of one, then into
+    // the other.
+    ok(reload(&[("fleet.codes.yaml", &without_registered)]));
+    ok(reload(&[("fleet.codes.yaml", &without_registered), ("fleet-v2.codes.yaml", &other)]));
+    assert_eq!(dump(), "EXTRA_PROG,extra,info\nFLEET_DEPLOY_FAILED,fleet,info\nFLEET_NODE_REGISTERED,fleet,info");
 }
 
 // G-d: PII codes.

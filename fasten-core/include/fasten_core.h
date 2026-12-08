@@ -1231,7 +1231,8 @@ FastenErrorCode fasten_register_codes_ex(
  *    "codes": {                      optional object, default {}
  *      "FLEET_NODE_REGISTERED": {"category": "node", "action": "registered"}}}
  *
- * A null document is {}. An entry is an object; an absent field takes
+ * A null document, "codes" or entry is {}, and a null field is taken as
+ * absent. An entry is an object; an absent field takes
  * domain and emitter from the file, category, action and description "",
  * severity "info", retention_class "medium", the bools false and
  * detail_passthrough_keys []. id is always the key. Unknown fields are
@@ -1301,9 +1302,9 @@ FastenErrorCode fasten_catalog_load_doc(
  * @param out_err    Set on error; may be NULL. Free with
  *                   fasten_store_free_str().
  *
- * Codes from register calls are kept. A code in two documents, or held by a
- * register call, fails the reload. On any error the registry keeps the
- * catalog it had. Thread-safe.
+ * Codes from register calls are kept. A code in two documents, held by a
+ * register call, or loaded before from another document, fails the reload.
+ * On any error the registry keeps the catalog it had. Thread-safe.
  */
 FastenErrorCode fasten_catalog_reload(
     const char* docs_json,

@@ -10,8 +10,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 - fasten-core: `fasten_catalog_load_doc` and `fasten_catalog_reload` take
   catalog documents (a codes yaml file parsed to JSON) and apply the file
-  format: a required top-level `domain`, file and per-entry defaults, and
-  refusal of a code declared in two files or in a file and a register call.
+  format: a required top-level `domain`, file and per-entry defaults (a
+  null field, entry or `codes` takes them as if absent), and refusal of a
+  code declared in two files, in a file and a register call, or moved to
+  another file in one reload.
   A reload swaps every file code in one step, keeps register codes, drops
   codes no longer in any file, and on error keeps the catalog it had.
 - fasten-core: `fasten_register_codes_ex` registers and returns the codes as
