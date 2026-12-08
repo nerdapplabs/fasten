@@ -518,6 +518,42 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `Reload` refuses a file that now holds a code added with `Register`, as
   `Load` does.
 
+### Changed: C++ builds its rows and checks its catalog through fasten-core
+
+- C++: `emit` builds its rows with `fasten_row_build`, `codes::load` and
+  `codes::reload` check yaml codes with `fasten_catalog_validate`, request
+  and sentinel ids come from `fasten_mint_id`, and log lines and details are
+  redacted by `fasten_redact_opts` with its size cap and markers, so C++
+  writes what Rust writes. The audit timestamp comes from fasten-core's
+  clock.
+- C++: a `detail`, or a log line with its message and fields, over
+  `FASTEN_MAX_DETAIL_BYTES` (default 64 KiB) is written as the truncation
+  marker (`_truncated`, `_truncated_bytes`, `_max_detail_bytes`,
+  `_summary`), with its JSON types in the row `emit` returns and in
+  `Row::to_json()`. A log line keeps its envelope beside the marker, its
+  message cut to 256 code points, and a message over the cap on its own
+  through `fasten::log` or the spdlog, glog or Boost.Log shim is
+  `"<truncated>"`. A missing, malformed, non-positive or
+  past-int64 value gives the default. The cap holds when fasten-core
+  refuses the redaction options.
+- C++: the message of a `fasten::log` line is redacted, as a shim's is.
+- C++: a log line whose fields fasten-core cannot redact (nesting past its
+  limit) is the unredactable marker (`_redact_failed`, `_summary`) with its
+  envelope.
+- C++: the stdout audit line carries empty `prev_hash` and `hash` and a
+  null `shipped_at`, with its keys sorted and `detail` last.
+- C++: `method("")` stores `"sdk"`.
+- C++: `scheduler::job_run()` mints `sched-<service_id>-<12 hex>`, the form
+  spec/persistent-streams.md section 7 gives.
+- C++: `codes::load` and `codes::reload` errors carry fasten-core's message
+  after the file name (for example `severity="huge" is not one of
+  {debug,info,warn,error,critical}`), and a yaml field of the wrong type is
+  an `AuditCatalogError` naming the file, code and field.
+- C++: `emit` throws `std::invalid_argument` or `std::runtime_error`
+  ("fasten: emit: ...") when fasten-core refuses to build the row.
+  Redaction options fasten-core refuses still give a row with every detail
+  value replaced and a `redact_failed` line.
+
 ### Fixed: fasten-core redaction keeps number tokens and strings as written
 
 - fasten-core: `fasten_redact`, `fasten_redact_full`, `fasten_redact_opts`
