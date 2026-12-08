@@ -991,6 +991,10 @@ struct SysField {
 inline void drainer_sys_log_fields(const std::string& level,
                                    const std::string& event,
                                    const std::vector<SysField>& fields);
+inline void write_redacted_sys_(std::ostream& out,
+                                const std::string& level,
+                                const std::string& event,
+                                const std::vector<std::pair<std::string, std::string>>& json_fields);
 inline Fields redact(const Fields& f, const std::string& code = "");
 inline std::vector<SysField> redact_json_fields_(
     const std::vector<std::pair<std::string, std::string>>& fields);
@@ -1164,7 +1168,7 @@ class CFastenDrainer {
             if (event == "audit_drain_dead_letter" || event == "audit_drain_lost_at_stop") {
                 ++static_cast<CFastenDrainer*>(userdata)->unstored_;
             }
-            drainer_sys_log_fields(level, event, redact_json_fields_(kv));
+            write_redacted_sys_(std::cerr, level, event, kv);
         } catch (...) {}
     }
 
@@ -2004,6 +2008,72 @@ inline void write_sys_line(std::ostream& out,
     write_sys_fields_(out, level, event, sf);
 }
 
+// The first `n` code points of the UTF-8 text `s`.
+inline std::string utf8_prefix_(const std::string& s, std::size_t n) {
+    std::size_t i = 0;
+    for (std::size_t count = 0; i < s.size() && count < n; ++count) {
+        ++i;
+        while (i < s.size() && (static_cast<unsigned char>(s[i]) & 0xC0) == 0x80) ++i;
+    }
+    return s.substr(0, i);
+}
+
+// A sys line's envelope field redacted on its own, as spec
+// persistent-streams §1.3 puts it back beside a marker: text cut to 256 code
+// points, a number, boolean or null as it is, and nothing for an array, an
+// object or a value over the cap alone.
+inline bool sys_envelope_alone_(const std::string& key, const std::string& json,
+                                SysField& out) {
+    for (auto& f : redact_json_fields_({{key, json}})) {
+        if (f.key != key || f.json.empty() || f.json[0] == '[' || f.json[0] == '{') continue;
+        if (f.json[0] == '"') {
+            const std::string text = utf8_prefix_(f.text, 256);
+            out = {key, json_str(text), text};
+        } else {
+            out = f;
+        }
+        return true;
+    }
+    return false;
+}
+
+// Writes a sys line redacted whole: the message, level and fields go to the
+// redactor as one object, so the size cap counts the line. Over the cap, or
+// unredactable, the line is the marker with its envelope put back.
+// `json_fields` are keys and JSON values.
+inline void write_redacted_sys_(std::ostream& out,
+                                const std::string& level,
+                                const std::string& event,
+                                const std::vector<std::pair<std::string, std::string>>& json_fields) {
+    std::vector<std::pair<std::string, std::string>> row{
+        {"level", json_str(level)}, {"event", json_str(event)}};
+    for (const auto& f : json_fields) {
+        if (!sys_envelope_key_(f.first)) row.push_back(f);
+    }
+    std::vector<SysField> fields = redact_json_fields_(row);
+    bool marker = false;
+    for (const auto& f : fields) {
+        if ((f.key == "_truncated" || f.key == "_redact_failed") && f.json == "true") marker = true;
+    }
+    std::string redacted;
+    if (!marker) {
+        std::vector<SysField> rest;
+        for (auto& f : fields) {
+            if (f.key == "event") redacted = f.text;
+            else if (f.key != "level") rest.push_back(std::move(f));
+        }
+        write_sys_fields_(out, level, redacted, rest);
+        return;
+    }
+    SysField put;
+    redacted = sys_envelope_alone_("event", json_str(event), put) ? put.text : "<truncated>";
+    for (const auto& f : json_fields) {
+        if (f.first != "request_id" && f.first != "node_id" && f.first != "logger") continue;
+        if (sys_envelope_alone_(f.first, f.second, put)) fields.push_back(put);
+    }
+    write_sys_fields_(out, level, redacted, fields);
+}
+
 // SDK self-reports go to stderr so a slow stdout reader can't stall them.
 // Redacted like other sys lines: a store error message can quote row values.
 inline void drainer_sys_log(const std::string& level,
@@ -2011,7 +2081,7 @@ inline void drainer_sys_log(const std::string& level,
                             const std::vector<std::pair<std::string, std::string>>& fields) {
     std::vector<std::pair<std::string, std::string>> kv;
     for (const auto& f : fields) kv.push_back({f.first, json_str(f.second)});
-    write_sys_fields_(std::cerr, level, event, redact_json_fields_(kv));
+    write_redacted_sys_(std::cerr, level, event, kv);
 }
 
 inline void drainer_sys_log_fields(const std::string& level,
@@ -2499,16 +2569,12 @@ inline std::vector<Fields> query_api(
 // for query_syslog().
 namespace log {
 
-// The fields go to the redactor as one object, so the size cap counts them
-// together and its marker keeps its JSON types. The message is redacted and
-// capped on its own, as a shim's is.
 inline void _write(const std::string& level, const std::string& event,
                    const Fields& fields)
 {
     std::vector<std::pair<std::string, std::string>> kv;
     for (const auto& f : fields) kv.push_back({f.first, detail_::json_str(f.second)});
-    detail_::write_sys_fields_(std::cout, level, detail_::redact_event_(event),
-                               detail_::redact_json_fields_(kv));
+    detail_::write_redacted_sys_(std::cout, level, event, kv);
 }
 
 inline void debug(const std::string& event, const Fields& f = {}) { _write("debug",    event, f); }

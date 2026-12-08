@@ -177,12 +177,46 @@ void oversize_log_line_keeps_its_envelope() {
     std::cout << "oversize log line keeps its envelope: PASS\n";
 }
 
+// A log line is redacted whole: the message and the fields count toward the
+// cap together, and over it the message is put back cut to 256 code points,
+// or "<truncated>" when it is over the cap on its own.
+void oversize_log_line_is_redacted_whole() {
+    setup();
+    fasten::log::info(std::string(40000, 'e'), {{"f", std::string(40000, 'f')},
+                                                {"logger", "app"}});
+    std::string line = last_line();
+    assert(line.size() < 2048);
+    assert(member(line, "_truncated") == "true");
+    assert(member(line, "event") == "\"" + std::string(256, 'e') + "\"");
+    assert(member(line, "logger") == "\"app\"");
+    assert(member(line, "level") == "\"info\"");
+    assert(member(line, "f") == "<absent>");
+    assert(fasten::query_syslog(1)[0]["event"] == std::string(256, 'e'));
+
+    std::string accented;
+    for (int i = 0; i < 20000; ++i) accented += "\xc3\xa9";
+    fasten::log::warn(accented, {{"f", std::string(40000, 'f')}});
+    std::string cut;
+    for (int i = 0; i < 256; ++i) cut += "\xc3\xa9";
+    assert(fasten::query_syslog(1)[0]["event"] == cut);
+
+    setup("64");
+    fasten::log::info(std::string(200, 'e'), {{"k", "v"}});
+    line = last_line();
+    assert(member(line, "event") == "\"<truncated>\"");
+    assert(member(line, "_truncated") == "true");
+    assert(member(line, "k") == "<absent>");
+    fasten::log::info("tick", {{"k", "v"}});
+    assert(member(last_line(), "event") == "\"tick\"");
+    assert(member(last_line(), "k") == "\"v\"");
+    std::cout << "oversize log line is redacted whole: PASS\n";
+}
+
 // A fasten::log message is redacted and capped as a shim's message is.
 void log_message_is_redacted_and_capped() {
     setup("64");
-    fasten::log::info(std::string(200, 'e'), {{"k", "v"}});
+    fasten::log::info(std::string(200, 'e'));
     assert(member(last_line(), "event") == "\"<truncated>\"");
-    assert(member(last_line(), "k") == "\"v\"");
     assert(fasten::query_syslog(1)[0]["event"] == "<truncated>");
     setup();
     const std::string jwt =
@@ -311,6 +345,7 @@ int main() {
     oversize_pii_detail_keeps_pii_markers();
     bad_cap_values_give_the_default();
     oversize_log_line_keeps_its_envelope();
+    oversize_log_line_is_redacted_whole();
     log_message_is_redacted_and_capped();
     refused_options_keep_the_cap();
     detail_depth_limit();

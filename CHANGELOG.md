@@ -444,18 +444,20 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   redacted by `fasten_redact_opts` with its size cap and markers, so C++
   writes what Rust writes. The audit timestamp comes from fasten-core's
   clock.
-- C++: a `detail`, or the fields of a log line, over
+- C++: a `detail`, or a log line with its message and fields, over
   `FASTEN_MAX_DETAIL_BYTES` (default 64 KiB) is written as the truncation
   marker (`_truncated`, `_truncated_bytes`, `_max_detail_bytes`,
   `_summary`), with its JSON types in the row `emit` returns and in
-  `Row::to_json()`. A log line keeps its envelope beside the marker, and a
-  message over the cap through `fasten::log` or the spdlog, glog or
-  Boost.Log shim is `"<truncated>"`. A missing, malformed, non-positive or
+  `Row::to_json()`. A log line keeps its envelope beside the marker, its
+  message cut to 256 code points, and a message over the cap on its own
+  through `fasten::log` or the spdlog, glog or Boost.Log shim is
+  `"<truncated>"`. A missing, malformed, non-positive or
   past-int64 value gives the default. The cap holds when fasten-core
   refuses the redaction options.
 - C++: the message of a `fasten::log` line is redacted, as a shim's is.
-- C++: log line fields fasten-core cannot redact (nesting past its limit)
-  are the unredactable marker (`_redact_failed`, `_summary`).
+- C++: a log line whose fields fasten-core cannot redact (nesting past its
+  limit) is the unredactable marker (`_redact_failed`, `_summary`) with its
+  envelope.
 - C++: the stdout audit line carries empty `prev_hash` and `hash` and a
   null `shipped_at`, with its keys sorted and `detail` last.
 - C++: `method("")` stores `"sdk"`.
