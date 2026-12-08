@@ -17,17 +17,23 @@ public final class Redactor: @unchecked Sendable {
     private let options: String
 
     /// `extraValuePatterns` are (name, pattern, replacement), the pattern in
-    /// fasten-core's (Rust) regex syntax. One that does not compile is left
-    /// out.
+    /// fasten-core's (Rust) regex syntax. A pattern fasten-core refuses
+    /// (look-around, backreferences) fails closed: its reason goes to
+    /// stderr and every string value this Redactor redacts becomes that
+    /// pattern's replacement.
     public init(
         extraKeys:           [String]                  = [],
         replacement:         String                    = "***",
         extraValuePatterns:  [(String, String, String)] = [],
         checkNumbers:        Bool                      = false
     ) {
-        let patterns = extraValuePatterns
-            .map { ["pattern": $0.1, "replacement": $0.2] }
-            .filter { Redactor.compiles($0) }
+        let patterns = extraValuePatterns.map { name, pattern, replacement in
+            let rule = ["pattern": pattern, "replacement": replacement]
+            guard let reason = Redactor.refusal(rule) else { return rule }
+            fputs("fasten: extra value pattern \"\(name)\" refused, so every string value is "
+                  + "redacted as \"\(replacement)\": \(reason)\n", stderr)
+            return ["pattern": "(?s).+", "replacement": replacement]
+        }
         options = jsonText([
             "extra_keys": extraKeys,
             "replacement": replacement,
@@ -37,9 +43,17 @@ public final class Redactor: @unchecked Sendable {
         ] as [String: Any])
     }
 
-    private static func compiles(_ pattern: [String: String]) -> Bool {
+    // fasten-core's reason for refusing the pattern, or nil when it compiles.
+    private static func refusal(_ pattern: [String: String]) -> String? {
         let opts = jsonText(["extra_value_patterns": [pattern]] as [String: Any])
-        return (try? coreText { out, err in fasten_redact_opts("{}", opts, out, err) }) != nil
+        do {
+            _ = try coreText { out, err in fasten_redact_opts("{}", opts, out, err) }
+            return nil
+        } catch let e as CoreError {
+            return e.message
+        } catch {
+            return "\(error)"
+        }
     }
 
     /// Redacted copy of `dict`, as an audit row's detail.

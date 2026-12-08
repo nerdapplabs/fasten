@@ -461,7 +461,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - Swift: `emit` throws `FastenError` when the service id or node id is
   empty.
 - Swift: `Redactor` extra value patterns use fasten-core's regex syntax
-  (Rust's `regex` crate).
+  (Rust's `regex` crate). A pattern it refuses, such as one with a
+  lookbehind, fails closed: the reason goes to stderr and every string
+  value that `Redactor` redacts becomes the pattern's replacement.
 - Swift: drainer events and `last_error` hold the error's type, as
   spec/drainer-conformance.md asks: a failed store insert reads
   `insert callback returned non-zero rc=1` (`rc=-1` for a
