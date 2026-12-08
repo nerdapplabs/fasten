@@ -55,10 +55,9 @@ severity, shipped_at, source_node_id, target, tenant_id, timestamp, wire_version
   A row sealed earlier with `shipped_at` already set was hashed over that
   value; verifiers MUST accept it when the hash matches with the stored
   `shipped_at` (rendered like `timestamp`) in place of `null`.
-- `pii_in_detail` is **excluded**. The Go wire `Row` has this field; the Python
-  `AuditRow` does not. Both SDKs MUST leave it out of the hash so a Go
-  aggregator can verify a chain sealed in Python. This is a fixed rule, NOT a
-  per-SDK choice.
+- `pii_in_detail` is **excluded**. Every SDK's row carries this field, and
+  every SDK MUST leave it out of the hash, so a chain sealed by one SDK
+  verifies in any other. This is a fixed rule, NOT a per-SDK choice.
 
 ### §1.2 Canonical JSON rendering
 

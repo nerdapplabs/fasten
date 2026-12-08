@@ -63,7 +63,8 @@ fn one_of(key: &str, field: &'static str, value: &str, allowed: &[&str], listed:
 }
 
 /// A codes JSON object as `(key, Meta)` pairs. A key given twice is
-/// `Error::DuplicateInBatch`, where a map would keep the last one. A Meta
+/// `Error::DuplicateInBatch`, where a map would keep the last one; a field
+/// given twice in one Meta is `Error::Json` (`duplicate field`). A Meta
 /// that is not an object, lacks a required field or has a field of the
 /// wrong type is `Error::MetaField`, naming the code and the field; keys
 /// are checked in sorted order.
@@ -71,6 +72,55 @@ pub fn parse_codes(json: &str) -> Result<Vec<(String, Meta)>, Error> {
     struct Codes {
         pairs: Vec<(String, Value)>,
         repeated: Option<String>,
+    }
+    struct MetaValue(Value);
+    impl<'de> Deserialize<'de> for MetaValue {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> serde::de::Visitor<'de> for V {
+                type Value = MetaValue;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a Meta")
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<MetaValue, A::Error> {
+                    let mut obj = serde_json::Map::new();
+                    while let Some(key) = map.next_key::<String>()? {
+                        if obj.contains_key(&key) {
+                            return Err(serde::de::Error::custom(format_args!("duplicate field `{key}`")));
+                        }
+                        let value = map.next_value()?;
+                        obj.insert(key, value);
+                    }
+                    Ok(MetaValue(Value::Object(obj)))
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<MetaValue, A::Error> {
+                    let mut out = Vec::new();
+                    while let Some(v) = seq.next_element()? {
+                        out.push(v);
+                    }
+                    Ok(MetaValue(Value::Array(out)))
+                }
+                fn visit_bool<E>(self, v: bool) -> Result<MetaValue, E> {
+                    Ok(MetaValue(v.into()))
+                }
+                fn visit_i64<E>(self, v: i64) -> Result<MetaValue, E> {
+                    Ok(MetaValue(v.into()))
+                }
+                fn visit_u64<E>(self, v: u64) -> Result<MetaValue, E> {
+                    Ok(MetaValue(v.into()))
+                }
+                fn visit_f64<E>(self, v: f64) -> Result<MetaValue, E> {
+                    Ok(MetaValue(v.into()))
+                }
+                fn visit_str<E>(self, v: &str) -> Result<MetaValue, E> {
+                    Ok(MetaValue(v.into()))
+                }
+                fn visit_unit<E>(self) -> Result<MetaValue, E> {
+                    Ok(MetaValue(Value::Null))
+                }
+            }
+            d.deserialize_any(V)
+        }
     }
     impl<'de> Deserialize<'de> for Codes {
         fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -85,7 +135,8 @@ pub fn parse_codes(json: &str) -> Result<Vec<(String, Meta)>, Error> {
                     let mut out = Codes { pairs: Vec::new(), repeated: None };
                     while let Some(key) = map.next_key::<String>()? {
                         if seen.insert(key.clone()) {
-                            out.pairs.push((key, map.next_value()?));
+                            let MetaValue(value) = map.next_value()?;
+                            out.pairs.push((key, value));
                         } else {
                             // The rest is still read, so text that is not
                             // JSON stays a JSON error.
@@ -274,10 +325,11 @@ pub struct Outcome {
 /// - `emitter`: optional string, the default for each entry (default `""`)
 /// - `codes`: optional object of code key to entry (default `{}`)
 ///
-/// An entry is an object; absent fields take `domain` and `emitter` from the
-/// file, `category`, `action` and `description` `""`, `severity` `"info"`,
-/// `retention_class` `"medium"`, the bools `false` and
-/// `detail_passthrough_keys` `[]`. `id` is always the key. The codes are
+/// A null `codes` or entry is `{}`, and a null field is taken as absent, as
+/// yaml gives `KEY:` with nothing after it. An entry is an object; absent
+/// fields take `domain` and `emitter` from the file, `category`, `action`
+/// and `description` `""`, `severity` `"info"`, `retention_class`
+/// `"medium"`, the bools `false` and `detail_passthrough_keys` `[]`. `id` is always the key. The codes are
 /// then checked as [`check_codes`] checks them for the file's domain.
 fn parse_doc(source: &str, doc: &Value) -> Result<(BTreeMap<String, Meta>, Vec<Warning>), Error> {
     let empty = serde_json::Map::new();
@@ -296,16 +348,19 @@ fn parse_doc(source: &str, doc: &Value) -> Result<(BTreeMap<String, Meta>, Vec<W
         Some(_) => return Err(Error::CatalogDoc(format!("{source}: top-level 'emitter' must be a string"))),
     };
     let codes = match doc.get("codes") {
-        None => &empty,
+        None | Some(Value::Null) => &empty,
         Some(Value::Object(c)) => c,
         Some(_) => return Err(Error::CatalogDoc(format!("{source}: 'codes' must be a mapping"))),
     };
     let mut entries = Vec::with_capacity(codes.len());
     for (code, raw) in codes {
-        let Value::Object(raw) = raw else {
-            return Err(Error::CatalogDoc(format!("{source}:{code}: entry must be a mapping, got {}", json_type(raw))));
+        let mut entry = match raw {
+            Value::Null => serde_json::Map::new(),
+            Value::Object(raw) => raw.clone(),
+            _ => {
+                return Err(Error::CatalogDoc(format!("{source}:{code}: entry must be a mapping, got {}", json_type(raw))));
+            }
         };
-        let mut entry = raw.clone();
         let defaults: [(&str, Value); 11] = [
             ("domain", domain.into()),
             ("category", "".into()),
@@ -320,7 +375,9 @@ fn parse_doc(source: &str, doc: &Value) -> Result<(BTreeMap<String, Meta>, Vec<W
             ("detail_passthrough_keys", Value::Array(Vec::new())),
         ];
         for (field, value) in defaults {
-            entry.entry(field).or_insert(value);
+            if entry.get(field).is_none_or(Value::is_null) {
+                entry.insert(field.to_owned(), value);
+            }
         }
         entry.insert("id".to_owned(), code.as_str().into());
         if let Some((field, fault)) = meta_field_fault(&entry) {
@@ -414,8 +471,9 @@ impl CodeRegistry {
     }
 
     /// Replace every code loaded from documents with the codes of `docs`,
-    /// `(source, document)` pairs, in one step. A code in two documents, or
-    /// held by a register call, is `Error::CatalogDuplicate`; a source given
+    /// `(source, document)` pairs, in one step. A code in two documents, held
+    /// by a register call, or loaded before from another document, is
+    /// `Error::CatalogDuplicate`; a source given
     /// twice is `Error::CatalogDoc`. Codes from register calls are kept;
     /// document codes in none of `docs` are dropped. On error the registry
     /// is left as it was.
@@ -432,8 +490,12 @@ impl CodeRegistry {
                 if let Some((_, other)) = fresh.get(&code) {
                     return Err(Error::CatalogDuplicate(format!("{source}:{code}: duplicate code (already declared in {other})")));
                 }
-                if let Some(origin @ Origin::Register(_)) = self.origins.get(&code) {
-                    return Err(Error::CatalogDuplicate(format!("{source}:{code}: duplicate code ({})", already(origin))));
+                match self.origins.get(&code) {
+                    Some(Origin::Doc(p)) if p == source => {}
+                    Some(origin) => {
+                        return Err(Error::CatalogDuplicate(format!("{source}:{code}: duplicate code ({})", already(origin))));
+                    }
+                    None => {}
                 }
                 fresh.insert(code, (meta, source.as_str()));
             }
@@ -678,6 +740,16 @@ mod tests {
         assert!(matches!(&err, Err(Error::DuplicateInBatch(k)) if k == "A_X"), "{err:?}");
         assert!(matches!(parse_codes(&format!(r#"{{"A_X":{one},"A_X":{one},"#)), Err(Error::Json(_))));
         assert!(matches!(parse_codes("[]"), Err(Error::Json(_))));
+    }
+
+    #[test]
+    fn parse_codes_refuses_a_repeated_field_in_one_meta() {
+        let err = parse_codes(
+            r#"{"USER_X":{"domain":"user","category":"c","action":"a","severity":"info","severity":"error","description":"d","emitter":"e"}}"#,
+        );
+        assert!(matches!(&err, Err(Error::Json(e)) if e.to_string().contains("duplicate field `severity`")), "{err:?}");
+        let err = parse_codes(r#"{"USER_X":[1,{"a":1}],"USER_Y":true,"USER_Z":null}"#);
+        assert!(matches!(&err, Err(Error::MetaField(k, m)) if k == "USER_X" && m == "Meta must be an object, got array"), "{err:?}");
     }
 
     #[test]

@@ -23,15 +23,10 @@ def _meta(**overrides):
     return Meta(**base)
 
 
-def _clear(*codes):
-    for c in codes:
-        _registry.pop(c, None)
-
-
 # Retention forced to SHORT at registration
 
-def test_pii_forces_retention_short_with_warning(caplog):
-    _clear("PII_LONG_OVERRIDE")
+def test_pii_forces_retention_short_with_warning(caplog, drop_codes):
+    drop_codes("PII_LONG_OVERRIDE")
     with caplog.at_level(logging.WARNING, logger="fasten"):
         register("pii", {
             "PII_LONG_OVERRIDE": _meta(
@@ -48,8 +43,8 @@ def test_pii_forces_retention_short_with_warning(caplog):
     ), "expected WARNING about forced retention override"
 
 
-def test_pii_already_short_no_warning(caplog):
-    _clear("PII_ALREADY_SHORT")
+def test_pii_already_short_no_warning(caplog, drop_codes):
+    drop_codes("PII_ALREADY_SHORT")
     with caplog.at_level(logging.WARNING, logger="fasten"):
         register("pii", {
             "PII_ALREADY_SHORT": _meta(
@@ -65,8 +60,8 @@ def test_pii_already_short_no_warning(caplog):
     assert pii_warnings == []
 
 
-def test_non_pii_code_unaffected():
-    _clear("NON_PII_LONG")
+def test_non_pii_code_unaffected(drop_codes):
+    drop_codes("NON_PII_LONG")
     register("pii", {
         "NON_PII_LONG": _meta(
             domain="pii",
@@ -79,8 +74,8 @@ def test_non_pii_code_unaffected():
 
 # detail replaced on emit
 
-def test_emit_force_redacts_pii_detail(initialized):
-    _clear("PII_VIEWED")
+def test_emit_force_redacts_pii_detail(initialized, drop_codes):
+    drop_codes("PII_VIEWED")
     register("pii", {
         "PII_VIEWED": _meta(
             domain="pii",
@@ -100,8 +95,8 @@ def test_emit_force_redacts_pii_detail(initialized):
     assert row.detail["_pii_in_detail"] is True
 
 
-def test_emit_pii_passthrough_keys(initialized):
-    _clear("PII_PARTIAL")
+def test_emit_pii_passthrough_keys(initialized, drop_codes):
+    drop_codes("PII_PARTIAL")
     register("pii", {
         "PII_PARTIAL": _meta(
             domain="pii",
@@ -123,9 +118,9 @@ def test_emit_pii_passthrough_keys(initialized):
     assert "api_key" not in row.detail
 
 
-def test_emit_pii_passthrough_redacts_secret_keys(initialized):
+def test_emit_pii_passthrough_redacts_secret_keys(initialized, drop_codes):
     """A passthrough key value is still scrubbed by the secret-key redactor."""
-    _clear("PII_PASSTHROUGH_SECRET")
+    drop_codes("PII_PASSTHROUGH_SECRET")
     register("pii", {
         "PII_PASSTHROUGH_SECRET": _meta(
             domain="pii",
@@ -142,8 +137,8 @@ def test_emit_pii_passthrough_redacts_secret_keys(initialized):
     assert row.detail["api_key"] == "***"
 
 
-def test_emit_pii_passthrough_cannot_replace_the_markers(initialized):
-    _clear("PII_MARKER_KEYS")
+def test_emit_pii_passthrough_cannot_replace_the_markers(initialized, drop_codes):
+    drop_codes("PII_MARKER_KEYS")
     register("pii", {
         "PII_MARKER_KEYS": _meta(
             domain="pii",
@@ -160,9 +155,9 @@ def test_emit_pii_passthrough_cannot_replace_the_markers(initialized):
     assert row.detail == {"region": "MH", "_redacted": "***", "_pii_in_detail": True}
 
 
-def test_emit_non_pii_redacts_only_secret_keys(initialized):
+def test_emit_non_pii_redacts_only_secret_keys(initialized, drop_codes):
     """Non-PII code: detail is preserved except for secret-key matches."""
-    _clear("NON_PII_BASIC")
+    drop_codes("NON_PII_BASIC")
     register("nonpii", {
         "NON_PII_BASIC": _meta(domain="nonpii"),
     })
@@ -180,9 +175,9 @@ def test_emit_non_pii_redacts_only_secret_keys(initialized):
 
 # Marker in the detail payload (there is no wire column)
 
-def test_pii_detail_marker_present_in_detail(initialized):
+def test_pii_detail_marker_present_in_detail(initialized, drop_codes):
     """PII rows carry _pii_in_detail: True in the detail payload."""
-    _clear("PII_FLAG_ROW")
+    drop_codes("PII_FLAG_ROW")
     register("pii", {
         "PII_FLAG_ROW": _meta(
             domain="pii",
@@ -194,8 +189,8 @@ def test_pii_detail_marker_present_in_detail(initialized):
     assert row.detail.get("_redacted") == "***"
 
 
-def test_non_pii_row_has_no_pii_marker_in_detail(initialized):
-    _clear("NORMAL_ROW")
+def test_non_pii_row_has_no_pii_marker_in_detail(initialized, drop_codes):
+    drop_codes("NORMAL_ROW")
     register("nonpii", {
         "NORMAL_ROW": _meta(domain="nonpii"),
     })

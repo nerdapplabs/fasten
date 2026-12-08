@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
 Generate the enum constants in each SDK, and the redact patterns in the
-Python, Go and Rust SDKs, from spec/row-schema.json, between the FASTEN
-GENERATED markers.
+Go and Rust SDKs, from spec/row-schema.json, between the FASTEN GENERATED
+markers.
 
 Usage:
     python spec/codegen.py --write   update adapter files in place
@@ -111,12 +111,7 @@ def gen_python(spec: dict) -> str:
         L.append("    def __str__(self) -> str: return self.value")
         L.append("")
 
-    r = redact(spec)
-    L.append(f'_REDACT_REPLACEMENT = {r["replacement"]!r}')
-    L.append("_REDACT_PATTERNS = (")
-    for p in r["patterns"]:
-        L.append(f'    {p!r},')
-    L.append(")")
+    L.append(f'_REDACT_REPLACEMENT = {redact(spec)["replacement"]!r}')
     return "\n".join(L)
 
 

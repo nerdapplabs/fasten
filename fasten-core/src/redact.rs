@@ -624,8 +624,9 @@ pub struct RedactOptions {
     /// Parse the input as a row's detail, one level down inside its row, so
     /// a detail this redacts is one a row holds and stores.
     pub detail:               bool,
-    /// For a sys or api row over `max_bytes`: the fields put back beside
-    /// the truncation marker (spec/persistent-streams.md section 1.3).
+    /// For a sys or api row over `max_bytes` or that cannot be redacted: the
+    /// fields put back beside its marker (spec/persistent-streams.md
+    /// section 1.3).
     #[serde(deserialize_with = "envelope_keys")]
     pub envelope:             Option<Vec<String>>,
 }
@@ -705,7 +706,7 @@ fn redact_opts(input: &str, opts: &RedactOptions, parse: Parse) -> Result<(Strin
     let cap = opts.max_bytes.map(MaxBytes::get);
     let (out, marker) = redact_once(input, cap, opts.unredactable_marker, &redactor, parse)?;
     match (&opts.envelope, marker) {
-        (Some(keys), Marker::Truncated) if out.starts_with('{') => {
+        (Some(keys), Marker::Truncated | Marker::Unredactable) if out.starts_with('{') => {
             let single = |text: &str| redact_once(text, cap, opts.unredactable_marker, &redactor, parse);
             Ok((keep_envelope(input, keys, &out, single), marker))
         }
@@ -736,11 +737,11 @@ fn redact_once(
     }
 }
 
-/// `marker`, the truncation marker for the row `input`, with the `keys`
-/// the row has put back before it, as spec/persistent-streams.md section
-/// 1.3 has them: each redacted on its own by `single`, text cut to
-/// [`ENVELOPE_TEXT_MAX`] code points, a number, boolean or null as it is,
-/// anything else left out. An `event` left out is
+/// `marker`, the truncation or unredactable marker for the row `input`,
+/// with the `keys` the row has put back before it, as
+/// spec/persistent-streams.md section 1.3 has them: each redacted on its
+/// own by `single`, text cut to [`ENVELOPE_TEXT_MAX`] code points, a
+/// number, boolean or null as it is, anything else left out. An `event` left out is
 /// [`ENVELOPE_EVENT_TRUNCATED`]. The marker's own fields win.
 fn keep_envelope(
     input: &str,
@@ -764,7 +765,7 @@ fn keep_envelope(
             _ => return marker.to_owned(),
         },
     };
-    let marker_keys = ["_truncated", "_truncated_bytes", "_max_detail_bytes", "_summary"];
+    let marker_keys = ["_truncated", "_truncated_bytes", "_max_detail_bytes", "_summary", "_redact_failed"];
     let mut head: Vec<String> = Vec::new();
     let mut seen: Vec<&str> = Vec::new();
     for key in keys {

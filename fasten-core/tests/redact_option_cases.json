@@ -90,11 +90,11 @@
       "marker":   "truncated"
     },
     {
-      "name":     "envelope_unredactable_row_is_the_marker_alone",
+      "name":     "envelope_kept_beside_the_unredactable_marker",
       "group":    "envelope",
       "options":  {"max_bytes": 100000, "envelope": "sys", "unredactable_marker": true},
       "input_text": "{\"timestamp\":\"2026-12-07T10:00:00.000000Z\",\"level\":\"info\",\"event\":\"user signed in\",\"service_id\":\"auth\",\"node_id\":\"n1\",\"request_id\":\"0123456789ab\",\"logger\":\"app.auth\",\"user\":\"u-42\",\"password\":\"hunter2\",\"blob\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":1}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}",
-      "expected": {"_redact_failed": true, "_summary": "<unredactable>"},
+      "expected": {"timestamp": "2026-12-07T10:00:00.000000Z", "level": "info", "event": "user signed in", "service_id": "auth", "node_id": "n1", "request_id": "0123456789ab", "logger": "app.auth", "_redact_failed": true, "_summary": "<unredactable>"},
       "marker":   "unredactable"
     },
     {
