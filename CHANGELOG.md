@@ -83,15 +83,24 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 - Python: `FASTEN_REDACT_KEYS`, `FASTEN_REDACT_REPLACEMENT`,
   `FASTEN_REDACT_NUMBERS` and `FASTEN_MAX_DETAIL_BYTES` are read by
-  fasten-core. A `Redactor` built without `extra_keys` also redacts the
-  keys in `FASTEN_REDACT_KEYS`, and a `FASTEN_MAX_DETAIL_BYTES` from 2^63 to
-  2^64 - 1 is the cap.
+  fasten-core. A `Redactor` built without `extra_keys`, `replacement` or
+  `check_numbers` takes that setting from `FASTEN_REDACT_KEYS`,
+  `FASTEN_REDACT_REPLACEMENT` or `FASTEN_REDACT_NUMBERS`, and its
+  `with_extra_keys` copy keeps the keys from `FASTEN_REDACT_KEYS`. A
+  `FASTEN_MAX_DETAIL_BYTES` from 2^63 to 2^64 - 1 is the cap.
+- Python: `init` raises `RuntimeError: redact config: FASTEN_REDACT_KEYS is
+  not valid UTF-8` (or `FASTEN_REDACT_REPLACEMENT`) when that variable is
+  not valid UTF-8.
+- Python: a sys or api line that cannot be redacted keeps its envelope
+  beside the unredactable marker, as a line over the size cap does.
 - Python: `fasten.codes.register()` names a field of the wrong type as
   `register: code "X": <field> must be ...`, and refuses a code a catalog
   file holds with `register: duplicate code "X" (already loaded from
   <file>)`.
 - Python: a catalog file whose top-level `emitter` is not a string is
-  refused, and an empty `emitter:` is `""`.
+  refused, and an empty `emitter:` is `""`. A null field, entry or `codes`
+  takes the defaults as if absent, so a null `detail_passthrough_keys` is
+  no passthrough keys.
 - Python: the audit queue is a fasten-core queue in pull mode. Rows are
   stored on a `fasten-queue` thread, and the sys events of a failed insert
   carry the exception's class name as the error.
