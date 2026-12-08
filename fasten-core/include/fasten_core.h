@@ -1098,17 +1098,19 @@ FastenErrorCode fasten_redact_full(
  * (spec/persistent-streams.md section 1.3): an array of field names, or
  * "sys" (timestamp, level, event, service_id, node_id, request_id, logger)
  * or "api" (timestamp, method, path, status, duration_ms, request_id).
- * When in_json is an object over max_bytes, each listed field the row has
- * is redacted on its own, as {"field": value} with these same options, and
- * put back before the truncation marker: text cut to 256 code points (an
- * unpaired surrogate counts as one), a number, boolean or null as it is,
- * anything else, or a field that is itself over max_bytes or cannot be
- * redacted, left out. An "event" left out is "<truncated>". Fields come
- * in the order listed, then the marker's own fields, which win over a
- * listed field of the same name. A field nested past the depth limit does
- * not cost the row its envelope. The option changes nothing for input
- * within max_bytes, input that is not an object, or input that gives the
- * unredactable marker.
+ * When in_json is an object over max_bytes, or an object that gives the
+ * unredactable marker (a NaN, a value nested past the depth limit), each
+ * listed field the row has is redacted on its own, as {"field": value}
+ * with these same options, and put back before the marker: text cut to
+ * 256 code points (an unpaired surrogate counts as one), a number, boolean
+ * or null as it is, anything else, or a field that is itself over
+ * max_bytes or cannot be redacted, left out. An "event" left out is
+ * "<truncated>". Fields come in the order listed, then the marker's own
+ * fields, which win over a listed field of the same name. A field nested
+ * past the depth limit does not cost the row its envelope. The option
+ * changes nothing for input that redacts within max_bytes, input that is
+ * not an object, or text whose members cannot be read (unredactable
+ * marker alone).
  *
  * An unknown field is an error.
  *
@@ -1140,7 +1142,8 @@ FastenErrorCode fasten_redact_opts(
 /** fasten_redact_opts_marked: out_json is the truncation marker (with an
  *  envelope when one was asked for). */
 #define FASTEN_REDACT_MARKER_TRUNCATED    1
-/** fasten_redact_opts_marked: out_json is the unredactable marker. */
+/** fasten_redact_opts_marked: out_json is the unredactable marker (with
+ *  an envelope when one was asked for). */
 #define FASTEN_REDACT_MARKER_UNREDACTABLE 2
 
 /**

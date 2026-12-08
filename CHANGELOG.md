@@ -12,7 +12,7 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `FASTEN_MAX_DETAIL_BYTES` at each call (an optional `+` and digits for 1
   to 2^64 - 1 after trimming whitespace; anything else is 65536), and
   `"envelope"` (`"sys"`, `"api"` or a list of fields), which keeps a sys
-  or api row's envelope beside the truncation marker as
+  or api row's envelope beside the truncation or unredactable marker as
   `spec/persistent-streams.md` section 1.3 has it.
 - fasten-core: `fasten_redact_config` resolves a host's explicit
   redaction settings over `FASTEN_REDACT_KEYS`,
