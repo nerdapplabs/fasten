@@ -77,11 +77,26 @@ def _safe_str(value: Any) -> str:
         return "<str failed>"
 
 
-def _str_keys(value: Any) -> Any:
+class EqualTextKeys(Exception):
+    """Two keys of one dict in a detail are the same as text (``1`` and
+    ``"1"`` are both ``"1"``)."""
+
+    def __init__(self, key: str) -> None:
+        super().__init__(key)
+        self.key = key
+
+
+def _str_keys(value: Any, *, unique: bool = False) -> Any:
     if isinstance(value, dict):
-        return {_safe_str(k): _str_keys(v) for k, v in value.items()}
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            text = _safe_str(k)
+            if unique and text in out:
+                raise EqualTextKeys(text)
+            out[text] = _str_keys(v, unique=unique)
+        return out
     if isinstance(value, (list, tuple)):
-        return [_str_keys(v) for v in value]
+        return [_str_keys(v, unique=unique) for v in value]
     return value
 
 
@@ -110,14 +125,15 @@ def encode_detail(value: Any) -> str:
     """``value`` as JSON text for core, with keys and values JSON cannot
     encode taken through str(). A value that cannot be encoded at all (it
     contains itself, or is nested too deep to encode) is the unredactable
-    marker."""
+    marker. Raises EqualTextKeys when str() makes two keys of one dict the
+    same."""
     try:
         return json.dumps(value)
     except RecursionError:
         pass
     except (TypeError, ValueError):
         try:
-            return json.dumps(_str_keys(value), default=_safe_str)
+            return json.dumps(_str_keys(value, unique=True), default=_safe_str)
         except (TypeError, ValueError, RecursionError):
             pass
     return json.dumps(_unredactable_marker(value))
@@ -131,16 +147,11 @@ def _has_non_str_key(value: Any) -> bool:
     return False
 
 
-class _EqualKeys(Exception):
-    def __init__(self, key: str) -> None:
-        self.key = key
-
-
 def _no_equal_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for k, v in pairs:
         if k in out:
-            raise _EqualKeys(k)
+            raise EqualTextKeys(k)
         out[k] = v
     return out
 
@@ -153,7 +164,7 @@ def equal_text_key(value: Any, text: str) -> Optional[str]:
         if not _has_non_str_key(value):
             return None
         json.loads(text, object_pairs_hook=_no_equal_keys)
-    except _EqualKeys as e:
+    except EqualTextKeys as e:
         return e.key
     except RecursionError:
         # Deeper than core takes a detail, so it is the unredactable marker.

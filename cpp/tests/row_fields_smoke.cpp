@@ -60,8 +60,9 @@ void sys_rows_carry_the_engine_tenant() {
 void scheduler_mints_sched_ids() {
     reset_state();
     auto scope = fasten::scheduler::job_run();
-    assert(starts_with(scope.id(), "sched-"));
-    std::cout << "sched- prefix: PASS\n";
+    assert(starts_with(scope.id(), "sched-svc-"));
+    assert(scope.id().size() == std::string("sched-svc-").size() + 12);
+    std::cout << "sched-<service>- prefix: PASS\n";
 }
 
 void emit_leaves_seq_to_the_store_and_stamps_canonical_time() {

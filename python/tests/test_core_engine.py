@@ -6,6 +6,7 @@ import importlib.util
 import json
 import re
 import textwrap
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -13,7 +14,7 @@ import pytest
 import fasten
 from fasten import core_ffi
 from fasten.codes import AuditCatalogError, Meta, RetentionClass, Severity, register
-from fasten.context import mint_sentinel
+from fasten.context import mint_sentinel, with_request_id
 from fasten.redact import Redactor
 
 _REPO = Path(__file__).resolve().parents[2]
@@ -159,6 +160,44 @@ def test_a_detail_with_keys_equal_as_text_is_refused(detail):
     fasten.init(service_id="svc", node_id="n")
     with pytest.raises(ValueError, match=r"^emit: detail has two keys that are both"):
         fasten.emit(code="USER_CREATED", target="u-1", detail=detail)
+
+
+@pytest.mark.parametrize("detail", [
+    {1: "a", "1": "b", "at": datetime(2026, 1, 1)},
+    {"n": {1: "a", "1": "b", "at": datetime(2026, 1, 1)}},
+    {"l": [{None: 1, "None": 2, "at": object()}]},
+])
+def test_keys_equal_as_text_are_refused_when_a_value_needs_str(detail):
+    fasten.init(service_id="svc", node_id="n")
+    with pytest.raises(ValueError, match=r"^emit: detail has two keys that are both"):
+        fasten.emit(code="USER_CREATED", target="u-1", detail=detail)
+
+
+_TEXT_FIELDS = ("target", "actor", "actor_kind", "method")
+
+
+@pytest.mark.parametrize("mode", ["stdout", "queue", "raise"])
+@pytest.mark.parametrize("field", [*_TEXT_FIELDS, "request_id",
+                                   "source_node_id", "tenant_id"])
+def test_a_lone_surrogate_in_a_text_field_is_kept_as_replacement(
+        field, mode, mem_store, capsys):
+    bad, good = "a\ud800b", "a\ufffdb"
+    init: dict = {"service_id": "svc", "node_id": "n", "tenant_id": "t"}
+    init_name = {"source_node_id": "node_id"}.get(field, field)
+    if init_name in init:
+        init[init_name] = bad
+    if mode != "stdout":
+        init.update(audit_store=mem_store, audit_store_failure_strategy=mode)
+    fasten.init(**init)
+    capsys.readouterr()
+    args = {f: bad for f in _TEXT_FIELDS if f == field}
+    with with_request_id(bad if field == "request_id" else None):
+        row = fasten.emit(code="USER_CREATED", **{"target": "u-1", **args})
+    assert fasten.flush()
+    assert getattr(row, field) == good
+    assert _stdout_rows(capsys)[-1][field] == good
+    if mode != "stdout":
+        assert [getattr(r, field) for r in mem_store.query() if r.id == row.id] == [good]
 
 
 def _self_containing():

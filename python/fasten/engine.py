@@ -32,7 +32,7 @@ from .chain import ChainInputError, ChainVerifyResult, seal, verify_chain
 from .codes import Severity, meta_of
 from .context import current_request_id
 from .errors import describe_error
-from .redact import Redactor, encode_detail, equal_text_key
+from .redact import EqualTextKeys, Redactor, encode_detail, equal_text_key
 from .transport.stdout import StdoutTransport
 
 # The chain helpers live in fasten.chain; re-exported here for existing imports.
@@ -286,6 +286,16 @@ def _settle_failure(exc: BaseException) -> dict[str, Any]:
 def _ms(seconds: float) -> int:
     # Rounded up: fasten-core reads 0 ms as no timeout.
     return max(1, math.ceil(seconds * 1000))
+
+
+def _well_formed(text: str) -> str:
+    """``text`` with each lone surrogate (os.fsdecode makes them) as U+FFFD,
+    since core refuses a row whose text fields have no UTF-8 form."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    return text
 
 
 class Engine:
@@ -832,8 +842,15 @@ class Engine:
         request_id = current_request_id()
         if request_id:
             fields["request_id"] = request_id
-        detail_json = encode_detail(detail)
-        key = equal_text_key(detail, detail_json)
+        for name, value in fields.items():
+            if isinstance(value, str):
+                fields[name] = _well_formed(value)
+        try:
+            detail_json = encode_detail(detail)
+        except EqualTextKeys as e:
+            key: Optional[str] = e.key
+        else:
+            key = equal_text_key(detail, detail_json)
         if key is not None:
             raise ValueError(f"emit: detail has two keys that are both {key!r} as text")
         # Spliced in as text: core reads the detail as written.
