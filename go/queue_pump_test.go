@@ -356,3 +356,167 @@ func TestQueueFlushWaitsForTheSealedLineOfASettledRow(t *testing.T) {
 	}
 	t.Fatal("no sealed line once Flush returned")
 }
+
+// A store that panics on a row the queue refused at its close still has
+// the row's token settled, so the close finishes and the emit returns.
+func TestQueueInlineStoreThatPanicsSettlesItsToken(t *testing.T) {
+	registerTestCodes(t)
+	resetGlobals(t)
+	store := newFlakyStore(t, 0)
+	store.gate = make(chan struct{})
+	initQueue(t, store, Config{QueueCapacity: 1})
+	first := emitN(t, 1)[0] // the held row takes the only slot
+	store.mu.Lock()
+	store.panicIf = func(r Row) bool { return r.ID != first.ID }
+	store.mu.Unlock()
+	submitting := make(chan struct{})
+	testHookEnqueue = func() { close(submitting) }
+	t.Cleanup(func() { testHookEnqueue = nil })
+	emitted := make(chan any, 1)
+	go func() {
+		defer func() { emitted <- recover() }()
+		emitN(t, 1)
+	}()
+	<-submitting
+	testHookEnqueue = nil
+	time.Sleep(50 * time.Millisecond) // the emit waits for the slot
+	closed := make(chan struct{})
+	go func() { defer close(closed); Default.Close(5 * time.Second) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for len(sysEvents(t, "audit_drain_abandoned")) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	close(store.gate)
+	if p := <-emitted; p != nil {
+		t.Fatalf("Emit panicked: %v", p)
+	}
+	select {
+	case <-closed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close did not return: the refused row's token was never settled")
+	}
+	if ev := sysEvents(t, "audit_sync_fallback_failed"); len(ev) != 1 {
+		t.Fatalf("sync fallback failed events = %v, want one", ev)
+	}
+}
+
+// Close keeps within its timeout while the queue's sealed output is
+// blocked; the pump writes the line once the output returns.
+func TestQueueCloseKeepsItsBoundWhileSealedOutputIsBlocked(t *testing.T) {
+	for _, kind := range []struct {
+		name  string
+		store func(t *testing.T) AuditRepository
+	}{
+		{"core store", func(t *testing.T) AuditRepository {
+			return fileSQLiteStore(t, filepath.Join(t.TempDir(), "audit.db"), "fasten_audit")
+		}},
+		{"custom store", func(t *testing.T) AuditRepository { return newFlakyStore(t, 0) }},
+	} {
+		t.Run(kind.name, func(t *testing.T) {
+			registerTestCodes(t)
+			resetGlobals(t)
+			blocked, unblock := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			output := func(line string) {
+				var m map[string]any
+				if json.Unmarshal([]byte(line), &m) == nil && m["shape"] == "audit" && m["hash"] != "" {
+					once.Do(func() { close(blocked) })
+					<-unblock
+				}
+			}
+			initQueue(t, kind.store(t), Config{Output: output})
+			t.Cleanup(func() { close(unblock) })
+			emitN(t, 1)
+			<-blocked
+			start := time.Now()
+			Default.Close(25 * time.Millisecond)
+			if took := time.Since(start); took > 500*time.Millisecond {
+				t.Fatalf("Close(25ms) took %v", took)
+			}
+		})
+	}
+}
+
+// Flush and Close after two re-inits wait for the sealed lines of the
+// first queue's rows as well as the second's.
+func TestQueueFlushAndCloseAfterTwoReinitsCoverEveryReplacedQueue(t *testing.T) {
+	for _, finish := range []struct {
+		name string
+		call func() bool
+	}{
+		{"Flush", func() bool { return Flush(10 * time.Second) }},
+		{"Close", func() bool { return Default.Close(10 * time.Second) }},
+	} {
+		t.Run(finish.name, func(t *testing.T) {
+			registerTestCodes(t)
+			resetGlobals(t)
+			store := fileSQLiteStore(t, filepath.Join(t.TempDir(), "audit.db"), "fasten_audit")
+			sink := &lineSink{}
+			output := func(line string) {
+				var m map[string]any
+				if json.Unmarshal([]byte(line), &m) == nil && m["shape"] == "audit" && m["hash"] != "" {
+					time.Sleep(10 * time.Millisecond)
+				}
+				sink.write(line)
+			}
+			initQueue(t, store, Config{Output: output})
+			rows := emitN(t, 30)
+			initQueue(t, store, Config{Output: output})
+			initQueue(t, store, Config{Output: output})
+			if !finish.call() {
+				t.Fatalf("%s returned false", finish.name)
+			}
+			sealed := map[any]bool{}
+			for _, m := range auditLines(t, sink) {
+				if m["hash"] != "" {
+					sealed[m["id"]] = true
+				}
+			}
+			for _, r := range rows {
+				if !sealed[r.ID] {
+					t.Fatalf("%d of %d sealed lines written when %s returned", len(sealed), len(rows), finish.name)
+				}
+			}
+		})
+	}
+}
+
+// ctxStore is a custom store whose insert waits for its context.
+type ctxStore struct {
+	*SQLiteStore
+	entered  chan struct{}
+	returned chan struct{}
+}
+
+func (s *ctxStore) AllocateAndInsertOriginated(ctx context.Context, row Row) (Row, error) {
+	close(s.entered)
+	<-ctx.Done()
+	close(s.returned)
+	return row, ctx.Err()
+}
+
+// A re-init cancels the replaced queue's context once fasten-core's
+// retirement of it is over, so an insert blocked in a store that heeds it
+// returns.
+func TestQueueReinitCancelsTheReplacedQueuesContextAfterRetirement(t *testing.T) {
+	registerTestCodes(t)
+	resetGlobals(t)
+	old := &ctxStore{
+		SQLiteStore: fileSQLiteStore(t, filepath.Join(t.TempDir(), "old.db"), "fasten_audit"),
+		entered:     make(chan struct{}),
+		returned:    make(chan struct{}),
+	}
+	initQueue(t, old, Config{QueueDrainMaxAttempts: 1})
+	emitN(t, 1)
+	<-old.entered
+	start := time.Now()
+	initQueue(t, newFlakyStore(t, 0), Config{})
+	select {
+	case <-old.returned:
+		if took := time.Since(start); took < queueRetireTimeout-time.Second {
+			t.Fatalf("the old insert was cancelled after %v, before the retirement ended", took)
+		}
+	case <-time.After(queueRetireTimeout + 3*time.Second):
+		t.Fatal("the old queue's insert is still blocked after its retirement")
+	}
+}

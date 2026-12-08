@@ -50,12 +50,16 @@ type auditQueue struct {
 	wake    chan struct{}
 	closing atomic.Bool
 	nexts   atomic.Int64 // fasten_queue_next calls made
-	// replaced is the queue this one replaced until its pump is done; core
-	// retires it meanwhile, and may report on this queue.
-	replaced atomic.Pointer[auditQueue]
+	// replaced are the queues this one replaced, directly or through the
+	// queue it replaced, whose pumps were not done at open. Core retires
+	// them meanwhile, and its flush and close of this queue cover them.
+	replaced atomic.Pointer[[]*auditQueue]
 	// inserts counts the pull-mode inserts handed out whose sealed line is
 	// not written yet.
 	inserts atomic.Int64
+	// storing counts the pull-mode inserts whose store call has not been
+	// settled.
+	storing atomic.Int64
 
 	// waiters wait for the pump to find the outbox empty (caughtUp).
 	// sealed is closed once the last insert handed out has written its
@@ -75,6 +79,9 @@ const (
 	// replaced queue's retirement can send an item without a call that
 	// wakes it: its install-incomplete event, just as its pump is done.
 	pumpIdleWait = 5 * time.Second
+	// queueRetireTimeout is fasten-core's retirement of a replaced queue:
+	// a flush of up to 5 s, then a close within 2 s.
+	queueRetireTimeout = 7 * time.Second
 )
 
 func openQueue(e *Engine, store AuditRepository, config map[string]any, old *auditQueue) (*auditQueue, error) {
@@ -91,7 +98,8 @@ func openQueue(e *Engine, store AuditRepository, config map[string]any, old *aud
 	var replaces C.uint64_t
 	if old != nil {
 		replaces = old.id
-		q.replaced.Store(old)
+		chain := append(old.retiring(), old)
+		q.replaced.Store(&chain)
 	}
 	var c *coreAudit
 	switch s := store.(type) {
@@ -134,6 +142,9 @@ func openQueue(e *Engine, store AuditRepository, config map[string]any, old *aud
 		// Core closes it on a thread of its own, which wakes no pump.
 		old.closing.Store(true)
 		old.poke()
+		// Core gives up on the old queue's rows after its retirement; an
+		// insert still blocked in a store that heeds its context returns.
+		time.AfterFunc(queueRetireTimeout, old.cancel)
 	}
 	go q.pump()
 	return q, nil
@@ -155,19 +166,27 @@ func (q *auditQueue) poke() {
 	}
 }
 
-// retiring is the queue this one replaced while its pump is not done.
-func (q *auditQueue) retiring() *auditQueue {
-	old := q.replaced.Load()
-	if old == nil {
+// retiring is the queues this one replaced whose pumps are not done.
+func (q *auditQueue) retiring() []*auditQueue {
+	p := q.replaced.Load()
+	if p == nil {
 		return nil
 	}
-	select {
-	case <-old.done:
-		q.replaced.CompareAndSwap(old, nil)
-		return nil
-	default:
-		return old
+	var live []*auditQueue
+	for _, old := range *p {
+		select {
+		case <-old.done:
+		default:
+			live = append(live, old)
+		}
 	}
+	switch {
+	case len(live) == 0:
+		q.replaced.CompareAndSwap(p, nil)
+	case len(live) < len(*p):
+		q.replaced.CompareAndSwap(p, &live)
+	}
+	return live
 }
 
 // busy reports whether core may hand the pump an item no call of the
@@ -178,7 +197,7 @@ func (q *auditQueue) busy() bool {
 	if q.closing.Load() || q.inserts.Load() > 0 {
 		return true
 	}
-	if q.retiring() != nil {
+	if len(q.retiring()) > 0 {
 		return true
 	}
 	s := q.stats()
@@ -237,6 +256,7 @@ func (q *auditQueue) pump() {
 			// queue's events; core hands out the next insert only once
 			// this one is settled, so one runs at a time.
 			q.inserts.Add(1)
+			q.storing.Add(1)
 			q.waitMu.Lock()
 			prev := q.sealed
 			mine := make(chan struct{})
@@ -267,9 +287,10 @@ func (q *auditQueue) insert(token C.uint64_t, rowJSON []byte, prev, mine chan st
 	err := json.Unmarshal(rowJSON, &row)
 	write := func() {}
 	if err == nil {
-		write, err = q.storeRow(row)
+		_, write, err = q.engine.storeSettling(q.ctx, q.store, q.out, row)
 	}
 	q.settle(token, err)
+	q.storing.Add(-1)
 	<-prev
 	write()
 }
@@ -285,19 +306,6 @@ func (q *auditQueue) waitSealed(deadline time.Time) bool {
 		return true
 	}
 	return waitUntil(last, deadline)
-}
-
-// storeRow seals and stores row, and returns the write of its lines; a
-// panicking store counts as a failed insert.
-func (q *auditQueue) storeRow(row Row) (write func(), err error) {
-	write = func() {}
-	defer func() {
-		if r := recover(); r != nil {
-			err = fmt.Errorf("store panicked: %v", r)
-		}
-	}()
-	_, write, err = q.engine.storeUnwritten(q.ctx, q.store, q.out, row)
-	return write, err
 }
 
 // settle reports the outcome of an insert token.
@@ -429,10 +437,10 @@ func (q *auditQueue) flush(timeout time.Duration) bool {
 	if drained == 0 {
 		return false
 	}
-	// Core's flush covers the queue this one replaced; its pump writes
-	// that queue's events and sealed lines.
+	// Core's flush covers the queues this one replaced; their pumps write
+	// their events and sealed lines.
 	ok := q.caughtUp(deadline)
-	if old := q.retiring(); old != nil {
+	for _, old := range q.retiring() {
 		ok = old.caughtUp(deadline) && ok
 	}
 	return ok

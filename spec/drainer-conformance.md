@@ -188,8 +188,11 @@ or when a custom store's driver names it a bare `error`); the Rust SDK records t
 through fasten-core over the C ABI, where the insert callback returns only
 a code, so their events carry fasten-core's `insert callback returned non-zero
 rc=<n>` in place of a type; the exception itself goes to their own logger,
-redacted. Go drains through a fasten-core queue (§11), whose events carry
-fasten-core's error kind, `Store` or `RowRejected`. The Swift drainer does not follow this yet: it writes
+redacted. Go drains through a fasten-core queue (§11). Over a fasten-core
+store its events carry fasten-core's error kind, such as `Sqlite`,
+`Postgres` or `StoreClosed`; over a Go store they carry `Store` or
+`RowRejected`, and `audit_sync_fallback_failed` for a row stored inline
+carries the Go type of the store's error, such as `*errors.errorString`. The Swift drainer does not follow this yet: it writes
 `"<Type>: <message>"`.
 
 **`audit_drain_failed` fields:**

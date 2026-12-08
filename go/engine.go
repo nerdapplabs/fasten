@@ -729,7 +729,7 @@ func (e *Engine) storeAudit(ctx context.Context, strategy string, row Row, durab
 			return row, nil
 		case res.InsertToken != nil:
 			// The queue refused the row and its event follows the settle.
-			sealed, write, ferr := e.storeUnwritten(ctx, store, e.out(), row)
+			sealed, write, ferr := e.storeSettling(ctx, store, e.out(), row)
 			q.settle(*res.InsertToken, ferr)
 			write()
 			if ferr != nil {
@@ -950,19 +950,26 @@ func (e *Engine) close(timeout time.Duration) bool {
 	lost := false
 	var retiring <-chan struct{}
 	if old != nil {
-		rep := old.close(time.Until(deadline))
+		// Core closes the queues old is retiring within the same deadline.
+		pumps := append(old.retiring(), old)
+		// The last quarter is the pumps': the close's events, the lost
+		// rows' among them, are on the sys stream when Close returns.
+		closeBy := deadline.Add(-time.Until(deadline) / 4)
+		rep := old.close(time.Until(closeBy))
 		lost = len(rep.LostRowIDs) > 0
-		// A queue that stopped hands its pump "closed" at once.
-		grace := time.Now().Add(time.Second)
-		wait := deadline
-		if rep.Stopped && grace.After(deadline) {
-			wait = grace
+		var running []<-chan struct{}
+		for _, p := range pumps {
+			// A pump of a stopped queue that is not done by the deadline
+			// writes its last lines later; only a store call still running
+			// keeps the stores open.
+			if !waitUntil(p.done, deadline) && (!rep.Stopped || p.storing.Load() > 0) {
+				running = append(running, p.done)
+			}
 		}
-		if !waitUntil(old.done, wait) {
-			// A store call is still running; the rows it reported lost
-			// are on the sys stream once Close returns.
-			old.caughtUp(grace)
-			retiring = old.done
+		if len(running) > 0 {
+			retiring = allClosed(running)
+		}
+		if !isClosed(old.done) {
 			// Flush on a queue a later Init opens must not wait on this one.
 			e.drainerMu.Lock()
 			if e.retired == old.done {
@@ -1020,6 +1027,27 @@ func waitUntil(done <-chan struct{}, deadline time.Time) bool {
 	case <-t.C:
 		return false
 	}
+}
+
+func isClosed(done <-chan struct{}) bool {
+	select {
+	case <-done:
+		return true
+	default:
+		return false
+	}
+}
+
+// allClosed is a channel closed once every channel in chans is.
+func allClosed(chans []<-chan struct{}) <-chan struct{} {
+	all := make(chan struct{})
+	go func() {
+		for _, c := range chans {
+			<-c
+		}
+		close(all)
+	}()
+	return all
 }
 
 // marshalWithShape encodes row plus a "shape" key without modifying row. The
@@ -1212,6 +1240,19 @@ func (e *Engine) storeUnwritten(ctx context.Context, store AuditRepository, out 
 		return row, func() {}, err
 	}
 	return sealed, func() { e.writeSealed(out, sealed) }, nil
+}
+
+// storeSettling is storeUnwritten for a row whose insert token is settled
+// with the outcome: a panicking store is a failed insert, so the token is
+// settled and the queue can still close.
+func (e *Engine) storeSettling(ctx context.Context, store AuditRepository, out sysOut, row Row) (sealed Row, write func(), err error) {
+	sealed, write = row, func() {}
+	defer func() {
+		if r := recover(); r != nil {
+			sealed, write, err = row, func() {}, fmt.Errorf("store panicked: %v", r)
+		}
+	}()
+	return e.storeUnwritten(ctx, store, out, row)
 }
 
 // writeSealed writes a row the store sealed to stdout (spec §8).
