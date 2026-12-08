@@ -130,23 +130,15 @@ final class QueueDrainer: @unchecked Sendable {
     func flush(timeout: TimeInterval) -> Bool {
         guard let h = acquire() else { return true }
         defer { releaseHandle() }
-        // In slices, so a close() on another thread is not kept waiting for
-        // the whole timeout.
-        let deadline = Date().addingTimeInterval(timeout)
-        while true {
-            let left = min(0.05, deadline.timeIntervalSinceNow)
-            // At least 1 ms: fasten-core reads 0 as no timeout.
-            let ms = UInt64(max(1, (left * 1000).rounded(.up)))
-            var drained: Int32 = 0
-            var err: UnsafeMutablePointer<CChar>?
-            _ = fasten_drainer_flush(h, ms, &drained, &err)
-            fasten_store_free_str(err)
-            if drained != 0 { return true }
-            cond.lock()
-            let stopping = closing
-            cond.unlock()
-            if stopping || Date() >= deadline { return false }
-        }
+        // One call, so fasten-core keeps the target it took at entry. A
+        // close() on another thread stops the drainer, which ends this wait.
+        // At least 1 ms: fasten-core reads 0 as no timeout.
+        let ms = UInt64(min(max(1, (timeout * 1000).rounded(.up)), 30 * 24 * 3600 * 1000))
+        var drained: Int32 = 0
+        var err: UnsafeMutablePointer<CChar>?
+        _ = fasten_drainer_flush(h, ms, &drained, &err)
+        fasten_store_free_str(err)
+        return drained != 0
     }
 
     /// Stops the drainer (spec §10): queued rows get one insert attempt each,
