@@ -58,17 +58,25 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   The pump writes each row and settles its token, and fasten-core keeps the
   retry, backoff, dead-letter and drain events. A settle with SQLSTATE
   class 22, 23 or 54, a SQLite constraint or mismatch code, or
-  `"rejected":true` dead-letters the row at once.
+  `"rejected":true` dead-letters the row at once. A settle ignores keys it
+  does not know, and one that cannot be read fails the insert so the row
+  is retried. `fasten_queue_submit` with a NULL result pointer fails with
+  `FASTEN_ERR_NULL_ARG`.
 - fasten-core: a row submitted while a queue closes is stored inline, with
   `audit_drain_abandoned` then `audit_drain_stored_inline` or
   `audit_sync_fallback_failed`. `fasten_queue_close` returns by its
   deadline; a row the pump stores after that is reported with
   `audit_drain_recovered_at_stop`. Opening a queue with `replaces_id`
-  retires the old one as re-installing a drainer does.
+  retires the old one as re-installing a drainer does; a close meanwhile
+  reports the rows the old queue loses too.
 - fasten-core: `fasten_drainer_stats_json` and `fasten_queue_stats_json`
   report `lost_total` and `unstored_total`; queues add `events_dropped`, the
   sys events dropped once 10000 are waiting for the pump, which the
-  `audit_queue_events_dropped` event also reports.
+  `audit_queue_events_dropped` event also reports. Lines that name rows,
+  errors and stored rows are dropped last, and the event names the rows of
+  any it drops: stored rows in `stored_row_ids`, the others in `row_ids`,
+  at most 100 of each, with `row_ids_omitted` and `stored_row_ids_omitted`
+  counting the rest.
 - Rust: `queue_stats()` also reports `lost_total` and `unstored_total`.
 
 ### Changed: JS redaction, catalog and audit queue run in fasten-core
