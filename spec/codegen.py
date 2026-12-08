@@ -22,9 +22,9 @@ The output matches what the formatters leave (gofmt for Go, Biome for JS), so
 a formatted file passes --check.
 
 --check also compares the redaction key lists that are written by hand with
-the spec: fasten-core's reference list (used by Python, Go and C++ over the
-C ABI, and by Rust as a crate), and the lists in the JS and Swift redactors,
-which run on their own. Those keep comments and regex syntax of their own,
+the spec: fasten-core's reference list (used by Python, Go, C++ and Swift
+over the C ABI, and by Rust as a crate), and the list in the JS redactor,
+which runs on its own. Those keep comments and regex syntax of their own,
 so they are read and compared, not generated. --write checks them too and
 exits 1 when one differs, since it can't change them.
 """
@@ -530,7 +530,6 @@ def process(adapter: Adapter, spec: dict, check: bool) -> bool:
 # ValueError.
 _RUST_STR  = re.compile(r'r"((?:[^"\\]|\\.)*)"')
 _JS_REGEX  = re.compile(r'/((?:[^/\\\n]|\\.)+)/([A-Za-z]*)')
-_SWIFT_STR = re.compile(r'"((?:[^"\\]|\\.)*)"')
 
 
 def _plain(m: re.Match[str]) -> str:
@@ -545,28 +544,16 @@ def _js_pattern(m: re.Match[str]) -> str:
     return m.group(1)
 
 
-def _swift_pattern(m: re.Match[str]) -> str:
-    # The string literal escapes its backslash, and Swift writes \z where the
-    # spec has $: ICU's $ also matches before a final newline.
-    p = m.group(1).replace("\\\\", "\\")
-    if "$" in p:
-        raise ValueError(f"{p!r} uses $; write \\z, since ICU's $ also matches "
-                         "before a final newline")
-    return re.sub(r"\\z$", "$", p)
-
-
 PATTERN_LISTS = [
     ("fasten-core", ROOT / "fasten-core" / "src" / "redact.rs",
      "static REDACT_PATTERNS: &[&str] = &[", "];", _RUST_STR, _plain),
     ("js",          ROOT / "js" / "src" / "core.js",
      "const _DEFAULT_PATTERNS = [", "];", _JS_REGEX, _js_pattern),
-    ("swift",       ROOT / "swift" / "Sources" / "Fasten" / "Redactor.swift",
-     "let specs = [", "]", _SWIFT_STR, _swift_pattern),
 ]
 
 # The hand-written replacement tokens: fasten-core's, which the Rust SDK
-# re-exports and Python, Go and C++ redact with, and the JS and Swift
-# redactors' own. Each pattern must match exactly once in its file.
+# re-exports and Python, Go and C++ redact with, the JS redactor's own, and
+# the defaults the Swift SDK passes to fasten-core. Each pattern must match exactly once in its file.
 _SWIFT_SRC = ROOT / "swift" / "Sources" / "Fasten"
 REPLACEMENTS: list[tuple[str, pathlib.Path, re.Pattern[str]]] = [
     ("fasten-core", ROOT / "fasten-core" / "src" / "redact.rs",

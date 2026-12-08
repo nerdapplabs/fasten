@@ -28,10 +28,15 @@ public struct AuditRow: Codable, Sendable {
     public internal(set) var canonicalFormID:  String? = nil
     public internal(set) var detailSalt:       String? = nil
     public internal(set) var detailCommitment: String? = nil
-    // The detail as the store holds it, JSON text, null for a redacted row.
-    // The sealed line carries it as is: the commitment covers its number
+    /// The row's code is registered with `piiInDetail`, so retention
+    /// redacts its detail. Nil on a row fasten did not build or read.
+    public internal(set) var piiInDetail: Bool? = nil
+    // The detail as built or stored, JSON text, null for a redacted row.
+    // Lines and stores carry it as is: the commitment covers its number
     // tokens, and decoding to `detail` loses them (1e+16 comes back an Int).
     var storedDetailJSON: String? = nil
+    // The whole row as fasten-core wrote it, while nothing has changed it.
+    var rowJSON: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case wireVersion   = "wire_version"
@@ -50,6 +55,7 @@ public struct AuditRow: Codable, Sendable {
         case canonicalFormID  = "canonical_form_id"
         case detailSalt       = "detail_salt"
         case detailCommitment = "detail_commitment"
+        case piiInDetail      = "pii_in_detail"
     }
 }
 
@@ -74,8 +80,66 @@ extension AuditRow {
                  domain: domain, method: method, requestID: requestID,
                  detail: detail, shippedAt: shippedAt, prevHash: prevHash, hash: hash,
                  canonicalFormID: canonicalFormID, detailSalt: detailSalt,
-                 detailCommitment: detailCommitment, storedDetailJSON: storedDetailJSON)
+                 detailCommitment: detailCommitment, piiInDetail: piiInDetail,
+                 storedDetailJSON: storedDetailJSON)
     }
+
+    /// A row as fasten-core writes it; unsealed chain fields may be null.
+    private struct CoreRow: Decodable {
+        let wire_version: String?
+        let id: String
+        let origin_id: String
+        let monotonic_seq: Int
+        let timestamp: String
+        let code, action, severity, service_id, source_node_id: String
+        let tenant_id: String?
+        let actor, actor_kind, target, category, domain, method, request_id: String
+        let detail: [String: AnyCodable]?
+        let pii_in_detail: Bool?
+        let shipped_at: String?
+        let prev_hash: String?
+        let hash: String?
+        let canonical_form_id: String?
+        let detail_salt: String?
+        let detail_commitment: String?
+    }
+
+    /// The row in `text`, a row fasten-core built or stored, keeping that
+    /// text for the lines and stores it goes to.
+    static func fromCore(_ text: String) throws -> AuditRow {
+        let s = try JSONDecoder().decode(CoreRow.self, from: Data(text.utf8))
+        let nonEmpty = { (v: String?) in v.flatMap { $0.isEmpty ? nil : $0 } }
+        guard let storedDetail = memberText("detail", in: text) else {
+            throw FastenError("fasten-core returned a row without detail")
+        }
+        return AuditRow(
+            wireVersion: s.wire_version ?? "1", id: s.id, originID: s.origin_id,
+            monotonicSeq: s.monotonic_seq, timestamp: s.timestamp, code: s.code,
+            action: s.action, severity: s.severity, serviceID: s.service_id,
+            sourceNodeID: s.source_node_id, tenantID: s.tenant_id, actor: s.actor,
+            actorKind: s.actor_kind, target: s.target, category: s.category,
+            domain: s.domain, method: s.method, requestID: s.request_id,
+            detail: s.detail ?? [:], shippedAt: s.shipped_at,
+            prevHash: s.prev_hash ?? "", hash: s.hash ?? "",
+            canonicalFormID: nonEmpty(s.hash) == nil ? nil : nonEmpty(s.canonical_form_id),
+            detailSalt: nonEmpty(s.detail_salt), detailCommitment: nonEmpty(s.detail_commitment),
+            piiInDetail: s.pii_in_detail, storedDetailJSON: storedDetail, rowJSON: text)
+    }
+}
+
+/// `row` as wire JSON from `encoder`, which sorts keys, with its detail as
+/// built or stored when that is known.
+func wireJSON(_ row: AuditRow, encoder: JSONEncoder) throws -> String {
+    guard let stored = row.storedDetailJSON else {
+        return String(decoding: try encoder.encode(row), as: UTF8.self)
+    }
+    // Keys are sorted and every key before "detail" holds a string, so the
+    // first match is the row's own detail.
+    let body = String(decoding: try encoder.encode(row.withDetail([:])), as: UTF8.self)
+    guard let r = body.range(of: #""detail":{}"#) else {
+        throw FastenError("no detail in the encoded row")
+    }
+    return body.replacingCharacters(in: r, with: "\"detail\":" + stored)
 }
 
 /// A structured log line from Fasten.log.
@@ -138,11 +202,5 @@ public struct AnyCodable: Codable, Sendable, CustomStringConvertible {
         case let v as [AnyCodable]:         try c.encode(v)
         default:                            try c.encodeNil()
         }
-    }
-}
-
-extension Dictionary where Key == String, Value == Any {
-    func toAnyCodable() -> [String: AnyCodable] {
-        mapValues { AnyCodable($0) }
     }
 }

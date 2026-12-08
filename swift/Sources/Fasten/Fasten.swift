@@ -33,8 +33,17 @@ import Foundation
 public enum Fasten {
 
     /// Register audit codes. Call once per domain at process start.
+    ///
+    /// fasten-core checks the batch: keys are UPPER_SNAKE_CASE and not
+    /// already registered, `Meta.id` matches the key (or is empty) and
+    /// `Meta.domain` is `domain`. A batch with any code refused registers
+    /// none, and the reason goes to stderr.
     public static func register(_ domain: String, codes: [Code: Meta]) {
-        CodeRegistry.shared.register(domain, codes)
+        do {
+            try CodeRegistry.shared.register(domain, codes)
+        } catch {
+            fputs("fasten: \(error.localizedDescription)\n", stderr)
+        }
     }
 
     /// Extra redact keys from FASTEN_REDACT_KEYS (comma-separated), or [] if
