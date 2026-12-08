@@ -753,14 +753,24 @@ impl Queue {
         drained
     }
 
-    /// The drainer's stats with the outbox's `events_dropped`.
-    pub fn stats(&self) -> Stats {
-        Stats { drainer: self.drainer.stats(), events_dropped: lock(&self.shared.m).dropped_total }
+    pub fn stats(&self) -> QueueStats {
+        self.drainer.stats()
     }
 
-    /// [`Queue::stats`] as one JSON object.
+    /// Sys and stored items the outbox has dropped since the queue opened.
+    pub fn events_dropped(&self) -> u64 {
+        lock(&self.shared.m).dropped_total
+    }
+
+    /// [`Queue::stats`] and [`Queue::events_dropped`] as one JSON object.
     pub fn stats_json(&self) -> Result<String, Error> {
-        Ok(serde_json::to_string(&self.stats())?)
+        #[derive(serde::Serialize)]
+        struct Stats {
+            #[serde(flatten)]
+            drainer: QueueStats,
+            events_dropped: u64,
+        }
+        Ok(serde_json::to_string(&Stats { drainer: self.stats(), events_dropped: self.events_dropped() })?)
     }
 
     /// Close within `timeout`: each queued row gets one more attempt, then
@@ -850,14 +860,6 @@ impl Queue {
         let _r = lock(&self.retiring);
         self.retiring_cv.notify_all();
     }
-}
-
-/// A queue's stats: the drainer's, and the sys events its outbox dropped.
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct Stats {
-    #[serde(flatten)]
-    pub drainer: QueueStats,
-    pub events_dropped: u64,
 }
 
 #[cfg(test)]

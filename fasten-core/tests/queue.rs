@@ -980,7 +980,7 @@ fn outbox_full_of_dead_letters_names_the_rows_it_drops() {
     assert!(flush(id, 30_000).unwrap());
     let dropped = stats(id).unwrap()["events_dropped"].as_u64().unwrap();
     assert!(dropped >= 50, "{dropped}");
-    assert_eq!(q.stats().events_dropped, dropped);
+    assert_eq!(q.events_dropped(), dropped);
     let first = next(id, 0).unwrap();
     assert_eq!(first["line"]["event"], "audit_queue_events_dropped");
     assert_eq!(first["line"]["dropped"], dropped);
