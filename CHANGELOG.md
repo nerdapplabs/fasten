@@ -6,6 +6,24 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ## [Unreleased]
 
+### Added: fasten-core redaction settings, envelope and markers
+
+- fasten-core: `fasten_redact_opts` takes `"max_bytes": "env"`, which reads
+  `FASTEN_MAX_DETAIL_BYTES` at each call (an optional `+` and digits for 1
+  to 2^64 - 1 after trimming whitespace; anything else is 65536), and
+  `"envelope"` (`"sys"`, `"api"` or a list of fields), which keeps a sys
+  or api row's envelope beside the truncation or unredactable marker as
+  `spec/persistent-streams.md` section 1.3 has it.
+- fasten-core: `fasten_redact_config` resolves a host's explicit
+  redaction settings over `FASTEN_REDACT_KEYS`,
+  `FASTEN_REDACT_REPLACEMENT`, `FASTEN_REDACT_NUMBERS` and
+  `FASTEN_MAX_DETAIL_BYTES`, compiles its value patterns once and returns
+  the options for `fasten_redact_opts`; a bad pattern or a replacement that
+  is not UTF-8 is an error naming the field.
+- fasten-core: `fasten_redact_opts_marked` reports which marker, if any,
+  the output is, and `fasten_redact_marker` returns the unredactable marker
+  and the `"<truncated>"` envelope event.
+
 ### Added: an option to send fasten's output lines somewhere other than stdout
 
 - All SDKs: a new option takes a function that receives each NDJSON line
