@@ -39,6 +39,12 @@ export interface Meta {
 	declaredUnused?: boolean;
 }
 
+/**
+ * Codes are checked by fasten-core: UPPER_SNAKE_CASE keys, `id` and
+ * `domain` matching, `severity` and `retentionClass` in the spec's sets,
+ * fields of the right type, no duplicate. Throws AuditCatalogError with the
+ * FastenErrorCode as `code`; a batch with any code refused registers none.
+ */
 export function register(domain: Domain, codes: Record<string, Meta>): void;
 export function metaOf(code: string): Meta | undefined;
 /** Codes that declare piiInDetail or are classified SHORT, sorted. */
@@ -55,7 +61,7 @@ export interface Row {
 	id: string; // evt-<20 hex chars>
 	origin_id: string; // dedup key for replication
 	monotonic_seq: number;
-	timestamp: string; // ISO-8601 UTC
+	timestamp: string; // ISO-8601 UTC, microseconds
 	code: string;
 	action: string;
 	severity: Severity;
@@ -77,8 +83,9 @@ export interface Row {
 	detail: Record<string, unknown> | null;
 	pii_in_detail?: boolean;
 	shipped_at?: string | null;
-	// Set when a store sealed the row (spec §1.4): "2", the previous row's
-	// hash or "genesis", the row hash, and the detail salt and commitment.
+	// emit() returns empty prev_hash and hash. Set when a store sealed the
+	// row (spec §1.4): "2", the previous row's hash or "genesis", the row
+	// hash, and the detail salt and commitment.
 	canonical_form_id?: string;
 	prev_hash?: string;
 	hash?: string;
@@ -174,12 +181,18 @@ export interface EmitInput {
 	target: string;
 	actor?: string;
 	actorKind?: ActorKind;
-	detail?: Record<string, unknown>;
+	/** null or absent is {}. */
+	detail?: Record<string, unknown> | null;
 	severity?: Severity;
+	/** Empty or absent is "sdk". */
 	method?: Method;
 }
 
 /**
+ * fasten-core builds the row: a new id, the time now, the detail redacted
+ * with its keys sorted, over the size cap the truncation marker, and for a
+ * piiInDetail code only its passthrough keys.
+ *
  * Returns the row. In raise mode it returns what the store's insert()
  * returned when that is a row with the same id (the sealed row, when the
  * store seals), else the row as built; with a store whose `insert` returns a
@@ -187,8 +200,10 @@ export interface EmitInput {
  * it returns the unsealed row at once.
  *
  * Throws ChainError, in both modes and before anything is written, for a
- * `target` that is not a string, or a row field that is not a string or
- * holds an unpaired surrogate.
+ * `target` that is not a string, a row field that is not a string or holds
+ * an unpaired surrogate, a severity outside the spec's set, or a detail that
+ * is not an object. A detail JSON cannot write (a cycle) is stored as the
+ * unredactable marker.
  */
 export function emit(input: EmitInput): Row | Promise<Row>;
 

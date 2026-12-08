@@ -15,18 +15,17 @@ spec/store-schema.json into fasten-core/src/store/schema.rs.
 
 Python's C ABI error codes are generated from FastenErrorCode in
 fasten-core/src/error.rs, which is their source. --check compares the copies
-written by hand (the C header, and the codes the JS and C++ copies name)
-with that enum.
+written by hand (the C header, and the codes the JS catalog and C++ copies
+name) with that enum.
 
 The output matches what the formatters leave (gofmt for Go, Biome for JS), so
 a formatted file passes --check.
 
 --check also compares the redaction key lists that are written by hand with
-the spec: fasten-core's reference list (used by Python, Go, C++ and Swift
-over the C ABI, and by Rust as a crate), and the list in the JS redactor,
-which runs on its own. Those keep comments and regex syntax of their own,
-so they are read and compared, not generated. --write checks them too and
-exits 1 when one differs, since it can't change them.
+the spec: fasten-core's reference list (used by Python, Go, JS, C++ and Swift
+over the C ABI, and by Rust as a crate). It keeps comments of its own, so it
+is read and compared, not generated. --write checks it too and
+exits 1 when it differs, since it can't change it.
 """
 from __future__ import annotations
 
@@ -529,37 +528,28 @@ def process(adapter: Adapter, spec: dict, check: bool) -> bool:
 # a match into the spec's form. A form the language must not use raises
 # ValueError.
 _RUST_STR  = re.compile(r'r"((?:[^"\\]|\\.)*)"')
-_JS_REGEX  = re.compile(r'/((?:[^/\\\n]|\\.)+)/([A-Za-z]*)')
 
 
 def _plain(m: re.Match[str]) -> str:
     return m.group(1)
 
 
-def _js_pattern(m: re.Match[str]) -> str:
-    # Exactly the i flag: with g, .test() keeps its position between keys
-    # and misses every other match; m changes what $ means.
-    if m.group(2) != "i":
-        raise ValueError(f"/{m.group(1)}/{m.group(2)} must have exactly the i flag")
-    return m.group(1)
 
 
 PATTERN_LISTS = [
     ("fasten-core", ROOT / "fasten-core" / "src" / "redact.rs",
      "static REDACT_PATTERNS: &[&str] = &[", "];", _RUST_STR, _plain),
-    ("js",          ROOT / "js" / "src" / "core.js",
-     "const _DEFAULT_PATTERNS = [", "];", _JS_REGEX, _js_pattern),
 ]
 
 # The hand-written replacement tokens: fasten-core's, which the Rust SDK
-# re-exports and Python, Go and C++ redact with, the JS redactor's own, and
-# the defaults the Swift SDK passes to fasten-core. Each pattern must match exactly once in its file.
+# re-exports and Python, Go, JS and C++ redact with, JS's exported
+# REDACT_REPLACEMENT, and the defaults the Swift SDK passes to fasten-core. Each pattern must match exactly once in its file.
 _SWIFT_SRC = ROOT / "swift" / "Sources" / "Fasten"
 REPLACEMENTS: list[tuple[str, pathlib.Path, re.Pattern[str]]] = [
     ("fasten-core", ROOT / "fasten-core" / "src" / "redact.rs",
      re.compile(r'pub const DEFAULT_REPLACEMENT: &str = "([^"]*)";')),
-    ("js", ROOT / "js" / "src" / "core.js",
-     re.compile(r'const REDACT_REPLACEMENT = "([^"]*)";')),
+    ("js", ROOT / "js" / "src" / "index.js",
+     re.compile(r'export const REDACT_REPLACEMENT = "([^"]*)";')),
     ("swift Redactor", _SWIFT_SRC / "Redactor.swift",
      re.compile(r'\breplacement:\s+String\s+= "([^"]*)"')),
     ("swift Engine", _SWIFT_SRC / "Engine.swift",
@@ -694,8 +684,6 @@ _HEADER = ROOT / "fasten-core" / "include" / "fasten_core.h"
 # non-blank line must be an entry.
 ERROR_CODE_COPIES = [
     ("C header", _HEADER, None, None, (_C_ENUM, _C_DEFINE), _C_LOOSE, _c_name, True),
-    ("js core", ROOT / "js" / "src" / "core.js", "const ERR = {", "};", (_JS_KEY,), None,
-     _js_name, False),
     ("js index", ROOT / "js" / "src" / "index.js",
      "export const CATALOG_ERR = Object.freeze({", "});", (_JS_KEY,), None, _js_name, False),
     ("cpp", ROOT / "cpp" / "include" / "fasten.hpp", None, None, (_CPP_KERR, _CPP_KERR_BRACE),

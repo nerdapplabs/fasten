@@ -4,12 +4,12 @@ import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import {
     init, emit, register, registry as _reg,
-    AuditStoreError, queueStats, flush, close, _clearCoreRegistry, defaultEngine,
+    AuditStoreError, queueStats, flush, close, defaultEngine,
 } from '../src/index.js';
 import { DatabaseSync } from 'node:sqlite';
 import { uninstallDrainer, activeDrainer, rejectsRow } from '../src/audit_queue.js';
 import { SqliteStore } from '../src/store/sqlite.js';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { sqliteExec } from './_sqlite_tool.mjs';
@@ -64,7 +64,6 @@ const TEST_META = {
 
 beforeEach(async () => {
     await defaultEngine.resetForTests();
-    _clearCoreRegistry();
     _reg().clear();
     register('user', TEST_META);
 });
@@ -397,6 +396,59 @@ test('public flush blocks until drained', async () => {
     for (let i = 0; i < 5; i++) emit({ code: 'USER_CREATED', target: `u-${i}` });
     assert.equal(await flush(2000), true);
     assert.equal(store.rows.length, 5);
+});
+
+test('flush(Infinity) waits until drained', async () => {
+    const store = new SlowStore(30);
+    _initQueue(store);
+    for (let i = 0; i < 3; i++) emit({ code: 'USER_CREATED', target: `u-${i}` });
+    assert.equal(await flush(Infinity), true);
+    assert.equal(store.rows.length, 3);
+});
+
+test('a timeout too long for a deadline means no deadline', async () => {
+    const store = new RecordingStore();
+    _initQueue(store);
+    emit({ code: 'USER_CREATED', target: 'u-1' });
+    assert.equal(await flush(Number.MAX_VALUE), true);
+    assert.equal(await uninstallDrainer(Number.MAX_VALUE), true);
+    assert.equal(store.rows.length, 1);
+});
+
+test('flush waits for the rows queued at its call, not later ones', async () => {
+    const store = new SlowStore(20);
+    _initQueue(store, { queueCapacity: 1000 });
+    for (let i = 0; i < 5; i++) emit({ code: 'USER_CREATED', target: `u-${i}` });
+    const flushed = flush(1500);
+    // Rows keep arriving faster than they drain, so the queue never empties.
+    const until = Date.now() + 1000;
+    let n = 0;
+    while (Date.now() < until) {
+        emit({ code: 'USER_CREATED', target: `late-${n++}` });
+        await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.equal(await flushed, true);
+});
+
+test('queueDrainMaxAttempts Infinity retries past the default', async () => {
+    const store = new FlakyStore(60);
+    _initQueue(store, {
+        queueRetryInitialMs: 1, queueRetryMaxMs: 1, queueRetryJitter: false,
+        queueDrainMaxAttempts: Infinity,
+    });
+    emit({ code: 'USER_CREATED', target: 'u-1' });
+    assert.equal(await flush(10000), true);
+    assert.equal(store.success, 1);
+    assert.equal(queueStats().dead_lettered_total, 0);
+});
+
+test('queueDrainMaxAttempts past u32 is the u32 maximum, not an error', async () => {
+    for (const v of [2 ** 32, Number.MAX_SAFE_INTEGER]) {
+        await defaultEngine.resetForTests();
+        _initQueue(new RecordingStore(), { queueDrainMaxAttempts: v });
+        emit({ code: 'USER_CREATED', target: 'u-1' });
+        assert.equal(await flush(1000), true);
+    }
 });
 
 test('public flush is no-op in raise mode', async () => {
@@ -824,4 +876,153 @@ test('an idle drainer lets the process exit', async () => {
 test('queueCapacity 0 means the default, as in the other SDKs', async () => {
     _initQueue(new RecordingStore(), { queueCapacity: 0 });
     assert.equal(queueStats().capacity, 100);
+});
+
+// fasten-core's drain thread waits on the JS thread for each insert.
+
+test('a store that throws synchronously is retried, and a refused row dead-lettered at once', async () => {
+    const { AuditRowRejectedError } = await import('../src/index.js');
+    let calls = 0;
+    const stored = [];
+    const store = {
+        insert(row) {
+            calls++;
+            if (row.target === 'bad') throw new AuditRowRejectedError('no');
+            if (calls === 2) throw new TypeError('once');
+            stored.push(row.target);
+        },
+    };
+    const captured = await captureSys(async () => {
+        _initQueue(store, { queueRetryInitialMs: 1, queueRetryMaxMs: 1, queueRetryJitter: false });
+        emit({ code: 'USER_CREATED', target: 'bad' });
+        emit({ code: 'USER_CREATED', target: 'good' });
+        assert.equal(await flush(2000), true);
+    });
+    assert.deepEqual(stored, ['good']);
+    const dead = captured.filter((r) => r.event === 'audit_drain_dead_letter' && r.last_error === 'AuditRowRejectedError');
+    assert.equal(dead.length, 1);
+    assert.equal(dead[0].attempt_count, 1);
+    assert.ok(captured.some((r) => r.event === 'audit_drain_failed' && r.error === 'TypeError'));
+});
+
+test('close waits for an insert in flight', async () => {
+    let started;
+    const inFlight = new Promise((r) => { started = r; });
+    const store = new RecordingStore();
+    const insert = store.insert.bind(store);
+    store.insert = async (row) => {
+        started();
+        await new Promise((r) => setTimeout(r, 100));
+        insert(row);
+    };
+    _initQueue(store);
+    emit({ code: 'USER_CREATED', target: 'u-1' });
+    await inFlight;
+    assert.equal(await close(2000), true);
+    assert.deepEqual(store.rows.map((r) => r.target), ['u-1']);
+});
+
+test('close keeps to its timeout when an insert never settles, and the next init works', async () => {
+    let calls = 0;
+    const captured = await captureSys(async () => {
+        _initQueue({ insert: () => { calls++; return new Promise(() => {}); } });
+        emit({ code: 'USER_CREATED', target: 'u-1' });
+        emit({ code: 'USER_CREATED', target: 'u-2' });
+        while (calls === 0) await new Promise((r) => setTimeout(r, 5));
+        const t0 = Date.now();
+        assert.equal(await close(200), false);
+        assert.ok(Date.now() - t0 < 1500, `close took ${Date.now() - t0} ms`);
+    });
+    assert.equal(captured.filter((r) => r.event === 'audit_drain_lost_at_stop').length >= 2, true);
+    assert.equal(calls, 1, 'the row left waiting is not tried again');
+    const store = new RecordingStore();
+    _initQueue(store);
+    emit({ code: 'USER_CREATED', target: 'u-3' });
+    assert.equal(await flush(2000), true);
+    assert.deepEqual(store.rows.map((r) => r.target), ['u-3']);
+});
+
+// Runs `script` (an ES module importing `src`) in a child process; returns
+// its exit code, or 'timeout', and its stderr.
+async function runChild(script, ms = 10_000) {
+    const { spawn } = await import('node:child_process');
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
+        stdio: ['ignore', 'ignore', 'pipe'],
+        env: process.env,
+    });
+    let err = '';
+    child.stderr.on('data', (d) => { err += d; });
+    const code = await new Promise((resolve) => {
+        const timer = setTimeout(() => { child.kill('SIGKILL'); resolve('timeout'); }, ms);
+        child.on('exit', (c, sig) => { clearTimeout(timer); resolve(c ?? sig); });
+    });
+    return { code, err };
+}
+
+const SRC = JSON.stringify(new URL('../src/index.js', import.meta.url).href);
+const PRELUDE = `
+    import { init, emit, register, flush } from ${SRC};
+    register('user', { USER_CREATED: { domain: 'user', action: 'create' } });
+`;
+
+test('the process stays up until queued rows are stored, then exits', async () => {
+    const { code, err } = await runChild(`${PRELUDE}
+        const rows = [];
+        process.on('exit', () => process.stderr.write('stored ' + rows.length + '\\n'));
+        init({ serviceId: 's', nodeId: 'n', auditStore: {
+            insert: (r) => new Promise((ok) => setTimeout(() => { rows.push(r); ok(); }, 20)),
+        } });
+        for (let i = 0; i < 3; i++) emit({ code: 'USER_CREATED', target: 'u-' + i });
+    `);
+    assert.equal(code, 0, err);
+    assert.match(err, /stored 3/);
+});
+
+for (const [name, end] of [['process.exit()', 'process.exit(0);'], ['the end of the script', '']]) {
+    test(`${name} with rows queued behind an insert that never settles`, async () => {
+        const { code, err } = await runChild(`${PRELUDE}
+            let calls = 0;
+            init({ serviceId: 's', nodeId: 'n', auditStore: { insert: () => { calls++; return new Promise(() => {}); } } });
+            for (let i = 0; i < 3; i++) emit({ code: 'USER_CREATED', target: 'u-' + i });
+            while (calls === 0) await new Promise((r) => setTimeout(r, 5));
+            ${end}
+        `);
+        assert.equal(code, 0, err);
+    });
+}
+
+test('a worker torn down while the drain thread waits on it', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'fasten-aq-w-'));
+    const worker = join(dir, 'worker.mjs');
+    writeFileSync(worker, `${PRELUDE}
+        import { parentPort, workerData } from 'node:worker_threads';
+        init({ serviceId: 's', nodeId: 'n', auditStore: { insert: () => {
+            parentPort.postMessage('blocked');
+            return new Promise(() => {});
+        } } });
+        for (let i = 0; i < 3; i++) emit({ code: 'USER_CREATED', target: 'u-' + i });
+        if (workerData.keep) setInterval(() => {}, 1000);
+    `);
+    try {
+        const { code, err } = await runChild(`${PRELUDE}
+            import { Worker } from 'node:worker_threads';
+            // Terminated while blocked, then one that ends on its own.
+            for (const keep of [true, false]) {
+                const w = new Worker(${JSON.stringify(worker)}, { workerData: { keep }, execArgv: [] });
+                // Before the message: a worker that already ended emits exit in the same turn.
+                const exited = new Promise((r) => w.once('exit', r));
+                await new Promise((r) => w.once('message', r));
+                if (keep) await w.terminate();
+                await exited;
+            }
+            const rows = [];
+            init({ serviceId: 's', nodeId: 'n', auditStore: { insert: (r) => { rows.push(r); } } });
+            emit({ code: 'USER_CREATED', target: 'main' });
+            process.stderr.write('main ' + (await flush(2000)) + ' ' + rows.length + '\\n');
+        `);
+        assert.equal(code, 0, err);
+        assert.match(err, /main true 1/);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
 });

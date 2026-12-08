@@ -7,7 +7,7 @@ import os from 'node:os';
 
 import {
     register, metaOf, registry, codes, _yamlCodes, _resetRegistryForReload,
-    _clearCoreRegistry, init, emit, piiCodes,
+    init, emit, piiCodes,
 } from '../src/index.js';
 import { _loadedPaths } from '../src/codes_yaml.js';
 
@@ -41,7 +41,6 @@ async function writeFile(name, contents) {
 }
 
 function resetState() {
-    _clearCoreRegistry();
     registry().clear();
     _yamlCodes.clear();
     _loadedPaths.length = 0;
@@ -84,7 +83,7 @@ describe('codes_yaml', () => {
         for (const v of ['null', '', '[1, true]', 'tenant', '[tenant, 1.5]']) {
             const p = await writeFile('badpass2.yaml',
                 `domain: x\ncodes:\n  BAD_PASS:\n    detail_passthrough_keys: ${v}\n`);
-            await assert.rejects(codes.load(p), /BAD_PASS: detail_passthrough_keys/, v);
+            await assert.rejects(codes.load(p), /"BAD_PASS": detail_passthrough_keys/, v);
         }
     });
 
@@ -103,7 +102,7 @@ describe('codes_yaml', () => {
     test('invalid severity raises', async () => {
         const p = await writeFile('badsev.yaml',
             `domain: x\ncodes:\n  BAD_CODE:\n    severity: huge\n`);
-        await assert.rejects(() => codes.load(p), /severity='huge'/);
+        await assert.rejects(() => codes.load(p), /severity="huge"/);
     });
 
     test('lowercase key raises', async () => {

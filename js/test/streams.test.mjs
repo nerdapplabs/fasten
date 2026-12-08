@@ -231,6 +231,25 @@ describe('write-through', () => {
         assert.equal(await store.countMatching({ event: 'ts_event' }), 0);
         await store.close();
     });
+
+    test('a sys line nested past the store depth is the marker on stdout and in the store', async () => {
+        const e = engine();
+        const store = new SqliteStreamStore(':memory:', { table: 'syslog' });
+        let v = 1;
+        for (let i = 0; i < 127; i++) v = [v];
+        const { out, err } = await captureLines(async () => {
+            e.init({ ...base, syslogStore: store });
+            e.log.info('deep_event', { v });
+            await e.flush();
+        });
+        const line = JSON.parse(out.find((l) => l.includes('deep_event')));
+        assert.equal(line._redact_failed, true);
+        assert.equal(line.v, undefined);
+        assert.ok(!err.some((l) => l.includes('persist failed')), err.join(''));
+        const [row] = await store.query({ event: 'deep_event' });
+        assert.equal(row.level, 'info');
+        await store.close();
+    });
 });
 
 describe('apiLogger', () => {
