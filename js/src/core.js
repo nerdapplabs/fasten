@@ -59,7 +59,8 @@ export function rowBuild(inputJson) {
 /**
  * The fasten_redact_opts options for these explicit settings, this
  * isolate's process.env filling the rest, as JSON text: for a detail, a sys
- * line and an api line.
+ * line and an api line. A sys or api line is redacted one level down, as a
+ * stream store parses its row, so a line too deep to store is the marker.
  * @param {Record<string, unknown>} overrides
  * @returns {{ detail: string, sys: string, api: string }}
  */
@@ -68,8 +69,8 @@ export function redactSettings(overrides) {
 		call(native().redactConfig, JSON.stringify(o), process.env);
 	return {
 		detail: resolve(overrides),
-		sys: resolve({ ...overrides, envelope: "sys" }),
-		api: resolve({ ...overrides, envelope: "api" }),
+		sys: resolve({ ...overrides, envelope: "sys", detail: true }),
+		api: resolve({ ...overrides, envelope: "api", detail: true }),
 	};
 }
 
