@@ -1088,6 +1088,27 @@ def _release_hung_store(store):
             t.join(timeout=5)
 
 
+def test_close_closes_a_queue_a_re_init_installs_during_its_flush(tmp_path, monkeypatch):
+    _init(SQLiteStore(str(tmp_path / "a.db")))
+    second = HangingStore(str(tmp_path / "b.db"))
+    flush = _default.flush
+
+    def flush_then_reinit(timeout=5.0):
+        monkeypatch.setattr(_default, "flush", flush)
+        drained = flush(timeout)
+        _init(second)
+        fasten.emit(code="USER_CREATED", target="u-late")
+        return drained
+
+    monkeypatch.setattr(_default, "flush", flush_then_reinit)
+    try:
+        # The re-init's row is still in its hung insert at the deadline.
+        assert fasten.close(timeout=1.0) is False
+    finally:
+        _release_hung_store(second)
+    assert not [t for t in threading.enumerate() if t.name == "fasten-queue" and t.is_alive()]
+
+
 def test_close_returns_by_its_timeout_when_the_store_hangs(tmp_path):
     store = HangingStore(str(tmp_path / "a.db"))
     _init(store)

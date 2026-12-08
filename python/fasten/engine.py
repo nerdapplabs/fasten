@@ -942,7 +942,14 @@ class Engine:
         for x in queues:
             x.cut_deadline(deadline)
         self.flush(timeout / 2)
-        self._take_queue()
+        with self._queue_lock:
+            self._queue = None
+            # Installed by a re-init during the flush.
+            late = [x for x in self._queues if x not in queues]
+        for x in late:
+            lost += x.lost()
+            x.cut_deadline(deadline)
+        queues += late
         reported = False
         for x in queues:
             reported |= bool(self._close_queue(x, deadline).get("lost_row_ids"))
@@ -1437,8 +1444,8 @@ class Engine:
             lock.release()
         if gave_up:
             # The syslog store may be stalled with the audit store, and
-            # fork() returns only after this hook. fasten-core has no fork
-            # hook, so this event is the SDK's.
+            # fork() returns only after this hook. fasten-core does not
+            # report a fork, so this event is the SDK's.
             self._drainer_sys_log("warn", "audit_drain_fork_during_insert", {"waited_seconds": 1.0},
                                   background=True)
 
