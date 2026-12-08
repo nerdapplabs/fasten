@@ -93,6 +93,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   LONG).`, as in the other SDKs.
 - JS: `codes.load()` refuses a code another loaded file declares, and
   loading a file again drops the codes it no longer has.
+- JS: in a yaml file, a `detail_passthrough_keys` that is null or left
+  empty takes the default, as any null field, entry or `codes` does.
 - JS: `audit_queue_high_water`, `audit_queue_near_full` and
   `audit_drain_abandoned` are logged just after the `emit()` that caused
   them returns. A row `emit()` hands a closing queue is stored at once,

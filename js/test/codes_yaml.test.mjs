@@ -78,8 +78,27 @@ describe('codes_yaml', () => {
         assert.equal(row.pii_in_detail, true);
     });
 
-    test('detail_passthrough_keys: null, empty or non-string is an error', async () => {
-        for (const v of ['null', '', '[1, true]', 'tenant', '[tenant, 1.5]']) {
+    test('a null field, entry or codes block takes the defaults', async () => {
+        const p = await writeFile('nulls.yaml',
+            `domain: user\ncodes:\n  USER_NULL_SEV:\n    severity:\n  NULL_ENTRY:\n`);
+        await codes.load(p);
+        assert.equal(metaOf('USER_NULL_SEV').severity, 'info');
+        assert.equal(metaOf('NULL_ENTRY').domain, 'user');
+        const empty = await writeFile('nullcodes.yaml', `domain: user\ncodes:\n  # NONE: {}\n`);
+        await codes.load(empty);
+    });
+
+    test('detail_passthrough_keys: null or empty takes the default', async () => {
+        for (const v of ['null', '']) {
+            const p = await writeFile('nullpass.yaml',
+                `domain: x\ncodes:\n  NULL_PASS:\n    detail_passthrough_keys: ${v}\n`);
+            await codes.load(p);
+            assert.deepEqual(metaOf('NULL_PASS').detailPassthroughKeys, [], v);
+        }
+    });
+
+    test('detail_passthrough_keys: a non-list or non-string is an error', async () => {
+        for (const v of ['[1, true]', 'tenant', '[tenant, 1.5]']) {
             const p = await writeFile('badpass2.yaml',
                 `domain: x\ncodes:\n  BAD_PASS:\n    detail_passthrough_keys: ${v}\n`);
             await assert.rejects(codes.load(p), /:BAD_PASS: detail_passthrough_keys must be a list of strings$/, v);
