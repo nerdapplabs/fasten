@@ -773,13 +773,17 @@ impl Queue {
     pub fn close(&self, timeout: Duration) -> StopReport {
         let timeout = timeout.min(MAX_WAIT);
         let deadline = Instant::now() + timeout;
-        {
+        // Taken as the state goes to Closing: a retirement that finishes
+        // meanwhile leaves `retiring`, and a second close of its queue
+        // returns the report with the rows it lost.
+        let retiring = {
             let mut st = lock(&self.state);
             match &*st {
                 CloseState::Open => {
                     *st = CloseState::Closing;
                     let mut by = lock(&self.close_by);
                     *by = Some(by.map_or(deadline, |b| b.min(deadline)));
+                    lock(&self.retiring).clone()
                 }
                 CloseState::Closed(r) => return r.clone(),
                 CloseState::Closing => {
@@ -797,12 +801,11 @@ impl Queue {
                     }
                 }
             }
-        }
+        };
         let mut report = self.drainer.stop_within(timeout);
         if self.core.is_none() {
             self.shared.abandon();
         }
-        let retiring = lock(&self.retiring).clone();
         for old in retiring {
             for id in old.close(self.remaining()).lost_row_ids {
                 if !report.lost_row_ids.contains(&id) {

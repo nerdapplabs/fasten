@@ -864,6 +864,30 @@ fn closed_waits_for_a_retiring_queue() {
     drain_items(old.id());
 }
 
+/// A retirement that finishes while the new queue's close is still
+/// stopping its own drainer: the row the old queue lost is in the report.
+#[test]
+fn close_reports_a_retirement_that_finished_meanwhile() {
+    for round in 0..10 {
+        let failing: Arc<dyn Store> = Arc::new(GateStore { gate: Arc::new(Gate::default()), fail: true, stored: Mutex::default() });
+        let drainer = DrainerConfig { capacity: 10, max_attempts: 1_000_000, retry_initial: Duration::from_millis(5), retry_max: Duration::from_millis(5), retry_jitter: false, ..DrainerConfig::default() };
+        let old = Queue::open(Backing::Core { store: failing, returns_rows: false }, QueueConfig { drainer, notify_stored: false }, None).unwrap();
+        submit(old.id(), &row("old")).unwrap();
+        let gate = Arc::new(Gate::default());
+        let store: Arc<dyn Store> = Arc::new(GateStore { gate: Arc::clone(&gate), fail: false, stored: Mutex::default() });
+        let new = core_queue_replacing(store, Some(Arc::clone(&old)));
+        submit(new.id(), &row("hang")).unwrap();
+        gate.wait_for_waiter();
+        let report = new.close(Duration::from_millis(300));
+        let old_report = old.close(Duration::ZERO);
+        assert_eq!(old_report.lost_row_ids, ["old"], "round {round}");
+        assert_eq!(report.lost_row_ids, ["hang", "old"], "round {round}");
+        gate.open();
+        drain_items(new.id());
+        drain_items(old.id());
+    }
+}
+
 /// Inserts of `slow` wait on one gate, of `hang` on another.
 struct TwoGateStore {
     slow: Gate,
