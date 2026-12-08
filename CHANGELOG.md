@@ -640,8 +640,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   number, is stored as the unredactable marker
   (`{"_redact_failed":true,"_summary":"<unredactable>"}`).
 - Swift: a detail or log field value with no JSON form, such as a `Date`,
-  is written as its description. `Int64`, `UInt64`, `Float` and other
-  number types are written as numbers, not `null`.
+  is written as its description. `Int64`, `UInt64`, `Float`, `CGFloat`
+  and other number types are written as numbers, not `null`.
 - Swift: nested dictionaries whose keys are not strings are written with
   each key as text, and two keys that are the same as text keep one value.
 - Swift: `_truncated_bytes` counts the detail as compact JSON, in UTF-8.
@@ -650,7 +650,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - Swift: `emit` throws `FastenError` when the service id or node id is
   empty.
 - Swift: `Redactor` extra value patterns use fasten-core's regex syntax
-  (Rust's `regex` crate).
+  (Rust's `regex` crate). A pattern it refuses, such as one with a
+  lookbehind, fails closed: the reason goes to stderr and every string
+  value that `Redactor` redacts becomes the pattern's replacement.
 - Swift: drainer events and `last_error` hold the error's type, as
   spec/drainer-conformance.md asks: a failed store insert reads
   `insert callback returned non-zero rc=1` (`rc=-1` for a

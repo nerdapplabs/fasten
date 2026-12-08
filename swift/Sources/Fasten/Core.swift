@@ -59,6 +59,8 @@ private func writeJSON(_ value: Any, into out: inout String) {
         writeDouble(d, text: "\(d)", into: &out)
     case let f as Float:
         writeDouble(Double(f), text: "\(f)", into: &out)
+    case let c as CGFloat:
+        writeDouble(Double(c), text: "\(Double(c))", into: &out)
     case let d as Decimal:
         out += NSDecimalNumber(decimal: d).stringValue
     case is NSNull:
