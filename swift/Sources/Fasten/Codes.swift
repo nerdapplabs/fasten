@@ -1,4 +1,5 @@
 import Foundation
+import CFastenCore
 
 public typealias Code = String
 
@@ -65,50 +66,64 @@ public struct Meta: Sendable {
     }
 }
 
-// Process-wide code registry, guarded by a lock.
+// Process-wide code registry. fasten-core checks and holds the codes; the
+// SDK keeps each code's Meta and its JSON for emit.
 final class CodeRegistry: @unchecked Sendable {
     static let shared = CodeRegistry()
-    private var cache: [Code: Meta] = [:]
+    private var cache: [Code: (meta: Meta, json: String)] = [:]
     private let lock = Lock()
 
-    private static let upperSnakeRE: NSRegularExpression = {
-        try! NSRegularExpression(pattern: "^[A-Z][A-Z0-9_]*$")
-    }()
-
-    func register(_ domain: String, _ codes: [Code: Meta]) {
-        // Validate every entry before adding any, so a bad batch adds nothing.
-        for (key, meta) in codes {
-            let range = NSRange(key.startIndex..., in: key)
-            guard CodeRegistry.upperSnakeRE.firstMatch(in: key, range: range) != nil else {
-                fputs("fasten: invalid code key '\(key)' — must be UPPER_SNAKE_CASE\n", stderr)
-                return
+    /// Checks the batch as fasten_register_codes does and registers it, or
+    /// throws FastenError with fasten-core's message and registers none.
+    func register(_ domain: String, _ codes: [Code: Meta]) throws {
+        let input = jsonText(codes.mapValues { Self.metaJSON($0) })
+        try lock.withLock {
+            let normalized: String
+            do {
+                normalized = try coreText { out, err in fasten_catalog_validate(domain, input, out, err) }
+                var err: UnsafeMutablePointer<CChar>?
+                try coreCheck(fasten_register_codes(domain, input, &err), err)
+            } catch let e as CoreError {
+                throw FastenError(e.message)
             }
-            guard key == meta.id else {
-                fputs("fasten: code key '\(key)' does not match meta.id '\(meta.id)'\n", stderr)
-                return
-            }
-            guard meta.domain == domain else {
-                fputs("fasten: code '\(key)' has domain '\(meta.domain)' but registered under '\(domain)'\n", stderr)
-                return
+            let metas = parseJSON(normalized) as? [String: Any] ?? [:]
+            for (code, meta) in codes {
+                cache[code] = (meta, jsonText(metas[code] ?? [:]))
             }
         }
-        lock.withLock { codes.forEach { cache[$0.key] = $0.value } }
+    }
+
+    private static func metaJSON(_ m: Meta) -> [String: Any] {
+        [
+            "id": m.id, "domain": m.domain, "category": m.category, "action": m.action,
+            "severity": m.severity.rawValue, "description": m.description, "emitter": m.emitter,
+            "retention_class": m.retentionClass.rawValue, "pii_in_detail": m.piiInDetail,
+            "detail_passthrough_keys": m.detailPassthroughKeys,
+        ]
     }
 
     func lookup(_ code: Code) -> Meta? {
-        lock.withLock { cache[code] }
+        lock.withLock { cache[code]?.meta }
+    }
+
+    /// The code's Meta as fasten-core holds it, the JSON fasten_row_build takes.
+    func metaJSON(_ code: Code) -> String? {
+        lock.withLock { cache[code]?.json }
     }
 
     /// Codes that declare `piiInDetail` or use retention class short, as in
     /// the Python SDK's `pii_codes()`.
     func piiCodes() -> [Code] {
         lock.withLock {
-            cache.values.filter { $0.piiInDetail || $0.retentionClass == .short_ }
-                .map(\.id).sorted()
+            cache.filter { $0.value.meta.piiInDetail || $0.value.meta.retentionClass == .short_ }
+                .map(\.key).sorted()
         }
     }
 
     func clear() {
-        lock.withLock { cache.removeAll() }
+        lock.withLock {
+            cache.removeAll()
+            fasten_registry_clear()
+        }
     }
 }

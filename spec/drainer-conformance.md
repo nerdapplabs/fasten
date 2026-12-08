@@ -13,10 +13,11 @@ backoff on insert failures, and sys events that report its state.
 
 - The shared `fasten-core` C ABI (`libfasten_core.so` / `.dylib`) provides
   the implementation.
-- Python, Go and C++ bind to it over FFI (ctypes, cgo, `extern "C"`).
+- Python, Go, C++ and Swift bind to it over FFI (ctypes, cgo,
+  `extern "C"`, a Swift C module).
 - Rust implements it natively and is the reference implementation.
-- JS and Swift each run their own in-process drainer loop in the host
-  language, conforming to this spec, over fasten-core's stores.
+- JS runs its own in-process drainer loop, conforming to this spec, over
+  fasten-core's stores.
 
 This document is the single source of truth for the externally visible
 drainer contract. Where an SDK differs from it, the spec wins.
@@ -119,10 +120,13 @@ which a retry can outlast. Connection and resource errors are retried too.
 Over the shared C ABI, an insert callback signals a rejected row by
 returning a negative code (`FASTEN_INSERT_REJECTED`); any positive code is
 retried as usual. fasten-core's native stores, the Rust SDK's Postgres
-store and store adapter, and the Python, Go and JS drainers apply these
-rules, and so do the C++ drainer for a row its store or sink refuses
-(`InsertRejected`, settled with `"rejected": true` on its fasten-core
-queue, §11) and the Swift drainer for a row its store refuses (`RowRejectedError`). Where
+store and store adapter, and the Python and Go drainers apply these
+rules, and so do the JS queue for a row its store refuses
+(`AuditRowRejectedError` or a SQLSTATE or SQLite code above, returned to
+fasten-core as `FASTEN_INSERT_REJECTED`), the C++ drainer for a row its
+store or sink refuses (`InsertRejected`, settled with `"rejected": true` on its
+fasten-core queue, §11) and
+the Swift drainer for a row its store refuses (`RowRejectedError`). Where
 they differ:
 
 - Python also takes any DB-API `DataError` or `IntegrityError` as a
@@ -182,16 +186,18 @@ early warning again. A dip into the 50 to 80 % band re-arms neither flag.
 **Errors.** `error` and `last_error` SHOULD name the error type only, not
 its message: a driver message can carry row values, SQL or the database
 host.
-The JS drainer records the error's name (its class name when it has none,
-or when a custom store's driver names it a bare `error`); the Rust SDK records the variant of its error, such as
-`AuditStoreInsert` or `AuditStoreRejected`. Python and Go drain
-through fasten-core over the C ABI, where the insert callback returns only
-a code, so their events carry fasten-core's `insert callback returned non-zero
-rc=<n>` in place of a type; the exception itself goes to their own logger,
-redacted. C++ drains through a pull-mode queue (§11) and settles a failed
-insert with no type, so its events carry `RowRejected` for a row its sink
-refuses and `Store` otherwise. The Swift drainer does not follow this yet: it writes
-`"<Type>: <message>"`.
+JS drains through fasten-core too, and its events and `last_error` name the
+store error's name (its class name when it has none, or when a custom
+store's driver names it a bare `error`) in place of fasten-core's
+callback text, and `TimeoutError` in place of `stop_timeout`; the Rust SDK
+records the variant of its error, such as
+`AuditStoreInsert` or `AuditStoreRejected`. Python, Go and Swift
+drain through fasten-core over the C ABI, where the insert callback returns
+only a code, so their events carry fasten-core's `insert callback returned
+non-zero rc=<n>` in place of a type; the exception itself goes to their own
+logger (stderr for Swift), redacted. C++ drains through a pull-mode queue
+(§11) and settles a failed insert with no type, so its events carry
+`RowRejected` for a row its sink refuses and `Store` otherwise.
 
 **`audit_drain_failed` fields:**
 

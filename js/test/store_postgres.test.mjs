@@ -838,7 +838,7 @@ async function _captured(fn) {
 
 const LONE = `doc/${'\u{1f600}'.slice(0, 1)}`;
 
-test('a row the store cannot seal is dead-lettered at once, and the next row is stored', { skip }, async () => {
+test('a row the store cannot seal is refused by the queue, and the next row is stored', { skip }, async () => {
     await _withTable(async ({ mk }) => {
         const s = mk();
         for (const bad of [{ target: LONE }, { actor: 42 }]) {
@@ -847,16 +847,15 @@ test('a row the store cannot seal is dead-lettered at once, and the next row is 
         const e = new Engine();
         const { err } = await _captured(async () => {
             e.init({ serviceId: 'svc', nodeId: 'n-dead', auditStore: s, queueRetryInitialMs: 1, queueRetryJitter: false });
-            // emit() refuses such a row itself, so it is queued directly.
-            e._drainer.put(makeRow({ monotonic_seq: 0, source_node_id: 'n-dead', target: LONE }));
+            // emit() refuses such a row itself, so it is queued directly;
+            // fasten-core refuses it too, and put() says so.
+            for (const bad of [{ target: LONE }, { actor: 42 }]) {
+                assert.equal(e._drainer.put(makeRow({ monotonic_seq: 0, source_node_id: 'n-dead', ...bad })), false);
+            }
             e.emit({ code: 'T124_EVENT', target: 'next' });
             assert.equal(await e.flush(10_000), true);
             await e.resetForTests();
         });
-        const dead = err.filter((l) => l.event === 'audit_drain_dead_letter');
-        assert.equal(dead.length, 1);
-        assert.equal(dead[0].attempt_count, 1);
-        assert.equal(dead[0].last_error, 'AuditRowRejectedError');
         assert.equal(err.filter((l) => l.event === 'audit_drain_failed').length, 0);
         const rows = await s.chainRows('n-dead');
         assert.deepEqual(rows.map((r) => [r.target, r.monotonic_seq]), [['next', 1]]);
