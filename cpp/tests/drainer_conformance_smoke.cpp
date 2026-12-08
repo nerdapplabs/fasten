@@ -523,7 +523,7 @@ void core_event_fields_are_redacted() {
 }
 
 // Fields nested deeper than the core reads make the row its unredactable
-// marker, with its JSON types; the line's event is then the marker's summary.
+// marker, with its JSON types and its envelope put back.
 void core_event_fields_unredactable_marker() {
     reset_state();
     fasten::init(cfg("raise"));
@@ -532,8 +532,12 @@ void core_event_fields_unredactable_marker() {
         {"level", "\"info\""}, {"event", "\"e\""}, {"rows", deep}, {"flushed", "true"}});
     std::string line;
     for (auto& x : f) line += x.key + "=" + x.json + ";";
-    assert(line == "_redact_failed=true;_summary=\"<unredactable>\";");
-    assert(fasten::detail_::redacted_event_(f) == "<unredactable>");
+    assert(line.find("_redact_failed=true;") != std::string::npos);
+    assert(line.find("_summary=\"<unredactable>\";") != std::string::npos);
+    assert(line.find("level=\"info\";") != std::string::npos);
+    assert(line.find("rows=") == std::string::npos);
+    assert(line.find("flushed=") == std::string::npos);
+    assert(fasten::detail_::redacted_event_(f) == "e");
     std::cout << "core event fields unredactable marker: PASS\n";
 }
 

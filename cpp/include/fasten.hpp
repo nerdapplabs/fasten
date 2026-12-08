@@ -1496,8 +1496,8 @@ inline std::vector<SysField> redact_sys_row_(
     return fields;
 }
 
-// The event of a redacted sys row: the unredactable marker has none, and
-// then its summary stands in.
+// The event of a redacted sys row. The marker core gives when it cannot
+// take the options has none, and then its summary stands in.
 inline std::string redacted_event_(const std::vector<SysField>& fields) {
     std::string summary;
     for (const auto& f : fields) {

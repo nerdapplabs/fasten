@@ -86,9 +86,15 @@ void test_load_pii_code() {
     } catch (const fasten::AuditCatalogError& e) {
         assert(std::string(e.what()).find("detail_passthrough_keys") != std::string::npos);
     }
-    // Null, an empty value or a non-string item is an error, as in the
-    // other loaders.
-    for (const char* v : {"null", "", "[1, true]", "[tenant, 1.5]", "[tenant, ~]"}) {
+    // Null or an empty value is absent and takes the default; a non-string
+    // item is an error.
+    for (const char* v : {"null", ""}) {
+        fasten::codes::load(write_yaml(
+            std::string("domain: x\ncodes:\n  NULL_PASS:\n    detail_passthrough_keys: ") + v + "\n",
+            "nullpass.yaml"));
+        assert(fasten::registry()["NULL_PASS"].detail_passthrough_keys.empty());
+    }
+    for (const char* v : {"[1, true]", "[tenant, 1.5]", "[tenant, ~]"}) {
         auto p = write_yaml(
             std::string("domain: x\ncodes:\n  BAD_PASS:\n    detail_passthrough_keys: ") + v + "\n",
             "badpass2.yaml");
