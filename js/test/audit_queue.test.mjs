@@ -398,6 +398,38 @@ test('public flush blocks until drained', async () => {
     assert.equal(store.rows.length, 5);
 });
 
+test('flush(Infinity) waits until drained', async () => {
+    const store = new SlowStore(30);
+    _initQueue(store);
+    for (let i = 0; i < 3; i++) emit({ code: 'USER_CREATED', target: `u-${i}` });
+    assert.equal(await flush(Infinity), true);
+    assert.equal(store.rows.length, 3);
+});
+
+test('a timeout too long for a deadline means no deadline', async () => {
+    const store = new RecordingStore();
+    _initQueue(store);
+    emit({ code: 'USER_CREATED', target: 'u-1' });
+    assert.equal(await flush(Number.MAX_VALUE), true);
+    assert.equal(await uninstallDrainer(Number.MAX_VALUE), true);
+    assert.equal(store.rows.length, 1);
+});
+
+test('flush waits for the rows queued at its call, not later ones', async () => {
+    const store = new SlowStore(20);
+    _initQueue(store, { queueCapacity: 1000 });
+    for (let i = 0; i < 5; i++) emit({ code: 'USER_CREATED', target: `u-${i}` });
+    const flushed = flush(1500);
+    // Rows keep arriving faster than they drain, so the queue never empties.
+    const until = Date.now() + 1000;
+    let n = 0;
+    while (Date.now() < until) {
+        emit({ code: 'USER_CREATED', target: `late-${n++}` });
+        await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.equal(await flushed, true);
+});
+
 test('public flush is no-op in raise mode', async () => {
     const store = new RecordingStore();
     _initRaise(store);

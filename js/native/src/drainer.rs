@@ -51,6 +51,7 @@ const ERR_DRAINER_STOPPED: Code = 10;
 /// handle; a flush returns within one slice once the drainer has stopped.
 const CALLS_GRACE: Duration = Duration::from_secs(2);
 const FLUSH_SLICE: Duration = Duration::from_millis(50);
+const NO_DEADLINE_MS: u64 = 365 * 24 * 3600 * 1000;
 
 struct Tsfn(sys::napi_threadsafe_function);
 struct Deferred(sys::napi_deferred);
@@ -424,8 +425,30 @@ fn resolve_now(env: &Env, d: Deferred, done: Done) -> napi::Result<()> {
     check_status!(unsafe { sys::napi_resolve_deferred(env.raw(), d.0, v) })
 }
 
-fn ms(v: f64) -> Duration {
-    Duration::from_secs_f64(if v.is_finite() && v > 0.0 { v / 1000.0 } else { 0.0 })
+/// None, no deadline, for Infinity or a wait too long to add to now.
+fn deadline(timeout_ms: f64) -> Option<Instant> {
+    if timeout_ms.is_nan() || timeout_ms <= 0.0 {
+        return Some(Instant::now());
+    }
+    Duration::try_from_secs_f64(timeout_ms / 1000.0)
+        .ok()
+        .and_then(|d| Instant::now().checked_add(d))
+}
+
+/// The rows finished so far (stored or dead-lettered) and the rows queued,
+/// from fasten-core's stats; None once it has no drainer.
+fn progress(store: *mut c_void) -> Option<(u64, u64)> {
+    let (mut out, mut err) = (null_mut(), null_mut());
+    unsafe { fasten_drainer_stats_json(store, &mut out, &mut err) };
+    drop(unsafe { take(err) });
+    let text = unsafe { take(out) }?;
+    // Flat number fields of fasten-core's own output: no JSON parser needed.
+    let n = |k: &str| -> Option<u64> {
+        let at = text.find(&format!("\"{k}\":"))? + k.len() + 3;
+        let digits: String = text[at..].chars().take_while(char::is_ascii_digit).collect();
+        digits.parse().ok()
+    };
+    Some((n("drained_total")? + n("dead_lettered_total")?, n("depth")?))
 }
 
 /// Resolves true once the rows queued now are stored, dead-lettered or lost
@@ -437,13 +460,15 @@ pub fn drainer_flush(env: Env, h: BigInt, timeout_ms: f64) -> napi::Result<JsUnk
         resolve_now(&env, d, Done::Flag(false))?;
         return Ok(p);
     };
-    let timeout = ms(timeout_ms);
+    let deadline = deadline(timeout_ms);
+    // The rows queued at this call (spec 6): each fasten_drainer_flush
+    // below waits for the rows queued at its own call, later ones included.
+    let target = progress(store as *mut c_void).map(|(done, queued)| done + queued);
     pool::submit(Box::new(move |run| {
-        let deadline = Instant::now() + timeout;
         // In slices, so close is not kept waiting for the whole timeout.
         let drained = run
             && loop {
-                let left = deadline.saturating_duration_since(Instant::now());
+                let left = deadline.map_or(FLUSH_SLICE, |d| d.saturating_duration_since(Instant::now()));
                 // At least 1 ms: fasten-core reads 0 as no timeout.
                 #[allow(clippy::cast_possible_truncation)]
                 let slice = left.min(FLUSH_SLICE).as_millis().max(1) as u64;
@@ -453,7 +478,13 @@ pub fn drainer_flush(env: Env, h: BigInt, timeout_ms: f64) -> napi::Result<JsUnk
                 if done != 0 {
                     break true;
                 }
-                if Instant::now() >= deadline {
+                if let (Some(t), Some((finished, _))) = (target, progress(store as *mut c_void)) {
+                    if finished >= t {
+                        break true;
+                    }
+                }
+                // Stopped with a store call left behind: nothing more drains.
+                if deadline.is_some_and(|d| Instant::now() >= d) || b.lock().gone {
                     break false;
                 }
             };
@@ -483,8 +514,11 @@ pub fn drainer_close(env: Env, h: BigInt, timeout_ms: f64) -> napi::Result<JsUnk
         }
         st.closing = true;
     }
+    // fasten-core adds the timeout to now: a year stands in for no deadline.
     #[allow(clippy::cast_possible_truncation)]
-    let timeout = ms(timeout_ms).as_millis() as u64;
+    let timeout = deadline(timeout_ms).map_or(NO_DEADLINE_MS, |d| {
+        (d.saturating_duration_since(Instant::now()).as_millis() as u64).min(NO_DEADLINE_MS)
+    });
     pool::submit(Box::new(move |_| {
         let report = stop(&b, timeout);
         post(&b.lock(), Msg::Settle(d, Done::Text(report.clone())));
