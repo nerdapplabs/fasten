@@ -11,7 +11,8 @@
 //! A flush or close runs on the addon's pool and resolves through the
 //! pump's threadsafe function once the pump has found the outbox empty
 //! after the call returned, so the promise settles after the sys events
-//! the call caused.
+//! the call caused. While a result waits, the pump polls without waiting,
+//! so a moment the outbox is empty releases it under steady traffic too.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
@@ -35,9 +36,10 @@ extern "C" {
 }
 
 /// How long the pump waits in `fasten_queue_next`: briefly while a flush or
-/// close waits for it, a little longer while rows are in flight, so it sees
-/// them finish without an item to wake it, and long when idle.
-const WAIT_DONE_MS: u64 = 2;
+/// close runs, so it soon sees the result, a little longer while rows are
+/// in flight, so it sees them finish without an item to wake it, and long
+/// when idle.
+const WAIT_JOB_MS: u64 = 2;
 const WAIT_BUSY_MS: u64 = 20;
 const WAIT_IDLE_MS: u64 = 60_000;
 /// How long the queues of an env torn down get to close.
@@ -74,8 +76,8 @@ struct State {
     tokens: HashSet<u64>,
     /// `fasten_queue_next` calls the pump has started.
     seq: u64,
-    /// The pump found the outbox empty with no row in flight and waits for
-    /// one: everything fasten-core sent before is posted.
+    /// The pump found the outbox empty with no row in flight and no flush
+    /// or close running, and waits long for an item.
     idle: bool,
     /// The pump got "closed" and is handing over the last results.
     closed: bool,
@@ -101,13 +103,17 @@ impl Pump {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A result for JS, posted now if nothing fasten-core sent can still be
-    /// ahead of it, else once the pump next finds the outbox empty.
-    fn hand(&self, d: Deferred, done: Done) {
+    /// A result for JS, posted once the pump next finds the outbox empty.
+    /// `wakes` is false for a call that leaves the pump nothing to take, a
+    /// flush: an idle pump would not wake for it, so it is posted now.
+    /// A close always wakes the pump, which takes "closed" at the latest,
+    /// and an event core pushes just before the close returns can find
+    /// the pump still idle.
+    fn hand(&self, d: Deferred, done: Done, wakes: bool) {
         let mut st = self.lock();
         st.jobs -= 1;
         if !st.gone {
-            if st.idle || st.closed {
+            if st.closed || (st.idle && !wakes) {
                 post(&st, Msg::Done(d, done));
             } else {
                 let seq = st.seq;
@@ -190,9 +196,11 @@ fn run(p: &Arc<Pump>) {
             }
             let busy = !st.tokens.is_empty() || s.as_ref().is_some_and(|s| s.depth > 0);
             st.seq += 1;
-            st.idle = !busy && quiet && st.dones.is_empty();
+            st.idle = !busy && quiet && st.dones.is_empty() && st.jobs == 0;
             let wait = if !st.dones.is_empty() {
-                WAIT_DONE_MS
+                0
+            } else if st.jobs > 0 {
+                WAIT_JOB_MS
             } else if busy {
                 WAIT_BUSY_MS
             } else if quiet {
@@ -460,9 +468,12 @@ fn resolve_now(env: &Env, d: &Deferred, done: Done) -> napi::Result<()> {
     check_status!(unsafe { sys::napi_resolve_deferred(env.raw(), d.0, v) })
 }
 
-/// Milliseconds, at least 1: fasten-core reads 0 as no limit.
+/// Milliseconds, at least 1: fasten-core reads 0 as no limit. Infinity
+/// and a wait past u64 are u64::MAX, which fasten-core caps at its longest
+/// wait, so neither is a deadline it cannot reach.
 fn ms(v: f64) -> u64 {
-    if v.is_finite() && v > 1.0 {
+    if v > 1.0 {
+        // `as` saturates: past u64 and Infinity are u64::MAX.
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         return v.ceil() as u64;
     }
@@ -471,7 +482,13 @@ fn ms(v: f64) -> u64 {
 
 /// Runs `call` on the pool, counted by the queue's pump so it hands the
 /// result over; resolves to `closed` at once for a queue already closed.
-fn job(env: &Env, h: &BigInt, closed: Done, call: impl FnOnce(u64) -> Done + Send + 'static) -> napi::Result<JsUnknown> {
+fn job(
+    env: &Env,
+    h: &BigInt,
+    closed: Done,
+    wakes: bool,
+    call: impl FnOnce(u64) -> Done + Send + 'static,
+) -> napi::Result<JsUnknown> {
     let (d, promise) = promise(env)?;
     let open = pump_of(h).filter(|p| {
         let mut st = p.lock();
@@ -487,7 +504,7 @@ fn job(env: &Env, h: &BigInt, closed: Done, call: impl FnOnce(u64) -> Done + Sen
     };
     pool::submit(Box::new(move |_| {
         let done = call(p.id);
-        p.hand(d, done);
+        p.hand(d, done, wakes);
     }));
     Ok(promise)
 }
@@ -497,7 +514,7 @@ fn job(env: &Env, h: &BigInt, closed: Done, call: impl FnOnce(u64) -> Done + Sen
 #[napi]
 pub fn queue_flush(env: Env, h: BigInt, timeout_ms: f64) -> napi::Result<JsUnknown> {
     let timeout = ms(timeout_ms);
-    job(&env, &h, Done::Flag(true), move |id| {
+    job(&env, &h, Done::Flag(true), false, move |id| {
         let (mut drained, mut err) = (0, null_mut());
         unsafe { fasten_queue_flush(id, timeout, &mut drained, &mut err) };
         drop(unsafe { take(err) });
@@ -510,7 +527,7 @@ pub fn queue_flush(env: Env, h: BigInt, timeout_ms: f64) -> napi::Result<JsUnkno
 #[napi]
 pub fn queue_close(env: Env, h: BigInt, timeout_ms: f64) -> napi::Result<JsUnknown> {
     let timeout = ms(timeout_ms);
-    job(&env, &h, Done::Text(CLOSED_REPORT.into()), move |id| {
+    job(&env, &h, Done::Text(CLOSED_REPORT.into()), true, move |id| {
         let (mut out, mut err) = (null_mut(), null_mut());
         unsafe { fasten_queue_close(id, timeout, &mut out, &mut err) };
         drop(unsafe { take(err) });

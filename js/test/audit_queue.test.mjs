@@ -458,6 +458,29 @@ test('flush waits for the rows queued at its call, not later ones', async () => 
     assert.equal(await flushed, true);
 });
 
+test('flush resolves by its timeout while rows keep arriving', async () => {
+    const store = new RecordingStore();
+    _initQueue(store, { queueCapacity: 100_000 });
+    let on = true;
+    const feed = (async () => {
+        for (let n = 0; on; n++) {
+            emit({ code: 'USER_CREATED', target: `u-${n}` });
+            if (n % 20 === 0) await new Promise(r => setImmediate(r));
+        }
+    })();
+    try {
+        await new Promise(r => setTimeout(r, 100));
+        for (let i = 0; i < 5; i++) {
+            const t0 = Date.now();
+            await flush(50);
+            assert.ok(Date.now() - t0 < 150, `flush(50) took ${Date.now() - t0} ms`);
+        }
+    } finally {
+        on = false;
+        await feed;
+    }
+});
+
 test('queueDrainMaxAttempts Infinity retries past the default', async () => {
     const store = new FlakyStore(60);
     _initQueue(store, {
@@ -670,6 +693,27 @@ test('stop reports rows whose last attempt fails as lost', async () => {
     assert.equal(stopped, false);
     // u-1: its first attempt, then one after the stop. u-2: one, after the stop.
     assert.equal(store.attempts, 3);
+});
+
+test('stop resolves after every lost-at-stop event it caused', async () => {
+    for (let round = 0; round < 25; round++) {
+        await defaultEngine.resetForTests();
+        const store = new BrokenStore();
+        const ids = new Set();
+        const captured = await captureSys(async () => {
+            _initQueue(store, {
+                queueRetryInitialMs: 60_000,
+                queueRetryMaxMs: 60_000,
+                queueRetryJitter: false,
+            });
+            ids.add(emit({ code: 'USER_CREATED', target: 'u-1' }).id);
+            ids.add(emit({ code: 'USER_CREATED', target: 'u-2' }).id);
+            while (store.attempts === 0) await new Promise(r => setTimeout(r, 1));
+            await uninstallDrainer(1000);
+        });
+        const lost = captured.filter(r => r.event === 'audit_drain_lost_at_stop' && ids.has(r.row_id));
+        assert.equal(lost.length, 2, `round ${round}`);
+    }
 });
 
 test('drainer degraded reports the backoff it is about to wait', async () => {
