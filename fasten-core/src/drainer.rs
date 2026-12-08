@@ -193,6 +193,9 @@ struct DrainerInner {
     /// finished. Set under the queue lock, so a stop that empties the queue
     /// under that lock sees every row it does not hold.
     in_flight: Mutex<Option<String>>,
+    /// An earlier deadline for a running [`Drainer::stop_within`], set by
+    /// [`Drainer::hasten_stop`].
+    stop_by: Mutex<Option<Instant>>,
     /// Set by a stop that gave up waiting for the drain thread. Hooks are
     /// called under the read lock, so once it is set under the write lock
     /// no hook runs or starts.
@@ -307,6 +310,7 @@ impl Drainer {
             calls: Mutex::new(0),
             calls_cv: Condvar::new(),
             in_flight: Mutex::new(None),
+            stop_by: Mutex::new(None),
             detached: RwLock::new(false),
             #[cfg(test)]
             before_attempt: Mutex::new(None),
@@ -510,6 +514,7 @@ impl Drainer {
                 if self.inner.exited.load(Ordering::SeqCst) {
                     break true;
                 }
+                let deadline = lock_or_recover(&self.inner.stop_by).map_or(deadline, |by| by.min(deadline));
                 let rem = deadline.saturating_duration_since(Instant::now());
                 if rem.is_zero() {
                     break false;
@@ -531,6 +536,19 @@ impl Drainer {
             }
         }
         StopReport { stopped, lost_row_ids }
+    }
+
+    /// Bring the deadline of a [`Drainer::stop_within`] running on another
+    /// thread, or one called later, forward to `deadline` if that is
+    /// earlier.
+    pub fn hasten_stop(&self, deadline: Instant) {
+        {
+            let mut by = lock_or_recover(&self.inner.stop_by);
+            *by = Some(by.map_or(deadline, |b| b.min(deadline)));
+        }
+        // Under the lock stop_within waits with, so the wakeup is not missed.
+        let _st = lock_or_recover(&self.inner.stats);
+        self.inner.flush_cv.notify_all();
     }
 
     /// Whether the drain thread has returned.

@@ -34,7 +34,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - fasten-core: `fasten_drainer_stats_json` and `fasten_queue_stats_json`
   report `lost_total` and `unstored_total`; queues add `events_dropped`, the
   sys events dropped once 10000 are waiting for the pump, which the
-  `audit_queue_events_dropped` event also reports.
+  `audit_queue_events_dropped` event also reports. Lines that name rows,
+  errors and stored rows are dropped last, and the event names the rows of
+  any it drops.
 - Rust: `queue_stats()` also reports `lost_total` and `unstored_total`.
 
 ### Added: an option to send fasten's output lines somewhere other than stdout

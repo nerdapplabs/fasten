@@ -603,18 +603,25 @@ concurrent `next` is refused. An insert goes out ahead of other items.
 
 **Ids.** An id is never reused. It names its queue until the pump is
 handed `closed`, which comes once the close has finished, every item is
-taken, every token is settled and the drain thread has exited. Every call
-on an id that names no queue fails with `FASTEN_ERR_DRAINER_STOPPED`.
+taken, every token is settled, no refused submit is still storing its row
+inline, a queue this one replaced has finished retiring, and the drain
+thread has exited. Every call on an id that names no queue fails with
+`FASTEN_ERR_DRAINER_STOPPED`.
 
-**Outbox bound.** The outbox holds at most 10000 sys and stored items. Past
-that the oldest is dropped, and the pump's next item is
-`audit_queue_events_dropped`:
+**Outbox bound.** The outbox holds at most 10000 sys and stored items. A
+stored row, and a sys line that is an error, names rows (`row_id`,
+`row_ids`) or is `audit_drain_install_incomplete`, is kept over other
+lines. Past the bound the oldest other line is dropped; with none left a
+new other line is dropped; with only kept items the oldest is dropped and
+its row ids are named. The pump's next item is then
+`audit_queue_events_dropped`, so a loss is never missed:
 
 ```json
-{ "dropped": <int> }
+{ "dropped": <int>, "row_ids": ["<id>", ...] }
 ```
 
-`events_dropped` in the queue's stats counts every item dropped.
+`row_ids` is present only when a kept item was dropped. `events_dropped`
+in the queue's stats counts every item dropped.
 
 **Pull mode.** Each insert reaches the pump with a token. The host writes
 the row and settles the token with `{"ok":true}` or `{"ok":false, ...}`,
@@ -646,14 +653,20 @@ mode, at the deadline, an insert the pump never took is withdrawn and
 reported lost; one the pump holds is reported lost and may still be
 settled, a success sending `audit_drain_recovered_at_stop` and a failure
 nothing. Over a core store, a store call left behind that stores its row
-sends `audit_drain_recovered_at_stop` too.
+sends `audit_drain_recovered_at_stop` too. A row the drain thread gives up
+on as the deadline passes is reported lost or dead-lettered, with its
+event, before the close can report it, so it is in one or the other. A
+second close brings the first close's deadline forward to its own when
+that is earlier, and both return the first close's report.
 
 **Replace.** A queue opened with `replaces_id` retires the old queue on a
 thread of its own as §10 re-installs do: flush for up to 5 s, then close
 within 2 s, and `audit_drain_install_incomplete` from the new queue when
 the flush timed out or rows were not stored. Until then flush and close on
-the new queue cover the old one within the same deadline. The old queue's
-pump keeps pumping it until it gets `closed`.
+the new queue cover the old one within the same deadline, and the close
+report names the rows the old queue loses; a close of the new queue also
+ends the old one's flush. The old queue's pump keeps pumping it until it
+gets `closed`.
 
 The §7 vectors run against queues in `fasten-core/tests/queue.rs`. V-2,
 V-3 and V-6 are about the raise strategy, which has no queue; a stale id

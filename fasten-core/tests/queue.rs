@@ -813,6 +813,108 @@ fn close_reports_rows_a_retiring_queue_lost() {
     drain_items(old);
 }
 
+fn core_queue_replacing(store: Arc<dyn Store>, replaces: Option<Arc<Queue>>) -> Arc<Queue> {
+    let drainer = DrainerConfig { capacity: 10, retry_initial: Duration::from_millis(5), retry_max: Duration::from_millis(5), retry_jitter: false, ..DrainerConfig::default() };
+    Queue::open(Backing::Core { store, returns_rows: false }, QueueConfig { drainer, notify_stored: false }, replaces).unwrap()
+}
+
+/// A close of the new queue while the old one is closing on a thread of
+/// its own brings that close forward and reports what it loses.
+#[test]
+fn close_shares_a_retiring_queue_closing_elsewhere() {
+    let gate = Arc::new(Gate::default());
+    let store: Arc<dyn Store> = Arc::new(GateStore { gate: Arc::clone(&gate), fail: false, stored: Mutex::default() });
+    let old = core_queue_replacing(Arc::clone(&store), None);
+    submit(old.id(), &row("hang")).unwrap();
+    gate.wait_for_waiter();
+    let new = core_queue_replacing(store, Some(Arc::clone(&old)));
+    let old_closer = {
+        let old = Arc::clone(&old);
+        thread::spawn(move || old.close(Duration::from_secs(20)))
+    };
+    thread::sleep(Duration::from_millis(100));
+    let t0 = Instant::now();
+    let report = new.close(Duration::from_millis(200));
+    assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+    assert_eq!(report.lost_row_ids, ["hang"]);
+    assert_eq!(old_closer.join().unwrap().lost_row_ids, ["hang"]);
+    gate.open();
+    drain_items(new.id());
+    drain_items(old.id());
+}
+
+/// The pump is not handed `Closed` while a queue this one replaced is
+/// still retiring, so the `audit_drain_install_incomplete` it ends with is
+/// taken.
+#[test]
+fn closed_waits_for_a_retiring_queue() {
+    let gate = Arc::new(Gate::default());
+    let store: Arc<dyn Store> = Arc::new(GateStore { gate: Arc::clone(&gate), fail: false, stored: Mutex::default() });
+    let old = core_queue_replacing(Arc::clone(&store), None);
+    submit(old.id(), &row("hang")).unwrap();
+    gate.wait_for_waiter();
+    let new = core_queue_replacing(store, Some(Arc::clone(&old)));
+    assert_eq!(new.close(Duration::from_millis(50)).lost_row_ids, ["hang"]);
+    let events: Vec<_> = sys_events(&drain_items(new.id())).into_iter().map(|(e, _)| e).collect();
+    assert_eq!(events, ["audit_drain_install_incomplete"]);
+    gate.open();
+    drain_items(old.id());
+}
+
+/// Inserts of `slow` wait on one gate, of `hang` on another.
+struct TwoGateStore {
+    slow: Gate,
+    hang: Gate,
+}
+
+impl Store for TwoGateStore {
+    fn insert(&self, row: &Row) -> Result<(), Error> {
+        match row.id.as_str() {
+            "slow" => self.slow.wait(),
+            "hang" => self.hang.wait(),
+            _ => {}
+        }
+        Ok(())
+    }
+    fn ping(&self) -> Result<(), Error> { Ok(()) }
+    fn query(&self, _: &Filter) -> Result<Vec<Row>, Error> { Ok(vec![]) }
+    fn count(&self, _: &Filter) -> Result<u64, Error> { Ok(0) }
+    fn list_unshipped(&self, _: u32) -> Result<Vec<Row>, Error> { Ok(vec![]) }
+    fn mark_shipped(&self, _: &[String]) -> Result<(), Error> { Ok(()) }
+    fn purge(&self, _: &str, _: bool) -> Result<u64, Error> { Ok(0) }
+    fn max_monotonic_seq(&self) -> Result<u64, Error> { Ok(0) }
+}
+
+/// A submit refused while closing that is still storing its row inline
+/// holds `Closed` back until it finishes, and its event is taken.
+#[test]
+fn closed_waits_for_an_inline_submit() {
+    let store = Arc::new(TwoGateStore { slow: Gate::default(), hang: Gate::default() });
+    let id = core_queue(store.clone()).id();
+    submit(id, &row("slow")).unwrap();
+    store.slow.wait_for_waiter();
+    let closer = thread::spawn(move || close(id, 5000).unwrap());
+    thread::sleep(Duration::from_millis(100));
+    let inline = thread::spawn(move || submit(id, &row("hang")).unwrap());
+    store.hang.wait_for_waiter();
+    store.slow.open();
+    assert_eq!(closer.join().unwrap(), json!({ "stopped": true, "lost_row_ids": [] }));
+    let mut items = Vec::new();
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_millis(300) {
+        let item = next(id, 50).unwrap();
+        assert_ne!(item["kind"], "closed", "Closed while an inline submit was storing");
+        if item["kind"] != "timeout" {
+            items.push(item);
+        }
+    }
+    store.hang.open();
+    assert_eq!(inline.join().unwrap()["stored"], true);
+    items.extend(drain_items(id));
+    let events: Vec<_> = sys_events(&items).into_iter().map(|(e, _)| e).collect();
+    assert_eq!(events, ["audit_drain_abandoned", "audit_drain_stored_inline"]);
+}
+
 /// A replaced queue that drains is retired quietly.
 #[test]
 fn replace_of_a_draining_queue_is_quiet() {
@@ -834,27 +936,36 @@ fn replace_of_a_draining_queue_is_quiet() {
 
 // --- Outbox bound -----------------------------------------------------------
 
-/// A pump that stops pulling costs bounded memory: the oldest sys events
-/// are dropped and the pump is told how many.
+/// A pump that stops pulling costs bounded memory. Dead letters are kept
+/// over other events, and when only they are left the oldest go with
+/// their row ids in `audit_queue_events_dropped`: every row is accounted.
 #[test]
-fn outbox_drops_oldest_events_when_full() {
+fn outbox_full_of_dead_letters_names_the_rows_it_drops() {
     let gate = Arc::new(Gate::default());
     gate.open();
     let store = Arc::new(GateStore { gate, fail: true, stored: Mutex::default() });
     let drainer = DrainerConfig { capacity: 20_000, max_attempts: 1, ..DrainerConfig::default() };
-    let id = Queue::open(Backing::Core { store, returns_rows: false }, QueueConfig { drainer, notify_stored: false }, None).unwrap().id();
+    let q = Queue::open(Backing::Core { store, returns_rows: false }, QueueConfig { drainer, notify_stored: false }, None).unwrap();
+    let id = q.id();
     for i in 0..10_050 {
         submit(id, &row(&format!("r{i}"))).unwrap();
     }
     assert!(flush(id, 30_000).unwrap());
     let dropped = stats(id).unwrap()["events_dropped"].as_u64().unwrap();
     assert!(dropped >= 50, "{dropped}");
+    assert_eq!(q.stats().events_dropped, dropped);
     let first = next(id, 0).unwrap();
     assert_eq!(first["line"]["event"], "audit_queue_events_dropped");
     assert_eq!(first["line"]["dropped"], dropped);
+    let mut seen: HashSet<String> = first["line"]["row_ids"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_owned()).collect();
     close(id, 1000).unwrap();
     let rest = drain_items(id);
     assert!(rest.len() <= 10_000, "{}", rest.len());
+    seen.extend(sys_events(&rest).into_iter().filter(|(e, _)| e == "audit_drain_dead_letter")
+        .map(|(_, l)| l["row_id"].as_str().unwrap().to_owned()));
+    for i in 0..10_050 {
+        assert!(seen.contains(&format!("r{i}")), "r{i} is in no event");
+    }
 }
 
 // --- Stress -----------------------------------------------------------------

@@ -1545,9 +1545,13 @@ FastenErrorCode fasten_drainer_close_within(
  * call is safe from any thread, and a close on one thread never frees what
  * a call on another is using.
  *
- * The outbox holds at most 10000 sys and stored items; past that the
- * oldest is dropped, the pump's next item is an audit_queue_events_dropped
- * sys event naming how many, and fasten_queue_stats_json() counts them in
+ * The outbox holds at most 10000 sys and stored items. Stored rows, and
+ * sys lines that are errors, name rows or are
+ * audit_drain_install_incomplete, are kept over other lines: past the
+ * bound the oldest other line is dropped, else a new other line, else the
+ * oldest item. The pump's next item is then an audit_queue_events_dropped
+ * sys event with "dropped" (how many) and, when a kept item was dropped,
+ * "row_ids" (the rows it named); fasten_queue_stats_json() counts them in
  * "events_dropped". Strings returned through out_* parameters are freed
  * with fasten_store_free_str().
  */
@@ -1645,8 +1649,10 @@ FastenErrorCode fasten_queue_submit(
  *   {"kind":"closed"}
  *
  * An insert goes out ahead of other items. "closed" comes once the queue's
- * close has finished, every item is taken, every token is settled and the
- * drain thread has exited; the id is gone from then on. One pump per
+ * close has finished, every item is taken, every token is settled, no
+ * refused submit is still storing its row inline, a queue this one replaced
+ * has finished retiring and the drain thread has exited; the id is gone
+ * from then on. One pump per
  * queue: a call while another thread is in fasten_queue_next() on the same
  * queue is FASTEN_ERR_NULL_ARG.
  *
@@ -1723,8 +1729,8 @@ FastenErrorCode fasten_queue_stats_json(
  * pull mode an insert the pump never took is withdrawn, and one it holds
  * may still be settled (see fasten_queue_settle()). A queue this one is
  * retiring is closed within the same deadline, and the rows it loses are in
- * the report. A second close waits for the first, up to its own deadline,
- * and returns its report.
+ * the report. A second close brings the first's deadline forward to its
+ * own if that is earlier, and returns the first's report.
  *
  * The id stays valid for the pump until it is handed "closed"; keep
  * pumping after close to take the remaining events.
