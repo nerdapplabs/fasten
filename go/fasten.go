@@ -17,11 +17,10 @@ package fasten
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -246,34 +245,40 @@ type rustMeta struct {
 func marshalCodesForRust(domain string, codes map[Code]Meta) (string, error) {
 	m := make(map[string]rustMeta, len(codes))
 	for k, meta := range codes {
-		rc := string(meta.RetentionClass)
-		if rc == "" {
-			rc = "medium"
-		}
-		sev := string(meta.Severity)
-		if sev == "" {
-			sev = string(SevInfo)
-		}
-		passthrough := meta.DetailPassthroughKeys
-		if passthrough == nil {
-			passthrough = []string{}
-		}
-		m[string(k)] = rustMeta{
-			Domain:                string(meta.Domain),
-			Category:              meta.Category,
-			Action:                meta.Action,
-			Severity:              sev,
-			Description:           meta.Description,
-			Emitter:               meta.Emitter,
-			ID:                    string(meta.ID),
-			RetentionClass:        rc,
-			HighVolume:            meta.HighVolume,
-			PiiInDetail:           meta.PiiInDetail,
-			DetailPassthroughKeys: passthrough,
-		}
+		m[string(k)] = toRustMeta(meta)
 	}
 	b, err := json.Marshal(m)
 	return string(b), err
+}
+
+// toRustMeta is meta in fasten-core's shape, with Go's zero values read as
+// the defaults: severity info, retention_class medium.
+func toRustMeta(meta Meta) rustMeta {
+	rc := string(meta.RetentionClass)
+	if rc == "" {
+		rc = "medium"
+	}
+	sev := string(meta.Severity)
+	if sev == "" {
+		sev = string(SevInfo)
+	}
+	passthrough := meta.DetailPassthroughKeys
+	if passthrough == nil {
+		passthrough = []string{}
+	}
+	return rustMeta{
+		Domain:                string(meta.Domain),
+		Category:              meta.Category,
+		Action:                meta.Action,
+		Severity:              sev,
+		Description:           meta.Description,
+		Emitter:               meta.Emitter,
+		ID:                    string(meta.ID),
+		RetentionClass:        rc,
+		HighVolume:            meta.HighVolume,
+		PiiInDetail:           meta.PiiInDetail,
+		DetailPassthroughKeys: passthrough,
+	}
 }
 
 func unmarshalMetaJSON(s string) (Meta, bool) {
@@ -379,8 +384,19 @@ func MintID() string { return fastenctx.MintID() }
 var SentinelKinds = fastenctx.SentinelKinds
 
 // MintSentinel returns a sentinel request_id such as
-// "orphan-svc-ab12cd34ef56". It panics on an unknown kind.
-func MintSentinel(kind, serviceID string) string { return fastenctx.MintSentinel(kind, serviceID) }
+// "orphan-svc-ab12cd34ef56", minted by fasten-core. It panics on an unknown
+// kind.
+func MintSentinel(kind, serviceID string) string {
+	// Core also mints "event" ids, which are no sentinel kind.
+	if slices.Contains(SentinelKinds, kind) {
+		if id, err := coreMintID(kind, serviceID); err == nil {
+			return id
+		}
+	}
+	// fastenctx panics on an unknown kind; for a known one it mints the same
+	// form, so background work still gets its id if core cannot draw one.
+	return fastenctx.MintSentinel(kind, serviceID)
+}
 
 // RequestIDKind returns the sentinel kind of requestID, or "request".
 func RequestIDKind(requestID string) string { return fastenctx.RequestIDKind(requestID) }
@@ -550,6 +566,9 @@ func Close(timeout time.Duration) bool { return Default.Close(timeout) }
 // GetQueueStats returns the Default engine's drainer snapshot.
 func GetQueueStats() *QueueStats { return Default.GetQueueStats() }
 
+// EmitOption sets a field of an emit. Emit reads Target, Actor, ActorKind,
+// Method, Severity, RequestID, ServiceID, SourceNodeID, TenantID and Detail
+// from the Row it is given; fasten-core fills in every other field.
 type EmitOption func(*Row)
 
 func Target(t string) EmitOption             { return func(r *Row) { r.Target = t } }
@@ -569,12 +588,6 @@ func LogInfo(ctx context.Context, event string, kv ...any)  { Default.LogSys(ctx
 func LogWarn(ctx context.Context, event string, kv ...any)  { Default.LogSys(ctx, "warn", event, kv) }
 func LogError(ctx context.Context, event string, kv ...any) { Default.LogSys(ctx, "error", event, kv) }
 func LogDebug(ctx context.Context, event string, kv ...any) { Default.LogSys(ctx, "debug", event, kv) }
-
-func mintLong() string {
-	b := make([]byte, 10)
-	rand.Read(b)
-	return hex.EncodeToString(b)
-}
 
 func firstNonEmpty(vals ...string) string {
 	for _, v := range vals {

@@ -12,7 +12,9 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <chrono>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -339,6 +341,34 @@ void test_yaml_core_schema() {
     std::cout << "yaml_core_schema: PASS\n";
 }
 
+// A register_codes() racing a load of the same code: fasten-core checks and
+// installs each under one lock, so exactly one wins and the catalog holds
+// the winner's Meta.
+void test_register_racing_load_has_one_winner() {
+    fasten::Meta m;
+    m.domain = "race"; m.category = "c"; m.action = "a"; m.description = "prog"; m.emitter = "t";
+    for (int round = 0; round < 50; ++round) {
+        reset_state();
+        const auto path = write_yaml(
+            "domain: race\ncodes:\n  RACE_X:\n    severity: info\n    description: yaml\n",
+            "race.yaml");
+        bool loaded = false;
+        bool registered = false;
+        std::thread loader([&] {
+            try { fasten::codes::load(path); loaded = true; } catch (const fasten::AuditCatalogError&) {}
+        });
+        std::thread registrar([&] {
+            try { fasten::register_codes("race", {{"RACE_X", m}}); registered = true; }
+            catch (const fasten::AuditCatalogError&) {}
+        });
+        loader.join();
+        registrar.join();
+        assert(loaded != registered);
+        assert(fasten::registry()["RACE_X"].description == (loaded ? "yaml" : "prog"));
+    }
+    std::cout << "register_racing_load_has_one_winner: PASS\n";
+}
+
 }  // anonymous namespace
 
 int main() {
@@ -353,6 +383,7 @@ int main() {
     test_load_checked_by_core();
     test_one_source_per_code();
     test_yaml_core_schema();
+    test_register_racing_load_has_one_winner();
     std::cout << "\nALL CPP CODES_YAML TESTS PASSED\n";
     return 0;
 }
