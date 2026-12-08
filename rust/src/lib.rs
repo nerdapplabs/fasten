@@ -80,6 +80,10 @@ pub fn close(timeout: std::time::Duration) -> bool { DEFAULT.close(timeout) }
 /// Snapshot of the active drainer, or `None` when none is installed.
 pub fn queue_stats() -> Option<QueueStats> { DEFAULT.queue_stats() }
 
+/// Sys events the default engine's queue dropped once 10000 were waiting
+/// for its pump; None without a queue.
+pub fn queue_events_dropped() -> Option<u64> { DEFAULT.queue_events_dropped() }
+
 // ── FASTEN GENERATED ─ source: spec/row-schema.json ─ run: python spec/codegen.py ──
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Severity {
@@ -684,9 +688,7 @@ pub mod log {
     }
 }
 
-/// fasten-core's redaction options for `cfg`: its explicit settings over the
-/// environment, and `envelope` for a sys or api row.
-pub(crate) fn redact_options(cfg: Option<&Config>, envelope: Option<&str>) -> Result<String, Error> {
+fn redact_overrides(cfg: Option<&Config>, envelope: Option<&str>) -> String {
     let mut o = serde_json::Map::new();
     if let Some(c) = cfg {
         if let Some(keys) = &c.extra_redact_keys {
@@ -702,8 +704,37 @@ pub(crate) fn redact_options(cfg: Option<&Config>, envelope: Option<&str>) -> Re
     if let Some(e) = envelope {
         o.insert("envelope".into(), e.into());
     }
-    fasten_core::redact::redact_config_from_env(Some(&serde_json::Value::Object(o).to_string()))
-        .map_err(|e| Error::InvalidConfig(e.to_string()))
+    serde_json::Value::Object(o).to_string()
+}
+
+/// fasten-core's redaction options for `cfg`, and `envelope` for a sys or
+/// api row. A config has the settings [`resolve_redaction`] gave it at
+/// init, so only a line written before init reads the environment.
+pub(crate) fn redact_options(cfg: Option<&Config>, envelope: Option<&str>) -> Result<String, Error> {
+    let overrides = redact_overrides(cfg, envelope);
+    match cfg {
+        Some(_) => fasten_core::redact::redact_config(Some(&overrides), &|_| None),
+        None => fasten_core::redact::redact_config_from_env(Some(&overrides)),
+    }
+    .map_err(|e| Error::InvalidConfig(e.to_string()))
+}
+
+/// Fill the redaction settings `cfg` leaves unset from the environment,
+/// as fasten-core resolves them, once at init.
+pub(crate) fn resolve_redaction(cfg: &mut Config) -> Result<(), Error> {
+    #[derive(serde::Deserialize)]
+    struct Resolved {
+        extra_keys: Vec<String>,
+        replacement: String,
+        check_numbers: bool,
+    }
+    let out = fasten_core::redact::redact_config_from_env(Some(&redact_overrides(Some(cfg), None)))
+        .map_err(|e| Error::InvalidConfig(e.to_string()))?;
+    let r: Resolved = serde_json::from_str(&out)?;
+    cfg.extra_redact_keys = Some(r.extra_keys);
+    cfg.redact_replacement = Some(r.replacement);
+    cfg.redact_numbers = Some(r.check_numbers);
+    Ok(())
 }
 
 /// Adopter-supplied store. Sync trait so the core compiles without tokio.
@@ -941,15 +972,15 @@ pub struct Config {
     pub service_id: String,
     pub node_id: String,
     pub tenant_id: Option<String>,
-    /// Extra key patterns to redact. None or empty uses the environment's
-    /// list, as fasten-core reads it (see the README).
+    /// Extra key patterns to redact. None or empty takes the environment's
+    /// list at `init`, as fasten-core reads it (see the README).
     pub extra_redact_keys: Option<Vec<String>>,
-    /// Custom redaction replacement token. None uses the environment's, and
-    /// without one the built-in "***".
+    /// Custom redaction replacement token. None takes the environment's at
+    /// `init`, and without one the built-in "***".
     pub redact_replacement: Option<String>,
     /// Check numbers with no fractional part (integers and whole-number
     /// floats) against the card rule: a match becomes `"***CC***"`. None
-    /// uses the environment's setting; off by default.
+    /// takes the environment's setting at `init`; off by default.
     pub redact_numbers: Option<bool>,
     /// Receives each NDJSON line instead of stdout: audit rows and the sys
     /// and api lines written through fasten, one JSON object per call
@@ -2738,6 +2769,102 @@ mod tests {
         e.reset_for_tests();
     }
 
+    // A close that reports a row the retiring queue of another store lost
+    // returns false but leaves the current store's history whole, through
+    // a later init with the same store.
+    #[test]
+    fn close_merging_a_retired_loss_leaves_the_current_store_whole() {
+        register("gap_close".into(), [("GAP_CLOSE".into(), plain_meta("gap_close"))]).unwrap();
+        let down = Config {
+            queue_retry_initial: Some(Duration::from_millis(20)),
+            disable_queue_jitter: true,
+            ..queue_config("svc-gap-close", Arc::new(IdStore { fail: true, ..Default::default() }))
+        };
+        let healthy = queue_config("svc-gap-close", Arc::new(IdStore::default()));
+        let e = Engine::new();
+        e.init(down).unwrap();
+        EmitBuilder::new("GAP_CLOSE", "t").submit_to(&e).expect("submit");
+        e.init(healthy.clone()).unwrap();
+        assert!(!e.close(Duration::from_millis(500)));
+        assert!(!e.audit_degraded());
+        e.init(healthy).unwrap();
+        assert!(!e.audit_degraded());
+        e.reset_for_tests();
+    }
+
+    // Rows a same-store re-init's retirement loses are a gap as soon as
+    // they are reported, while the old pump still waits on a hung insert.
+    #[test]
+    fn a_retirement_loss_is_a_gap_when_reported() {
+        register("gap_hung".into(), [("GAP_HUNG".into(), plain_meta("gap_hung"))]).unwrap();
+        let store = Arc::new(GateStore::default());
+        let cfg = queue_config("svc-gap-hung", store.clone());
+        let e = Engine::new();
+        e.init(cfg.clone()).unwrap();
+        EmitBuilder::new("GAP_HUNG", "t").submit_to(&e).expect("submit");
+        EmitBuilder::new("GAP_HUNG", "t").submit_to(&e).expect("submit");
+        while !store.started.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        e.init(cfg).unwrap();
+        assert!(!wait_for_sys_lines("svc-gap-hung", "audit_drain_lost_at_stop").is_empty());
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !e.audit_degraded() {
+            assert!(std::time::Instant::now() < deadline, "the reported loss left no gap");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        store.release();
+        e.reset_for_tests();
+    }
+
+    // A queue still retiring after a re-init writes its events to the sys
+    // store the re-init configured.
+    #[test]
+    fn a_retiring_queue_writes_to_the_current_sys_store() {
+        #[derive(Default)]
+        struct SysRows(std::sync::Mutex<Vec<crate::streams::StreamRow>>);
+        impl crate::streams::StreamStore for SysRows {
+            fn insert(&self, r: &crate::streams::StreamRow) -> Result<(), Error> {
+                self.0.lock().unwrap().push(r.clone());
+                Ok(())
+            }
+            fn query(&self, _: &crate::streams::StreamFilter, _: u32) -> Result<Vec<crate::streams::StreamRow>, Error> {
+                Ok(Vec::new())
+            }
+            fn count_matching(&self, _: &crate::streams::StreamFilter) -> Result<u64, Error> {
+                Ok(0)
+            }
+            fn search(&self, _: &str, _: &str, _: Option<&str>, _: u32) -> Result<Vec<crate::streams::StreamRow>, Error> {
+                Ok(Vec::new())
+            }
+            fn purge(&self, _: DateTime<Utc>) -> Result<u64, Error> {
+                Ok(0)
+            }
+        }
+        register("retire_sys".into(), [("RETIRE_SYS".into(), plain_meta("retire_sys"))]).unwrap();
+        let sys = Arc::new(SysRows::default());
+        let failing = Config {
+            queue_retry_initial: Some(Duration::from_millis(200)),
+            queue_drain_max_attempts: Some(3),
+            disable_queue_jitter: true,
+            syslog_store: Some(sys.clone()),
+            ..queue_config("svc-retire-sys", Arc::new(IdStore { fail: true, ..Default::default() }))
+        };
+        let e = Engine::new();
+        e.init(failing).unwrap();
+        let row = EmitBuilder::new("RETIRE_SYS", "t").submit_to(&e).expect("submit");
+        e.init(Config { syslog_store: Some(sys.clone()), ..queue_config("svc-retire-sys", Arc::new(IdStore::default())) })
+            .unwrap();
+        assert!(!wait_for_sys_lines("svc-retire-sys", "audit_drain_dead_letter").is_empty());
+        assert!(e.flush(Duration::from_secs(5)));
+        let stored = sys.0.lock().unwrap().iter().any(|r| {
+            r.get("event").and_then(|v| v.as_str()) == Some("audit_drain_dead_letter")
+                && r.get("row_id").and_then(|v| v.as_str()) == Some(row.id.as_str())
+        });
+        assert!(stored, "the retiring queue's dead letter did not reach the sys store");
+        e.reset_for_tests();
+    }
+
     // A queue a re-init replaced, or a close ended, is gone from fasten-core
     // once its pump has drained it, and a stale handle is refused.
     #[test]
@@ -2810,6 +2937,40 @@ mod tests {
         assert_eq!(line["nested"]["token"], "***");
         assert_eq!(line["nested"]["ok"], "v");
         assert_eq!(line["badge"], "***");
+        e.reset_for_tests();
+    }
+
+    // Redaction settings come from the environment once, at init: a
+    // variable set afterwards changes nothing.
+    #[test]
+    fn redaction_env_is_read_at_init() {
+        register("redact_once".into(), [("REDACT_ONCE".into(), plain_meta("redact_once"))]).unwrap();
+        let e = Engine::new();
+        e.init(Config { service_id: "svc-redact-once".into(), node_id: "n".into(), ..Default::default() }).unwrap();
+        std::env::set_var("FASTEN_REDACT_KEYS", "zz_after_init_key");
+        e.log_sys("info", "after_init", serde_json::json!({ "zz_after_init_key": "v" }));
+        let row = EmitBuilder::new("REDACT_ONCE", "t")
+            .detail(HashMap::from([("zz_after_init_key".to_string(), serde_json::json!("v"))]))
+            .build_row(&e.current_config().unwrap())
+            .unwrap();
+        let later = Engine::new();
+        later.init(Config { service_id: "svc-redact-once-later".into(), node_id: "n".into(), ..Default::default() }).unwrap();
+        std::env::remove_var("FASTEN_REDACT_KEYS");
+        later.log_sys("info", "after_init", serde_json::json!({ "zz_after_init_key": "v" }));
+        assert_eq!(sys_lines("svc-redact-once", "after_init").pop().unwrap()["zz_after_init_key"], "v");
+        assert_eq!(row.detail["zz_after_init_key"], "v");
+        assert_eq!(sys_lines("svc-redact-once-later", "after_init").pop().unwrap()["zz_after_init_key"], "***");
+        e.reset_for_tests();
+        later.reset_for_tests();
+    }
+
+    // The queue's dropped sys events are reported beside its stats.
+    #[test]
+    fn queue_events_dropped_is_reported() {
+        let e = Engine::new();
+        assert_eq!(e.queue_events_dropped(), None);
+        e.init(queue_config("svc-events-dropped", Arc::new(IdStore::default()))).unwrap();
+        assert_eq!(e.queue_events_dropped(), Some(0));
         e.reset_for_tests();
     }
 
