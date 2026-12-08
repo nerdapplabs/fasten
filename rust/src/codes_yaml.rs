@@ -173,12 +173,21 @@ codes:
         assert_eq!(m.detail_passthrough_keys, vec!["tenant".to_string()]);
     }
 
-    /// Null, an empty value or a non-string item is an error, as in the
-    /// other loaders; a list shared through an anchor is followed.
+    /// A non-list value or a non-string item is an error, as in the other
+    /// loaders, and null or an empty value takes the default as if absent;
+    /// a list shared through an anchor is followed.
     #[test]
     fn load_passthrough_keys_rule() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        for v in ["null", "", "[1, true]", "tenant", "[tenant, 1.5]"] {
+        for v in ["null", ""] {
+            reset_yaml_state();
+            let f = write_yaml(&format!(
+                "domain: x\ncodes:\n  NULL_PASS:\n    detail_passthrough_keys: {v}\n"
+            ));
+            load(f.path()).expect(v);
+            assert!(super::super::meta_of("NULL_PASS").unwrap().detail_passthrough_keys.is_empty(), "{v}");
+        }
+        for v in ["[1, true]", "tenant", "[tenant, 1.5]"] {
             reset_yaml_state();
             let f = write_yaml(&format!(
                 "domain: x\ncodes:\n  BAD_PASS:\n    detail_passthrough_keys: {v}\n"
