@@ -37,6 +37,7 @@ final class QueueDrainer: @unchecked Sendable {
     private let lock = Lock()
     private var replaced = false
     private var closeResult: Bool?
+    private var lost = 0
     // Queues this one replaced: their pumps still write events that a
     // flush or close here waits for.
     private var retiring: [QueueDrainer] = []
@@ -114,9 +115,9 @@ final class QueueDrainer: @unchecked Sendable {
         // 0 is no limit to fasten-core.
         let rc = fasten_queue_flush(pump.id, max(1, Self.millis(timeout)), &drained, &err)
         fasten_store_free_str(err)
-        drainEvents(until: deadline)
+        let written = drainEvents(until: deadline)
         // A queue already gone has nothing pending.
-        return rc.rawValue != 0 || drained != 0
+        return (rc.rawValue != 0 || drained != 0) && written
     }
 
     /// Closes the queue within `timeout` (spec §10): queued rows get one
@@ -140,9 +141,12 @@ final class QueueDrainer: @unchecked Sendable {
         let lost = report["lost_row_ids"] as? [Any] ?? []
         let ok = lost.isEmpty && report["stopped"] as? Bool == true
         // So the lost_at_stop events are written before close returns.
-        drainEvents(until: max(deadline, Date().addingTimeInterval(0.5)))
+        drainEvents(until: deadline)
         return lock.withLock {
-            if closeResult == nil { closeResult = ok }
+            if closeResult == nil {
+                closeResult = ok
+                self.lost = lost.count
+            }
             return closeResult ?? ok
         }
     }
@@ -152,18 +156,29 @@ final class QueueDrainer: @unchecked Sendable {
         (try? coreText { out, err in fasten_queue_stats_json(pump.id, out, err) }) ?? "null"
     }
 
-    private func drainEvents(until deadline: Date) {
+    /// Rows dead-lettered or lost at stop so far; nil once the queue is gone.
+    var unstoredTotal: Int? {
+        (parseJSON(statsJSON) as? [String: Any])?["unstored_total"] as? Int
+    }
+
+    /// Rows the first close reported lost.
+    var lostAtClose: Int { lock.withLock { lost } }
+
+    // False when a sealed line is still being written at the deadline.
+    private func drainEvents(until deadline: Date) -> Bool {
         pump.drain(until: deadline)
-        pump.awaitSealed(until: deadline)
+        var written = pump.awaitSealed(until: deadline)
         let old = lock.withLock { () -> [QueueDrainer] in
-            retiring.removeAll { $0.pump.finished }
+            retiring.removeAll { $0.pump.idle }
             return retiring
         }
-        for d in old { d.drainEvents(until: deadline) }
+        for d in old { written = d.drainEvents(until: deadline) && written }
+        return written
     }
 
     private static func millis(_ t: TimeInterval) -> UInt64 {
-        UInt64(max(0, (t * 1000).rounded(.up)))
+        // Capped at 30 days, so an infinite timeout converts.
+        UInt64(min(max(0, (t * 1000).rounded(.up)), 30 * 24 * 3600 * 1000))
     }
 }
 
@@ -203,6 +218,8 @@ private final class Pump: @unchecked Sendable {
     }
 
     var finished: Bool { guarded { done } }
+    /// Gone from fasten-core, with every sealed line written.
+    var idle: Bool { guarded { done && unsealed == 0 } }
 
     func start() {
         let thread = Thread { [self] in run() }
@@ -234,13 +251,14 @@ private final class Pump: @unchecked Sendable {
     }
 
     /// Waits for the sealed lines of the rows already settled, unless
-    /// called from one's output.
-    func awaitSealed(until deadline: Date) {
+    /// called from one's output. False when one is still pending.
+    func awaitSealed(until deadline: Date) -> Bool {
         cond.lock()
         defer { cond.unlock() }
         while unsealed > 0, sealer !== Thread.current, Date() < deadline {
             _ = cond.wait(until: min(deadline, Date().addingTimeInterval(0.1)))
         }
+        return unsealed == 0 || sealer === Thread.current
     }
 
     private func acquire(until deadline: Date, yielding: Bool) -> Bool {

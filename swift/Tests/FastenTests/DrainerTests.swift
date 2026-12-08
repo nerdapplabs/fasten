@@ -109,10 +109,15 @@ private final class HoldingStore: AuditStore, @unchecked Sendable {
     private var rows: [String] = []
     private var held = true
     private let holding: String
+    private let failing: String?
 
-    init(holding: String) { self.holding = holding }
+    init(holding: String, failing: String? = nil) {
+        self.holding = holding
+        self.failing = failing
+    }
 
     func insert(_ row: AuditRow) throws -> AuditRow {
+        if row.target == failing { throw FastenError("inline insert refused") }
         if row.target == holding {
             let deadline = Date().addingTimeInterval(10)
             while lock.withLock({ held }) && Date() < deadline { Thread.sleep(forTimeInterval: 0.005) }
@@ -136,6 +141,23 @@ private final class Once: @unchecked Sendable {
             defer { done = true }
             return !done
         }
+    }
+}
+
+private final class Flag: @unchecked Sendable {
+    private let lock = Lock()
+    private var value = false
+    func set() { lock.withLock { value = true } }
+    var isSet: Bool { lock.withLock { value } }
+}
+
+/// Holds whoever waits until open() or their own deadline.
+private final class Gate: @unchecked Sendable {
+    private let flag = Flag()
+    func open() { flag.set() }
+    func wait(_ timeout: TimeInterval) {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !flag.isSet && Date() < deadline { Thread.sleep(forTimeInterval: 0.005) }
     }
 }
 
@@ -531,6 +553,7 @@ final class DrainerStopTests: FastenTestCase {
         drainer.enqueue(row("r2"))
         XCTAssertTrue(waitUntil { store.insertCalls == 1 })
         XCTAssertFalse(drainer.close(timeout: 0.1))
+        XCTAssertTrue(waitUntil { log.named("audit_drain_lost_at_stop").count == 2 }, "\(log.events)")
         XCTAssertEqual(log.named("audit_drain_lost_at_stop").compactMap { $0["row_id"] as? String },
                        ["r1", "r2"])
         store.setGate(true)
@@ -572,5 +595,121 @@ final class DrainerStopTests: FastenTestCase {
         XCTAssertTrue(Fasten.close())
         try Fasten.emit("USER_CREATED", target: "b", actor: "x")
         XCTAssertEqual(store.all().map(\.target), ["b"])
+    }
+
+    // §10 step 3: a re-init that drops the queue (raise, or no store)
+    // reports an old queue it could not drain.
+    func testReinitDroppingTheQueueReportsInstallIncomplete() throws {
+        for drop in ["raise", "no store"] {
+            let store = TestStore(failures: 1_000)
+            let engine = Engine()
+            engine.installFlushTimeout = 0.2
+            engine.stopTimeout = 0.2
+            engine.configure(serviceID: "svc", nodeID: "node", store: store)
+            let log = SysLog()
+            log.capture(engine)
+            try engine.emit(code: "USER_CREATED", target: "a", actor: "x")
+            XCTAssertTrue(waitUntil { store.insertCalls >= 1 })
+            if drop == "raise" {
+                engine.configure(serviceID: "svc", nodeID: "node", store: MemoryStore(), strategy: .raise)
+            } else {
+                engine.configure(serviceID: "svc", nodeID: "node")
+            }
+            let incomplete = log.named("audit_drain_install_incomplete")
+            XCTAssertEqual(incomplete.count, 1, "\(drop): \(log.events)")
+            XCTAssertEqual(incomplete.first?["flushed"] as? Bool, false, drop)
+            XCTAssertEqual(incomplete.first?["unstored"] as? Int, 1, drop)
+            XCTAssertTrue(waitUntil { log.named("audit_drain_lost_at_stop").count == 1 }, "\(drop): \(log.events)")
+        }
+    }
+
+    // A dropping re-init whose old queue stored every row is complete.
+    func testReinitDroppingADrainedQueueIsComplete() throws {
+        let engine = Engine()
+        engine.configure(serviceID: "svc", nodeID: "node", store: MemoryStore())
+        let log = SysLog()
+        log.capture(engine)
+        try engine.emit(code: "USER_CREATED", target: "a", actor: "x")
+        engine.configure(serviceID: "svc", nodeID: "node", store: MemoryStore(), strategy: .raise)
+        XCTAssertTrue(log.named("audit_drain_install_incomplete").isEmpty, "\(log.events)")
+    }
+
+    // §6: flush promises the events are written, sealed lines included.
+    func testFlushIsFalseWhileASealedLineIsStillBeingWritten() {
+        let entered = Flag()
+        let gate = Gate()
+        let drainer = QueueDrainer(store: MemoryStore(), onStored: { _ in
+            entered.set()
+            gate.wait(10)
+        })
+        defer { gate.open(); drainer.close(timeout: 2) }
+        drainer.enqueue(row("r1"))
+        XCTAssertTrue(waitUntil { entered.isSet })
+        XCTAssertFalse(drainer.flush(timeout: 0.2))
+        gate.open()
+        XCTAssertTrue(drainer.flush(timeout: 3))
+    }
+
+    // A queue a re-init replaced counts until its sealed lines are written,
+    // even once fasten-core has retired it.
+    func testFlushWaitsForTheSealedLinesOfARetiredQueue() {
+        let entered = Flag()
+        let gate = Gate()
+        let lines = Lock()
+        var written: [String] = []
+        let old = QueueDrainer(store: MemoryStore(), onStored: { row in
+            entered.set()
+            gate.wait(10)
+            lines.withLock { written.append(row.id) }
+        })
+        old.enqueue(row("r1"))
+        XCTAssertTrue(waitUntil { entered.isSet })
+        let next = QueueDrainer(store: MemoryStore(), replacing: old)
+        defer { gate.open(); next.close(timeout: 2) }
+        XCTAssertTrue(waitUntil { old.statsJSON == "null" })
+        XCTAssertFalse(next.flush(timeout: 0.3))
+        gate.open()
+        XCTAssertTrue(next.flush(timeout: 3))
+        XCTAssertEqual(lines.withLock { written }, ["r1"])
+    }
+
+    // §10: close returns within its timeout with a sealed line pending.
+    func testCloseKeepsItsBoundWithASealedLinePending() {
+        let entered = Flag()
+        let gate = Gate()
+        let drainer = QueueDrainer(store: MemoryStore(), onStored: { _ in
+            entered.set()
+            gate.wait(10)
+        })
+        defer { gate.open() }
+        drainer.enqueue(row("r1"))
+        XCTAssertTrue(waitUntil { entered.isSet })
+        let start = Date()
+        drainer.close(timeout: 0.05)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 0.3)
+    }
+
+    // An inline insert that fails writes the store's message to stderr, as
+    // a queued one does.
+    func testInlineInsertFailureReportsTheStoreMessage() throws {
+        let store = HoldingStore(holding: "a", failing: "inline")
+        let engine = Engine()
+        let log = SysLog()
+        let once = Once()
+        let warnings = Lock()
+        var warned: [String] = []
+        engine.transport.warn = { w in warnings.withLock { warned.append(w) } }
+        engine.configure(serviceID: "svc", nodeID: "node", store: store, queueCapacity: 1, output: { line in
+            log.add(line)
+            if line.contains("audit_queue_near_full") && once.first() {
+                try? engine.emit(code: "USER_CREATED", target: "inline", actor: "x")
+            }
+        })
+        try engine.emit(code: "USER_CREATED", target: "a", actor: "x")
+        XCTAssertTrue(waitUntil { !log.named("audit_sync_fallback_failed").isEmpty }, "\(log.events)")
+        let w = warnings.withLock { warned }
+        XCTAssertTrue(w.contains { $0.hasSuffix(" not stored: FastenError: inline insert refused") }, "\(w)")
+        store.release()
+        _ = engine.close(timeout: 2)
     }
 }

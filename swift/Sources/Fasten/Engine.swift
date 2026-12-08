@@ -52,7 +52,7 @@ final class Engine: @unchecked Sendable {
                 onInsertError: { [weak self] row, error in self?.reportInsertError(row, error) }
             )
         }
-        let old: QueueDrainer? = lock.withLock {
+        let (old, unstoredBefore): (QueueDrainer?, Int) = lock.withLock {
             self.serviceID = serviceID
             self.nodeID    = nodeID
             self.tenantID  = tenantID
@@ -65,9 +65,9 @@ final class Engine: @unchecked Sendable {
             // Left to stop here: no new queue (or one that did not open),
             // or a re-init on another thread swapped in a queue this one
             // did not replace.
-            guard let old, next?.id ?? 0 == 0 || old !== current else { return nil }
+            guard let old, next?.id ?? 0 == 0 || old !== current else { return (nil, 0) }
             retiring.append(old)
-            return old
+            return (old, old.unstoredTotal ?? 0)
         }
         // After the swap: setting it waits for a line being written to
         // stdout, which holds the transport lock and may be waiting for the
@@ -81,14 +81,23 @@ final class Engine: @unchecked Sendable {
                     : "the store does not seal rows (spec 2.1); rows are stored unsealed",
             ])
         }
-        if let old { retire(old) }
+        if let old { retire(old, unstoredBefore: unstoredBefore) }
     }
 
     // Give the old queue up to 5 s to drain so rows already emitted reach
-    // the old store; rows it then loses are reported lost at stop.
-    private func retire(_ old: QueueDrainer) {
-        old.flush(timeout: installFlushTimeout)
+    // the old store; rows it then loses are reported lost at stop. A queue
+    // that replaces it gets audit_drain_install_incomplete from fasten-core,
+    // so this covers a re-init that drops the queue (spec §10 step 3).
+    private func retire(_ old: QueueDrainer, unstoredBefore: Int) {
+        let flushed = old.flush(timeout: installFlushTimeout)
+        // Read while the queue is open: its stats are gone once it closes.
+        let deadLettered = max(0, (old.unstoredTotal ?? unstoredBefore) - unstoredBefore)
         old.close(timeout: stopTimeout)
+        let unstored = deadLettered + old.lostAtClose
+        if !flushed || unstored > 0 {
+            log(level: "warn", event: "audit_drain_install_incomplete",
+                fields: ["flushed": flushed, "unstored": unstored])
+        }
         lock.withLock { retiring.removeAll { $0 === old } }
     }
 
@@ -117,6 +126,7 @@ final class Engine: @unchecked Sendable {
                     writeSealed(try d.store.insert(row))
                     d.settle(token, nil)
                 } catch {
+                    reportInsertError(row, error)
                     d.settle(token, error)
                 }
             case .stopped:
