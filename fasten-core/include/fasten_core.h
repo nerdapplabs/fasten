@@ -1718,8 +1718,9 @@ FastenErrorCode fasten_queue_stats_json(
  * more attempt, and rows not stored by the deadline are reported lost. In
  * pull mode an insert the pump never took is withdrawn, and one it holds
  * may still be settled (see fasten_queue_settle()). A queue this one is
- * retiring is closed within the same deadline. A second close waits for
- * the first, up to its own deadline, and returns its report.
+ * retiring is closed within the same deadline, and the rows it loses are in
+ * the report. A second close waits for the first, up to its own deadline,
+ * and returns its report.
  *
  * The id stays valid for the pump until it is handed "closed"; keep
  * pumping after close to take the remaining events.
