@@ -1,4 +1,6 @@
 """Shared fixtures for fasten unit tests."""
+import json
+
 import pytest
 from fasten.store.sqlite import SQLiteStore
 from fasten.codes import register, Meta, Severity, RetentionClass
@@ -61,3 +63,37 @@ def register_test_codes():
             retention_class=RetentionClass.LONG,
         ),
     })
+
+
+def sync_core_registry():
+    """Make fasten-core's registry hold exactly the programmatic codes in
+    _registry. Core refuses a code it already holds and checks catalog files
+    against it, so a code dropped from _registry alone would stay there."""
+    from fasten import core_ffi
+    from fasten.codes import _meta_to_dict, _registry
+    from fasten.codes_yaml import _yaml_codes
+    by_domain: dict = {}
+    for name, meta in _registry.items():
+        if name not in _yaml_codes:
+            by_domain.setdefault(meta.domain, {})[name] = _meta_to_dict(name, meta)
+    core_ffi.registry_clear()
+    for domain, codes in by_domain.items():
+        core_ffi.register_codes(domain, json.dumps(codes))
+
+
+@pytest.fixture
+def drop_codes():
+    """drop_codes(*names) unregisters codes from _registry and fasten-core;
+    the names given are dropped again after the test."""
+    from fasten.codes import _registry
+    dropped: set = set()
+
+    def drop(*names):
+        dropped.update(names)
+        for name in names:
+            _registry.pop(name, None)
+        sync_core_registry()
+
+    yield drop
+    if dropped:
+        drop(*dropped)

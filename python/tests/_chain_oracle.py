@@ -12,11 +12,6 @@ import json
 import re
 from typing import Any, Callable
 
-# The form the last Python-sealing release stamped, and the one _row_hash
-# takes for a row without canonical_form_id.
-CURRENT_CANONICAL_FORM_ID = "2"
-
-
 def _canonical_json(d: Any) -> bytes:
     """Canonical JSON for hash chain: sorted keys, no whitespace, None->null."""
     return json.dumps(d, sort_keys=True, separators=(',', ':'), default=str).encode()
@@ -45,12 +40,17 @@ def _has_del(row_dict: dict[str, Any]) -> bool:
 
 
 # detail_salt and detail_commitment belong to form "2" and are not hashed
-# by form "1".
-_FORM_1_EXCLUDED = frozenset({"hash", "detail_salt", "detail_commitment"})
+# by form "1". No form hashes pii_in_detail.
+_FORM_1_EXCLUDED = frozenset({"hash", "detail_salt", "detail_commitment", "pii_in_detail"})
 
 # Form "2" commits to detail instead of hashing it, so `detail` and its salt
 # leave the hashed set and `detail_commitment` enters it.
-_FORM_2_EXCLUDED = frozenset({"hash", "detail", "detail_salt"})
+_FORM_2_EXCLUDED = frozenset({"hash", "detail", "detail_salt", "pii_in_detail"})
+
+
+def _form_1(row_dict: dict[str, Any]) -> dict[str, Any]:
+    """A row without canonical_form_id is form "1", and hashes it as "1"."""
+    return {"canonical_form_id": "1", **row_dict}
 
 
 def detail_commitment(salt: str, detail: Any) -> str:
@@ -101,7 +101,7 @@ def _to_hashed_form(d: dict[str, Any]) -> dict[str, Any]:
 
 def _row_hash_form_1(row_dict: dict[str, Any], canon: _Canon = _canonical_json) -> str:
     """Form "1": hash of the row with timestamps in isoformat form."""
-    d = _hashed_fields(row_dict, _FORM_1_EXCLUDED)
+    d = _hashed_fields(_form_1(row_dict), _FORM_1_EXCLUDED)
     return hashlib.sha256(canon(_to_hashed_form(d))).hexdigest()
 
 
@@ -110,7 +110,7 @@ def _row_hash_form_1_legacy_z(row_dict: dict[str, Any], canon: _Canon = _canonic
     the wire timestamp verbatim (always ``Z``) where the spec and Go use
     ``+00:00``. Core accepts it for form "1" rows only, so a row an
     early release wrote is not reported as tampered."""
-    d = _hashed_fields(row_dict, _FORM_1_EXCLUDED)
+    d = _hashed_fields(_form_1(row_dict), _FORM_1_EXCLUDED)
     return hashlib.sha256(canon(d)).hexdigest()
 
 
@@ -132,7 +132,7 @@ def _row_hashes_over_shipped_at(
     Core accepts these only when the row has a ``shipped_at``.
     """
     if form_id == "1":
-        d = {k: v for k, v in row_dict.items() if k not in _FORM_1_EXCLUDED}
+        d = {k: v for k, v in _form_1(row_dict).items() if k not in _FORM_1_EXCLUDED}
         hashed = _to_hashed_form(d)
         hashed["shipped_at"] = _hashed_ts(d["shipped_at"])
         # The second is the legacy-"Z" spelling, both fields verbatim.
@@ -150,8 +150,8 @@ _HASH_FN_BY_FORM: dict[str, Callable[[dict[str, Any], _Canon], str]] = {
 
 
 def _row_hash(row_dict: dict[str, Any]) -> str:
-    """Hash a row dict with its canonical_form_id's function, or the current
-    form if it has none. Raises KeyError on an unknown id."""
-    form_id = str(row_dict.get("canonical_form_id", CURRENT_CANONICAL_FORM_ID))
+    """Hash a row dict with its canonical_form_id's function, form "1" if it
+    has none. Raises KeyError on an unknown id."""
+    form_id = str(row_dict.get("canonical_form_id") or "1")
     return _HASH_FN_BY_FORM[form_id](row_dict, _canonical_json)
 

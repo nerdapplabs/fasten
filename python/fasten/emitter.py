@@ -100,6 +100,9 @@ def background(kind: str = "bg") -> Iterator[str]:
 
     Keeps the active request_id if there is one, otherwise sets a sentinel of
     the given ``kind`` (``bg``, ``sched`` or ``lib``). Yields the request_id.
+
+    Raises OSError, before the block runs, when a sentinel is needed and
+    libfasten_core can't be loaded.
     """
     active = current_request_id()
     if active:
@@ -112,11 +115,16 @@ def background(kind: str = "bg") -> Iterator[str]:
 def go(fn: Callable[..., Any], *args: Any, _kind: str = "bg", **kwargs: Any) -> threading.Thread:
     """Run ``fn`` in a daemon thread with the caller's request_id, or a new
     sentinel if there is none. contextvars do not cross threads on their own.
-    Returns the started thread."""
-    parent = current_request_id()
+    Returns the started thread.
+
+    Raises OSError, and starts no thread, when a sentinel is needed and
+    libfasten_core can't be loaded.
+    """
+    # Minted here, not in the thread: a failure there would skip fn with no
+    # word to the caller.
+    rid = current_request_id() or mint_sentinel(_kind, _default._service_id)
 
     def _run() -> None:
-        rid = parent or mint_sentinel(_kind, _default._service_id)
         with with_request_id(rid):
             fn(*args, **kwargs)
 

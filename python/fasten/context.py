@@ -7,6 +7,8 @@ import uuid
 from contextlib import contextmanager
 from typing import Iterator, Optional
 
+from . import core_ffi
+
 _request_id: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
     "fasten_request_id", default=None
 )
@@ -24,14 +26,16 @@ def mint_id() -> str:
 SENTINEL_KINDS = ("boot", "sched", "bg", "lib", "orphan")
 
 
-def mint_sentinel(kind: str, service_id: str = "") -> str:
-    """Mint a sentinel request_id such as ``orphan-svc-ab12cd34ef56``.
+def mint_sentinel(kind: str, service_id: Optional[str] = "") -> str:
+    """Mint a sentinel request_id such as ``orphan-svc-ab12cd34ef56``, in
+    fasten-core. An empty or None ``service_id`` is ``svc``.
 
-    Raises ValueError if ``kind`` is not in SENTINEL_KINDS.
+    Raises ValueError if ``kind`` is not in SENTINEL_KINDS, and OSError when
+    libfasten_core can't be loaded.
     """
     if kind not in SENTINEL_KINDS:
         raise ValueError(f"unknown sentinel kind {kind!r}; expected one of {SENTINEL_KINDS}")
-    return f"{kind}-{service_id or 'svc'}-{mint_id()}"
+    return core_ffi.mint_id(kind, service_id)
 
 
 def request_id_kind(request_id: str) -> str:

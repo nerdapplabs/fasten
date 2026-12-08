@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Optional, TypeVar
 
 from .. import core_ffi as _ffi
 from ..attrs import AuditRow
-from ..canonical_ts import canonical_ts, parse_canonical
+from ..canonical_ts import canonical_ts
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -38,24 +38,8 @@ def _row_json(row: AuditRow) -> str:
 
 
 def _row(d: dict[str, Any]) -> AuditRow:
-    return AuditRow(
-        id=d["id"], origin_id=d["origin_id"], monotonic_seq=d["monotonic_seq"],
-        timestamp=parse_canonical(d["timestamp"]),
-        code=d["code"], action=d["action"], severity=d["severity"],
-        service_id=d["service_id"], source_node_id=d["source_node_id"],
-        tenant_id=d.get("tenant_id"),
-        actor=d["actor"], actor_kind=d["actor_kind"], target=d["target"],
-        category=d["category"], domain=d["domain"], method=d["method"],
-        request_id=d["request_id"], detail=d["detail"],
-        wire_version=d.get("wire_version") or "1",
-        shipped_at=parse_canonical(d["shipped_at"]) if d.get("shipped_at") else None,
-        canonical_form_id=d.get("canonical_form_id") or "1",
-        prev_hash=d.get("prev_hash") or "",
-        hash=d.get("hash") or "",
-        # '' (what the stores write, and what redaction leaves) is none.
-        detail_salt=d.get("detail_salt") or None,
-        detail_commitment=d.get("detail_commitment") or None,
-    )
+    # A stored row without a form was hashed, if at all, as form "1".
+    return AuditRow.from_wire({**d, "canonical_form_id": d.get("canonical_form_id") or "1"})
 
 
 def _rows(text: str) -> list[AuditRow]:

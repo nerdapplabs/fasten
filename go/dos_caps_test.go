@@ -33,7 +33,7 @@ func TestRedactDetail_ReturnsTruncatedMarkerForOversize(t *testing.T) {
 	if _, kept := out["blob"]; kept {
 		t.Fatal("oversize: original PII-suspect key must not leak into marker")
 	}
-	if out["_max_detail_bytes"].(int) != MaxDetailBytesDefault {
+	if out["_max_detail_bytes"] != float64(MaxDetailBytesDefault) {
 		t.Fatalf("_max_detail_bytes: got %v, want %d", out["_max_detail_bytes"], MaxDetailBytesDefault)
 	}
 }
@@ -49,7 +49,7 @@ func TestRedactDetail_RespectsEnvOverride(t *testing.T) {
 	if out["_truncated"] != true {
 		t.Fatalf("env override: expected truncation at 256, got %v", out)
 	}
-	if out["_max_detail_bytes"].(int) != 256 {
+	if out["_max_detail_bytes"] != float64(256) {
 		t.Fatalf("_max_detail_bytes: got %v, want 256", out["_max_detail_bytes"])
 	}
 }

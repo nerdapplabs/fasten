@@ -932,8 +932,10 @@ FastenErrorCode fasten_mint_id(
  *     "service_id": "api",           required, non-empty
  *     "source_node_id": "n1",        required, non-empty
  *     "tenant_id": "t1",             optional
- *     "meta": {...},                 required: the code's Meta as
- *                                    fasten_meta_of() returns it
+ *     "meta": {...},                 optional: the code's Meta as
+ *                                    fasten_meta_of() returns it; when
+ *                                    absent, the global registry's Meta
+ *                                    for code
  *     "redact": {...},               optional: fasten_redact_opts() options
  *     "detail": {...}                optional object; absent or null is {}
  *   }
@@ -963,8 +965,9 @@ FastenErrorCode fasten_mint_id(
  *   (a field of the wrong type, a string with an unpaired surrogate outside
  *   detail, an unknown or repeated key, a detail that is not an object, an
  *   empty code, service_id or source_node_id, a severity outside debug, info,
- *   warn, error, critical) or a redaction option fasten_redact_opts()
- *   refuses; FASTEN_ERR_ID_MISMATCH when meta.id names another code;
+ *   warn, error, critical, no meta and a code not registered: "row: code
+ *   \"X\" is not registered; register it or pass \"meta\"") or a redaction
+ *   option fasten_redact_opts() refuses; FASTEN_ERR_ID_MISMATCH when meta.id names another code;
  *   FASTEN_ERR_NULL_ARG for a NULL input; FASTEN_ERR_BACKEND when the random
  *   source fails.
  */
@@ -1051,7 +1054,8 @@ FastenErrorCode fasten_redact_full(
  *     "check_numbers":        true,
  *     "max_bytes":            65536,
  *     "unredactable_marker":  true,
- *     "detail":               true
+ *     "detail":               true,
+ *     "envelope":             "sys"
  *   }
  *
  * check_numbers (default false) checks numbers with no fractional part
@@ -1069,6 +1073,11 @@ FastenErrorCode fasten_redact_full(
  * (on one line, fields in that order), where N is the input's size and CAP
  * is max_bytes; for any other input it is the string
  * "<truncated N bytes; cap CAP>". Input of exactly max_bytes is redacted.
+ * max_bytes "env" reads FASTEN_MAX_DETAIL_BYTES at each call: after
+ * trimming whitespace, an optional '+' then ASCII digits for 1 to
+ * 18446744073709551615; anything else (unset, empty, zero, negative, out
+ * of range, "64k", "1_000", not UTF-8) is 65536, so a bad value never
+ * fails a redaction.
  *
  * unredactable_marker (default false): input that cannot be redacted (not
  * JSON, nested deeper than 128, or holding NaN, Infinity or a number past
@@ -1088,11 +1097,31 @@ FastenErrorCode fasten_redact_full(
  * fasten_row_build redacts a detail the same way. Without it the limit is
  * 128, for JSON that is not a row's detail, such as a whole stream row.
  *
+ * envelope (default none) is for a sys or api row redacted whole
+ * (spec/persistent-streams.md section 1.3): an array of field names, or
+ * "sys" (timestamp, level, event, service_id, node_id, request_id, logger)
+ * or "api" (timestamp, method, path, status, duration_ms, request_id).
+ * When in_json is an object over max_bytes, or an object that gives the
+ * unredactable marker (a NaN, a value nested past the depth limit), each
+ * listed field the row has is redacted on its own, as {"field": value}
+ * with these same options, and put back before the marker: text cut to
+ * 256 code points (an unpaired surrogate counts as one), a number, boolean
+ * or null as it is, anything else, or a field that is itself over
+ * max_bytes or cannot be redacted, left out. An "event" left out is
+ * "<truncated>". Fields come in the order listed, then the marker's own
+ * fields, which win over a listed field of the same name. A field nested
+ * past the depth limit does not cost the row its envelope. The option
+ * changes nothing for input that redacts within max_bytes, input that is
+ * not an object, or text whose members cannot be read (unredactable
+ * marker alone).
+ *
  * An unknown field is an error.
  *
  * The patterns built for a set of options are kept, for up to 16 sets, so a
  * caller that redacts every event with the same options compiles them once.
  * fasten_redact_full shares that store.
+ *
+ * Thread-safe; the environment is read only for max_bytes "env".
  *
  * @param in_json      NUL-terminated UTF-8 JSON.
  * @param options_json Optional: the options object. NULL = defaults.
@@ -1105,6 +1134,141 @@ FastenErrorCode fasten_redact_full(
 FastenErrorCode fasten_redact_opts(
     const char* in_json,
     const char* options_json,
+    char**      out_json,
+    char**      out_err
+);
+
+/* Redaction: settings, markers and the marked result */
+
+/** fasten_redact_opts_marked: out_json is the redacted input. */
+#define FASTEN_REDACT_MARKER_NONE         0
+/** fasten_redact_opts_marked: out_json is the truncation marker (with an
+ *  envelope when one was asked for). */
+#define FASTEN_REDACT_MARKER_TRUNCATED    1
+/** fasten_redact_opts_marked: out_json is the unredactable marker (with
+ *  an envelope when one was asked for). */
+#define FASTEN_REDACT_MARKER_UNREDACTABLE 2
+
+/**
+ * fasten_redact_opts(), also telling the caller which marker, if any,
+ * out_json is, so a caller never inspects the output for marker keys: an
+ * input that holds "_truncated" or "_redact_failed" itself is reported as
+ * FASTEN_REDACT_MARKER_NONE.
+ *
+ * Thread-safe, as fasten_redact_opts().
+ *
+ * @param in_json      NUL-terminated UTF-8 JSON.
+ * @param options_json Optional: the options object. NULL = defaults.
+ * @param out_json     On success: heap-allocated redacted JSON.
+ *                     Free with fasten_store_free_str(). May be NULL.
+ * @param out_marker   On success: one of FASTEN_REDACT_MARKER_*. May be
+ *                     NULL. Left unchanged on error.
+ * @param out_err      Set on error; may be NULL. Free with
+ *                     fasten_store_free_str().
+ *
+ * @return as fasten_redact_opts(): FASTEN_OK; FASTEN_ERR_NULL_ARG for a
+ *   NULL or non-UTF-8 in_json or options_json; FASTEN_ERR_BAD_JSON for
+ *   input that cannot be redacted (without unredactable_marker) or bad
+ *   options; FASTEN_ERR_UNKNOWN for an internal panic.
+ */
+FastenErrorCode fasten_redact_opts_marked(
+    const char* in_json,
+    const char* options_json,
+    char**      out_json,
+    int32_t*    out_marker,
+    char**      out_err
+);
+
+/**
+ * The fasten_redact_opts() options for a host's redaction settings, so no
+ * SDK reads the redaction environment itself. overrides_json is an object
+ * of explicit settings, every field optional:
+ *
+ *   {
+ *     "extra_keys":           ["acct"],
+ *     "replacement":          "[gone]",
+ *     "check_numbers":        true,
+ *     "max_bytes":            65536,
+ *     "extra_value_patterns": [{"pattern":"<regex>","replacement":"***X***"}],
+ *     "unredactable_marker":  true,
+ *     "detail":               true,
+ *     "envelope":             "sys"
+ *   }
+ *
+ * An explicit setting wins over the environment:
+ *   extra_keys: a non-empty array wins; absent, null or [] reads
+ *     FASTEN_REDACT_KEYS, split on ','. Either way each key is trimmed of
+ *     whitespace and empty keys are dropped.
+ *   replacement: a string wins, "" meaning "***"; absent or null reads
+ *     FASTEN_REDACT_REPLACEMENT, unset or empty meaning "***".
+ *   check_numbers: a boolean wins; absent or null reads
+ *     FASTEN_REDACT_NUMBERS, on for 1, true, yes or on (trimmed, any case).
+ *   max_bytes: an integer of 1 or more, or "env", wins; absent or null is
+ *     "env", so FASTEN_MAX_DETAIL_BYTES is read at each redaction (see
+ *     fasten_redact_opts()).
+ *   extra_value_patterns: explicit only. Each pattern is compiled here,
+ *     and the redactor for the settings is built and kept, so the first
+ *     redaction does not compile it.
+ *   unredactable_marker: default true, as every SDK redacts. detail and
+ *     envelope are passed through, checked, so a host can resolve one
+ *     options string per kind of call (detail, sys line, api line).
+ *
+ * out_options_json holds every resolved field: extra_keys, replacement,
+ * extra_value_patterns, check_numbers, max_bytes, unredactable_marker, and
+ * detail (when true) and envelope (when given, as the field list). Pass it
+ * to fasten_redact_opts() or fasten_redact_opts_marked() as it is.
+ *
+ * Thread-safe. Reads the process environment, so a host that changes it
+ * concurrently from another thread races as with getenv().
+ *
+ * @param overrides_json   Optional: the object above. NULL or empty = {}.
+ * @param out_options_json Required: on success, heap-allocated options
+ *                         JSON. Free with fasten_store_free_str().
+ * @param out_err          Set on error; may be NULL. Free with
+ *                         fasten_store_free_str().
+ *
+ * @return FASTEN_OK; FASTEN_ERR_BAD_JSON when overrides_json is not that
+ *   object (an unknown field, a field of the wrong type, a string with an
+ *   unpaired surrogate escape, a pattern that does not compile, an
+ *   envelope other than an array of names, "sys" or "api") or when
+ *   FASTEN_REDACT_REPLACEMENT or FASTEN_REDACT_KEYS is not valid UTF-8;
+ *   the message names the field or variable. FASTEN_ERR_NULL_ARG for a
+ *   NULL out_options_json or non-UTF-8 overrides_json; FASTEN_ERR_UNKNOWN
+ *   for an internal panic.
+ */
+FastenErrorCode fasten_redact_config(
+    const char* overrides_json,
+    char**      out_options_json,
+    char**      out_err
+);
+
+/**
+ * The JSON of a marker a host writes itself, for a value redaction never
+ * saw:
+ *   "unredactable"  {"_redact_failed":true,"_summary":"<unredactable>"},
+ *                   the marker for a value the host cannot encode as JSON
+ *                   (its "_summary" is the form for a value that is not an
+ *                   object), byte for byte the one fasten_redact_opts()
+ *                   gives;
+ *   "truncated"     "<truncated>", what an envelope event over the cap
+ *                   becomes.
+ * The truncation marker proper carries the input's size, so only
+ * fasten_redact_opts() writes it.
+ *
+ * Thread-safe; no state.
+ *
+ * @param kind     Required: "unredactable" or "truncated".
+ * @param out_json Required: on success, heap-allocated JSON. Free with
+ *                 fasten_store_free_str().
+ * @param out_err  Set on error; may be NULL. Free with
+ *                 fasten_store_free_str().
+ *
+ * @return FASTEN_OK; FASTEN_ERR_NULL_ARG for a NULL or non-UTF-8 kind, a
+ *   NULL out_json, or another kind; FASTEN_ERR_UNKNOWN for an internal
+ *   panic.
+ */
+FastenErrorCode fasten_redact_marker(
+    const char* kind,
     char**      out_json,
     char**      out_err
 );
@@ -1134,9 +1298,14 @@ FastenErrorCode fasten_redact_opts(
  *   FASTEN_ERR_DUPLICATE_CODE   code was already registered, or its key is
  *                               given twice in codes_json
  *   FASTEN_ERR_BAD_JSON         codes_json is not an object of Meta objects,
- *                               or a severity outside debug, info, warn,
- *                               error, critical, or a retention_class outside
- *                               short, medium, long (spec/row-schema.json)
+ *                               a Meta lacks a required field or has one of
+ *                               the wrong type ("register: code \"X\":
+ *                               severity must be a string", "... must be a
+ *                               bool", "... must be a list of strings",
+ *                               "... is required"), or a severity outside
+ *                               debug, info, warn, error, critical, or a
+ *                               retention_class outside short, medium,
+ *                               long (spec/row-schema.json)
  *
  * A batch with any code refused registers none. Codes are checked in sorted
  * key order, so a batch with several faults always reports the same one.
@@ -1172,6 +1341,151 @@ FastenErrorCode fasten_catalog_validate(
     const char* codes_json,
     char**      out_normalized_json,
     char**      out_err
+);
+
+/**
+ * fasten_register_codes() with its result in the same call: the codes are
+ * checked and registered under one lock, so no other call sees them part
+ * way.
+ *
+ * @param domain     As for fasten_register_codes().
+ * @param codes_json As for fasten_register_codes().
+ * @param source     Optional: the tag the codes carry for duplicate
+ *                   messages, "register" when NULL, or a catalog file path
+ *                   for codes an SDK registers from one. Codes registered
+ *                   with any source stay until fasten_registry_clear();
+ *                   fasten_catalog_reload() never drops them. "" is
+ *                   FASTEN_ERR_NULL_ARG.
+ * @param out_result_json  On success: heap-allocated JSON
+ *                   {"codes": {...}, "warnings": [...], "removed": []}.
+ *                   "codes" maps each code key, sorted, to its Meta as
+ *                   fasten_meta_of() returns it. "warnings" holds
+ *                   {"code": "X", "message": "..."} for each code whose
+ *                   pii_in_detail forced a retention_class other than
+ *                   "short" to "short", message "fasten: code X has
+ *                   pii_in_detail=True; retention_class forced to SHORT
+ *                   (was LONG)." Free with fasten_store_free_str(). May be
+ *                   NULL.
+ * @param out_err    Set on error; may be NULL. Free with
+ *                   fasten_store_free_str().
+ *
+ * Error codes are those of fasten_register_codes(). A code already held
+ * under another source, or loaded from a catalog document, is
+ * FASTEN_ERR_DUPLICATE_CODE with "register: duplicate code \"X\" (already
+ * loaded from <source>)". A batch with any code refused registers none.
+ * Thread-safe.
+ */
+FastenErrorCode fasten_register_codes_ex(
+    const char* domain,
+    const char* codes_json,
+    const char* source,
+    char**      out_result_json,
+    char**      out_err
+);
+
+/*
+ * Catalog documents. An SDK parses a codes yaml file to JSON and hands the
+ * document to core, which applies the file format:
+ *
+ *   {"domain": "fleet",              required, a non-empty string
+ *    "emitter": "fleet-service",     optional string, default ""
+ *    "codes": {                      optional object, default {}
+ *      "FLEET_NODE_REGISTERED": {"category": "node", "action": "registered"}}}
+ *
+ * A null document, "codes" or entry is {}, and a null field is taken as
+ * absent. An entry is an object; an absent field takes
+ * domain and emitter from the file, category, action and description "",
+ * severity "info", retention_class "medium", the bools false and
+ * detail_passthrough_keys []. id is always the key. Unknown fields are
+ * ignored. Entries are then checked as fasten_register_codes() checks them
+ * for the file's domain.
+ *
+ * Every code has one source: a register call or one document. A code is
+ * never moved between sources: a document declaring a code a register call
+ * or another document holds is refused (FASTEN_ERR_DUPLICATE_CODE), on load
+ * and on reload alike, and a register call for a document's code is refused
+ * too. To move a code, take it out of one source and reload, then add it to
+ * the other.
+ *
+ * Messages, <src> the document's source:
+ *   <src>: top-level must be a mapping                     BAD_JSON
+ *   <src>: top-level 'domain' is required (string)          BAD_JSON
+ *   <src>: top-level 'emitter' must be a string             BAD_JSON
+ *   <src>: 'codes' must be a mapping                        BAD_JSON
+ *   <src>:<CODE>: entry must be a mapping, got <type>       BAD_JSON
+ *   <src>:<CODE>: <field> must be a string|bool|list of strings  BAD_JSON
+ *   <src>: <fasten_register_codes() message>                its code
+ *   <src>:<CODE>: duplicate code (already loaded from <other>)       DUPLICATE_CODE
+ *   <src>:<CODE>: duplicate code (already declared in <other>)       DUPLICATE_CODE
+ *   <src>:<CODE>: duplicate code (already registered programmatically)
+ *                                                           DUPLICATE_CODE
+ */
+
+/**
+ * Load one catalog document into the global registry.
+ *
+ * @param source_path  NUL-terminated source, the file's path; names the
+ *                     document in messages. "" is FASTEN_ERR_NULL_ARG.
+ * @param doc_json     NUL-terminated JSON document (see above). JSON that
+ *                     does not parse is FASTEN_ERR_BAD_JSON.
+ * @param out_result_json  On success: heap-allocated JSON
+ *                     {"codes": {...}, "warnings": [...], "removed": [...]}
+ *                     as for fasten_register_codes_ex(): the document's
+ *                     codes, and in "removed" the codes an earlier load of
+ *                     the same source gave that this one does not. Free
+ *                     with fasten_store_free_str(). May be NULL.
+ * @param out_err      Set on error; may be NULL. Free with
+ *                     fasten_store_free_str().
+ *
+ * Loading a source again replaces the codes it gave before. On error the
+ * registry is unchanged. Thread-safe.
+ */
+FastenErrorCode fasten_catalog_load_doc(
+    const char* source_path,
+    const char* doc_json,
+    char**      out_result_json,
+    char**      out_err
+);
+
+/**
+ * Replace every code loaded from documents with the codes of docs_json, in
+ * one step under the registry lock: no reader sees a code missing part way.
+ *
+ * @param docs_json  NUL-terminated JSON array of
+ *                   {"source": "<path>", "doc": {...}}, in load order. An
+ *                   empty source, or one given twice, is FASTEN_ERR_BAD_JSON.
+ *                   [] drops every document code.
+ * @param out_result_json  On success: heap-allocated JSON
+ *                   {"codes": {...}, "warnings": [...], "removed": [...]}:
+ *                   every document code now held, the warnings for all of
+ *                   them, and the document codes dropped. Free with
+ *                   fasten_store_free_str(). May be NULL.
+ * @param out_err    Set on error; may be NULL. Free with
+ *                   fasten_store_free_str().
+ *
+ * Codes from register calls are kept. A code in two documents, held by a
+ * register call, or loaded before from another document, fails the reload.
+ * On any error the registry keeps the catalog it had. Thread-safe.
+ */
+FastenErrorCode fasten_catalog_reload(
+    const char* docs_json,
+    char**      out_result_json,
+    char**      out_err
+);
+
+/**
+ * The codes whose rows may carry personal data in detail: those with
+ * pii_in_detail true or retention_class "short", from any source.
+ *
+ * @param out_json  On success: heap-allocated sorted JSON array of code
+ *                  keys. Free with fasten_store_free_str(). May be NULL.
+ * @param out_err   Set on error; may be NULL.
+ *
+ * Thread-safe.
+ */
+FastenErrorCode fasten_registry_pii_codes(
+    char** out_json,
+    char** out_err
 );
 
 /**

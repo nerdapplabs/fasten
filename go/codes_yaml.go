@@ -1,17 +1,18 @@
 package fasten
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"os"
-	"regexp"
+	"reflect"
+	"slices"
+	"strings"
 	"sync"
 
 	"gopkg.in/yaml.v3"
 )
-
-// codeKeyRe checks UPPER_SNAKE_CASE code keys in yaml files. Register()
-// leaves this check to fasten-core.
-var codeKeyRe = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
 
 // Loading audit codes from yaml files:
 //
@@ -33,9 +34,10 @@ var (
 )
 
 type yamlFile struct {
-	Domain  string                   `yaml:"domain"`
-	Emitter string                   `yaml:"emitter"`
-	Codes   map[string]yamlCodeEntry `yaml:"codes"`
+	Domain  string `yaml:"domain"`
+	Emitter string `yaml:"emitter"`
+	// Nodes, so a field of the wrong type is reported with its code.
+	Codes map[string]yaml.Node `yaml:"codes"`
 }
 
 type yamlCodeEntry struct {
@@ -142,8 +144,9 @@ func Reload() error {
 	return nil
 }
 
-// buildFromYAMLPaths parses and validates every file and returns the codes,
-// or the first error. It doesn't touch the live registry.
+// buildFromYAMLPaths parses every file, checks each one's codes with
+// fasten_catalog_validate, as Register checks a batch, and returns the
+// codes, or the first error. It doesn't touch the live registry.
 func buildFromYAMLPaths(paths []string) (map[Code]Meta, error) {
 	fresh := map[Code]Meta{}
 	for _, path := range paths {
@@ -151,6 +154,9 @@ func buildFromYAMLPaths(paths []string) (map[Code]Meta, error) {
 		if err != nil {
 			return nil, fmt.Errorf("fasten: reading %s: %w", path, err)
 		}
+		// The typed decode is the per-field type check: its errors name the
+		// code, field and line, which core's errors for JSON it cannot read
+		// would not.
 		var f yamlFile
 		if err := yaml.Unmarshal(data, &f); err != nil {
 			return nil, fmt.Errorf("fasten: parsing %s: %w", path, err)
@@ -158,111 +164,104 @@ func buildFromYAMLPaths(paths []string) (map[Code]Meta, error) {
 		if f.Domain == "" {
 			return nil, fmt.Errorf("fasten: %s: top-level 'domain' is required", path)
 		}
-		for codeStr, raw := range f.Codes {
-			if !codeKeyRe.MatchString(codeStr) {
-				return nil, fmt.Errorf(
-					"fasten: %s:%s: code key must be UPPER_SNAKE_CASE",
-					path, codeStr,
-				)
-			}
+		batch := make(map[string]rustMeta, len(f.Codes))
+		for _, codeStr := range slices.Sorted(maps.Keys(f.Codes)) {
 			if _, ok := fresh[Code(codeStr)]; ok {
 				return nil, fmt.Errorf("fasten: %s:%s: duplicate code in yaml", path, codeStr)
 			}
-
-			sev, err := parseSeverityYAML(raw.Severity)
+			node := f.Codes[codeStr]
+			var raw yamlCodeEntry
+			if err := decodeNamingField(&node, &raw); err != nil {
+				return nil, fmt.Errorf("fasten: parsing %s:%s: %w", path, codeStr, err)
+			}
+			passthrough, err := yamlStrings(&raw.DetailPassthroughKeys)
 			if err != nil {
-				return nil, fmt.Errorf("fasten: %s:%s: %w", path, codeStr, err)
+				return nil, fmt.Errorf("fasten: %s:%s: detail_passthrough_keys %w", path, codeStr, err)
 			}
-			rc, err := parseRetentionYAML(raw.RetentionClass)
-			if err != nil {
-				return nil, fmt.Errorf("fasten: %s:%s: %w", path, codeStr, err)
-			}
-			if raw.Domain != "" && raw.Domain != f.Domain {
-				return nil, fmt.Errorf(
-					"fasten: %s:%s: domain=%q disagrees with file-level domain=%q",
-					path, codeStr, raw.Domain, f.Domain,
-				)
-			}
-			emitter := raw.Emitter
-			if emitter == "" {
-				emitter = f.Emitter
-			}
-			// As in Register: a pii_in_detail code is always short retention.
-			if raw.PiiInDetail {
-				rc = RetShort
-			}
-			var passthrough []string
-			keys := &raw.DetailPassthroughKeys
-			if keys.Kind == yaml.AliasNode && keys.Alias != nil {
-				keys = keys.Alias
-			}
-			if keys.Kind != 0 {
-				ok := keys.Kind == yaml.SequenceNode
-				for _, n := range keys.Content {
-					if n.Kind == yaml.AliasNode && n.Alias != nil {
-						n = n.Alias
-					}
-					if n.Kind != yaml.ScalarNode || n.Tag != "!!str" {
-						ok = false
-						break
-					}
-					passthrough = append(passthrough, n.Value)
-				}
-				if !ok {
-					return nil, fmt.Errorf(
-						"fasten: %s:%s: detail_passthrough_keys must be a list of strings",
-						path, codeStr,
-					)
-				}
-			}
-			fresh[Code(codeStr)] = Meta{
-				ID:                    Code(codeStr),
-				Domain:                Domain(f.Domain),
+			batch[codeStr] = toRustMeta(Meta{
+				Domain:                Domain(firstNonEmpty(raw.Domain, f.Domain)),
 				Category:              raw.Category,
 				Action:                raw.Action,
-				Severity:              sev,
+				Severity:              Severity(raw.Severity),
 				Description:           raw.Description,
-				Emitter:               emitter,
-				RetentionClass:        rc,
+				Emitter:               firstNonEmpty(raw.Emitter, f.Emitter),
+				RetentionClass:        RetentionClass(raw.RetentionClass),
 				HighVolume:            raw.HighVolume,
 				PiiInDetail:           raw.PiiInDetail,
 				DetailPassthroughKeys: passthrough,
+			})
+		}
+		codesJSON, err := json.Marshal(batch)
+		if err != nil {
+			return nil, fmt.Errorf("fasten: %s: %w", path, err)
+		}
+		checked, err := coreCatalogValidate(f.Domain, string(codesJSON))
+		if err != nil {
+			msg := strings.TrimPrefix(err.Error(), "fasten: ")
+			if coreDuplicateCode(err) {
+				msg += " (already registered with Register)"
 			}
+			return nil, fmt.Errorf("fasten: %s: %s", path, strings.TrimPrefix(msg, "register: "))
+		}
+		var metas map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(checked), &metas); err != nil {
+			return nil, fmt.Errorf("fasten: %s: %w", path, err)
+		}
+		for codeStr, raw := range metas {
+			m, ok := unmarshalMetaJSON(string(raw))
+			if !ok {
+				return nil, fmt.Errorf("fasten: %s:%s: fasten-core returned a Meta Go cannot read", path, codeStr)
+			}
+			fresh[Code(codeStr)] = m
 		}
 	}
 	return fresh, nil
 }
 
-func parseSeverityYAML(s string) (Severity, error) {
-	if s == "" {
-		return SevInfo, nil
+// decodeNamingField decodes node into out, a pointer to a struct. On a
+// type error it decodes each field of the mapping on its own, so the error
+// names the field as well as the line.
+func decodeNamingField(node *yaml.Node, out any) error {
+	err := node.Decode(out)
+	if err == nil {
+		return nil
 	}
-	switch s {
-	case "debug":
-		return SevDebug, nil
-	case "info":
-		return SevInfo, nil
-	case "warn":
-		return SevWarn, nil
-	case "error":
-		return SevError, nil
-	case "critical":
-		return SevCritical, nil
+	if node.Kind == yaml.AliasNode && node.Alias != nil {
+		node = node.Alias
 	}
-	return "", fmt.Errorf("severity=%q is not one of {debug,info,warn,error,critical}", s)
+	if node.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			one := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map", Content: node.Content[i : i+2]}
+			fresh := reflect.New(reflect.TypeOf(out).Elem()).Interface()
+			if ferr := one.Decode(fresh); ferr != nil {
+				return fmt.Errorf("%s: %w", node.Content[i].Value, ferr)
+			}
+		}
+	}
+	return err
 }
 
-func parseRetentionYAML(s string) (RetentionClass, error) {
-	if s == "" {
-		return RetMedium, nil
+// yamlStrings reads a yaml list of strings; a missing node is none. Nodes,
+// so a non-string item is an error and not converted.
+func yamlStrings(node *yaml.Node) ([]string, error) {
+	if node.Kind == yaml.AliasNode && node.Alias != nil {
+		node = node.Alias
 	}
-	switch s {
-	case "short":
-		return RetShort, nil
-	case "medium":
-		return RetMedium, nil
-	case "long":
-		return RetLong, nil
+	if node.Kind == 0 {
+		return nil, nil
 	}
-	return "", fmt.Errorf("retention_class=%q is not one of {short,medium,long}", s)
+	if node.Kind != yaml.SequenceNode {
+		return nil, errors.New("must be a list of strings")
+	}
+	var out []string
+	for _, n := range node.Content {
+		if n.Kind == yaml.AliasNode && n.Alias != nil {
+			n = n.Alias
+		}
+		if n.Kind != yaml.ScalarNode || n.Tag != "!!str" {
+			return nil, errors.New("must be a list of strings")
+		}
+		out = append(out, n.Value)
+	}
+	return out, nil
 }
