@@ -339,6 +339,16 @@ void test_yaml_core_schema() {
         laughs += "]\n";
     }
     refused(laughs, "laughs.yaml", "nodes");
+    // Few nodes, but a long scalar repeated through aliases: the JSON size
+    // is bounded too.
+    std::string wide = "domain: x\ns: &s " + std::string(64 * 1024, 'w') + "\n";
+    for (int i = 1; i < 4; ++i) {
+        const std::string prev = i == 1 ? "*s" : "*w" + std::to_string(i - 1);
+        wide += "w" + std::to_string(i) + ": &w" + std::to_string(i) + " [";
+        for (int j = 0; j < 10; ++j) wide += (j ? ", " : "") + prev;
+        wide += "]\n";
+    }
+    refused(wide, "wide.yaml", "bytes once its aliases are expanded");
     assert(fasten::registry().empty());
     fasten::codes::load(write_yaml(
         "domain: x\ncodes:\n  X_QUOTED:\n    category: \"12\"\n    high_volume: True\n", "quoted.yaml"));

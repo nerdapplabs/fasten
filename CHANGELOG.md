@@ -652,11 +652,12 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   loaded from <path>)`), and `codes::load` or `codes::reload` refuses a
   file declaring a code another file or `register_codes` holds.
 - C++: `codes::load` and `codes::reload` read a file as YAML 1.2's core
-  schema reads it and fasten-core fills in its defaults: a number where a
-  string belongs, or `yes`, `no`, `on` or `off` for a bool, is refused
-  (`must be a string`, `must be a bool`), as is a key given twice, a file
-  holding more than one document, or one nested deeper than 64 levels or
-  over a million nodes once its aliases are expanded.
+  schema reads it and fasten-core fills in its defaults, for a null or
+  empty field too: a number where a string belongs, or `yes`, `no`, `on`
+  or `off` for a bool, is refused (`must be a string`, `must be a bool`),
+  as is a key given twice, a file holding more than one document, or one
+  nested deeper than 64 levels, over a million nodes or over 8 MiB of
+  scalars and keys once its aliases are expanded.
 
 ### Fixed: fasten-core redaction keeps number tokens and strings as written
 
