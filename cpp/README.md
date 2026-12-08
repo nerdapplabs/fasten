@@ -209,14 +209,19 @@ transaction (spec §2.1), so `fasten verify` can check the table. With
 `store.sink()` as the audit sink the queue writes to the store inside
 fasten-core, and each sealed row goes to stdout (or `Config::output`) as a
 second audit line with its seq and hash (spec chain-replication §8), which
-`flush()` waits for.
+`flush()` waits for: it returns false when they are not all written in
+time.
 
-A re-init hands the old queue to fasten-core, which flushes it for up to
-5 s and then closes it; `flush()` waits for its rows too. A row offered
-while a queue closes is reported as `audit_drain_abandoned` and stored at
-once. `shutdown()` and `uninstall_drainer()` give the queue 2 s for its
-last attempts and report rows still unstored as `audit_drain_lost_at_stop`;
-a sink call still running then is left to finish, and no other begins.
+A re-init that opens a new queue hands the old one to fasten-core, which
+flushes it for up to 5 s and then closes it; `flush()` waits for its rows
+too. A re-init to raise mode or with no sink flushes and closes the old
+queue before `init()` returns. A row offered while a queue closes is
+reported as `audit_drain_abandoned` and stored at once, and `shutdown()`
+waits for that store. `shutdown()` and `uninstall_drainer()` give the
+queue 2 s for its last attempts and report rows still unstored as
+`audit_drain_lost_at_stop`; a sink call still running then is left to
+finish, and no other begins. A row it stores is reported as
+`audit_drain_recovered_at_stop`.
 
 ## PII retention
 

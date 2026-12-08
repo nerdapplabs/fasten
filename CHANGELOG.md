@@ -616,15 +616,17 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   returns. With `SqliteStore::sink()` or `PostgresStore::sink()` as the
   sink, rows go to the store inside fasten-core and each sealed row is
   written as a second audit line with its seq and hash, which `flush()`
-  waits for.
+  waits for and returns false without.
 - C++: `shutdown()` and `uninstall_drainer()` give the queue 2 s for its
   last attempts, even when the sink hangs. Rows still unstored are reported
   as `audit_drain_lost_at_stop` and `shutdown()` returns false; a sink call
-  still running then is left to finish, and no other begins.
-- C++: a re-init returns without waiting for the old queue: fasten-core
-  flushes it for up to 5 s and then closes it, reporting
-  `audit_drain_install_incomplete` when rows were not stored, and `flush()`
-  waits for its rows too. A row emitted once a queue has closed is stored
+  still running then is left to finish, and no other begins. A row that
+  call stores is reported as `audit_drain_recovered_at_stop`. `shutdown()`
+  also waits for `emit` storing a row the closing queue refused.
+- C++: a re-init that opens a new queue returns without waiting for the
+  old one: fasten-core flushes it for up to 5 s and then closes it,
+  reporting `audit_drain_install_incomplete` when rows were not stored, and
+  `flush()` waits for its rows too. A row emitted once a queue has closed is stored
   by `emit` with no event; one offered while it closes is reported as
   `audit_drain_abandoned` and stored at once.
 - C++: queue events name the error type `Store`, or `RowRejected` for a row

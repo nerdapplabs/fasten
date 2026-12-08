@@ -921,6 +921,33 @@ inline void write_redacted_sys_(std::ostream& out,
                                 const std::string& event,
                                 const std::vector<std::pair<std::string, std::string>>& json_fields);
 inline void write_stdout_line_(const std::string& line);
+// Count a sink call that shutdown() waits for. A queue's sink call starts
+// only while the queue is not abandoned, and shutdown() abandons every
+// queue before it waits, so a call counted after the wait never starts.
+inline void sink_call_begin_();
+inline std::vector<std::string> json_array_strings_(const std::string& json);
+inline void sink_call_end_();
+// False once the engine is destroyed at exit, for a detached pump that
+// outlives it.
+inline std::atomic<bool>& engine_alive_();
+
+// How many items an audit_queue_events_dropped line says were stored rows
+// or said their row was stored: its stored_row_ids and
+// stored_row_ids_omitted. 0 for any other line.
+inline std::size_t stored_items_dropped_(const std::string& line) {
+    std::size_t n = 0;
+    bool dropped_event = false;
+    for (const auto& kv : split_json_object_(line)) {
+        if (kv.first == "event") {
+            dropped_event = json_value_text_(kv.second) == "audit_queue_events_dropped";
+        } else if (kv.first == "stored_row_ids") {
+            n += json_array_strings_(kv.second).size();
+        } else if (kv.first == "stored_row_ids_omitted") {
+            try { n += static_cast<std::size_t>(std::stoull(kv.second)); } catch (...) {}
+        }
+    }
+    return dropped_event ? n : 0;
+}
 
 // How long uninstall_drainer(), shutdown() and a queue's destructor give a
 // queue to make its last attempts and its pump to finish.
@@ -974,7 +1001,13 @@ class Queue {
         if (rc != 0) return false;
         const std::string token = json_member_(result, "insert_token");
         if (!token.empty()) {
-            settle(*st_, token, call_sink(*st_, row));
+            std::string outcome;
+            {
+                sink_call_begin_();
+                struct End { ~End() { sink_call_end_(); } } end;
+                outcome = call_sink(*st_, row);
+            }
+            settle(*st_, token, outcome);
             return true;
         }
         const std::string stored = json_member_(result, "row");
@@ -1017,20 +1050,20 @@ class Queue {
     // whose pump has finished has nothing left to flush. Over a fasten-core
     // store core's flush returns once the rows are stored, so this then
     // waits, within the same timeout, for the pump to write their sealed
-    // lines; on the pump thread it cannot, and returns without them.
+    // lines, and is false if it has not; on the pump thread it cannot wait,
+    // and returns without them. A stored item the outbox dropped is never
+    // taken, so it counts as written.
     bool flush(std::chrono::milliseconds timeout) {
         const auto deadline = std::chrono::steady_clock::now() + timeout;
         int drained = 0;
         if (fasten_queue_flush(st_->id, ms_(timeout, 1), &drained, nullptr) != 0) return true;
         if (drained == 0) return false;
-        if (st_->sealed && std::this_thread::get_id() != pump_id_) {
-            const QueueStats s = stats();
-            const std::size_t want = s.drained_total > s.events_dropped
-                ? s.drained_total - s.events_dropped : 0;
-            std::unique_lock<std::mutex> lk(st_->mu);
-            st_->cv.wait_until(lk, deadline, [&] { return st_->done || st_->stored_seen >= want; });
-        }
-        return true;
+        if (!st_->sealed || std::this_thread::get_id() == pump_id_) return true;
+        const std::size_t want = stats().drained_total;
+        std::unique_lock<std::mutex> lk(st_->mu);
+        return st_->cv.wait_until(lk, deadline, [&] {
+            return st_->done || st_->stored_seen + st_->stored_dropped >= want;
+        });
     }
 
     // Closes the queue within `timeout`, then waits, within the same
@@ -1093,7 +1126,8 @@ class Queue {
         bool done      = false;  // the pump has exited
         bool clean     = true;   // close() reported no row lost
         bool sealed    = false;  // over a core store, with stored items
-        std::size_t stored_seen = 0;  // stored items taken
+        std::size_t stored_seen = 0;     // stored items taken
+        std::size_t stored_dropped = 0;  // stored items the outbox dropped
     };
 
     static uint64_t ms_(std::chrono::milliseconds t, int64_t floor) {
@@ -1150,8 +1184,10 @@ class Queue {
 
     // Takes the next item, waiting up to `timeout_ms`, and handles it: an
     // insert is stored through the sink and settled, a sys event logged and
-    // a stored row written. Once close() has returned nothing more reaches
-    // the host, but items are still taken so the queue can finish. Returns
+    // a stored row written. Once close() has returned no sink call starts
+    // and no stored row is written, but sys events, such as a late row's
+    // audit_drain_recovered_at_stop, are still logged and items are taken so
+    // the queue can finish. Returns
     // false once there is no item to wait for: "closed", a timeout, or
     // another thread taking items.
     static bool handle_next_(State& st, uint64_t timeout_ms) {
@@ -1183,17 +1219,20 @@ class Queue {
         try {
             if (kind == "insert") {
                 settle(st, token, call_sink(st, row_from_json_(row)));
-            } else if (!abandoned_(st)) {
-                if (kind == "sys") relay_sys_(line);
-                else if (kind == "stored") write_sealed_(row);
+            } else if (kind == "sys") {
+                if (engine_alive_()) relay_sys_(line);
+            } else if (kind == "stored" && !abandoned_(st)) {
+                write_sealed_(row);
             }
         } catch (...) {
             if (kind == "insert") settle(st, token, "{\"ok\":false}");
         }
-        if (kind == "stored") {
+        const std::size_t dropped = kind == "sys" ? stored_items_dropped_(line) : 0;
+        if (kind == "stored" || dropped > 0) {
             {
                 std::lock_guard<std::mutex> lk(st.mu);
-                ++st.stored_seen;
+                if (kind == "stored") ++st.stored_seen;
+                st.stored_dropped += dropped;
             }
             st.cv.notify_all();
         }
@@ -1331,6 +1370,13 @@ struct Globals {
         return clean;
     }
 
+    // Queues are stopped while the rest of the engine is still here; a pump
+    // left in a sink call then logs nothing more.
+    ~Globals() {
+        stop_queues(kQueueStopTimeout);
+        engine_alive_() = false;
+    }
+
     // Reset runtime state between tests: stops the queue and clears config,
     // the audit sink and the log rings. The code registry is kept.
     void reset_for_tests() {
@@ -1356,6 +1402,24 @@ struct Globals {
 inline Globals& globals() {
     static Globals g;
     return g;
+}
+
+inline std::atomic<bool>& engine_alive_() {
+    // Never destroyed, so a detached pump may read it after the engine is.
+    static std::atomic<bool>* alive = new std::atomic<bool>(true);
+    return *alive;
+}
+
+inline void sink_call_begin_() {
+    auto& g = globals();
+    std::lock_guard<std::mutex> lk(g.sink_mu);
+    ++g.sink_calls;
+}
+
+inline void sink_call_end_() {
+    auto& g = globals();
+    std::lock_guard<std::mutex> lk(g.sink_mu);
+    if (--g.sink_calls == 0) g.sink_idle.notify_all();
 }
 
 // Function-local so every translation unit shares the same thread_local.
@@ -2061,9 +2125,10 @@ inline std::string queue_config_json_(const Config& cfg, bool notify_stored) {
 
 }  // namespace detail_
 
-// Opens the queue for the sink set now. A queue a re-init replaces is
-// retired by fasten-core: flushed for up to 5 s, then closed, while its pump
-// still runs here. A sink from SqliteStore or PostgresStore::sink() gets a
+// Opens the queue for the sink set now. A queue a re-init replaces with a
+// new one is retired by fasten-core: flushed for up to 5 s, then closed,
+// while its pump still runs here. One left with no replacement (raise mode,
+// or no sink) is flushed and closed here before init() returns. A sink from SqliteStore or PostgresStore::sink() gets a
 // queue over that store, so rows never leave fasten-core.
 inline void install_drainer_(const Config& cfg) {
     auto& g = detail_::globals();

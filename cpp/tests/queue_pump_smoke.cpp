@@ -170,6 +170,7 @@ void store_hangs_past_close_deadline() {
     assert(entered_after == 0);
     assert(gone);
     assert(count(out, "audit_drain_lost_at_stop") >= 1);
+    assert(count(out, "audit_drain_recovered_at_stop") >= 1);
 
     std::atomic<int> n{0};
     fasten::set_audit_sink([&](const fasten::Row&) { ++n; });
@@ -179,6 +180,37 @@ void store_hangs_past_close_deadline() {
     assert(n == 1);
     fasten::shutdown();
     std::cout << "a store that hangs past the close deadline: PASS\n";
+}
+
+// A row a closing queue refuses is stored by emit through the sink, and
+// shutdown() waits for that call as for any emit's: when it returns the
+// call has ended.
+void shutdown_waits_for_a_refused_rows_sink_call() {
+    reset_state();
+    std::atomic<bool> inline_running{false};
+    fasten::set_audit_sink([&](const fasten::Row& r) {
+        if (r.target == "blocked") {
+            inline_running = true;
+            std::this_thread::sleep_for(milliseconds(2500));
+            inline_running = false;
+        } else {
+            std::this_thread::sleep_for(milliseconds(600));
+        }
+    });
+    auto c = cfg();
+    c.queue_capacity = 2;
+    fasten::init(c);
+    emit_one("u-1");
+    emit_one("u-2");
+    std::thread blocked([] { emit_one("blocked"); });
+    std::this_thread::sleep_for(milliseconds(100));
+    Stderr err; err.start();
+    fasten::shutdown(milliseconds(1));
+    const bool running_at_return = inline_running;
+    blocked.join();
+    err.stop();
+    assert(!running_at_return);
+    std::cout << "shutdown waits for a refused row's sink call: PASS\n";
 }
 
 // A sink that throws is retried, whatever it throws; one that throws
@@ -362,6 +394,52 @@ void flush_waits_for_sealed_lines() {
     std::cout << "flush waits for sealed lines: PASS\n";
 }
 
+// flush() is false when its timeout passes before the sealed lines are
+// written, though core has stored the rows.
+void flush_is_false_without_the_sealed_lines() {
+    reset_state();
+    std::atomic<int> sealed{0};
+    char path[] = "/tmp/fasten-pump-XXXXXX";
+    temp_db(path);
+    {
+        fasten::SqliteStore store(path);
+        fasten::set_audit_sink(store.sink());
+        auto c = cfg();
+        c.output = [&](const std::string& line) {
+            if (!is_sealed_line(line)) return;
+            std::this_thread::sleep_for(milliseconds(500));
+            ++sealed;
+        };
+        fasten::init(c);
+        fasten::ShutdownGuard guard;
+        emit_one("u-1");
+        emit_one("u-2");
+        const bool early = fasten::flush(milliseconds(200));
+        assert(!early);
+        (void)early;
+        { bool flushed = fasten::flush(milliseconds(3000)); assert(flushed); (void)flushed; }
+        assert(sealed == 2);
+    }
+    std::remove(path);
+    std::cout << "flush is false without the sealed lines: PASS\n";
+}
+
+// The stored items an audit_queue_events_dropped line names, by id or by
+// count, are the ones flush() no longer waits for; the other rows it names
+// and the lines it only counts are not.
+void dropped_stored_items_are_counted() {
+    using fasten::detail_::stored_items_dropped_;
+    assert(stored_items_dropped_(
+        "{\"level\":\"warn\",\"event\":\"audit_queue_events_dropped\",\"dropped\":40,"
+        "\"row_ids\":[\"a\"],\"stored_row_ids\":[\"b\",\"c\"],\"stored_row_ids_omitted\":4,"
+        "\"row_ids_omitted\":9}") == 6);
+    assert(stored_items_dropped_(
+        "{\"level\":\"warn\",\"event\":\"audit_queue_events_dropped\",\"dropped\":40}") == 0);
+    assert(stored_items_dropped_(
+        "{\"level\":\"info\",\"event\":\"audit_drain_recovered_at_stop\",\"stored_row_ids\":[\"b\"]}") == 0);
+    std::cout << "dropped stored items are counted: PASS\n";
+}
+
 // An emit made from a sealed line's output while the queue is full does not
 // wait on the row that line belongs to: core frees a core store's slot when
 // it stores the row, before the pump writes the line.
@@ -500,11 +578,14 @@ int main(int argc, char** argv) {
     exit_with_rows_queued(argv[0]);
     close_while_insert_in_flight();
     store_hangs_past_close_deadline();
+    shutdown_waits_for_a_refused_rows_sink_call();
     store_that_throws();
     reinit_replaces_the_queue();
     stale_handle_use();
     core_store_writes_the_sealed_line();
     flush_waits_for_sealed_lines();
+    flush_is_false_without_the_sealed_lines();
+    dropped_stored_items_are_counted();
     output_emits_from_sealed_line_with_queue_full();
     sink_emits_with_queue_full();
     custom_sink_writes_no_sealed_line();
