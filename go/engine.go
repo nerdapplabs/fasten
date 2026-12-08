@@ -563,6 +563,8 @@ func (e *Engine) emitRow(ctx context.Context, code Code, durable bool, opts ...E
 	for _, opt := range opts {
 		opt(&in)
 	}
+	// Core checks the code against the Meta, so an option must not change it.
+	in.Code = code
 	row, line, err := e.buildRow(in, m)
 	if err != nil {
 		return Row{}, err
