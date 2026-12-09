@@ -250,7 +250,7 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   while the queue is full is stored inline rather than queued.
 - Python: `fasten.transport.stdout.redact_keeping_envelope` is removed;
   sys and api lines keep their envelope through fasten-core. `describe_error`
-  is in `fasten.errors` (`fasten.redact.describe_error` still works).
+  is in `fasten.errors`, also importable from `fasten.redact`.
 
 ### Added: an option to send fasten's output lines somewhere other than stdout
 
