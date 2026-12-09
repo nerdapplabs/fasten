@@ -33,6 +33,8 @@ public struct Meta: Sendable {
     /// The row's detail holds personal data. `emit` replaces it with
     /// `{"_redacted": "***", "_pii_in_detail": true}` plus the keys in
     /// `detailPassthroughKeys`, and `Fasten.redactExpired` redacts stored rows.
+    /// `register` makes such a code short retention, with a warning on
+    /// stderr when another class was given.
     public let piiInDetail:    Bool
     /// Detail keys kept when `piiInDetail` is set.
     public let detailPassthroughKeys: [String]
@@ -56,40 +58,31 @@ public struct Meta: Sendable {
         self.severity       = severity
         self.description    = description
         self.emitter        = emitter
-        // As in the other SDKs, a piiInDetail code is always short retention.
-        if piiInDetail && retentionClass != .short_ {
-            fputs("fasten: code \(id) has piiInDetail=true; retentionClass forced to short (was \(retentionClass.rawValue)).\n", stderr)
-        }
-        self.retentionClass = piiInDetail ? .short_ : retentionClass
+        self.retentionClass = retentionClass
         self.piiInDetail    = piiInDetail
         self.detailPassthroughKeys = detailPassthroughKeys
     }
 }
 
-// Process-wide code registry. fasten-core checks and holds the codes; the
-// SDK keeps each code's Meta and its JSON for emit.
+// The SDK side of fasten-core's process-wide code registry, which checks
+// and holds the codes.
 final class CodeRegistry: @unchecked Sendable {
     static let shared = CodeRegistry()
-    private var cache: [Code: (meta: Meta, json: String)] = [:]
-    private let lock = Lock()
 
-    /// Checks the batch as fasten_register_codes does and registers it, or
-    /// throws FastenError with fasten-core's message and registers none.
+    /// Registers the batch with fasten_register_codes_ex and writes its
+    /// warnings to stderr, or throws FastenError with fasten-core's message
+    /// and registers none.
     func register(_ domain: String, _ codes: [Code: Meta]) throws {
         let input = jsonText(codes.mapValues { Self.metaJSON($0) })
-        try lock.withLock {
-            let normalized: String
-            do {
-                normalized = try coreText { out, err in fasten_catalog_validate(domain, input, out, err) }
-                var err: UnsafeMutablePointer<CChar>?
-                try coreCheck(fasten_register_codes(domain, input, &err), err)
-            } catch let e as CoreError {
-                throw FastenError(e.message)
-            }
-            let metas = parseJSON(normalized) as? [String: Any] ?? [:]
-            for (code, meta) in codes {
-                cache[code] = (meta, jsonText(metas[code] ?? [:]))
-            }
+        let result: String
+        do {
+            result = try coreText { out, err in fasten_register_codes_ex(domain, input, nil, out, err) }
+        } catch let e as CoreError {
+            throw FastenError(e.message)
+        }
+        let warnings = (parseJSON(result) as? [String: Any])?["warnings"] as? [Any] ?? []
+        for case let w as [String: Any] in warnings {
+            if let message = w["message"] as? String { fputs(message + "\n", stderr) }
         }
     }
 
@@ -102,28 +95,20 @@ final class CodeRegistry: @unchecked Sendable {
         ]
     }
 
-    func lookup(_ code: Code) -> Meta? {
-        lock.withLock { cache[code]?.meta }
-    }
-
-    /// The code's Meta as fasten-core holds it, the JSON fasten_row_build takes.
+    /// The code's Meta as fasten-core holds it, or nil when not registered.
     func metaJSON(_ code: Code) -> String? {
-        lock.withLock { cache[code]?.json }
+        guard let text = try? coreText({ out, err in fasten_meta_of(code, out, err) }),
+              let meta = parseJSON(text) as? [String: Any], !meta.isEmpty
+        else { return nil }
+        return text
     }
 
-    /// Codes that declare `piiInDetail` or use retention class short, as in
-    /// the Python SDK's `pii_codes()`.
     func piiCodes() -> [Code] {
-        lock.withLock {
-            cache.filter { $0.value.meta.piiInDetail || $0.value.meta.retentionClass == .short_ }
-                .map(\.key).sorted()
-        }
+        let text = (try? coreText { out, err in fasten_registry_pii_codes(out, err) }) ?? "[]"
+        return (parseJSON(text) as? [Any] ?? []).compactMap { $0 as? String }
     }
 
     func clear() {
-        lock.withLock {
-            cache.removeAll()
-            fasten_registry_clear()
-        }
+        fasten_registry_clear()
     }
 }

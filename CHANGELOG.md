@@ -79,6 +79,66 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   counting the rest.
 - Rust: `queue_stats()` also reports `lost_total` and `unstored_total`.
 
+### Changed: the Rust SDK runs on fasten-core's redaction, catalog and queues
+
+- Rust: a `detail` over `FASTEN_MAX_DETAIL_BYTES` (64 KiB by default)
+  becomes the truncation marker, and a sys or api line over it keeps its
+  envelope beside the marker.
+- Rust: `Config::extra_redact_keys`, `redact_replacement` and
+  `redact_numbers` left as `None` take `FASTEN_REDACT_KEYS`,
+  `FASTEN_REDACT_REPLACEMENT` and `FASTEN_REDACT_NUMBERS` at `init`, as the
+  other SDKs do; a variable set later changes nothing. `config_from_env`
+  leaves them `None`, and `init` fails when one of those variables is not
+  valid UTF-8.
+- Rust: `register` and `codes::load` share fasten-core's registry. A code
+  declared in two yaml files, or in a yaml file and a `register` call, is
+  refused, and loading a file again replaces the codes it gave before.
+- Rust: queue events (`audit_drain_*`) carry `service_id`, are redacted
+  and reach the sys stream as the SDK's own events do. A queue a re-init
+  still retires writes them to the streams that re-init opened.
+- Rust: `queue_events_dropped()` returns the sys events the queue dropped
+  once 10000 were waiting, and `/audit/doctor` reports them as the queue's
+  `events_dropped`.
+- Rust: `/audit/doctor` reports `degraded` once a queue reports a row lost
+  or dead-lettered, also while a retiring queue still waits on its store.
+  Rows lost by a queue of another store leave the current one undegraded,
+  though `close` returns false for them.
+- Rust: `init` on a running engine returns without waiting for the old
+  queue; fasten-core flushes and closes it in the background, and `flush`
+  and `close` wait for it.
+- Rust: a store that panics on an inline insert while the queue closes
+  costs that row, reported with `audit_sync_fallback_failed` and
+  `error_type` `"panic"`, and `submit` returns.
+
+### Changed: Swift redaction, codes and queue run in fasten-core
+
+- Swift: `Fasten.envRedactKeys()`, `envRedactReplacement()` and
+  `envRedactNumbers()` return fasten-core's reading of the environment.
+  When fasten-core refuses those settings (a value that is not UTF-8),
+  they return the defaults and write the reason to stderr, and
+  `Fasten.configure` throws `FastenError` with nothing changed.
+- Swift: `Meta.retentionClass` holds the class it is given.
+  `Fasten.register` makes a `piiInDetail` code short retention and writes
+  fasten-core's warning to stderr when another class was given.
+- Swift: `Fasten.piiCodes()` lists every code fasten-core holds whose detail
+  may carry personal data.
+- Swift: the queue's sys events are written on its pump thread, so a store
+  that hangs holds none of them up. `flush` and `close` write the events
+  they waited for, and the rows' sealed lines, within their timeout;
+  `flush` returns false when one is still being written.
+- Swift: drain events name the store error's type, such as `FastenError`,
+  `RowRejectedError` or `CoreError`, in `error`, `last_error` and
+  `error_type`.
+- Swift: re-running `configure` returns without waiting for the old queue,
+  which drains into its store in the background; `flush` and `close` wait
+  for it. A re-run that drops the queue (the raise strategy or no store)
+  flushes and closes the old one, reports each row it could not store
+  with `audit_drain_lost_at_stop`, and logs `audit_drain_install_incomplete`
+  when the flush timed out or a row was not stored.
+- Swift: an emit from the output on the queue's pump thread while the queue
+  is full is stored inline, after `audit_drain_abandoned` with reason
+  `queue_full_on_pump_thread`.
+
 ### Added: an option to send fasten's output lines somewhere other than stdout
 
 - All SDKs: a new option takes a function that receives each NDJSON line
