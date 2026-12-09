@@ -177,6 +177,25 @@ fn rows_round_trip_on_every_backend() {
     }
 }
 
+/// A lifted field holding a NUL never fails the row. Postgres text cannot
+/// hold a NUL, so there the column is NULL and a filter on it, or one
+/// holding a NUL, matches no row; the payload keeps the value everywhere.
+#[test]
+fn a_lifted_field_holding_a_nul_keeps_its_row() {
+    for (backend, connstr) in backends() {
+        let s = open(backend, &connstr, &uniq("api_log"), None).unwrap();
+        let written = r#"{"request_id": "r\u0000", "method": "GET", "path": "/a\u0000b", "status": 200, "timestamp": "2026-01-01T00:00:00.000000Z"}"#;
+        s.insert(written).unwrap_or_else(|e| panic!("{backend}: {e:?}"));
+        assert_eq!(s.query_text(None, 0).unwrap(), format!("[{written}]"), "{backend}");
+        assert_eq!(s.count(Some(r#"{"method": "GET", "status": 200}"#)).unwrap(), 1, "{backend}");
+        assert_eq!(s.search("GET", "", None).len(), 1, "{backend}");
+        assert_eq!(s.count(Some(r#"{"path": "/ab"}"#)).unwrap(), 0, "{backend}");
+        let nul = s.count(Some(r#"{"path": "/a\u0000b"}"#)).unwrap();
+        assert_eq!(nul, u64::from(backend == "sqlite"), "{backend}");
+        assert_eq!(s.query(Some(r#"{"request_id": "r\u0000"}"#), 0).len(), usize::from(backend == "sqlite"), "{backend}");
+    }
+}
+
 #[test]
 fn payloads_read_back_as_written() {
     for (backend, connstr) in backends() {
@@ -328,17 +347,26 @@ fn close_waits_for_a_running_stream_call() {
 }
 
 /// A row the database will always refuse is FASTEN_ERR_ROW_REJECTED, so a
-/// caller drops it rather than retrying: on PostgreSQL a NUL in a text
-/// column (SQLSTATE 22021). SQLite stores it.
+/// caller drops it rather than retrying: on PostgreSQL a lifted value
+/// too large for its index (SQLSTATE 54000). SQLite stores it.
 #[test]
 fn a_row_the_database_always_refuses_is_rejected() {
     for (backend, connstr) in backends() {
         let s = open(backend, &connstr, &uniq("syslog"), None).unwrap();
-        let r = s.insert("{\"event\": \"a\\u0000b\"}");
+        let mut x = 0x9e37_79b9_u32;
+        let path: String = (0..20_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                char::from(b'a' + u8::try_from(x % 26).unwrap())
+            })
+            .collect();
+        let r = s.insert(&format!(r#"{{"path": "/{path}"}}"#));
         if backend == "postgres" {
             let (code, msg) = r.unwrap_err();
             assert_eq!(code, FastenErrorCode::ErrRowRejected, "{msg}");
-            assert!(msg.contains("(SQLSTATE 22021)"), "{msg}");
+            assert!(msg.contains("(SQLSTATE 54000)"), "{msg}");
         } else {
             r.unwrap();
         }

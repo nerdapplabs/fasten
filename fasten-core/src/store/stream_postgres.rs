@@ -46,6 +46,12 @@ fn params(values: &[StreamParam]) -> Vec<Box<dyn ToSql + Sync>> {
     values.iter().map(boxed).collect()
 }
 
+/// Whether a filter value holds a NUL, which Postgres text cannot, so no
+/// lifted column here holds one and the filter matches no row.
+fn holds_nul(values: &[StreamParam]) -> bool {
+    values.iter().any(|v| matches!(v, StreamParam::Text(t) if t.contains('\0')))
+}
+
 fn refs(boxed: &[Box<dyn ToSql + Sync>]) -> Vec<&(dyn ToSql + Sync)> {
     boxed.iter().map(AsRef::as_ref).collect()
 }
@@ -158,11 +164,14 @@ fn bootstrap(client: &mut pg::Client, table: &str, schema: Option<&str>, ddl: &[
 impl StreamStore for PostgresStreamStore {
     fn insert(&self, payload: &StreamPayload) -> Result<(), Error> {
         self.writable()?;
-        // A NULL is bound with its column's type: INTEGER for status.
+        // A NULL is bound with its column's type: INTEGER for status. A
+        // TEXT column cannot hold a NUL, so a field holding one lifts as
+        // NULL rather than failing the row; the payload keeps the value.
         let mut values: Vec<Box<dyn ToSql + Sync>> = lifted_values(payload.row())
             .iter()
             .zip(INDEXED_FIELDS)
             .map(|(v, field)| match v {
+                Some(StreamParam::Text(t)) if t.contains('\0') => Box::new(None::<String>),
                 Some(v) => boxed(v),
                 None if field == "status" => Box::new(None::<i32>),
                 None => Box::new(None::<String>),
@@ -175,11 +184,17 @@ impl StreamStore for PostgresStreamStore {
 
     fn payloads(&self, filter: &StreamFilter, limit: u32) -> Result<Vec<String>, Error> {
         let (clause, values) = filter.where_clause(|n| format!("${n}"));
+        if holds_nul(&values) {
+            return Ok(Vec::new());
+        }
         self.texts(&select_sql(&self.table, &clause, limit), &values)
     }
 
     fn count_matching(&self, filter: &StreamFilter) -> Result<u64, Error> {
         let (clause, values) = filter.where_clause(|n| format!("${n}"));
+        if holds_nul(&values) {
+            return Ok(0);
+        }
         let boxed = params(&values);
         let refs = refs(&boxed);
         let sql = count_sql(&self.table, &clause);
@@ -351,14 +366,23 @@ mod tests {
     #[test]
     fn a_server_error_carries_the_server_message() {
         let Some(dsn) = dsn() else { return };
-        let table = uniq("nul");
+        let table = uniq("big");
         let s = PostgresStreamStore::connect(&dsn, &table).unwrap();
-        // Postgres refuses a NUL in a text column.
-        let err = s.insert(&StreamPayload::parse("{\"event\": \"a\\u0000b\"}").unwrap()).unwrap_err().to_string();
+        // Postgres refuses an index entry larger than its page allows, and
+        // random text does not compress below that.
+        let mut x = 0x9e37_79b9_u32;
+        let path: String = (0..20_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                char::from(b'a' + u8::try_from(x % 26).unwrap())
+            })
+            .collect();
+        let err = s.insert(&row(json!({ "path": format!("/{path}") }))).unwrap_err().to_string();
         assert!(err.starts_with("postgres: db error: "), "{err}");
         assert!(err.len() > "postgres: db error: ".len(), "{err}");
-        // A NUL is a data error, class 22: the text names its SQLSTATE.
-        assert!(err.contains("(SQLSTATE 22"), "{err}");
+        assert!(err.contains("(SQLSTATE 54000)"), "{err}");
     }
 
     #[test]

@@ -2157,7 +2157,8 @@ void fasten_stream_close(FastenStreamStore* store);
  * Store one row. request_id, timestamp, level, service_id, event, method
  * and path fill their columns when they are strings, status when it is an
  * integer, or a string of digits (optionally signed, surrounding spaces
- * ignored), that fits 32 bits.
+ * ignored), that fits 32 bits. PostgreSQL text cannot hold a NUL, so there
+ * a field holding one leaves its column NULL; the payload keeps it.
  *
  * @param row_json  A JSON object; anything else is FASTEN_ERR_BAD_JSON.
  */
@@ -2176,7 +2177,8 @@ FastenErrorCode fasten_stream_insert(
  *                       integer), "since" and "until" (timestamp text,
  *                       inclusive; a row without a timestamp compares as
  *                       ""). An empty string is no filter; any other key is
- *                       FASTEN_ERR_BAD_JSON.
+ *                       FASTEN_ERR_BAD_JSON. On PostgreSQL a value holding
+ *                       a NUL matches no row.
  * @param limit          0 for no limit.
  * @param out_rows_json  Non-null; set to a JSON array of the rows as stored.
  *                       A stored payload that is not a JSON object comes

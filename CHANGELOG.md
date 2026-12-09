@@ -1154,6 +1154,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   JSON text given and read back unchanged, so a large integer or a float
   written `1.0` comes back as written. `{"wal": false}` turns off SQLite's
   WAL.
+- fasten-core: on PostgreSQL, whose text cannot hold a NUL, a log row whose
+  `path`, `event` or other lifted field holds one is stored with that
+  column NULL and the value kept in its payload, and a filter value
+  holding a NUL matches no row.
 - Every SDK's stores: search on SQLite, audit and log stores alike,
   ignores case for every letter, as on PostgreSQL: `école` finds `ÉCOLE`.
 - Every SDK's stores: a search term holding a NUL matches no row, on
