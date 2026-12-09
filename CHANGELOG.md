@@ -109,6 +109,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - Rust: a store that panics on an inline insert while the queue closes
   costs that row, reported with `audit_sync_fallback_failed` and
   `error_type` `"panic"`, and `submit` returns.
+- Rust: `init` returns `Error::Io`, with the last init's queue and stores
+  as they were, when the queue's pump thread cannot start.
 
 ### Changed: Swift redaction, codes and queue run in fasten-core
 
