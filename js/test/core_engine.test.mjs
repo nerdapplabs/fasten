@@ -1,7 +1,8 @@
 // emit(), register(), codes.load() and the log lines go through fasten-core:
-// rows built by fasten_row_build, catalogs checked by
-// fasten_catalog_validate, redaction with the size cap and markers by
-// fasten_redact_opts, sentinel ids by fasten_mint_id.
+// rows built by fasten_row_build, catalogs kept by fasten-core's registry,
+// redaction settings, the size cap, the envelope and markers by
+// fasten_redact_config and fasten_redact_opts, sentinel ids by
+// fasten_mint_id.
 import { test, describe, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -12,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 
 import {
-    AuditCatalogError, CATALOG_ERR, ChainError, Engine, codes, metaOf, mintSentinel, register, registry,
+    AuditCatalogError, CATALOG_ERR, ChainError, Engine, _clearCatalog, codes, metaOf, mintSentinel, register,
 } from '../src/index.js';
 import { _loadedPaths } from '../src/codes_yaml.js';
 
@@ -57,7 +58,6 @@ const CODES = {
         piiInDetail: true, retentionClass: 'short', detailPassthroughKeys: ['region'],
     },
 };
-const ADDED = new Set();
 
 function engine() {
     const lines = [];
@@ -75,11 +75,9 @@ function nested(depth) {
 describe('core engine', () => {
     beforeEach(() => {
         register('core', CODES);
-        for (const k of Object.keys(CODES)) ADDED.add(k);
     });
     afterEach(() => {
-        for (const k of ADDED) registry().delete(k);
-        ADDED.clear();
+        _clearCatalog();
         delete process.env.FASTEN_MAX_DETAIL_BYTES;
     });
 
@@ -209,17 +207,18 @@ describe('core engine', () => {
         assert.deepEqual(pii.detail, { region: 'eu', _redacted: '***', _pii_in_detail: true });
     });
 
-    test('a log line JSON cannot write is the marker beside its envelope', () => {
+    test('a log field JSON cannot write is the unredactable marker, and the line is kept', () => {
         const { e, lines } = engine();
         const cyclic = {};
         cyclic.self = cyclic;
-        e.log.info('loop', { cyclic });
+        e.log.info('loop', { cyclic, token: 'secret', n: 1 });
         const line = JSON.parse(lines.at(-1));
         assert.equal(line.shape, 'sys');
         assert.equal(line.event, 'loop');
         assert.equal(line.level, 'info');
-        assert.equal(line._redact_failed, true);
-        assert.equal(line.cyclic, undefined);
+        assert.deepEqual(line.cyclic, { _redact_failed: true, _summary: '<unredactable>' });
+        assert.equal(line.token, '***');
+        assert.equal(line.n, 1);
     });
 
     test('sentinel ids come from fasten-core', () => {
@@ -232,7 +231,7 @@ describe('core engine', () => {
 describe('core catalog checks', () => {
     const base = { domain: 'cat', category: 'c', action: 'a', description: 'd', emitter: 't' };
     afterEach(() => {
-        for (const k of [...registry().keys()]) if (k.startsWith('CAT_')) registry().delete(k);
+        _clearCatalog();
     });
 
     test('a severity or retention class outside the spec is refused with the batch', () => {
@@ -274,7 +273,7 @@ describe('core catalog checks', () => {
         await fs.writeFile(p, 'domain: cat\ncodes:\n  CAT_Y1:\n    severity: info\n  CAT_Y2:\n    retention_class: forever\n');
         try {
             await assert.rejects(codes.load(p), (err) => err instanceof AuditCatalogError
-                && err.message === `fasten: ${p}: code "CAT_Y2": retention_class="forever" is not one of {short,medium,long}`);
+                && err.message === `fasten: ${p}: register: code "CAT_Y2": retention_class="forever" is not one of {short,medium,long}`);
             assert.equal(metaOf('CAT_Y1'), undefined);
         } finally {
             _loadedPaths.length = 0;
@@ -305,6 +304,34 @@ test('each worker thread keeps its own catalog', async () => {
         register('iso', { ISO_SHARED: { domain: 'iso', category: 'c', action: 'a', severity: 'info', description: 'd', emitter: 't' } });
         assert.equal(metaOf('ISO_SHARED').severity, 'info');
     } finally {
-        registry().delete('ISO_SHARED');
+        _clearCatalog();
     }
+});
+
+// A worker's process.env is its own copy, which fasten-core's reads of the
+// process environment never see.
+const LOG_IN_WORKER = `
+import { parentPort, workerData } from 'node:worker_threads';
+if (workerData.set) Object.assign(process.env, workerData.set);
+const { Engine } = await import(workerData.index);
+const lines = [];
+const e = new Engine();
+e.init({ serviceId: 's', nodeId: 'n', output: (l) => lines.push(l) });
+e.log.info('evt', { plainfield: 'kept-or-not', other: 'x' });
+parentPort.postMessage(JSON.parse(lines.at(-1)));
+`;
+
+test('a worker\'s own redaction settings in its process.env apply to its lines', async () => {
+    const index = new URL('../src/index.js', import.meta.url).href;
+    const inWorker = (opts, set) => new Promise((resolve, reject) => {
+        const w = new Worker(LOG_IN_WORKER, { eval: true, workerData: { index, set }, ...opts });
+        w.once('message', resolve);
+        w.once('error', reject);
+    });
+    const settings = { FASTEN_REDACT_KEYS: 'plainfield', FASTEN_REDACT_REPLACEMENT: '[gone]' };
+    const fromOption = await inWorker({ env: { ...process.env, ...settings } });
+    assert.equal(fromOption.plainfield, '[gone]');
+    assert.equal(fromOption.other, 'x');
+    const setInWorker = await inWorker({}, settings);
+    assert.equal(setInWorker.plainfield, '[gone]');
 });

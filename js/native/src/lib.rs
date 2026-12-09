@@ -7,7 +7,7 @@
 //! or a `FastenErrorCode` and the error text, which the JS layer throws with
 //! the code. A handle crosses as a BigInt.
 //!
-//! `chainVerify`, `rowBuild`, `redactOpts`, `catalogValidate` and `mintId`
+//! `chainVerify`, `rowBuild`, the `redact*` and `catalog*` calls and `mintId`
 //! touch no store and do no I/O, so they return their `[code, value]` at
 //! once, for JS APIs that are synchronous (`verifyChain`, `emit`, `register`,
 //! the log lines). Their cost grows with the JSON they are given: the size
@@ -17,19 +17,21 @@
 #![allow(clippy::missing_safety_doc)]
 
 use std::collections::HashMap;
-use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::ffi::{c_char, c_int, c_void, CStr, CString, OsString};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use napi::bindgen_prelude::{BigInt, ToNapiValue};
-use napi::{check_status, sys, Env, JsError, JsUnknown, NapiRaw};
+use napi::{check_status, sys, Env, JsError, JsObject, JsUnknown, NapiRaw};
 use napi_derive::napi;
 
-mod drainer;
+mod catalog;
 mod pool;
+mod queue;
 
 // Links fasten-core, whose C ABI the declarations below name.
-use fasten_core as _;
+use fasten_core::FastenErrorCode;
 
 type Code = c_int;
 type Out = *mut *mut c_char;
@@ -39,7 +41,7 @@ extern "C" {
     fn fasten_chain_verify(rows: *const c_char, checkpoints: *const c_char, partial: c_int, out: Out, err: Out) -> Code;
     fn fasten_row_build(input: *const c_char, out: Out, err: Out) -> Code;
     fn fasten_redact_opts(input: *const c_char, options: *const c_char, out: Out, err: Out) -> Code;
-    fn fasten_catalog_validate(domain: *const c_char, codes: *const c_char, out: Out, err: Out) -> Code;
+    fn fasten_redact_marker(kind: *const c_char, out: Out, err: Out) -> Code;
     fn fasten_mint_id(kind: *const c_char, service_id: *const c_char, out: Out, err: Out) -> Code;
 
     fn fasten_store_connect(
@@ -107,9 +109,9 @@ extern "C" {
 
 /// `FASTEN_ERR_NULL_ARG`, for an argument that cannot cross: a string with a
 /// NUL byte.
-const ERR_NULL_ARG: Code = 4;
+pub(crate) const ERR_NULL_ARG: Code = 4;
 /// `FASTEN_ERR_UNKNOWN`.
-const ERR_UNKNOWN: Code = 99;
+pub(crate) const ERR_UNKNOWN: Code = 99;
 
 type Close = unsafe extern "C" fn(*mut c_void);
 
@@ -208,7 +210,7 @@ pub enum Value {
     Handle(usize, Close),
 }
 
-type Outcome = Result<Value, (Code, String)>;
+pub(crate) type Outcome = Result<Value, (Code, String)>;
 
 /// One store call: returned to JS as a promise of its `[code, value]`, and
 /// run on the addon's pool.
@@ -220,7 +222,7 @@ pub struct Job(Box<dyn FnOnce() -> Outcome + Send>);
 /// its worker ended drops its result instead.
 type Alive = Arc<Mutex<bool>>;
 
-fn env_alive(raw: sys::napi_env) -> napi::Result<Alive> {
+pub(crate) fn env_alive(raw: sys::napi_env) -> napi::Result<Alive> {
     static ENVS: OnceLock<Mutex<HashMap<usize, Alive>>> = OnceLock::new();
     let envs = ENVS.get_or_init(Mutex::default);
     let key = raw as usize;
@@ -243,7 +245,8 @@ fn env_alive(raw: sys::napi_env) -> napi::Result<Alive> {
             closable(&mut map, key)
         };
         close_all(done);
-        drainer::env_gone(key);
+        queue::env_gone(key);
+        catalog::env_gone(key);
         drop(alive);
     })?;
     map.insert(key, alive.clone());
@@ -339,7 +342,7 @@ impl ToNapiValue for Job {
 }
 
 /// `[code, value]` for JS: 0 and the value, or the code and the error text.
-fn pair(env: Env, outcome: Outcome) -> napi::Result<JsUnknown> {
+pub(crate) fn pair(env: Env, outcome: Outcome) -> napi::Result<JsUnknown> {
     let mut pair = env.create_array_with_length(2)?;
     match outcome {
         Ok(v) => {
@@ -467,12 +470,24 @@ pub fn redact_opts(env: Env, input: String, options: Option<String>) -> napi::Re
     pair(env, outcome)
 }
 
+/// The `fasten_redact_opts` options for the host's settings, `vars` (the
+/// isolate's `process.env`) filling what `overrides` leaves out. A worker's
+/// `process.env` is its own copy, which the process environment the C ABI
+/// reads never sees.
 #[napi]
-pub fn catalog_validate(env: Env, domain: String, codes: String) -> napi::Result<JsUnknown> {
-    let outcome = cs(&domain).and_then(|d| {
-        let c = cs(&codes)?;
-        text(|o, e| unsafe { fasten_catalog_validate(d.as_ptr(), c.as_ptr(), o, e) })
-    });
+pub fn redact_config(env: Env, overrides: String, vars: JsObject) -> napi::Result<JsUnknown> {
+    let read = |name: &str| vars.get::<_, String>(name).ok().flatten().map(OsString::from);
+    let outcome = match catch_unwind(AssertUnwindSafe(|| fasten_core::redact::redact_config(Some(&overrides), &read))) {
+        Ok(Ok(json)) => Ok(Value::Text(Some(json))),
+        Ok(Err(e)) => Err((FastenErrorCode::from(&e) as Code, e.to_string())),
+        Err(_) => Err((ERR_UNKNOWN, "the call panicked".into())),
+    };
+    pair(env, outcome)
+}
+
+#[napi]
+pub fn redact_marker(env: Env, kind: String) -> napi::Result<JsUnknown> {
+    let outcome = cs(&kind).and_then(|k| text(|out, e| unsafe { fasten_redact_marker(k.as_ptr(), out, e) }));
     pair(env, outcome)
 }
 
