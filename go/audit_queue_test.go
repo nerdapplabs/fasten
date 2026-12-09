@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -982,5 +983,103 @@ func TestQueueEmitAfterCloseIsStoredWithoutAbandonedEvent(t *testing.T) {
 	}
 	if ev := sysEvents(t, "audit_drain_stored_inline"); len(ev) != 0 {
 		t.Fatalf("stored_inline events after Close = %v", ev)
+	}
+}
+
+func TestQueueDrainEventsOverAGoStoreNameStoreOrRowRejected(t *testing.T) {
+	// The Go type a settle carries, such as *errors.errorString, is not an
+	// identifier, so fasten-core records the error by its kind.
+	registerTestCodes(t)
+	resetGlobals(t)
+	store := newFlakyStore(t, 0)
+	store.failIf = func(r Row) bool { return r.Target == "down" && store.attempts <= 2 }
+	initQueue(t, store, Config{QueueRetryInitial: 500 * time.Millisecond, QueueRetryMax: 500 * time.Millisecond})
+	Emit(context.Background(), "USER_CREATED", Target("down"))
+	waitInBackoff(t)
+	if s := GetQueueStats(); s == nil || s.LastError != "Store" {
+		t.Fatalf("last_error = %+v, want Store", s)
+	}
+	if !Flush(5 * time.Second) {
+		t.Fatal("Flush timed out")
+	}
+	failed := sysEvents(t, "audit_drain_failed")
+	if len(failed) == 0 {
+		t.Fatal("no audit_drain_failed event")
+	}
+	for _, ev := range failed {
+		if ev["error"] != "Store" {
+			t.Fatalf("audit_drain_failed error = %v, want Store", ev["error"])
+		}
+	}
+
+	store.mu.Lock()
+	store.failIf = func(r Row) bool { return r.Target == "bad" }
+	store.failWith = sqlStateErr("22021")
+	store.mu.Unlock()
+	Emit(context.Background(), "USER_CREATED", Target("bad"))
+	if !Flush(2 * time.Second) {
+		t.Fatal("Flush timed out")
+	}
+	dead := sysEvents(t, "audit_drain_dead_letter")
+	if len(dead) != 1 || dead[0]["last_error"] != "RowRejected" {
+		t.Fatalf("audit_drain_dead_letter = %v, want one with last_error RowRejected", dead)
+	}
+}
+
+func TestQueueFlushIsFalseWhenCoreFlushFails(t *testing.T) {
+	registerTestCodes(t)
+	orig := coreQueueFlush
+	t.Cleanup(func() { coreQueueFlush = orig })
+	resetGlobals(t)
+	store := newFlakyStore(t, 0)
+	var flushed bool
+	stderr := captureStderr(t, func() {
+		initQueue(t, store, Config{})
+		emitN(t, 1)
+		coreQueueFlush = func(id, ms uint64) (bool, error) {
+			return false, errors.New("flush failed")
+		}
+		flushed = Flush(2 * time.Second)
+		coreQueueFlush = orig
+		Default.ResetForTests()
+	})
+	if flushed {
+		t.Fatal("Flush reported drained when fasten-core's flush failed")
+	}
+	if !strings.Contains(stderr, "fasten: audit queue flush failed: *errors.errorString") {
+		t.Fatalf("stderr does not report the failed flush:\n%s", stderr)
+	}
+}
+
+func TestQueuePumpKeepsTakingAfterANextError(t *testing.T) {
+	registerTestCodes(t)
+	orig := coreQueueNext
+	t.Cleanup(func() { coreQueueNext = orig })
+	var calls atomic.Int64
+	coreQueueNext = func(id, waitMs uint64) (string, error) {
+		switch calls.Add(1) {
+		case 1, 2, 3:
+			return "", errors.New("next failed")
+		case 4:
+			return "not json", nil
+		}
+		return orig(id, waitMs)
+	}
+	resetGlobals(t)
+	store := newFlakyStore(t, 0)
+	stderr := captureStderr(t, func() {
+		initQueue(t, store, Config{})
+		emitN(t, 1)
+		if !Flush(5 * time.Second) {
+			// Before the reset, which waits on the pump.
+			t.Error("Flush timed out: the pump stopped taking after a failed take")
+		}
+		Default.ResetForTests()
+	})
+	if got := len(store.rows(t)); got != 1 {
+		t.Fatalf("rows = %d, want 1", got)
+	}
+	if n := strings.Count(stderr, "fasten: audit queue pump failed: *errors.errorString"); n != 1 {
+		t.Fatalf("pump failure reported %d times, want once (rate limited):\n%s", n, stderr)
 	}
 }

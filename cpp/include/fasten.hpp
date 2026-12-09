@@ -953,6 +953,30 @@ inline std::size_t stored_items_dropped_(const std::string& line) {
 // queue to make its last attempts and its pump to finish.
 constexpr std::chrono::milliseconds kQueueStopTimeout{2000};
 
+// How long a pump waits after a failed fasten_queue_next before it takes
+// again, and how often it reports a run of such failures.
+constexpr std::chrono::milliseconds kPumpRetryWait{10};
+constexpr std::chrono::milliseconds kPumpReportEvery{1000};
+
+// fasten_queue_next and fasten_queue_flush as a Queue calls them; tests
+// swap them to make a call fail.
+using QueueNextFn  = int32_t (*)(uint64_t, uint64_t, char**, char**);
+using QueueFlushFn = int32_t (*)(uint64_t, uint64_t, int*, char**);
+inline int32_t core_queue_next_(uint64_t id, uint64_t timeout_ms, char** out, char** err) {
+    return fasten_queue_next(id, timeout_ms, out, err);
+}
+inline int32_t core_queue_flush_(uint64_t id, uint64_t timeout_ms, int* drained, char** err) {
+    return fasten_queue_flush(id, timeout_ms, drained, err);
+}
+inline std::atomic<QueueNextFn>& queue_next_fn_() {
+    static std::atomic<QueueNextFn> fn{&core_queue_next_};
+    return fn;
+}
+inline std::atomic<QueueFlushFn>& queue_flush_fn_() {
+    static std::atomic<QueueFlushFn> fn{&core_queue_flush_};
+    return fn;
+}
+
 // A fasten-core queue (spec/drainer-conformance.md §11) and the pump thread
 // that takes its items. Over a fasten-core store core writes each row, and
 // the pump writes the sealed row as a second audit line (spec
@@ -1062,7 +1086,13 @@ class Queue {
             dropped_before = st_->stored_dropped;
         }
         int drained = 0;
-        if (fasten_queue_flush(st_->id, ms_(timeout, 1), &drained, nullptr) != 0) return true;
+        const int32_t rc = queue_flush_fn_().load()(st_->id, ms_(timeout, 1), &drained, nullptr);
+        // Closed: every row is stored or reported lost.
+        if (rc == kErrDrainerStopped) return true;
+        if (rc != 0) {
+            std::cerr << "fasten: audit queue flush failed: fasten-core error " << rc << std::endl;
+            return false;
+        }
         if (drained == 0) return false;
         if (!st_->sealed || std::this_thread::get_id() == pump_id_) return true;
         const std::size_t want = stats().drained_total;
@@ -1135,6 +1165,8 @@ class Queue {
         bool sealed    = false;  // over a core store, with stored items
         std::size_t stored_seen = 0;     // stored items taken
         std::size_t stored_dropped = 0;  // stored items the outbox dropped
+        bool reported_pump_failure = false;
+        std::chrono::steady_clock::time_point last_pump_report;
     };
 
     static uint64_t ms_(std::chrono::milliseconds t, int64_t floor) {
@@ -1195,20 +1227,26 @@ class Queue {
     // and no stored row is written, but sys events, such as a late row's
     // audit_drain_recovered_at_stop, are still logged and items are taken so
     // the queue can finish. Returns
-    // false once there is no item to wait for: "closed", a timeout, or
-    // another thread taking items.
+    // false once there is no item to wait for: "closed", a timeout, a
+    // failed take, or another thread taking items.
     static bool handle_next_(State& st, uint64_t timeout_ms) {
         char* out = nullptr;
         char* err = nullptr;
-        const int32_t rc = fasten_queue_next(st.id, timeout_ms, &out, &err);
+        const int32_t rc = queue_next_fn_().load()(st.id, timeout_ms, &out, &err);
         take_core_str_(err);
         const std::string item = take_core_str_(out);
         if (rc == kErrNullArg) {
             if (timeout_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
             return false;
         }
-        if (rc != 0) {
+        if (rc == kErrDrainerStopped) {
             mark_done_(st);
+            return false;
+        }
+        if (rc != 0) {
+            // The queue is still open: its rows wait until a take succeeds.
+            report_pump_failure_(st, rc);
+            if (timeout_ms > 0) std::this_thread::sleep_for(kPumpRetryWait);
             return false;
         }
         std::string kind, token, row, line;
@@ -1244,6 +1282,18 @@ class Queue {
             st.cv.notify_all();
         }
         return true;
+    }
+
+    // The message is not logged: it may quote a row.
+    static void report_pump_failure_(State& st, int32_t rc) {
+        const auto now = std::chrono::steady_clock::now();
+        {
+            std::lock_guard<std::mutex> lk(st.mu);
+            if (st.reported_pump_failure && now - st.last_pump_report < kPumpReportEvery) return;
+            st.reported_pump_failure = true;
+            st.last_pump_report = now;
+        }
+        std::cerr << "fasten: audit queue pump failed: fasten-core error " << rc << std::endl;
     }
 
     static void mark_done_(State& st) {

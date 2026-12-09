@@ -37,6 +37,13 @@ func coreRowRejected(err error) bool {
 	return errors.As(err, &ce) && ce.code == C.FASTEN_ERR_ROW_REJECTED
 }
 
+// coreDrainerStopped reports whether err is fasten-core's
+// FASTEN_ERR_DRAINER_STOPPED: the queue is closed, or the id names none.
+func coreDrainerStopped(err error) bool {
+	var ce *coreError
+	return errors.As(err, &ce) && ce.code == C.FASTEN_ERR_DRAINER_STOPPED
+}
+
 // coreBadTable reports whether err is fasten-core refusing a table name
 // (FASTEN_ERR_BAD_TABLE).
 func coreBadTable(err error) bool {
