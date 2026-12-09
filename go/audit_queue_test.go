@@ -1024,3 +1024,28 @@ func TestQueueDrainEventsOverAGoStoreNameStoreOrRowRejected(t *testing.T) {
 		t.Fatalf("audit_drain_dead_letter = %v, want one with last_error RowRejected", dead)
 	}
 }
+
+func TestQueueFlushIsFalseWhenCoreFlushFails(t *testing.T) {
+	registerTestCodes(t)
+	orig := coreQueueFlush
+	t.Cleanup(func() { coreQueueFlush = orig })
+	resetGlobals(t)
+	store := newFlakyStore(t, 0)
+	var flushed bool
+	stderr := captureStderr(t, func() {
+		initQueue(t, store, Config{})
+		emitN(t, 1)
+		coreQueueFlush = func(id, ms uint64) (bool, error) {
+			return false, errors.New("flush failed")
+		}
+		flushed = Flush(2 * time.Second)
+		coreQueueFlush = orig
+		Default.ResetForTests()
+	})
+	if flushed {
+		t.Fatal("Flush reported drained when fasten-core's flush failed")
+	}
+	if !strings.Contains(stderr, "fasten: audit queue flush failed: *errors.errorString") {
+		t.Fatalf("stderr does not report the failed flush:\n%s", stderr)
+	}
+}

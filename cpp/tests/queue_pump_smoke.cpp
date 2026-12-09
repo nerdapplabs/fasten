@@ -630,6 +630,30 @@ void exit_with_rows_queued(const char* self) {
 
 }  // namespace
 
+int32_t failing_flush(uint64_t, uint64_t, int* drained, char**) {
+    if (drained) *drained = 1;
+    return fasten::kErrBadJson;
+}
+
+// flush() is false when fasten-core's flush fails on an open queue.
+void flush_is_false_when_core_flush_fails() {
+    reset_state();
+    fasten::set_audit_sink([](const fasten::Row&) {});
+    fasten::init(cfg());
+    emit_one();
+    auto& flush = fasten::detail_::queue_flush_fn_();
+    const auto orig = flush.exchange(&failing_flush);
+    Stderr err; err.start();
+    const bool flushed = fasten::flush(milliseconds(1000));
+    const std::string out = err.stop();
+    flush.store(orig);
+    fasten::shutdown();
+    assert(!flushed);
+    assert(out.find("fasten: audit queue flush failed: fasten-core error 3") != std::string::npos);
+    (void)flushed;
+    std::cout << "flush is false when fasten-core's flush fails: PASS\n";
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "exit-child") return exit_child(argv[2]);
     exit_with_rows_queued(argv[0]);
@@ -647,6 +671,7 @@ int main(int argc, char** argv) {
     output_emits_from_sealed_line_with_queue_full();
     sink_emits_with_queue_full();
     custom_sink_writes_no_sealed_line();
+    flush_is_false_when_core_flush_fails();
     std::cout << "\nALL QUEUE PUMP TESTS PASSED\n";
     return 0;
 }

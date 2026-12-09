@@ -953,6 +953,16 @@ inline std::size_t stored_items_dropped_(const std::string& line) {
 // queue to make its last attempts and its pump to finish.
 constexpr std::chrono::milliseconds kQueueStopTimeout{2000};
 
+// fasten_queue_flush as a Queue calls it; tests swap it to make it fail.
+using QueueFlushFn = int32_t (*)(uint64_t, uint64_t, int*, char**);
+inline int32_t core_queue_flush_(uint64_t id, uint64_t timeout_ms, int* drained, char** err) {
+    return fasten_queue_flush(id, timeout_ms, drained, err);
+}
+inline std::atomic<QueueFlushFn>& queue_flush_fn_() {
+    static std::atomic<QueueFlushFn> fn{&core_queue_flush_};
+    return fn;
+}
+
 // A fasten-core queue (spec/drainer-conformance.md §11) and the pump thread
 // that takes its items. Over a fasten-core store core writes each row, and
 // the pump writes the sealed row as a second audit line (spec
@@ -1062,7 +1072,13 @@ class Queue {
             dropped_before = st_->stored_dropped;
         }
         int drained = 0;
-        if (fasten_queue_flush(st_->id, ms_(timeout, 1), &drained, nullptr) != 0) return true;
+        const int32_t rc = queue_flush_fn_().load()(st_->id, ms_(timeout, 1), &drained, nullptr);
+        // Closed: every row is stored or reported lost.
+        if (rc == kErrDrainerStopped) return true;
+        if (rc != 0) {
+            std::cerr << "fasten: audit queue flush failed: fasten-core error " << rc << std::endl;
+            return false;
+        }
         if (drained == 0) return false;
         if (!st_->sealed || std::this_thread::get_id() == pump_id_) return true;
         const std::size_t want = stats().drained_total;

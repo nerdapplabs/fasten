@@ -84,6 +84,27 @@ const (
 	queueRetireTimeout = 7 * time.Second
 )
 
+// coreQueueFlush is fasten_queue_flush; tests replace it to make it fail.
+var (
+	coreQueueFlush = func(id, ms uint64) (bool, error) {
+		var drained C.int
+		err := errOut(func(cerr **C.char) C.FastenErrorCode {
+			return C.fasten_queue_flush(C.uint64_t(id), C.uint64_t(ms), &drained, cerr)
+		})
+		return drained != 0, err
+	}
+)
+
+// errKind describes err for stderr without its message, which can quote
+// row values: fasten-core's error code, or the Go type.
+func errKind(err error) string {
+	var ce *coreError
+	if errors.As(err, &ce) {
+		return fmt.Sprintf("fasten-core error %d", int(ce.code))
+	}
+	return fmt.Sprintf("%T", err)
+}
+
 func openQueue(e *Engine, store AuditRepository, config map[string]any, old *auditQueue) (*auditQueue, error) {
 	q := &auditQueue{
 		engine: e,
@@ -428,13 +449,16 @@ func (q *auditQueue) flush(timeout time.Duration) bool {
 	if timeout > time.Millisecond {
 		ms = C.uint64_t((timeout + time.Millisecond - 1) / time.Millisecond)
 	}
-	var drained C.int
-	if err := errOut(func(cerr **C.char) C.FastenErrorCode {
-		return C.fasten_queue_flush(q.id, ms, &drained, cerr)
-	}); err != nil {
+	drained, err := coreQueueFlush(uint64(q.id), uint64(ms))
+	if coreDrainerStopped(err) {
+		// Closed: every row is stored or reported lost.
 		return true
 	}
-	if drained == 0 {
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "fasten: audit queue flush failed: %s\n", errKind(err))
+		return false
+	}
+	if !drained {
 		return false
 	}
 	// Core's flush covers the queues this one replaced; their pumps write
