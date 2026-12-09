@@ -82,10 +82,21 @@ const (
 	// queueRetireTimeout is fasten-core's retirement of a replaced queue:
 	// a flush of up to 5 s, then a close within 2 s.
 	queueRetireTimeout = 7 * time.Second
+	// pumpRetryWait is how long the pump waits after a failed
+	// fasten_queue_next before it takes again, and pumpReportEvery how
+	// often it reports a run of such failures.
+	pumpRetryWait   = 10 * time.Millisecond
+	pumpReportEvery = time.Second
 )
 
-// coreQueueFlush is fasten_queue_flush; tests replace it to make it fail.
+// coreQueueNext and coreQueueFlush are fasten_queue_next and
+// fasten_queue_flush; tests replace them to make a call fail.
 var (
+	coreQueueNext = func(id, waitMs uint64) (string, error) {
+		return jsonOut(func(out, cerr **C.char) C.FastenErrorCode {
+			return C.fasten_queue_next(C.uint64_t(id), C.uint64_t(waitMs), out, cerr)
+		})
+	}
 	coreQueueFlush = func(id, ms uint64) (bool, error) {
 		var drained C.int
 		err := errOut(func(cerr **C.char) C.FastenErrorCode {
@@ -232,6 +243,7 @@ func (q *auditQueue) pump() {
 	// after busy reported false. Until something wakes the pump, core has
 	// nothing for it.
 	idle := false
+	var lastReport time.Time
 	for {
 		if idle {
 			t := time.NewTimer(pumpIdleWait)
@@ -253,13 +265,28 @@ func (q *auditQueue) pump() {
 			wait = 0
 		}
 		q.nexts.Add(1)
-		text, err := jsonOut(func(out, cerr **C.char) C.FastenErrorCode {
-			return C.fasten_queue_next(q.id, C.uint64_t(wait/time.Millisecond), out, cerr)
-		})
+		text, err := coreQueueNext(uint64(q.id), uint64(wait/time.Millisecond))
 		var it queueItem
-		if err != nil || json.Unmarshal([]byte(text), &it) != nil {
+		if err == nil {
+			err = json.Unmarshal([]byte(text), &it)
+		}
+		if coreDrainerStopped(err) {
 			q.waitSealed(time.Time{})
 			return
+		}
+		if err != nil {
+			// The queue is still open: rows stay queued until a take
+			// succeeds, so the pump keeps taking.
+			q.waitMu.Lock()
+			q.waiters = append(waiting, q.waiters...)
+			q.waitMu.Unlock()
+			if time.Since(lastReport) >= pumpReportEvery {
+				lastReport = time.Now()
+				fmt.Fprintf(os.Stderr, "fasten: audit queue pump failed: %s\n", errKind(err))
+			}
+			idle = false
+			time.Sleep(pumpRetryWait)
+			continue
 		}
 		idle = it.Kind == "timeout" && !busy
 		if it.Kind == "timeout" {

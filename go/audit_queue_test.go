@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1047,5 +1048,38 @@ func TestQueueFlushIsFalseWhenCoreFlushFails(t *testing.T) {
 	}
 	if !strings.Contains(stderr, "fasten: audit queue flush failed: *errors.errorString") {
 		t.Fatalf("stderr does not report the failed flush:\n%s", stderr)
+	}
+}
+
+func TestQueuePumpKeepsTakingAfterANextError(t *testing.T) {
+	registerTestCodes(t)
+	orig := coreQueueNext
+	t.Cleanup(func() { coreQueueNext = orig })
+	var calls atomic.Int64
+	coreQueueNext = func(id, waitMs uint64) (string, error) {
+		switch calls.Add(1) {
+		case 1, 2, 3:
+			return "", errors.New("next failed")
+		case 4:
+			return "not json", nil
+		}
+		return orig(id, waitMs)
+	}
+	resetGlobals(t)
+	store := newFlakyStore(t, 0)
+	stderr := captureStderr(t, func() {
+		initQueue(t, store, Config{})
+		emitN(t, 1)
+		if !Flush(5 * time.Second) {
+			// Before the reset, which waits on the pump.
+			t.Error("Flush timed out: the pump stopped taking after a failed take")
+		}
+		Default.ResetForTests()
+	})
+	if got := len(store.rows(t)); got != 1 {
+		t.Fatalf("rows = %d, want 1", got)
+	}
+	if n := strings.Count(stderr, "fasten: audit queue pump failed: *errors.errorString"); n != 1 {
+		t.Fatalf("pump failure reported %d times, want once (rate limited):\n%s", n, stderr)
 	}
 }
