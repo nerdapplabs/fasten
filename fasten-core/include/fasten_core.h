@@ -769,7 +769,8 @@ void fasten_chain_verifier_free(FastenChainVerifier* verifier);
  *                    timestamps, inclusive), "limit" (0 for all),
  *                    "offset", and "after_seq" (above 0, only rows with a
  *                    lower monotonic_seq: the cursor of the next page).
- *                    Any other key is FASTEN_ERR_BAD_JSON.
+ *                    Any other key is FASTEN_ERR_BAD_JSON. On PostgreSQL
+ *                    a value holding a NUL matches no row.
  * @param out_rows_json  Set to a JSON array of rows.
  */
 FastenErrorCode fasten_store_read(
@@ -791,7 +792,9 @@ FastenErrorCode fasten_store_read_count(
  * A free-text search of detail (spec persistent-streams.md §9): rows whose
  * detail holds "q", ignoring case over all of Unicode, newest first. "%",
  * "_" and "\" in "q" match literally. A "q" holding a NUL ("\u0000")
- * matches no row: a stored detail is JSON text, which escapes one.
+ * matches no row: a stored detail is JSON text, which escapes one. On
+ * PostgreSQL a "since", "until" or "tenant_id" holding one matches no row
+ * too.
  *
  * @param search_json  Non-null JSON object: "q", "since" (rows at or after
  *                     it; "" for all), "until" (inclusive), "limit" (0 for
@@ -2226,7 +2229,8 @@ FastenErrorCode fasten_stream_search(
 /**
  * fasten_stream_search() with its terms as a JSON object, which can carry
  * any term: a "q" holding a NUL ("\u0000") matches no row, since a stored
- * row is JSON text, which escapes one.
+ * row is JSON text, which escapes one. On PostgreSQL a "since" or "until"
+ * holding one matches no row too.
  *
  * @param search_json    Non-null JSON object: "q" (absent or "" matches
  *                       every row), "since" (rows at or after

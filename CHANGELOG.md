@@ -1165,8 +1165,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   WAL.
 - fasten-core: on PostgreSQL, whose text cannot hold a NUL, a log row whose
   `path`, `event` or other lifted field holds one is stored with that
-  column NULL and the value kept in its payload, and a filter value
-  holding a NUL matches no row.
+  column NULL and the value kept in its payload. A filter value, or a
+  search's `since` or `until`, holding a NUL matches no row, and so does
+  one in an audit read, count, search or sources call.
 - Every SDK's stores: search on SQLite, audit and log stores alike,
   ignores case for every letter, as on PostgreSQL: `école` finds `ÉCOLE`.
 - Every SDK's stores: a search term holding a NUL matches no row, on

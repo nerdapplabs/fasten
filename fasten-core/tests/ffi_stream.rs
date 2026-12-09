@@ -193,6 +193,10 @@ fn a_lifted_field_holding_a_nul_keeps_its_row() {
         let nul = s.count(Some(r#"{"path": "/a\u0000b"}"#)).unwrap();
         assert_eq!(nul, u64::from(backend == "sqlite"), "{backend}");
         assert_eq!(s.query(Some(r#"{"request_id": "r\u0000"}"#), 0).len(), usize::from(backend == "sqlite"), "{backend}");
+        let found = s.search_json(r#"{"q": "GET", "since": "\u0000"}"#).unwrap_or_else(|e| panic!("{backend}: {e:?}"));
+        assert_eq!(found.len(), usize::from(backend == "sqlite"), "{backend}");
+        let found = s.search_json(r#"{"q": "GET", "until": "2027\u0000"}"#).unwrap_or_else(|e| panic!("{backend}: {e:?}"));
+        assert_eq!(found.len(), usize::from(backend == "sqlite"), "{backend}");
     }
 }
 

@@ -207,6 +207,9 @@ impl StreamStore for PostgresStreamStore {
             return Ok(Vec::new());
         }
         let (sql, values) = search_sql(&self.table, q, since, until, limit, true);
+        if holds_nul(&values) {
+            return Ok(Vec::new());
+        }
         self.texts(&sql, &values)
     }
 

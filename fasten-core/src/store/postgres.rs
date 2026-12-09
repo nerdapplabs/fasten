@@ -679,6 +679,9 @@ impl PostgresStore {
 
     /// The rows matching `filter`, ordered by `order`.
     fn select(&self, filter: &Filter, order: &str) -> Result<Vec<pg::Row>, Error> {
+        if filter_holds_nul(filter) {
+            return Ok(Vec::new());
+        }
         let (sql, all_params) = self.select_sql(filter, order)?;
         let params_refs: Vec<&(dyn ToSql + Sync)> =
             all_params.iter().map(AsRef::as_ref).collect();
@@ -721,6 +724,9 @@ impl Store for PostgresStore {
     fn read_rows(&self, q: &AuditQuery) -> Result<Vec<ReplicatedRow>, Error> {
         let q = &self.utc_bounds(q);
         let (mut conds, params) = q.conditions("source_node_id", |n| self.ts_param(n), |n| format!("${n}"));
+        if holds_nul(params.iter().map(String::as_str)) {
+            return Ok(Vec::new());
+        }
         let mut values: Vec<Box<dyn ToSql + Sync>> = params.into_iter().map(|p| Box::new(p) as Box<dyn ToSql + Sync>).collect();
         if q.after_seq > 0 {
             values.push(Box::new(i64::try_from(q.after_seq).unwrap_or(i64::MAX)));
@@ -741,6 +747,9 @@ impl Store for PostgresStore {
     fn count_rows(&self, q: &AuditQuery) -> Result<u64, Error> {
         let q = &self.utc_bounds(q);
         let (conds, params) = q.conditions("source_node_id", |n| self.ts_param(n), |n| format!("${n}"));
+        if holds_nul(params.iter().map(String::as_str)) {
+            return Ok(0);
+        }
         let sql = format!("SELECT COUNT(*) FROM {} {}", self.table, where_of(&conds));
         let refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
         let n: i64 = self.with_reconnect(|inner| Ok(inner.client.query_one(sql.as_str(), &refs)?.try_get(0)?))?;
@@ -748,7 +757,7 @@ impl Store for PostgresStore {
     }
 
     fn search_rows(&self, s: &AuditSearch) -> Result<Vec<ReplicatedRow>, Error> {
-        if super::term_matches_nothing(&s.q) {
+        if super::term_matches_nothing(&s.q) || holds_nul([s.since.as_str()].into_iter().chain(s.until.as_deref()).chain(s.tenant_id.as_deref())) {
             return Ok(Vec::new());
         }
         // A TIMESTAMPTZ column is never NULL-coalesced to text.
@@ -782,6 +791,9 @@ impl Store for PostgresStore {
     fn sources(&self, since: Option<&str>, until: Option<&str>) -> Result<Vec<Source>, Error> {
         let q = self.utc_bounds(&AuditQuery { since: since.map(str::to_string), until: until.map(str::to_string), ..Default::default() });
         let (conds, params) = q.conditions("source_node_id", |n| self.ts_param(n), |n| format!("${n}"));
+        if holds_nul(params.iter().map(String::as_str)) {
+            return Ok(Vec::new());
+        }
         let (first, last) = if self.tz.timestamp {
             (
                 format!("to_char(MIN(timestamp) AT TIME ZONE 'UTC', '{CANONICAL_TS}')"),
@@ -813,6 +825,9 @@ impl Store for PostgresStore {
     }
 
     fn chain_tail(&self, source_node_id: &str, limit: u32) -> Result<Vec<ReplicatedRow>, Error> {
+        if holds_nul([source_node_id]) {
+            return Ok(Vec::new());
+        }
         let sql = format!(
             "SELECT {} FROM {} WHERE source_node_id = $1 ORDER BY monotonic_seq DESC LIMIT {limit}",
             self.columns, self.table
@@ -926,6 +941,9 @@ impl Store for PostgresStore {
     }
 
     fn count(&self, filter: &Filter) -> Result<u64, Error> {
+        if filter_holds_nul(filter) {
+            return Ok(0);
+        }
         let (where_clause, all_params) = build_filter_where(filter, self.tz.timestamp)?;
         let sql = format!("SELECT COUNT(*) FROM {}{}", self.table, where_clause);
         let params_refs: Vec<&(dyn ToSql + Sync)> =
@@ -1480,6 +1498,17 @@ fn schema_missing(
     })
 }
 
+/// Whether a read's text value holds a NUL, which a `PostgreSQL` TEXT column
+/// never does, so the read matches no row instead of failing with SQLSTATE
+/// 22021.
+fn holds_nul<'a>(values: impl IntoIterator<Item = &'a str>) -> bool {
+    values.into_iter().any(|v| v.contains('\0'))
+}
+
+fn filter_holds_nul(f: &Filter) -> bool {
+    holds_nul([&f.request_id, &f.code, &f.domain, &f.source_node_id, &f.since, &f.until].into_iter().filter_map(|v| v.as_deref()))
+}
+
 /// The first text field of `row` that holds a NUL byte, which a `PostgreSQL`
 /// TEXT column refuses; `detail` is JSON, where a NUL is escaped.
 fn nul_field(row: &Row) -> Option<&'static str> {
@@ -1713,6 +1742,26 @@ mod tests {
         }
         let f: Filter = serde_json::from_str(r#"{"code": "OFFSET_ONLY", "offset": 3}"#).unwrap();
         assert_eq!(store.query(&f).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_read_value_holding_a_nul_matches_no_row() {
+        let Some(dsn) = dsn() else { return };
+        let store = PostgresStore::connect(&dsn, "fasten_sc_pg_nultest").unwrap();
+        store.insert(&make_row("evt-pgnul-001", "NUL_READ")).unwrap();
+        let filters = [
+            Filter { code: Some("NUL_READ\0".into()), ..Default::default() },
+            Filter { code: Some("NUL_READ".into()), since: Some("2026\0".into()), ..Default::default() },
+            Filter { code: Some("NUL_READ".into()), until: Some("2027\0".into()), ..Default::default() },
+        ];
+        for f in &filters {
+            assert!(store.query(f).unwrap().is_empty(), "{f:?}");
+            assert!(store.chain_rows(f).unwrap().is_empty(), "{f:?}");
+            assert_eq!(store.count(f).unwrap(), 0, "{f:?}");
+        }
+        assert!(store.chain_tail("node-1\0", 10).unwrap().is_empty());
+        assert!(store.sources(Some("2026\0"), None).unwrap().is_empty());
+        assert!(store.sources(None, Some("2027\0")).unwrap().is_empty());
     }
 
     #[test]
