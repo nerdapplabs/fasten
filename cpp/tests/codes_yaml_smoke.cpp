@@ -46,9 +46,6 @@ std::string write_yaml(const std::string& contents, const std::string& name) {
 
 void reset_state() {
     fasten_registry_clear();
-    auto& g = fasten::detail_::globals();
-    g.registry.clear();
-    fasten::codes::detail_yaml::yaml_codes().clear();
     fasten::codes::detail_yaml::loaded_paths().clear();
 }
 
@@ -89,9 +86,15 @@ void test_load_pii_code() {
     } catch (const fasten::AuditCatalogError& e) {
         assert(std::string(e.what()).find("detail_passthrough_keys") != std::string::npos);
     }
-    // Null, an empty value or a non-string item is an error, as in the
-    // other loaders.
-    for (const char* v : {"null", "", "[1, true]", "[tenant, 1.5]", "[tenant, ~]"}) {
+    // Null or an empty value is absent and takes the default; a non-string
+    // item is an error.
+    for (const char* v : {"null", ""}) {
+        fasten::codes::load(write_yaml(
+            std::string("domain: x\ncodes:\n  NULL_PASS:\n    detail_passthrough_keys: ") + v + "\n",
+            "nullpass.yaml"));
+        assert(fasten::registry()["NULL_PASS"].detail_passthrough_keys.empty());
+    }
+    for (const char* v : {"[1, true]", "[tenant, 1.5]", "[tenant, ~]"}) {
         auto p = write_yaml(
             std::string("domain: x\ncodes:\n  BAD_PASS:\n    detail_passthrough_keys: ") + v + "\n",
             "badpass2.yaml");
@@ -129,7 +132,6 @@ void test_load_invalid_severity() {
         std::string msg = e.what();
         assert(msg.find("BAD_CODE") != std::string::npos);
         assert(msg.find("severity=\"huge\" is not one of") != std::string::npos);
-        assert(msg.find("register:") == std::string::npos);
         std::cout << "load_invalid_severity: PASS\n";
     }
 }
@@ -240,7 +242,6 @@ void test_load_checked_by_core() {
                     assert(false);
                 }
             }
-            assert(msg.find("register:") == std::string::npos);
             return;
         }
         assert(false && "expected AuditCatalogError");
@@ -249,7 +250,7 @@ void test_load_checked_by_core() {
             "badret.yaml", {"X_BAD", "retention_class=\"forever\""});
     assert(fasten::registry().empty());
     refused("domain: x\ncodes:\n  X_HV:\n    high_volume: sometimes\n",
-            "badbool.yaml", {"X_HV", "high_volume must be a boolean"});
+            "badbool.yaml", {"X_HV", "high_volume must be a bool"});
     refused("domain: x\ncodes:\n  X_CAT:\n    category: [a, b]\n",
             "badstr.yaml", {"X_CAT", "category must be a string"});
     assert(fasten::registry().empty());
@@ -262,58 +263,126 @@ void test_load_checked_by_core() {
     std::cout << "load_checked_by_core: PASS\n";
 }
 
-// A register_codes() that lands after core checked a yaml file, before the
-// file's codes are written, keeps its code and the load is refused.
-void test_register_during_load_is_refused() {
+// Each code has one source. A yaml code is not registered again in code,
+// and reload keeps working after that refusal; a file holding a code that
+// register_codes() or another file holds is refused, on load and on reload.
+void test_one_source_per_code() {
     reset_state();
-    auto path = write_yaml("domain: race\ncodes:\n  RACE_X:\n    severity: info\n", "race.yaml");
+    const auto path = write_yaml(FLEET_YAML, "onesource.yaml");
+    fasten::codes::load(path);
+    fasten::Meta m;
+    m.domain = "fleet"; m.category = "node"; m.action = "registered";
+    m.description = "d"; m.emitter = "t";
+    bool threw = false;
+    try {
+        fasten::register_codes("fleet", {{"FLEET_NODE_REGISTERED", m}});
+    } catch (const fasten::AuditCatalogError& e) {
+        threw = std::string(e.what()).find("duplicate code") != std::string::npos &&
+                std::string(e.what()).find(path) != std::string::npos;
+    }
+    assert(threw);
+    fasten::codes::reload();
+    assert(fasten::registry()["FLEET_NODE_REGISTERED"].action == "registered");
+
+    // A second file declaring the same code fails the load, then the code
+    // moves once the first file drops it and reload runs.
+    const auto other = write_yaml(
+        "domain: fleet\ncodes:\n  FLEET_DEPLOY_FAILED:\n    severity: warn\n", "onesource2.yaml");
+    threw = false;
+    try { fasten::codes::load(other); } catch (const fasten::AuditCatalogError& e) {
+        threw = std::string(e.what()).find("duplicate code") != std::string::npos;
+    }
+    assert(threw);
+    assert(fasten::registry()["FLEET_DEPLOY_FAILED"].severity == fasten::Sev::Error);
+    {
+        std::ofstream f(path);
+        f << "domain: fleet\ncodes:\n  FLEET_NODE_REGISTERED:\n    severity: info\n";
+    }
+    fasten::codes::reload();
+    fasten::codes::load(other);
+    assert(fasten::registry()["FLEET_DEPLOY_FAILED"].severity == fasten::Sev::Warn);
+    std::cout << "one_source_per_code: PASS\n";
+}
+
+// The file is read with YAML 1.2's core schema: a number or a YAML 1.1
+// boolean word where a string or bool belongs is refused by fasten-core, and
+// a key given twice is refused here.
+void test_yaml_core_schema() {
+    reset_state();
+    const auto refused = [](const std::string& yaml, const std::string& name, const std::string& needle) {
+        try {
+            fasten::codes::load(write_yaml(yaml, name));
+        } catch (const fasten::AuditCatalogError& e) {
+            if (std::string(e.what()).find(needle) == std::string::npos) {
+                std::cerr << "message " << e.what() << " lacks " << needle << "\n";
+                assert(false);
+            }
+            return;
+        }
+        assert(false && "expected AuditCatalogError");
+    };
+    refused("domain: x\ncodes:\n  X_NUM:\n    category: 12\n", "num.yaml", "category must be a string");
+    refused("domain: x\ncodes:\n  X_YES:\n    high_volume: yes\n", "yes.yaml", "high_volume must be a bool");
+    refused("domain: x\ncodes:\n  X_DUP:\n    severity: info\n  X_DUP:\n    severity: warn\n",
+            "dupkey.yaml", "duplicate key 'X_DUP'");
+    // A second document would be dropped unread, and an alias repeats the
+    // node it names, so these are refused rather than loaded in part or
+    // expanded without end.
+    refused("domain: x\ncodes:\n  X_ONE:\n    severity: info\n---\ndomain: y\n", "multi.yaml",
+            "more than one yaml document");
+    refused("domain: x\ncodes: &a [*a]\n", "selfalias.yaml", "nested deeper than");
+    std::string laughs = "domain: x\nl0: &l0 [a, a, a, a, a, a, a, a, a, a]\n";
+    for (int i = 1; i < 8; ++i) {
+        const std::string prev = "*l" + std::to_string(i - 1);
+        laughs += "l" + std::to_string(i) + ": &l" + std::to_string(i) + " [";
+        for (int j = 0; j < 10; ++j) laughs += (j ? ", " : "") + prev;
+        laughs += "]\n";
+    }
+    refused(laughs, "laughs.yaml", "nodes");
+    // Few nodes, but a long scalar repeated through aliases: the JSON size
+    // is bounded too.
+    std::string wide = "domain: x\ns: &s " + std::string(64 * 1024, 'w') + "\n";
+    for (int i = 1; i < 4; ++i) {
+        const std::string prev = i == 1 ? "*s" : "*w" + std::to_string(i - 1);
+        wide += "w" + std::to_string(i) + ": &w" + std::to_string(i) + " [";
+        for (int j = 0; j < 10; ++j) wide += (j ? ", " : "") + prev;
+        wide += "]\n";
+    }
+    refused(wide, "wide.yaml", "bytes once its aliases are expanded");
+    assert(fasten::registry().empty());
+    fasten::codes::load(write_yaml(
+        "domain: x\ncodes:\n  X_QUOTED:\n    category: \"12\"\n    high_volume: True\n", "quoted.yaml"));
+    assert(fasten::registry()["X_QUOTED"].category == "12");
+    assert(fasten::registry()["X_QUOTED"].high_volume);
+    std::cout << "yaml_core_schema: PASS\n";
+}
+
+// A register_codes() racing a load of the same code: fasten-core checks and
+// installs each under one lock, so exactly one wins and the catalog holds
+// the winner's Meta.
+void test_register_racing_load_has_one_winner() {
     fasten::Meta m;
     m.domain = "race"; m.category = "c"; m.action = "a"; m.description = "prog"; m.emitter = "t";
-    auto& g = fasten::detail_::globals();
-    std::string msg;
-    {
-        std::unique_lock<std::mutex> lk(g.reg_mu);
+    for (int round = 0; round < 50; ++round) {
+        reset_state();
+        const auto path = write_yaml(
+            "domain: race\ncodes:\n  RACE_X:\n    severity: info\n    description: yaml\n",
+            "race.yaml");
+        bool loaded = false;
+        bool registered = false;
         std::thread loader([&] {
-            try {
-                fasten::codes::load(path);
-            } catch (const fasten::AuditCatalogError& e) {
-                msg = e.what();
-            }
+            try { fasten::codes::load(path); loaded = true; } catch (const fasten::AuditCatalogError&) {}
         });
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
-        // What register_codes() does: core first, then the registry under reg_mu.
-        char* err = nullptr;
-        const std::string codes_json =
-            "{\"RACE_X\":" + fasten::detail_::meta_to_codes_json_entry("RACE_X", m) + "}";
-        assert(fasten_register_codes("race", codes_json.c_str(), &err) == 0);
-        fasten::detail_::take_core_str_(err);
-        g.registry["RACE_X"] = m;
-        lk.unlock();
+        std::thread registrar([&] {
+            try { fasten::register_codes("race", {{"RACE_X", m}}); registered = true; }
+            catch (const fasten::AuditCatalogError&) {}
+        });
         loader.join();
+        registrar.join();
+        assert(loaded != registered);
+        assert(fasten::registry()["RACE_X"].description == (loaded ? "yaml" : "prog"));
     }
-    if (msg.find("already registered programmatically") == std::string::npos) {
-        std::cerr << "load gave: " << (msg.empty() ? "no error" : msg) << "\n";
-        assert(false);
-    }
-    assert(fasten::registry()["RACE_X"].description == "prog");
-    assert(fasten::codes::detail_yaml::yaml_codes().count("RACE_X") == 0);
-
-    // reload has the same window: a code new to the file, registered since.
-    reset_state();
-    path = write_yaml("domain: race\ncodes:\n  RACE_A:\n    severity: info\n", "race2.yaml");
-    fasten::codes::load(path);
-    write_yaml("domain: race\ncodes:\n  RACE_A:\n    severity: info\n  RACE_B:\n    severity: info\n",
-               "race2.yaml");
-    g.registry["RACE_B"] = m;
-    try {
-        fasten::codes::reload();
-        assert(false && "expected AuditCatalogError");
-    } catch (const fasten::AuditCatalogError& e) {
-        assert(std::string(e.what()).find("RACE_B: duplicate code") != std::string::npos);
-    }
-    assert(fasten::registry()["RACE_B"].description == "prog");
-    assert(fasten::registry().count("RACE_A") == 1);
-    std::cout << "register_during_load_is_refused: PASS\n";
+    std::cout << "register_racing_load_has_one_winner: PASS\n";
 }
 
 }  // anonymous namespace
@@ -328,7 +397,9 @@ int main() {
     test_reload_preserves_programmatic();
     test_reload_no_op_without_load();
     test_load_checked_by_core();
-    test_register_during_load_is_refused();
+    test_one_source_per_code();
+    test_yaml_core_schema();
+    test_register_racing_load_has_one_winner();
     std::cout << "\nALL CPP CODES_YAML TESTS PASSED\n";
     return 0;
 }

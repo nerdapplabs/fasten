@@ -148,7 +148,7 @@ func TestSQLiteStoreRefusesATimestampPastYear9999(t *testing.T) {
 	row := nodeSeqRow("evt-d0000000000000000001")
 	row.Timestamp = time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)
 	_, err := store.AllocateAndInsertOriginated(context.Background(), row)
-	if !errors.Is(err, errTimestampOutOfRange) || !rejectsRow(err) {
+	if !errors.Is(err, errTimestampOutOfRange) || settleResult(err)["rejected"] != true {
 		t.Fatalf("insert = %v, want a refused errTimestampOutOfRange", err)
 	}
 }

@@ -18,8 +18,6 @@ std::vector<fasten::Row> stored;
 
 void reset_state() {
     fasten_registry_clear();
-    auto& g = fasten::detail_::globals();
-    g.registry.clear();
     std::lock_guard<std::mutex> lk(mu);
     stored.clear();
 }

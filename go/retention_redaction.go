@@ -3,7 +3,6 @@ package fasten
 import (
 	"context"
 	"fmt"
-	"sort"
 	"time"
 )
 
@@ -36,19 +35,9 @@ type RedactionRepository interface {
 }
 
 // piiCodes returns the codes whose rows may carry personal data in Detail:
-// those with PiiInDetail or RetShort. Register forces PiiInDetail codes to
-// RetShort, and setting RetShort directly means the same for retention.
-func piiCodes() []Code {
-	regMu.RLock()
-	defer regMu.RUnlock()
-	out := make([]Code, 0, len(_registry))
-	for code, meta := range _registry {
-		if meta.PiiInDetail || meta.RetentionClass == RetShort {
-			out = append(out, code)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
-	return out
+// those with PiiInDetail or RetShort, as fasten-core's catalog lists them.
+func piiCodes() ([]Code, error) {
+	return coreRegistryPiiCodes()
 }
 
 // CodeAuditRowRedacted is fasten's own code for the spec §7.2 redaction event.
@@ -88,7 +77,10 @@ func (e *Engine) RedactExpired(ctx context.Context, before time.Time, reason str
 			"fasten.RedactExpired: audit store %T does not implement "+
 				"RedactionRepository (spec §7.1)", audit)
 	}
-	codes := piiCodes()
+	codes, err := piiCodes()
+	if err != nil {
+		return nil, fmt.Errorf("fasten.RedactExpired: %w", err)
+	}
 	if len(codes) == 0 {
 		return nil, nil
 	}

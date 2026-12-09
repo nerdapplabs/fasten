@@ -72,7 +72,6 @@ std::size_t count(const std::string& hay, const std::string& needle) {
 void setup() {
     fasten::detail_::globals().reset_for_tests();
     fasten_registry_clear();
-    fasten::detail_::globals().registry.clear();
     fasten::Meta m;
     m.domain = "test";
     m.category = "output";
@@ -151,8 +150,8 @@ void self_reports_stay_on_stderr() {
     fasten::init(config(sink.fn()));
     Capture err(2);
     err.start();
-    // The core cannot parse invalid UTF-8 here, so redact_failed is logged.
-    fasten::detail_::redact_all_values_({{"name", "al\xff" "ice"}}, "***", 4);
+    // Options core refuses fail the redaction, so redact_failed is logged.
+    fasten::detail_::redact_object_("{\"name\":\"alice\"}", "{\"not_an_option\":true}");
     const std::string stderr_text = err.stop();
     expect(stderr_text.find("\"event\":\"redact_failed\"") != std::string::npos,
            "redact_failed on stderr, got: " + stderr_text);

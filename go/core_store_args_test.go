@@ -178,8 +178,8 @@ func TestCStringArguments_RefuseNUL(t *testing.T) {
 		st.Close()
 		t.Error("NewSQLiteStore took a NUL in the table name")
 	}
-	if err := coreRegisterCodes("billing\x00x", "{}"); err == nil {
-		t.Error("coreRegisterCodes took a NUL in the domain")
+	if err := Register("billing\x00x", map[Code]Meta{}); err == nil {
+		t.Error("Register took a NUL in the domain")
 	}
 }
 

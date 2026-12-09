@@ -17,8 +17,8 @@
 namespace {
 
 void reset() {
+    fasten_registry_clear();
     auto& g = fasten::detail_::globals();
-    g.registry.clear();
     g.service_id = "";
     g.node_id    = "";
     g.syslog_ring.clear();

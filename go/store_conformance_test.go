@@ -181,7 +181,7 @@ func conformStep(ctx context.Context, s conformStore, defaults, step map[string]
 			if expect != "rejected" {
 				return fmt.Errorf("refused: %v", err)
 			}
-			if !rejectsRow(err) {
+			if settleResult(err)["rejected"] != true {
 				return fmt.Errorf("refused, but not as a row that cannot be stored: %v", err)
 			}
 			return nil

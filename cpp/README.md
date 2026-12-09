@@ -8,9 +8,15 @@ checks, row building and id minting live in `libfasten_core` (the Rust
 library in [`fasten-core/`](../fasten-core)), so programs must link with
 `-lfasten_core`.
 
-A `detail` or log line whose fields are over `FASTEN_MAX_DETAIL_BYTES`
-(default 64 KiB) is written as a truncation marker (`_truncated`,
-`_truncated_bytes`, `_max_detail_bytes`, `_summary`) instead. `Fields`
+Redaction settings (`extra_redact_keys`, `redact_replacement`,
+`redact_numbers`, and the `FASTEN_REDACT_*` variables they win over) are
+checked by fasten-core when `init()` runs, which throws `fasten::InitError`
+for settings it refuses. A `detail`, or a log line with its message and
+fields, over `FASTEN_MAX_DETAIL_BYTES` (default 64 KiB, read at each
+redaction) is written as a truncation marker (`_truncated`,
+`_truncated_bytes`, `_max_detail_bytes`, `_summary`) instead; a log line
+keeps its level, message and logger beside it (spec persistent-streams
+§1.3). `Fields`
 values are strings, so a detail holding a marker's keys (`_summary` with
 `_truncated` `"true"` and the two byte counts as digits, or `_summary` with
 `_redact_failed` `"true"`) is written with those values as a JSON boolean
@@ -186,11 +192,12 @@ On Linux, add `fasten-core/target/release` to `LD_LIBRARY_PATH` when running.
 ## Audit-store failure handling
 
 When you register an audit sink and call `fasten::init()` with the default
-`audit_store_failure_strategy = "queue"`, fasten starts a background
-`std::thread` that drains the queue with exponential backoff (100 ms to
-60 s, plus or minus 20 % jitter). Sink exceptions stay off the request
-path. Set `audit_store_failure_strategy = "raise"` for synchronous writes
-that throw `fasten::AuditStoreError`. `fasten::queue_stats()` and
+`audit_store_failure_strategy = "queue"`, rows go to a fasten-core queue,
+which retries with exponential backoff (100 ms to 60 s, plus or minus 20 %
+jitter), and a background `std::thread` passes each row to the sink and the
+queue's events to stderr and `query_syslog()`. Sink exceptions stay off the
+request path. Set `audit_store_failure_strategy = "raise"` for synchronous
+writes that throw `fasten::AuditStoreError`. `fasten::queue_stats()` and
 `fasten::flush(timeout)` complete the public surface.
 `queue_drain_max_attempts` (default 50) sets how many inserts a row gets
 before it is dead-lettered.
@@ -198,8 +205,24 @@ before it is dead-lettered.
 `emit()` returns the row with `monotonic_seq` 0. The bundled
 `SqliteStore` and `PostgresStore`, which are fasten-core's, give it the
 node's next seq and seal it into the node's hash chain in the insert's
-transaction (spec §2.1), so `fasten verify` can check the table. A row put on a drainer that
-`init()` has just replaced is reported as `audit_drain_abandoned`.
+transaction (spec §2.1), so `fasten verify` can check the table. With
+`store.sink()` as the audit sink the queue writes to the store inside
+fasten-core, and each sealed row goes to stdout (or `Config::output`) as a
+second audit line with its seq and hash (spec chain-replication §8), which
+`flush()` waits for: it returns false when they are not all written in
+time, as when the queue drops one it could not hand over
+(`audit_queue_events_dropped` with `stored_row_ids`).
+
+A re-init that opens a new queue hands the old one to fasten-core, which
+flushes it for up to 5 s and then closes it; `flush()` waits for its rows
+too. A re-init to raise mode or with no sink flushes and closes the old
+queue before `init()` returns. A row offered while a queue closes is
+reported as `audit_drain_abandoned` and stored at once, and `shutdown()`
+waits for that store. `shutdown()` and `uninstall_drainer()` give the
+queue 2 s for its last attempts and report rows still unstored as
+`audit_drain_lost_at_stop`; a sink call still running then is left to
+finish, and no other begins. A row it stores is reported as
+`audit_drain_recovered_at_stop`.
 
 ## PII retention
 
@@ -262,7 +285,8 @@ LD_LIBRARY_PATH=$PWD/../fasten-core/target/release \
 ```
 
 ctest suites: `pii_in_detail_smoke`, `queue_row_columns_smoke`,
-`drainer_conformance_smoke`, `row_fields_smoke`, `shutdown_order_smoke`,
+`drainer_conformance_smoke`, `queue_pump_smoke`, `row_fields_smoke`,
+`shutdown_order_smoke`,
 `reader_scope_smoke`, `redact_substring_smoke`, `redact_env_keys_smoke`,
 `redact_invalid_utf8_smoke`, `redact_conformance_smoke`,
 `shim_spdlog_smoke`, `shim_glog_smoke`, and, when their dependencies are

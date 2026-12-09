@@ -56,7 +56,7 @@ func TestAllocateIgnoredInsertWithNoStoredRowFails(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), r.ID) {
 		t.Fatalf("got %v, want an ignored-insert error naming %s", err, r.ID)
 	}
-	if !rejectsRow(err) {
+	if settleResult(err)["rejected"] != true {
 		t.Fatalf("the drainer would retry a row the store refused: %v", err)
 	}
 	if n, err := store.Count(context.Background()); err != nil || n != 0 {

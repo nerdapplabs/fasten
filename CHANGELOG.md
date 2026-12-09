@@ -166,6 +166,49 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - JS: the undocumented `registry()` export is removed; use `metaOf()`,
   `dump()` and `piiCodes()`.
 
+### Changed: Go redaction, catalog and queue run in fasten-core
+
+- Go: `Register`, `Load` and `Reload` hand codes to fasten-core, which
+  applies the defaults and checks for every SDK. A code declared in two
+  catalog files, or in a file and a `Register` call, is refused by `Load`
+  as well as `Reload`. Errors are fasten-core's and name the file, code and
+  field, as `fleet.codes.yaml:FLEET_X: high_volume must be a bool`.
+- Go: a catalog file's null field loads as absent. An empty `severity`,
+  `retention_class` or `domain`, or a field of the wrong type such as
+  `category: 2024`, is refused, and an empty `emitter` stays empty instead
+  of taking the file's.
+- Go: `Register`, `Load` and `Reload` write a warning to stderr for each
+  code whose `PiiInDetail` forces its retention class to short.
+- Go: the size cap is fasten-core's, `MaxDetailBytesDefault` (64 KiB)
+  unless `FASTEN_MAX_DETAIL_BYTES` sets it, which may have surrounding
+  whitespace and a leading `+`.
+- Go: `Init` fails when `FASTEN_REDACT_KEYS` or `FASTEN_REDACT_REPLACEMENT`
+  is not valid UTF-8, and `RedactDetail` before `Init` applies the
+  `FASTEN_REDACT_*` variables.
+- Go: queue mode runs on a fasten-core queue. Over `SQLiteStore` and
+  `PostgresStore` fasten-core writes the rows itself; any other store is
+  written by a goroutine that pumps the queue, and a store that panics
+  fails that insert. Drain events over the first two carry fasten-core's
+  error kind, as `Sqlite`, `Postgres` or `StoreClosed`. Over any other
+  store they carry `Store` or `RowRejected`, and the
+  `audit_sync_fallback_failed` of a row stored inline carries the store
+  error's Go type, as `*errors.errorString`.
+- Go: `Close` gives each queued row one more attempt and reports a row
+  that fails it lost; the row is not tried again after the queue stops.
+  `Close` returns within its timeout; a sealed line the output has not
+  taken by then is written after.
+- Go: a re-`Init` returns without waiting for the old queue, which
+  fasten-core flushes for up to 5 s and closes within 2 s; `Flush` and
+  `Close` wait for it, and for any queue it was still retiring. After
+  those 7 s the old queue's context is cancelled, so an insert blocked in
+  a store that heeds it returns.
+- Go: `Flush` returns once the events of the rows it drained, and their
+  sealed lines, are written.
+- Go: `Config.Output` may emit audit rows: in queue mode a row's sealed
+  line is written once its insert is settled, so an emit from it never
+  waits on its own row's slot.
+- Go: `QueueStats` adds `LostTotal`, `UnstoredTotal` and `EventsDropped`.
+
 ### Changed: Python's redaction, code catalog and audit queue run in fasten-core
 
 - Python: `FASTEN_REDACT_KEYS`, `FASTEN_REDACT_REPLACEMENT`,
@@ -213,9 +256,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   through fasten), one JSON object per call without a newline. Without it,
   lines go to stdout as before. If the function throws (or panics, in Go
   and Rust, or returns a promise that rejects, in JS), only that line is
-  lost; the row is still stored. The function must not emit audit rows: a
-  sealed line is written on the background writer, and once the queue is
-  full an emit there would wait for that same writer.
+  lost; the row is still stored. Except in Go, the function must not emit
+  audit rows: a sealed line is written on the background writer, and once
+  the queue is full an emit there would wait for that same writer.
 - Python `fasten.init(output=...)`, Go `Config.Output`, JS
   `init({ output })`, Rust `Config::output`, C++ `Config::output`, Swift
   `Fasten.configure(output:)`. SDK self-reports stay on stderr, except in
@@ -703,7 +746,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 ### Changed: C++ builds its rows and checks its catalog through fasten-core
 
 - C++: `emit` builds its rows with `fasten_row_build`, `codes::load` and
-  `codes::reload` check yaml codes with `fasten_catalog_validate`, request
+  `codes::reload` load yaml codes with `fasten_catalog_load_doc` and
+  `fasten_catalog_reload`, request
   and sentinel ids come from `fasten_mint_id`, and log lines and details are
   redacted by `fasten_redact_opts` with its size cap and markers, so C++
   writes what Rust writes. The audit timestamp comes from fasten-core's
@@ -733,8 +777,60 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   an `AuditCatalogError` naming the file, code and field.
 - C++: `emit` throws `std::invalid_argument` or `std::runtime_error`
   ("fasten: emit: ...") when fasten-core refuses to build the row.
-  Redaction options fasten-core refuses still give a row with every detail
-  value replaced and a `redact_failed` line.
+
+### Changed: C++ drains, redacts and keeps its catalog through fasten-core
+
+- C++: the audit queue is a fasten-core queue. A background thread passes
+  each row to the audit sink and settles it, and passes the queue's events
+  to stderr and `query_syslog()` just after the call that caused them
+  returns. With `SqliteStore::sink()` or `PostgresStore::sink()` as the
+  sink, rows go to the store inside fasten-core and each sealed row is
+  written as a second audit line with its seq and hash, which `flush()`
+  waits for and returns false without, also when the queue drops one
+  (`audit_queue_events_dropped` with `stored_row_ids`).
+- C++: `shutdown()` and `uninstall_drainer()` give the queue 2 s for its
+  last attempts, even when the sink hangs. Rows still unstored are reported
+  as `audit_drain_lost_at_stop` and `shutdown()` returns false; a sink call
+  still running then is left to finish, and no other begins. A row that
+  call stores is reported as `audit_drain_recovered_at_stop`. `shutdown()`
+  also waits for `emit` storing a row the closing queue refused.
+- C++: a re-init that opens a new queue returns without waiting for the
+  old one: fasten-core flushes it for up to 5 s and then closes it,
+  reporting `audit_drain_install_incomplete` when rows were not stored, and
+  `flush()` waits for its rows too. A row emitted once a queue has closed is stored
+  by `emit` with no event; one offered while it closes is reported as
+  `audit_drain_abandoned` and stored at once.
+- C++: queue events name the error type `Store`, or `RowRejected` for a row
+  the sink refuses with `InsertRejected`, in place of `insert callback
+  returned non-zero rc=1`. So does `audit_sync_fallback_failed` when `emit`
+  stores a row with no queue running, in an `error_type` field in place of
+  the store's message.
+- C++: `QueueStats` adds `lost_total`, `unstored_total` and
+  `events_dropped`.
+- C++: `init()` throws `InitError` for redaction settings fasten-core
+  refuses, such as an extra key too long for its key pattern or
+  `FASTEN_REDACT_KEYS` that is not UTF-8. `FASTEN_MAX_DETAIL_BYTES` is read
+  at each redaction, and a value past the int64 range up to 2^64 - 1 is a
+  cap, not the default.
+- C++: a log line's message, level and fields, and a shim line's message
+  and logger, are redacted as one row. Over the size cap the line keeps its
+  level, logger and message (cut to 256 code points, or `"<truncated>"`
+  when over the cap on its own) beside the truncation marker, without its
+  fields.
+- C++: `registry()`, `dump()` and `pii_codes()` read fasten-core's
+  registry, and the `pii_in_detail` warning on stderr is fasten-core's
+  (`retention_class forced to SHORT (was LONG).`).
+- C++: each code has one source. `register_codes` for a code a loaded yaml
+  file holds throws `AuditCatalogError` (`duplicate code ... (already
+  loaded from <path>)`), and `codes::load` or `codes::reload` refuses a
+  file declaring a code another file or `register_codes` holds.
+- C++: `codes::load` and `codes::reload` read a file as YAML 1.2's core
+  schema reads it and fasten-core fills in its defaults, for a null or
+  empty field too: a number where a string belongs, or `yes`, `no`, `on`
+  or `off` for a bool, is refused (`must be a string`, `must be a bool`),
+  as is a key given twice, a file holding more than one document, or one
+  nested deeper than 64 levels, over a million nodes or over 8 MiB of
+  scalars and keys once its aliases are expanded.
 
 ### Changed: Swift builds its rows and checks its catalog through fasten-core
 

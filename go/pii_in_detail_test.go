@@ -219,11 +219,25 @@ codes:
 // detail_passthrough_keys items that aren't strings are a load error.
 func TestPII_YAMLPassthroughKeysMustBeStrings(t *testing.T) {
 	resetYAMLState(t)
-	for _, v := range []string{"[1, true]", "tenant", "null", "", "[tenant, 1.5]"} {
+	for _, v := range []string{"[1, true]", "tenant", "[tenant, 1.5]"} {
 		path := writeYAML(t, "domain: x\ncodes:\n  BAD_PASS:\n    detail_passthrough_keys: "+v+"\n")
 		err := Load(path)
 		if err == nil || !strings.Contains(err.Error(), "BAD_PASS: detail_passthrough_keys must be a list of strings") {
 			t.Fatalf("%s: want a load error naming the code, got %v", v, err)
+		}
+	}
+}
+
+// A null detail_passthrough_keys is absent, as fasten-core takes any null field.
+func TestPII_YAMLNullPassthroughKeysAreAbsent(t *testing.T) {
+	for _, v := range []string{"null", ""} {
+		resetYAMLState(t)
+		path := writeYAML(t, "domain: x\ncodes:\n  NULL_PASS:\n    detail_passthrough_keys: "+v+"\n")
+		if err := Load(path); err != nil {
+			t.Fatalf("%q: Load: %v", v, err)
+		}
+		if m, ok := metaOf("NULL_PASS"); !ok || len(m.DetailPassthroughKeys) != 0 {
+			t.Fatalf("%q: meta = %+v, want no passthrough keys", v, m)
 		}
 	}
 }
