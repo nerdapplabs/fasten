@@ -946,7 +946,7 @@ func (e *Engine) close(timeout time.Duration) bool {
 	purged := e.cancelRetention()
 	stores, inserts := e.releaseEnvStores()
 	old := e.activeDrainer()
-	e.swapDrainer(nil, true)
+	retired := e.swapDrainer(nil, true)
 	lost := false
 	var retiring <-chan struct{}
 	if old != nil {
@@ -969,10 +969,10 @@ func (e *Engine) close(timeout time.Duration) bool {
 		if len(running) > 0 {
 			retiring = allClosed(running)
 		}
-		if !isClosed(old.done) {
-			// Flush on a queue a later Init opens must not wait on this one.
+		if !isClosed(retired) {
+			// Flush on a queue a later Init opens must not wait on these.
 			e.drainerMu.Lock()
-			if e.retired == old.done {
+			if e.retired == retired {
 				e.retired = nil
 			}
 			e.drainerMu.Unlock()
@@ -1160,17 +1160,26 @@ func queueConfig(cfg Config) map[string]any {
 }
 
 // swapDrainer installs next (nil removes the queue). With retire set,
-// Flush waits for the queue it replaced until that one's pump is done; the
-// caller retires it. Otherwise next replaced it in fasten-core, and next's
-// flush covers it.
-func (e *Engine) swapDrainer(next *auditQueue, retire bool) {
+// Flush waits for the queue it replaced, and the queues that one was
+// retiring, until their pumps are done; the caller retires it. Otherwise
+// next replaced it in fasten-core, and next's flush covers it. It returns
+// what Flush now waits on.
+func (e *Engine) swapDrainer(next *auditQueue, retire bool) <-chan struct{} {
 	e.drainerMu.Lock()
 	defer e.drainerMu.Unlock()
 	old := e.drainer
 	e.drainer = next
 	if old != nil && retire {
 		e.retired = old.done
+		if chain := old.retiring(); len(chain) > 0 {
+			dones := []<-chan struct{}{old.done}
+			for _, r := range chain {
+				dones = append(dones, r.done)
+			}
+			e.retired = allClosed(dones)
+		}
 	}
+	return e.retired
 }
 
 // testHookStoreSwitched, when set, runs in Init once emits use the new

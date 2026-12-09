@@ -649,6 +649,38 @@ func TestQueueEmitsWhileTheOldDrainerRetiresAreQueued(t *testing.T) {
 	}
 }
 
+func TestQueueFlushWaitsForEveryQueueARetiredQueueReplaced(t *testing.T) {
+	// Retiring the second queue also retires the first, which it replaced
+	// in fasten-core and which may still be storing its row.
+	registerTestCodes(t)
+	resetGlobals(t)
+	store := newFlakyStore(t, 0)
+	store.gate = make(chan struct{})
+	initQueue(t, store, Config{})
+	first := Default.activeDrainer()
+	emitN(t, 1)
+	deadline := time.Now().Add(5 * time.Second)
+	for store.tries() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	initQueue(t, newFlakyStore(t, 0), Config{})
+	if err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: store,
+		AuditStoreFailureStrategy: "raise"}); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	if Flush(200*time.Millisecond) && !isClosed(first.done) {
+		close(store.gate)
+		t.Fatal("Flush returned true while the first queue was still storing its row")
+	}
+	close(store.gate)
+	if !Flush(5 * time.Second) {
+		t.Fatal("Flush timed out")
+	}
+	if !isClosed(first.done) {
+		t.Fatal("Flush returned before the first queue was done")
+	}
+}
+
 func TestQueueRowRefusedAtStopGetsOneAbandonedEvent(t *testing.T) {
 	// fasten-core reports a row it refuses at stop; the engine must not
 	// report it again.
