@@ -110,6 +110,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - Rust: a store that panics on an inline insert while the queue closes
   costs that row, reported with `audit_sync_fallback_failed` and
   `error_type` `"panic"`, and `submit` returns.
+- Rust: `init` returns `Error::Io`, with the last init's queue and stores
+  as they were, when the queue's pump thread cannot start.
 
 ### Changed: Swift redaction, codes and queue run in fasten-core
 
@@ -139,6 +141,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - Swift: an emit from the output on the queue's pump thread while the queue
   is full is stored inline, after `audit_drain_abandoned` with reason
   `queue_full_on_pump_thread`.
+- Swift: `Fasten.flush` returns false, with the redacted reason on stderr,
+  when fasten-core fails the flush.
+- Swift: `Fasten.configure` throws `FastenError`, with nothing changed,
+  when fasten-core cannot open the queue.
 
 ### Changed: JS redaction, catalog and audit queue run in fasten-core
 
@@ -169,6 +175,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   process environment, not the worker's own `process.env`.
 - JS: the undocumented `registry()` export is removed; use `metaOf()`,
   `dump()` and `piiCodes()`.
+- JS: when fasten-core fails to hand the queue's pump an item, the pump
+  writes the redacted reason to stderr, at most once every 10 seconds, and
+  tries again while the queue is open. An insert it cannot read is
+  dead-lettered.
 
 ### Changed: Go redaction, catalog and queue run in fasten-core
 
