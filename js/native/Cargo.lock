@@ -269,6 +269,8 @@ dependencies = [
  "napi-build",
  "napi-derive",
  "native-tls",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -140,6 +140,10 @@ export interface InitOptions {
 	 * without a syslog store.
 	 */
 	retentionSyslog?: string;
+	/**
+	 * Keys redacted beside the defaults. When unset or empty, read from
+	 * FASTEN_REDACT_KEYS (comma-separated).
+	 */
 	extraRedactKeys?: string[];
 	/** Replaces redacted values. Also read from FASTEN_REDACT_REPLACEMENT. */
 	redactReplacement?: string | null;
@@ -390,6 +394,12 @@ export interface QueueStats {
 	dead_letter_depth: number;
 	// emit() never blocks; capacity only sets the warning thresholds.
 	capacity_semantics: "warn_only";
+	/** Rows reported with audit_drain_lost_at_stop. */
+	lost_total: number;
+	/** Rows dead-lettered or lost at stop. */
+	unstored_total: number;
+	/** Sys events the queue dropped while none were taken. */
+	events_dropped: number;
 }
 
 // Returns null in raise mode (no drainer running).

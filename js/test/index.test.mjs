@@ -176,7 +176,7 @@ describe('register', () => {
         const m = metaOf('P1_23_PII_NO_RETENTION');
         assert.equal(m.retentionClass, 'short');
         assert.ok(
-            warnings.some(w => /piiInDetail=true/.test(w) && /forced to SHORT/.test(w)),
+            warnings.some(w => /P1_23_PII_NO_RETENTION has pii_in_detail=True/.test(w) && /forced to SHORT \(was MEDIUM\)/.test(w)),
             `expected PII force-SHORT warn; got: ${JSON.stringify(warnings)}`,
         );
     });

@@ -6,7 +6,7 @@ import path from 'node:path';
 import os from 'node:os';
 
 import {
-    register, metaOf, registry, codes, _yamlCodes, _resetRegistryForReload,
+    register, metaOf, codes, _clearCatalog, dump,
     init, emit, piiCodes,
 } from '../src/index.js';
 import { _loadedPaths } from '../src/codes_yaml.js';
@@ -41,8 +41,7 @@ async function writeFile(name, contents) {
 }
 
 function resetState() {
-    registry().clear();
-    _yamlCodes.clear();
+    _clearCatalog();
     _loadedPaths.length = 0;
 }
 
@@ -79,11 +78,30 @@ describe('codes_yaml', () => {
         assert.equal(row.pii_in_detail, true);
     });
 
-    test('detail_passthrough_keys: null, empty or non-string is an error', async () => {
-        for (const v of ['null', '', '[1, true]', 'tenant', '[tenant, 1.5]']) {
+    test('a null field, entry or codes block takes the defaults', async () => {
+        const p = await writeFile('nulls.yaml',
+            `domain: user\ncodes:\n  USER_NULL_SEV:\n    severity:\n  NULL_ENTRY:\n`);
+        await codes.load(p);
+        assert.equal(metaOf('USER_NULL_SEV').severity, 'info');
+        assert.equal(metaOf('NULL_ENTRY').domain, 'user');
+        const empty = await writeFile('nullcodes.yaml', `domain: user\ncodes:\n  # NONE: {}\n`);
+        await codes.load(empty);
+    });
+
+    test('detail_passthrough_keys: null or empty takes the default', async () => {
+        for (const v of ['null', '']) {
+            const p = await writeFile('nullpass.yaml',
+                `domain: x\ncodes:\n  NULL_PASS:\n    detail_passthrough_keys: ${v}\n`);
+            await codes.load(p);
+            assert.deepEqual(metaOf('NULL_PASS').detailPassthroughKeys, [], v);
+        }
+    });
+
+    test('detail_passthrough_keys: a non-list or non-string is an error', async () => {
+        for (const v of ['[1, true]', 'tenant', '[tenant, 1.5]']) {
             const p = await writeFile('badpass2.yaml',
                 `domain: x\ncodes:\n  BAD_PASS:\n    detail_passthrough_keys: ${v}\n`);
-            await assert.rejects(codes.load(p), /"BAD_PASS": detail_passthrough_keys/, v);
+            await assert.rejects(codes.load(p), /:BAD_PASS: detail_passthrough_keys must be a list of strings$/, v);
         }
     });
 
@@ -149,7 +167,7 @@ codes:
     test('reload with bad yaml keeps the previous catalog', async () => {
         const p = await writeFile('reload-bad.yaml', FLEET_YAML);
         await codes.load(p);
-        const before = registry().size;
+        const before = dump();
 
         await fs.writeFile(p, `
 domain: fleet
@@ -160,7 +178,7 @@ codes:
         await assert.rejects(() => codes.reload());
 
         // Live registry untouched
-        assert.equal(registry().size, before);
+        assert.equal(dump(), before);
         assert.ok(metaOf('FLEET_NODE_REGISTERED'));
         assert.ok(metaOf('FLEET_DEPLOY_FAILED'));
     });
