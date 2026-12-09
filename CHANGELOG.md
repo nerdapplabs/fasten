@@ -140,6 +140,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - Swift: an emit from the output on the queue's pump thread while the queue
   is full is stored inline, after `audit_drain_abandoned` with reason
   `queue_full_on_pump_thread`.
+- Swift: `Fasten.flush` returns false, with the redacted reason on stderr,
+  when fasten-core fails the flush.
 - Swift: `Fasten.configure` throws `FastenError`, with nothing changed,
   when fasten-core cannot open the queue.
 

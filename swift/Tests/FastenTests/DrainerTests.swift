@@ -1,4 +1,5 @@
 import XCTest
+import CFastenCore
 @testable import Fasten
 
 // spec/drainer-conformance.md
@@ -640,6 +641,25 @@ final class DrainerStopTests: FastenTestCase {
         try engine.emit(code: "USER_CREATED", target: "a", actor: "x")
         try engine.configure(serviceID: "svc", nodeID: "node", store: MemoryStore(), strategy: .raise)
         XCTAssertTrue(log.named("audit_drain_install_incomplete").isEmpty, "\(log.events)")
+    }
+
+    // A flush fasten-core fails is false and reported; a queue already
+    // gone has nothing pending.
+    func testFlushIsFalseWhenFastenCoreFailsIt() throws {
+        let failures = Lock()
+        var reported: [String] = []
+        let failing = try QueueDrainer(store: MemoryStore(),
+                                       onFlushError: { e in failures.withLock { reported.append(describeError(e)) } },
+                                       coreFlush: { _, _, _, _ in FASTEN_ERR_UNKNOWN })
+        defer { failing.close() }
+        XCTAssertFalse(failing.flush(timeout: 1))
+        XCTAssertEqual(failures.withLock { reported }, ["CoreError(99): fasten-core error 99"])
+
+        let gone = try QueueDrainer(store: MemoryStore(),
+                                    onFlushError: { e in XCTFail("reported \(e)") },
+                                    coreFlush: { _, _, _, _ in FastenErrorCode(rawValue: UInt32(FASTEN_ERR_DRAINER_STOPPED)) })
+        defer { gone.close() }
+        XCTAssertTrue(gone.flush(timeout: 1))
     }
 
     // A queue fasten-core will not open fails configure, which leaves the

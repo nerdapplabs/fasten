@@ -49,7 +49,8 @@ final class Engine: @unchecked Sendable {
                     self?.log(level: level, event: event, fields: fields)
                 },
                 onStored: { [weak self] row in self?.writeSealed(row) },
-                onInsertError: { [weak self] row, error in self?.reportInsertError(row, error) }
+                onInsertError: { [weak self] row, error in self?.reportInsertError(row, error) },
+                onFlushError: { [weak self] error in self?.reportFlushError(error) }
             )
         }
         let (old, unstoredBefore): (QueueDrainer?, Int) = lock.withLock {
@@ -145,6 +146,11 @@ final class Engine: @unchecked Sendable {
 
     // The store's message, which drainer events leave out (spec §4), to
     // stderr, redacted as a log line is: it can carry row values or a DSN.
+    private func reportFlushError(_ error: Error) {
+        let redactor = lock.withLock { self.redactor }
+        transport.warn("fasten: audit queue flush failed: \(redactor.redactText(describeError(error)))")
+    }
+
     private func reportInsertError(_ row: AuditRow, _ error: Error) {
         let redactor = lock.withLock { self.redactor }
         transport.warn("fasten: audit row \(row.id) not stored: \(redactor.redactText(describeError(error)))")

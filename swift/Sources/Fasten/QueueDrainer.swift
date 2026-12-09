@@ -41,10 +41,16 @@ final class QueueDrainer: @unchecked Sendable {
     // Queues this one replaced: their pumps still write events that a
     // flush or close here waits for.
     private var retiring: [QueueDrainer] = []
+    private let onFlushError: (Error) -> Void
+    private let coreFlush: CoreFlush
+
+    typealias CoreFlush = (UInt64, UInt64, UnsafeMutablePointer<Int32>?, CoreOut) -> FastenErrorCode
 
     /// A capacity of 0 or less is no limit. `tuning` holds more of
     /// fasten-core's queue settings, for tests; unset ones take its defaults.
-    /// Throws when fasten-core cannot open the queue.
+    /// Throws when fasten-core cannot open the queue. A flush that fasten-core
+    /// fails goes to `onFlushError`; `coreFlush` stands in for
+    /// fasten_queue_flush in tests.
     init(
         store:          any AuditStore,
         capacity:       Int     = 500,
@@ -52,9 +58,13 @@ final class QueueDrainer: @unchecked Sendable {
         replacing old:  QueueDrainer? = nil,
         sysLog: @escaping (String, String, [String: Any]) -> Void = { _, _, _ in },
         onStored: @escaping (AuditRow) -> Void = { _ in },
-        onInsertError: @escaping (AuditRow, Error) -> Void = { _, _ in }
+        onInsertError: @escaping (AuditRow, Error) -> Void = { _, _ in },
+        onFlushError: @escaping (Error) -> Void = { fputs("fasten: audit queue flush failed: \(describeError($0))\n", stderr) },
+        coreFlush: @escaping CoreFlush = { fasten_queue_flush($0, $1, $2, $3) }
     ) throws {
         self.store = store
+        self.onFlushError = onFlushError
+        self.coreFlush = coreFlush
         var config = tuning
         config["capacity"] = capacity > 0 ? capacity : Int(Int32.max)
         var id: UInt64 = 0
@@ -112,11 +122,19 @@ final class QueueDrainer: @unchecked Sendable {
         var drained: Int32 = 0
         var err: UnsafeMutablePointer<CChar>?
         // 0 is no limit to fasten-core.
-        let rc = fasten_queue_flush(pump.id, max(1, Self.millis(timeout)), &drained, &err)
-        fasten_store_free_str(err)
+        let rc = coreFlush(pump.id, max(1, Self.millis(timeout)), &drained, &err)
+        var gone = false
+        do {
+            try coreCheck(rc, err)
+        } catch let e as CoreError where e.code == FASTEN_ERR_DRAINER_STOPPED {
+            // A queue already gone has nothing pending.
+            gone = true
+        } catch {
+            onFlushError(error)
+            return false
+        }
         let written = drainEvents(until: deadline)
-        // A queue already gone has nothing pending.
-        return (rc.rawValue != 0 || drained != 0) && written
+        return (gone || drained != 0) && written
     }
 
     /// Closes the queue within `timeout` (spec §10): queued rows get one
