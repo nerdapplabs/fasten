@@ -172,6 +172,35 @@ test('a rejected row is dead-lettered at once', async () => {
     assert.equal(queueStats().dead_lettered_total, 1);
 });
 
+// fasten_queue_next failing while the queue is open leaves its rows to the
+// pump's next try, not to a queue nobody takes items from.
+test('the pump goes on taking items after fasten_queue_next fails', async () => {
+    const store = new RecordingStore();
+    _initQueue(store);
+    native().queueFault(defaultEngine._drainer._h, ['error', 'error']);
+    emit({ code: 'USER_CREATED', target: 'u-1' });
+    emit({ code: 'USER_CREATED', target: 'u-2' });
+    assert.equal(await flush(5000), true);
+    emit({ code: 'USER_CREATED', target: 'u-3' });
+    assert.equal(await flush(5000), true);
+    assert.deepEqual(store.rows.map(r => r.target), ['u-1', 'u-2', 'u-3']);
+    assert.notEqual(queueStats(), null, 'the queue is still open');
+});
+
+// An insert item the pump cannot read is settled as refused, so the queue
+// dead-letters it and takes the next row.
+test('an insert item the pump cannot read is dead-lettered and the pump goes on', async () => {
+    const store = new RecordingStore();
+    _initQueue(store, { queueRetryInitialMs: 60000, queueRetryMaxMs: 60000, queueRetryJitter: false });
+    native().queueFault(defaultEngine._drainer._h, ['garble']);
+    emit({ code: 'USER_CREATED', target: 'unread' });
+    assert.equal(await flush(5000), true);
+    emit({ code: 'USER_CREATED', target: 'good' });
+    assert.equal(await flush(5000), true);
+    assert.deepEqual(store.rows.map(r => r.target), ['good']);
+    assert.equal(queueStats().dead_lettered_total, 1);
+});
+
 // One row per code through a queue that tries a row at most twice:
 // returns how many attempts the rows took and how many were dead-lettered.
 async function attemptsFor(codes) {
