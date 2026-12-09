@@ -180,7 +180,7 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `dump()` and `piiCodes()`.
 - JS: when fasten-core fails to hand the queue's pump an item, the pump
   writes the redacted reason to stderr, at most once every 10 seconds, and
-  tries again while the queue is open, and `flush` and `close` still
+  tries again after 100 ms while the queue is open, and `flush` and `close` still
   resolve by their timeout. An insert it cannot read is dead-lettered.
 
 ### Changed: Go redaction, catalog and queue run in fasten-core
@@ -224,9 +224,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - Go: `Flush` is false when fasten-core's flush of the queue fails, and
   writes fasten-core's error code to stderr.
 - Go: the queue's pump keeps taking after a failed take while the queue is
-  open, and writes fasten-core's error code to stderr at most once a
-  second, so the rows behind it are still stored and `Flush` waits for
-  them.
+  open, trying again after 100 ms, and writes fasten-core's error code to
+  stderr at most once every 10 seconds, so the rows behind it are still
+  stored and `Flush` waits for them.
 - Go: `Config.Output` may emit audit rows: in queue mode a row's sealed
   line is written once its insert is settled, so an emit from it never
   waits on its own row's slot.
@@ -831,9 +831,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - C++: `flush()` is false when fasten-core's flush of a queue fails, and
   writes fasten-core's error code to stderr.
 - C++: the queue's pump keeps taking after a failed take while the queue
-  is open, and writes fasten-core's error code to stderr at most once a
-  second, so the rows behind it are still stored and `flush()` waits for
-  them.
+  is open, trying again after 100 ms, and writes fasten-core's error code
+  to stderr at most once every 10 seconds, so the rows behind it are still
+  stored and `flush()` waits for them.
 - C++: `init()` throws `InitError` for redaction settings fasten-core
   refuses, such as an extra key too long for its key pattern or
   `FASTEN_REDACT_KEYS` that is not UTF-8. `FASTEN_MAX_DETAIL_BYTES` is read

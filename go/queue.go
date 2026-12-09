@@ -85,8 +85,8 @@ const (
 	// pumpRetryWait is how long the pump waits after a failed
 	// fasten_queue_next before it takes again, and pumpReportEvery how
 	// often it reports a run of such failures.
-	pumpRetryWait   = 10 * time.Millisecond
-	pumpReportEvery = time.Second
+	pumpRetryWait   = 100 * time.Millisecond
+	pumpReportEvery = 10 * time.Second
 )
 
 // coreQueueNext and coreQueueFlush are fasten_queue_next and

@@ -634,6 +634,19 @@ inline, a queue this one replaced has finished retiring, and the drain
 thread has exited. Every call on an id that names no queue fails with
 `FASTEN_ERR_DRAINER_STOPPED`.
 
+**Pump.** While the queue is open, a pump keeps taking after a failed
+`fasten_queue_next`: it takes again after 100 ms and reports the failure
+on stderr at most once every 10 s, redacted, with the number of failures
+since the last report where the SDK counts them. Only
+`FASTEN_ERR_DRAINER_STOPPED` or a `closed` item ends the pump.
+
+**Fork.** A queue belongs to the process that opened it. A child of
+`fork()` inherits the parent's queues without their drain threads, so in
+the child every `fasten_queue_*` call on an inherited id fails with
+`FASTEN_ERR_DRAINER_STOPPED` and leaves the queue untouched, and an
+inherited `replaces_id` is ignored. The parent's queues are unaffected. A
+child that audits opens a queue of its own.
+
 **Outbox bound.** The outbox holds at most 10000 sys and stored items. A
 stored row, and a sys line that is an error, names rows (`row_id`,
 `row_ids`) or is `audit_drain_install_incomplete`, is kept over other

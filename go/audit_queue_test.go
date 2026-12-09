@@ -1056,12 +1056,18 @@ func TestQueuePumpKeepsTakingAfterANextError(t *testing.T) {
 	orig := coreQueueNext
 	t.Cleanup(func() { coreQueueNext = orig })
 	var calls atomic.Int64
+	var firstFailure, firstTake atomic.Int64
 	coreQueueNext = func(id, waitMs uint64) (string, error) {
 		switch calls.Add(1) {
-		case 1, 2, 3:
+		case 1:
+			firstFailure.Store(time.Now().UnixNano())
+			return "", errors.New("next failed")
+		case 2, 3:
 			return "", errors.New("next failed")
 		case 4:
 			return "not json", nil
+		case 5:
+			firstTake.Store(time.Now().UnixNano())
 		}
 		return orig(id, waitMs)
 	}
@@ -1081,5 +1087,9 @@ func TestQueuePumpKeepsTakingAfterANextError(t *testing.T) {
 	}
 	if n := strings.Count(stderr, "fasten: audit queue pump failed: *errors.errorString"); n != 1 {
 		t.Fatalf("pump failure reported %d times, want once (rate limited):\n%s", n, stderr)
+	}
+	// Four failed takes, each followed by a 100 ms wait.
+	if d := time.Duration(firstTake.Load() - firstFailure.Load()); d < 400*time.Millisecond {
+		t.Fatalf("the pump took again %v after its first failure, want at least 400ms", d)
 	}
 }

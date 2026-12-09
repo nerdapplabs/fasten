@@ -955,8 +955,8 @@ constexpr std::chrono::milliseconds kQueueStopTimeout{2000};
 
 // How long a pump waits after a failed fasten_queue_next before it takes
 // again, and how often it reports a run of such failures.
-constexpr std::chrono::milliseconds kPumpRetryWait{10};
-constexpr std::chrono::milliseconds kPumpReportEvery{1000};
+constexpr std::chrono::milliseconds kPumpRetryWait{100};
+constexpr std::chrono::milliseconds kPumpReportEvery{10000};
 
 // fasten_queue_next and fasten_queue_flush as a Queue calls them; tests
 // swap them to make a call fail.

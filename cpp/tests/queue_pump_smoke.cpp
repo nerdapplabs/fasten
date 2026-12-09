@@ -631,9 +631,16 @@ void exit_with_rows_queued(const char* self) {
 }  // namespace
 
 std::atomic<int> next_failures{0};
+std::atomic<Clock::rep> first_failure{0};
+std::atomic<Clock::rep> first_take{0};
 
 int32_t failing_next(uint64_t id, uint64_t timeout_ms, char** out, char** err) {
-    if (next_failures.fetch_sub(1) > 0) return fasten::kErrBadJson;
+    Clock::rep none = 0;
+    if (next_failures.fetch_sub(1) > 0) {
+        first_failure.compare_exchange_strong(none, Clock::now().time_since_epoch().count());
+        return fasten::kErrBadJson;
+    }
+    first_take.compare_exchange_strong(none, Clock::now().time_since_epoch().count());
     return fasten_queue_next(id, timeout_ms, out, err);
 }
 
@@ -643,12 +650,14 @@ int32_t failing_flush(uint64_t, uint64_t, int* drained, char**) {
 }
 
 // A failed take while the queue is open is reported, rate limited, and the
-// pump takes again: the row is stored and flush() is true.
+// pump takes again after 100 ms: the row is stored and flush() is true.
 void pump_keeps_taking_after_a_next_error() {
     reset_state();
     std::atomic<int> stored{0};
     fasten::set_audit_sink([&](const fasten::Row&) { ++stored; });
     next_failures = 3;
+    first_failure = 0;
+    first_take = 0;
     auto& next = fasten::detail_::queue_next_fn_();
     const auto orig = next.exchange(&failing_next);
     Stderr err; err.start();
@@ -664,7 +673,9 @@ void pump_keeps_taking_after_a_next_error() {
     const size_t first = out.find(line);
     assert(first != std::string::npos);
     assert(out.find(line, first + 1) == std::string::npos);
-    (void)flushed; (void)first;
+    const auto retried = Clock::duration(first_take - first_failure);
+    assert(retried >= milliseconds(300));
+    (void)flushed; (void)first; (void)retried;
     std::cout << "the pump keeps taking after a failed take: PASS\n";
 }
 
