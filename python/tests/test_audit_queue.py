@@ -5,6 +5,7 @@ Vectors from spec/drainer-conformance.md §7.
 """
 import faulthandler
 import json
+import logging
 import os
 import signal
 import sqlite3
@@ -1828,3 +1829,35 @@ def test_flush_writes_its_rows_events_while_the_pump_is_in_a_later_store_call(
         assert "audit_drain_recovered" in _sys_events()
     finally:
         gate.set()
+
+
+def test_the_pump_keeps_taking_after_a_failed_take(tmp_path, monkeypatch, caplog):
+    from fasten import core_ffi
+    secret = "bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1In0.c2lnbmF0dXJl"
+    orig = core_ffi.queue_next
+    calls, times = [0], {}
+
+    def failing_next(qid, timeout_ms):
+        calls[0] += 1
+        n = calls[0]
+        if n == 1:
+            times["first_failure"] = time.monotonic()
+        if n <= 4:
+            raise RuntimeError(f"next failed: {secret}")
+        if n == 5:
+            times["first_take"] = time.monotonic()
+        return orig(qid, timeout_ms)
+
+    monkeypatch.setattr(core_ffi, "queue_next", failing_next)
+    store = FlakyStore(str(tmp_path / "a.db"))
+    with caplog.at_level(logging.ERROR, logger="fasten"):
+        _init(store)
+        fasten.emit(code="USER_CREATED", target="u-1")
+        assert fasten.flush(timeout=5.0)
+    assert len(_rows(store)) == 1
+    reports = [r.getMessage() for r in caplog.records
+               if r.name == "fasten" and "audit queue pump failed" in r.getMessage()]
+    assert len(reports) == 1, reports
+    assert secret not in reports[0]
+    # Four failed takes, each followed by a 100 ms wait.
+    assert times["first_take"] - times["first_failure"] >= 0.4

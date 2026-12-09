@@ -271,6 +271,11 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - Python: `fasten.transport.stdout.redact_keeping_envelope` is removed;
   sys and api lines keep their envelope through fasten-core. `describe_error`
   is in `fasten.errors`, also importable from `fasten.redact`.
+- Python: when fasten-core fails to hand the `fasten-queue` thread an
+  item, the thread keeps taking while the queue is open, trying again
+  after 100 ms, and logs the redacted reason to the `fasten` logger at
+  most once every 10 seconds, so the rows behind it are still stored and
+  `flush()` waits for them.
 
 ### Added: an option to send fasten's output lines somewhere other than stdout
 
