@@ -63,9 +63,33 @@ jobs:
       - name: GitHub release upload
         run: scripts/release/test-gh-release.sh
 
+  # The musl addon the npm tarball carries for the node install check.
+  node-addon:
+    runs-on: ubuntu-latest
+    env:
+      RUST_IMAGE: rust:1.90-alpine@sha256:b4b54b176a74db7e5c68fdfe6029be39a02ccbcfe72b6e5a3e18e2c61b57ae26
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      # A Rust cdylib on musl needs the C runtime linked dynamically.
+      - name: Build
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE":/w -w /w/js/native \
+            -e RUSTFLAGS='-C target-feature=-crt-static' "$RUST_IMAGE" \
+            sh -c 'apk add --no-cache musl-dev perl make linux-headers && cargo build --release --locked'
+          mkdir -p out/linux-x64-musl
+          cp js/native/target/release/libfasten_js_native.so out/linux-x64-musl/fasten.node
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: js-native-linux-x64-musl
+          path: out/
+          if-no-files-found: error
+
   # The release workflow's install check: the npm tarball and the packaged
   # crates, installed outside the repo, run the integration smoke.
   install-check:
+    needs: node-addon
     strategy:
       fail-fast: false
       matrix:
@@ -83,6 +107,13 @@ jobs:
         run: apk add --no-cache bash python3
 
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      # In the package as the release puts it: emit and register run in it.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ matrix.package == 'node' }}
+        with:
+          name: js-native-linux-x64-musl
+          path: js/prebuilds/
 
       - name: Install the package and run the smoke
         run: scripts/release/install-check.sh ${{ matrix.package }}

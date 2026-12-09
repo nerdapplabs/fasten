@@ -5,23 +5,19 @@
  *   await fasten.codes.reload();
  *
  * js-yaml is imported only when load() is called, so it's optional.
+ * Each file's codes are checked by fasten-core, as register() checks them.
  * reload() re-reads every loaded file and swaps the catalog in one step.
  * If anything fails, the old catalog stays. Codes removed from the yaml
  * are dropped; codes added with register() are kept.
  */
 import fs from "node:fs/promises";
 
-import { _resetRegistryForReload, _yamlCodes, registry } from "./index.js";
-
-const CODE_KEY_RE = /^[A-Z][A-Z0-9_]*$/;
-const VALID_SEVERITIES = new Set([
-	"debug",
-	"info",
-	"warn",
-	"error",
-	"critical",
-]);
-const VALID_RETENTION = new Set(["short", "medium", "long"]);
+import {
+	_checkCodes,
+	_resetRegistryForReload,
+	_yamlCodes,
+	registry,
+} from "./index.js";
 
 // Exported so tests can reset it.
 export const _loadedPaths = [];
@@ -73,35 +69,10 @@ async function _buildFromPaths(paths) {
 			throw new Error(`fasten: ${path}: 'codes' must be a mapping`);
 		}
 
+		const batch = {};
 		for (const [code, raw] of Object.entries(codesBlock)) {
-			if (!CODE_KEY_RE.test(code)) {
-				throw new Error(
-					`fasten: ${path}:${code}: code key must be UPPER_SNAKE_CASE`,
-				);
-			}
 			if (fresh.has(code)) {
 				throw new Error(`fasten: ${path}:${code}: duplicate code in yaml`);
-			}
-			const sev = raw?.severity ?? "info";
-			if (!VALID_SEVERITIES.has(sev)) {
-				throw new Error(
-					`fasten: ${path}:${code}: severity='${sev}' is not one of ` +
-						`{${[...VALID_SEVERITIES].join(",")}}`,
-				);
-			}
-			const rc = raw?.retention_class ?? "medium";
-			if (!VALID_RETENTION.has(rc)) {
-				throw new Error(
-					`fasten: ${path}:${code}: retention_class='${rc}' is not one of ` +
-						`{${[...VALID_RETENTION].join(",")}}`,
-				);
-			}
-			const codeDomain = raw?.domain ?? fileDomain;
-			if (codeDomain !== fileDomain) {
-				throw new Error(
-					`fasten: ${path}:${code}: domain='${codeDomain}' disagrees with ` +
-						`file-level domain='${fileDomain}'`,
-				);
 			}
 			// Absent means no keys; null or an empty value is an error, as in
 			// the other SDKs.
@@ -109,38 +80,29 @@ async function _buildFromPaths(paths) {
 				raw != null && Object.hasOwn(raw, "detail_passthrough_keys")
 					? raw.detail_passthrough_keys
 					: [];
-			if (
-				!Array.isArray(passthrough) ||
-				passthrough.some((k) => typeof k !== "string")
-			) {
-				throw new Error(
-					`fasten: ${path}:${code}: detail_passthrough_keys must be a list of strings`,
-				);
-			}
-			const pii = !!raw?.pii_in_detail;
-			if (pii && rc !== "short") {
-				console.warn(
-					`fasten: code ${code} has pii_in_detail=true; ` +
-						`retention_class forced to short (was ${rc}).`,
-				);
-			}
-			// The same shape register() stores, so emit(), piiCodes() and
-			// metaOf() read yaml codes the same way. As in register(), a
-			// pii_in_detail code is always short retention.
-			fresh.set(code, {
+			batch[code] = {
 				id: code,
-				domain: fileDomain,
+				domain: raw?.domain ?? fileDomain,
 				category: raw?.category ?? "",
 				action: raw?.action ?? "",
-				severity: sev,
+				severity: raw?.severity ?? "info",
 				description: raw?.description ?? "",
 				emitter: raw?.emitter ?? fileEmitter,
-				retentionClass: pii ? "short" : rc,
-				highVolume: !!raw?.high_volume,
-				piiInDetail: pii,
-				declaredUnused: !!raw?.declared_unused,
-				detailPassthroughKeys: passthrough,
-			});
+				retention_class: raw?.retention_class ?? "medium",
+				high_volume: !!raw?.high_volume,
+				pii_in_detail: !!raw?.pii_in_detail,
+				declared_unused: !!raw?.declared_unused,
+				detail_passthrough_keys: passthrough,
+			};
+		}
+		// The same shape register() stores, so emit(), piiCodes() and
+		// metaOf() read yaml codes the same way.
+		for (const [code, meta] of _checkCodes(
+			`fasten: ${path}`,
+			fileDomain,
+			batch,
+		)) {
+			fresh.set(code, meta);
 		}
 	}
 	return fresh;

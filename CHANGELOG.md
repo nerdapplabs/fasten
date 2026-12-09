@@ -79,6 +79,37 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   counting the rest.
 - Rust: `queue_stats()` also reports `lost_total` and `unstored_total`.
 
+### Changed: the Rust SDK runs on fasten-core's redaction, catalog and queues
+
+- Rust: a `detail` over `FASTEN_MAX_DETAIL_BYTES` (64 KiB by default)
+  becomes the truncation marker, and a sys or api line over it keeps its
+  envelope beside the marker.
+- Rust: `Config::extra_redact_keys`, `redact_replacement` and
+  `redact_numbers` left as `None` take `FASTEN_REDACT_KEYS`,
+  `FASTEN_REDACT_REPLACEMENT` and `FASTEN_REDACT_NUMBERS` at `init`, as the
+  other SDKs do; a variable set later changes nothing. `config_from_env`
+  leaves them `None`, and `init` fails when one of those variables is not
+  valid UTF-8.
+- Rust: `register` and `codes::load` share fasten-core's registry. A code
+  declared in two yaml files, or in a yaml file and a `register` call, is
+  refused, and loading a file again replaces the codes it gave before.
+- Rust: queue events (`audit_drain_*`) carry `service_id`, are redacted
+  and reach the sys stream as the SDK's own events do. A queue a re-init
+  still retires writes them to the streams that re-init opened.
+- Rust: `queue_events_dropped()` returns the sys events the queue dropped
+  once 10000 were waiting, and `/audit/doctor` reports them as the queue's
+  `events_dropped`.
+- Rust: `/audit/doctor` reports `degraded` once a queue reports a row lost
+  or dead-lettered, also while a retiring queue still waits on its store.
+  Rows lost by a queue of another store leave the current one undegraded,
+  though `close` returns false for them.
+- Rust: `init` on a running engine returns without waiting for the old
+  queue; fasten-core flushes and closes it in the background, and `flush`
+  and `close` wait for it.
+- Rust: a store that panics on an inline insert while the queue closes
+  costs that row, reported with `audit_sync_fallback_failed` and
+  `error_type` `"panic"`, and `submit` returns.
+
 ### Changed: Python's redaction, code catalog and audit queue run in fasten-core
 
 - Python: `FASTEN_REDACT_KEYS`, `FASTEN_REDACT_REPLACEMENT`,
@@ -649,6 +680,80 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   Redaction options fasten-core refuses still give a row with every detail
   value replaced and a `redact_failed` line.
 
+### Changed: Swift builds its rows and checks its catalog through fasten-core
+
+- Swift: `emit` builds its rows with `fasten_row_build`, `Fasten.register`
+  checks codes with `fasten_catalog_validate` and registers them in
+  fasten-core, `Redactor` and log lines redact with `fasten_redact_opts`,
+  and the `.queue` strategy runs fasten-core's drainer, so Swift writes
+  what Rust writes.
+- Swift: audit row timestamps have microsecond precision
+  (`2026-06-15T10:30:45.123456Z`) and come from fasten-core's clock.
+- Swift: rows carry `pii_in_detail`, on stdout and in the store, and
+  `AuditRow` has a `piiInDetail` field.
+- Swift: a detail nested 128 levels deep, or holding NaN or an infinite
+  number, is stored as the unredactable marker
+  (`{"_redact_failed":true,"_summary":"<unredactable>"}`).
+- Swift: a detail or log field value with no JSON form, such as a `Date`,
+  is written as its description. `Int64`, `UInt64`, `Float`, `CGFloat`
+  and other number types are written as numbers, not `null`.
+- Swift: nested dictionaries whose keys are not strings are written with
+  each key as text, and two keys that are the same as text keep one value.
+- Swift: `_truncated_bytes` counts the detail as compact JSON, in UTF-8.
+- Swift: `Fasten.register` refuses a code that is already registered, as
+  the other SDKs do, and keeps the first `Meta`; the reason goes to stderr.
+- Swift: `emit` throws `FastenError` when the service id or node id is
+  empty.
+- Swift: `Redactor` extra value patterns use fasten-core's regex syntax
+  (Rust's `regex` crate). A pattern it refuses, such as one with a
+  lookbehind, fails closed: the reason goes to stderr and every string
+  value that `Redactor` redacts becomes the pattern's replacement.
+- Swift: drainer events and `last_error` hold the error's type, as
+  spec/drainer-conformance.md asks: a failed store insert reads
+  `insert callback returned non-zero rc=1` (`rc=-1` for a
+  `RowRejectedError`), and `audit_drain_lost_at_stop` has `error_type`
+  `CallbackFailed` or `stop_timeout`. The store's error, type and
+  message, goes to stderr, redacted, on each failed insert.
+- Swift: a custom `AuditStore` receives the row the queue holds as
+  fasten-core wrote it, so its detail values are JSON values (`Int`,
+  `Double`, `String`, `Bool`, `NSNull`, arrays and dictionaries).
+- Swift: a log line whose fields fasten-core cannot redact keeps its
+  envelope beside the unredactable marker, as it does beside the
+  truncation marker.
+
+### Changed: JS builds its rows and checks its catalog through fasten-core
+
+- JS: `emit` builds its rows with `fasten_row_build`, `register` and
+  `codes.load` check codes with `fasten_catalog_validate`, sentinel request
+  ids come from `fasten_mint_id`, and the log lines are redacted with their
+  size cap and markers by `fasten_redact_opts`, all through the native
+  addon, so JS writes what Rust writes. `register`, `codes.load`, `emit`,
+  `mintSentinel`, the log lines and the api and sys rows (`writeApi`,
+  `pushApi`, `pushSyslog`) need the addon, as the stores do.
+- JS: row timestamps carry microseconds.
+- JS: detail keys are sorted by code point, in the row `emit` returns, on
+  stdout and in the store, and the fields of a sys or api line after its
+  `shape` are sorted too.
+- JS: the row `emit` returns carries `prev_hash` and `hash` as `""` and
+  `shipped_at` as `null`, and the unsealed stdout line carries
+  `shipped_at: null`.
+- JS: a `null` detail is stored as `{}`.
+- JS: `emit` throws `ChainError` for a `detail` that is not an object (an
+  array, a string, a number, a boolean) and for a `severity` outside
+  `debug`, `info`, `warn`, `error`, `critical`.
+- JS: an empty `method` is stored as `sdk`.
+- JS: a detail nested deeper than 127 levels, or one JSON cannot write
+  (a cycle), is the unredactable marker and the emit goes through. A log
+  line nested deeper than 128 levels or holding a cycle is the marker
+  beside its envelope fields.
+- JS: `register` and `codes.load` throw `AuditCatalogError` for a
+  `severity` outside that set, a `retention_class` outside `short`,
+  `medium`, `long`, or a field of the wrong type, naming the code and the
+  field. A catalog file's errors are `AuditCatalogError` carrying
+  fasten-core's message after the file's path.
+- JS: a `FASTEN_MAX_DETAIL_BYTES` above 18446744073709551615 keeps the
+  default cap of 65536 bytes.
+
 ### Fixed: fasten-core redaction keeps number tokens and strings as written
 
 - fasten-core: `fasten_redact`, `fasten_redact_full`, `fasten_redact_opts`
@@ -724,6 +829,14 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   or `service=`, and refuses libpq-only parameters such as `sslrootcert`:
   put everything in the connection string. `sslmode=require` checks the
   server certificate and host name, as `verify-full` does.
+
+### Changed: JS's audit queue is fasten-core's drainer
+
+- JS: in queue mode, rows are queued, retried and dead-lettered by
+  fasten-core's drainer on its own thread, as in the other SDKs. The
+  store's `insert()`, a store of your own included, still runs on the JS
+  thread, and the queue's options, `queueStats()`, `flush()`, `close()` and
+  sys events are unchanged.
 
 ### Changed: JS's stores are fasten-core's
 
