@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -440,6 +441,62 @@ void dropped_stored_items_are_counted() {
     std::cout << "dropped stored items are counted: PASS\n";
 }
 
+// flush() is false when the outbox drops stored items while the pump is
+// held writing a sealed line, as those rows' sealed lines are never written,
+// and true again for a later flush that drops none.
+void flush_is_false_when_stored_items_drop() {
+    reset_state();
+    std::mutex mu;
+    std::condition_variable cv;
+    bool held = false;
+    bool release = false;
+    std::atomic<int> sealed{0};
+    char path[] = "/tmp/fasten-pump-XXXXXX";
+    temp_db(path);
+    {
+        fasten::SqliteStore store(path);
+        fasten::set_audit_sink(store.sink());
+        auto c = cfg();
+        c.output = [&](const std::string& line) {
+            if (!is_sealed_line(line)) return;
+            ++sealed;
+            std::unique_lock<std::mutex> lk(mu);
+            held = true;
+            cv.notify_all();
+            cv.wait(lk, [&] { return release; });
+        };
+        fasten::init(c);
+        fasten::ShutdownGuard guard;
+        within(milliseconds(120000), "flush with stored items dropped", [&] {
+            for (int i = 0; i < 10100; ++i) emit_one("u-" + std::to_string(i));
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&] { return held; });
+            }
+            std::thread releaser([&] {
+                std::this_thread::sleep_for(milliseconds(500));
+                std::lock_guard<std::mutex> lk(mu);
+                release = true;
+                cv.notify_all();
+            });
+            const bool dropped_flush = fasten::flush(milliseconds(60000));
+            releaser.join();
+            assert(!dropped_flush);
+            (void)dropped_flush;
+            assert(fasten::queue_stats()->events_dropped > 0);
+            assert(sealed < 10100);
+            const int before = sealed;
+            emit_one("after");
+            const bool undisturbed = fasten::flush(milliseconds(10000));
+            assert(undisturbed);
+            (void)undisturbed;
+            assert(sealed == before + 1);
+        });
+    }
+    std::remove(path);
+    std::cout << "flush is false when stored items drop: PASS\n";
+}
+
 // An emit made from a sealed line's output while the queue is full does not
 // wait on the row that line belongs to: core frees a core store's slot when
 // it stores the row, before the pump writes the line.
@@ -586,6 +643,7 @@ int main(int argc, char** argv) {
     flush_waits_for_sealed_lines();
     flush_is_false_without_the_sealed_lines();
     dropped_stored_items_are_counted();
+    flush_is_false_when_stored_items_drop();
     output_emits_from_sealed_line_with_queue_full();
     sink_emits_with_queue_full();
     custom_sink_writes_no_sealed_line();

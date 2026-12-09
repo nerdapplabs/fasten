@@ -1051,19 +1051,26 @@ class Queue {
     // store core's flush returns once the rows are stored, so this then
     // waits, within the same timeout, for the pump to write their sealed
     // lines, and is false if it has not; on the pump thread it cannot wait,
-    // and returns without them. A stored item the outbox dropped is never
-    // taken, so it counts as written.
+    // and returns without them. A stored item the outbox drops is never
+    // taken, so its sealed line is never written: a flush that sees the
+    // outbox drop one is false.
     bool flush(std::chrono::milliseconds timeout) {
         const auto deadline = std::chrono::steady_clock::now() + timeout;
+        std::size_t dropped_before;
+        {
+            std::lock_guard<std::mutex> lk(st_->mu);
+            dropped_before = st_->stored_dropped;
+        }
         int drained = 0;
         if (fasten_queue_flush(st_->id, ms_(timeout, 1), &drained, nullptr) != 0) return true;
         if (drained == 0) return false;
         if (!st_->sealed || std::this_thread::get_id() == pump_id_) return true;
         const std::size_t want = stats().drained_total;
         std::unique_lock<std::mutex> lk(st_->mu);
-        return st_->cv.wait_until(lk, deadline, [&] {
+        const bool settled = st_->cv.wait_until(lk, deadline, [&] {
             return st_->done || st_->stored_seen + st_->stored_dropped >= want;
         });
+        return settled && st_->stored_dropped == dropped_before;
     }
 
     // Closes the queue within `timeout`, then waits, within the same

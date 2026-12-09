@@ -210,7 +210,8 @@ transaction (spec §2.1), so `fasten verify` can check the table. With
 fasten-core, and each sealed row goes to stdout (or `Config::output`) as a
 second audit line with its seq and hash (spec chain-replication §8), which
 `flush()` waits for: it returns false when they are not all written in
-time.
+time, as when the queue drops one it could not hand over
+(`audit_queue_events_dropped` with `stored_row_ids`).
 
 A re-init that opens a new queue hands the old one to fasten-core, which
 flushes it for up to 5 s and then closes it; `flush()` waits for its rows
