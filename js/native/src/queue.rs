@@ -13,6 +13,8 @@
 //! after the call returned, so the promise settles after the sys events
 //! the call caused. While a result waits, the pump polls without waiting,
 //! so a moment the outbox is empty releases it under steady traffic too.
+//! While `fasten_queue_next` keeps failing the pump cannot find the outbox
+//! empty, so a result is released once the call's deadline has passed.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
@@ -93,8 +95,9 @@ struct State {
     /// Flush and close calls whose result is not handed over yet.
     jobs: usize,
     /// Results waiting for the pump to find the outbox empty in a
-    /// `fasten_queue_next` call started after the `seq` they were left at.
-    dones: Vec<(u64, Deferred, Done)>,
+    /// `fasten_queue_next` call started after the `seq` they were left at,
+    /// or for the call's deadline to pass while that call keeps failing.
+    dones: Vec<(u64, Option<Instant>, Deferred, Done)>,
     /// Rows the queue finished (stored, dead-lettered, lost), as last
     /// posted to JS.
     finished: Option<u64>,
@@ -153,7 +156,7 @@ impl Pump {
     /// A close always wakes the pump, which takes "closed" at the latest,
     /// and an event core pushes just before the close returns can find
     /// the pump still idle.
-    fn hand(&self, d: Deferred, done: Done, wakes: bool) {
+    fn hand(&self, d: Deferred, done: Done, wakes: bool, deadline: Option<Instant>) {
         let mut st = self.lock();
         st.jobs -= 1;
         if !st.gone {
@@ -161,7 +164,7 @@ impl Pump {
                 post(&st, Msg::Done(d, done));
             } else {
                 let seq = st.seq;
-                st.dones.push((seq, d, done));
+                st.dones.push((seq, deadline, d, done));
             }
         }
         drop(st);
@@ -276,6 +279,13 @@ fn run(p: &Arc<Pump>) {
         if rc != 0 && rc != ERR_DRAINER_STOPPED {
             // The queue is still open: stopping here would leave its rows
             // with no pump while emits keep queueing them.
+            let now = Instant::now();
+            let (due, waiting): (Vec<_>, Vec<_>) =
+                std::mem::take(&mut st.dones).into_iter().partition(|(_, at, _, _)| at.is_some_and(|t| t <= now));
+            st.dones = waiting;
+            for (_, _, d, done) in due {
+                post(&st, Msg::Done(d, done));
+            }
             drop(st);
             reports.report(why.as_deref().unwrap_or("unknown"));
             std::thread::sleep(RETRY_AFTER_ERROR);
@@ -299,9 +309,9 @@ fn run(p: &Arc<Pump>) {
             (0, Some(Item { kind, .. }), _) if kind == "timeout" => {
                 quiet = !busy;
                 let (ready, waiting): (Vec<_>, Vec<_>) =
-                    std::mem::take(&mut st.dones).into_iter().partition(|(at, _, _)| *at < seq);
+                    std::mem::take(&mut st.dones).into_iter().partition(|(at, _, _, _)| *at < seq);
                 st.dones = waiting;
-                for (_, d, done) in ready {
+                for (_, _, d, done) in ready {
                     post(&st, Msg::Done(d, done));
                 }
             }
@@ -337,7 +347,7 @@ fn finish(p: &Arc<Pump>, mut st: MutexGuard<'_, State>) {
     while st.jobs > 0 && !st.gone {
         st = p.cv.wait(st).unwrap_or_else(PoisonError::into_inner);
     }
-    for (_, d, done) in std::mem::take(&mut st.dones) {
+    for (_, _, d, done) in std::mem::take(&mut st.dones) {
         post(&st, Msg::Done(d, done));
     }
     post(&st, Msg::Item(r#"{"kind":"closed"}"#.into()));
@@ -578,14 +588,17 @@ fn ms(v: f64) -> u64 {
 }
 
 /// Runs `call` on the pool, counted by the queue's pump so it hands the
-/// result over; resolves to `closed` at once for a queue already closed.
+/// result over, at the latest once `timeout` ms from now have passed;
+/// resolves to `closed` at once for a queue already closed.
 fn job(
     env: &Env,
     h: &BigInt,
     closed: Done,
     wakes: bool,
+    timeout: u64,
     call: impl FnOnce(u64) -> Done + Send + 'static,
 ) -> napi::Result<JsUnknown> {
+    let deadline = Instant::now().checked_add(Duration::from_millis(timeout));
     let (d, promise) = promise(env)?;
     let open = pump_of(h).filter(|p| {
         let mut st = p.lock();
@@ -601,7 +614,7 @@ fn job(
     };
     pool::submit(Box::new(move |_| {
         let done = call(p.id);
-        p.hand(d, done, wakes);
+        p.hand(d, done, wakes, deadline);
     }));
     Ok(promise)
 }
@@ -611,7 +624,7 @@ fn job(
 #[napi]
 pub fn queue_flush(env: Env, h: BigInt, timeout_ms: f64) -> napi::Result<JsUnknown> {
     let timeout = ms(timeout_ms);
-    job(&env, &h, Done::Flag(true), false, move |id| {
+    job(&env, &h, Done::Flag(true), false, timeout, move |id| {
         let (mut drained, mut err) = (0, null_mut());
         unsafe { fasten_queue_flush(id, timeout, &mut drained, &mut err) };
         drop(unsafe { take(err) });
@@ -624,7 +637,7 @@ pub fn queue_flush(env: Env, h: BigInt, timeout_ms: f64) -> napi::Result<JsUnkno
 #[napi]
 pub fn queue_close(env: Env, h: BigInt, timeout_ms: f64) -> napi::Result<JsUnknown> {
     let timeout = ms(timeout_ms);
-    job(&env, &h, Done::Text(CLOSED_REPORT.into()), true, move |id| {
+    job(&env, &h, Done::Text(CLOSED_REPORT.into()), true, timeout, move |id| {
         let (mut out, mut err) = (null_mut(), null_mut());
         unsafe { fasten_queue_close(id, timeout, &mut out, &mut err) };
         drop(unsafe { take(err) });

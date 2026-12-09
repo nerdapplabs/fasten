@@ -187,6 +187,20 @@ test('the pump goes on taking items after fasten_queue_next fails', async () => 
     assert.notEqual(queueStats(), null, 'the queue is still open');
 });
 
+// While every fasten_queue_next fails the pump never finds the outbox
+// empty, so flush and close resolve at their deadline instead.
+test('flush and close stay bounded while fasten_queue_next keeps failing', async () => {
+    const store = new RecordingStore();
+    _initQueue(store);
+    native().queueFault(defaultEngine._drainer._h, Array(40).fill('error'));
+    emit({ code: 'USER_CREATED', target: 'u-1' });
+    const within = (p, ms) => Promise.race([
+        p, new Promise((_, rej) => setTimeout(() => rej(new Error(`still pending after ${ms} ms`)), ms)),
+    ]);
+    await within(flush(50), 1000);
+    await within(close(100), 1000);
+});
+
 // An insert item the pump cannot read is settled as refused, so the queue
 // dead-letters it and takes the next row.
 test('an insert item the pump cannot read is dead-lettered and the pump goes on', async () => {
