@@ -112,6 +112,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `error_type` `"panic"`, and `submit` returns.
 - Rust: `init` returns `Error::Io`, with the last init's queue and stores
   as they were, when the queue's pump thread cannot start.
+- Rust: when fasten-core fails to hand the queue's pump an item, the pump
+  keeps taking while the queue is open, trying again after 100 ms, and
+  writes fasten-core's error code to stderr at most once every 10 seconds,
+  so the queue's events still reach the sys stream.
 
 ### Changed: Swift redaction, codes and queue run in fasten-core
 

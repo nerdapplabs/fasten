@@ -830,7 +830,19 @@ thread_local! {
     /// Makes the next pump on this thread fail to start, as when the OS
     /// refuses a thread.
     pub(crate) static PUMP_SPAWN_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Makes the first takes of the next pump started on this thread fail.
+    pub(crate) static PUMP_NEXT_FAILS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+
+/// What pumps did, by service: a take failed for a test (`"failed"`), the
+/// first take after those (`"taken"`), a failure reported (`"reported"`).
+#[cfg(test)]
+pub(crate) static PUMP_LOG: Mutex<Vec<(String, &'static str, std::time::Instant)>> = Mutex::new(Vec::new());
+
+/// How long a pump waits after a failed take before it takes again, and
+/// how often it reports a run of such failures.
+const PUMP_RETRY_WAIT: Duration = Duration::from_millis(100);
+const PUMP_REPORT_EVERY: Duration = Duration::from_secs(10);
 
 /// Start a pump thread that takes the items of the queue sent to it until
 /// that queue is closed: its sys events go to stderr and the sys stream as
@@ -851,9 +863,32 @@ fn spawn_pump(cfg: &Config) -> Result<PumpStart, Error> {
     if PUMP_SPAWN_FAILS.with(|f| f.replace(false)) {
         return Err(pump_refused(std::io::Error::other("refused for a test")));
     }
+    #[cfg(test)]
+    let mut fails = PUMP_NEXT_FAILS.with(|f| f.replace(0));
     let pump = move || {
         let Ok((q, streams, swallowed)) = started.recv() else { return };
-        pump_items(&q, &cfg, &streams, &swallowed);
+        #[cfg(test)]
+        let service = cfg.service_id.clone();
+        #[cfg(test)]
+        let mut failed = false;
+        let next = |q: &Queue| {
+            #[cfg(test)]
+            {
+                let kind = match (fails, failed) {
+                    (0, false) => None,
+                    (0, true) => { failed = false; Some("taken") }
+                    _ => { fails -= 1; failed = true; Some("failed") }
+                };
+                if let Some(kind) = kind {
+                    PUMP_LOG.lock_or_recover().push((service.clone(), kind, std::time::Instant::now()));
+                }
+                if kind == Some("failed") {
+                    return Err(fasten_core::Error::QueueMisuse("failed for a test"));
+                }
+            }
+            q.next(fasten_core::queue::MAX_WAIT)
+        };
+        pump_items(&q, &cfg, &streams, &swallowed, next);
     };
     std::thread::Builder::new().name("fasten-queue-pump".into()).spawn(pump).map_err(pump_refused)?;
     Ok(start)
@@ -863,9 +898,18 @@ fn pump_refused(e: std::io::Error) -> Error {
     Error::Io(std::io::Error::new(e.kind(), format!("fasten: the audit queue did not start: cannot start its pump thread: {e}")))
 }
 
-fn pump_items(q: &Queue, cfg: &Config, streams: &SharedStreams, swallowed: &AtomicBool) {
+/// Takes the queue's items until it is closed (spec §11, Pump): a failed
+/// take is retried after `PUMP_RETRY_WAIT` while the queue is open.
+fn pump_items(
+    q: &Queue,
+    cfg: &Config,
+    streams: &SharedStreams,
+    swallowed: &AtomicBool,
+    mut next: impl FnMut(&Queue) -> Result<Item, fasten_core::Error>,
+) {
+    let mut last_report: Option<std::time::Instant> = None;
     loop {
-        match q.next(fasten_core::queue::MAX_WAIT) {
+        match next(q) {
             Ok(Item::Sys(line)) => {
                 let current = streams.lock_or_recover().clone();
                 if queue_sys_line(cfg, current.as_deref(), &line) {
@@ -873,14 +917,31 @@ fn pump_items(q: &Queue, cfg: &Config, streams: &SharedStreams, swallowed: &Atom
                 }
             }
             Ok(Item::Timeout | Item::Stored(_) | Item::Insert { .. }) => {}
-            Ok(Item::Closed) | Err(_) => {
+            Ok(Item::Closed) | Err(fasten_core::Error::DrainerStopped) => {
                 if q.stats().unstored_total > 0 {
                     swallowed.store(true, Ordering::Relaxed);
                 }
                 return;
             }
+            Err(e) => {
+                if last_report.is_none_or(|t| t.elapsed() >= PUMP_REPORT_EVERY) {
+                    last_report = Some(std::time::Instant::now());
+                    report_pump_failure(cfg, &e);
+                }
+                std::thread::sleep(PUMP_RETRY_WAIT);
+            }
         }
     }
+}
+
+// The code only: the message can quote a row.
+#[cfg_attr(not(test), allow(unused_variables))]
+fn report_pump_failure(cfg: &Config, e: &fasten_core::Error) {
+    #[cfg(test)]
+    PUMP_LOG.lock_or_recover().push((cfg.service_id.clone(), "reported", std::time::Instant::now()));
+    use std::io::Write as _;
+    let code = fasten_core::FastenErrorCode::from(e) as i32;
+    let _ = writeln!(std::io::stderr().lock(), "fasten: audit queue pump failed: fasten-core error {code}");
 }
 
 /// A sys line from a queue, written as the engine writes its own events.
