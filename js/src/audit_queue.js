@@ -1,41 +1,42 @@
 /**
- * In queue mode (the default) emit() puts rows on fasten-core's queue, whose
- * drain thread writes them to the store, retrying with exponential backoff
- * (100 ms to 60 s, 20% jitter), so store failures don't reach the caller.
+ * In queue mode (the default) emit() puts rows on a fasten-core queue,
+ * which keeps them, retries a failed insert with backoff, dead-letters and
+ * reports; the store is the one passed to init(), driven from here.
  *
  * emit() can't block when the queue is full, so `queueCapacity` only sets
- * the warning thresholds: `audit_queue_high_water` at 50% and
- * `audit_queue_near_full` at 80% (fasten-core's "warn_only").
+ * the warning thresholds (fasten-core's "warn_only").
  */
 import { bigintReplacer, bigintReviver } from "./chain.js";
 import { native } from "./native.js";
 
-// FASTEN_ERR_DRAINER_STOPPED: fasten-core logged audit_drain_abandoned.
-const DRAINER_STOPPED = 10;
+// Some SQLite drivers name the result code in `code`; fasten-core reads
+// the number.
+const SQLITE_CODES = [
+	["SQLITE_CONSTRAINT", 19],
+	["SQLITE_MISMATCH", 20],
+];
 
-// For a store of your own: whether a store error means the row itself was
-// refused, so retrying cannot help. `pg` puts the SQLSTATE in `code`: class 22 is a data
-// exception, 23 an integrity violation, 54 a program limit (for example a
-// value too long for an index). Class 42 is retried: a revoked grant or a
-// renamed table is the deploy, not the row. Some SQLite drivers put
-// SQLITE_CONSTRAINT (with its extended forms such as
-// SQLITE_CONSTRAINT_UNIQUE) or SQLITE_MISMATCH in `code`; node:sqlite puts
-// ERR_SQLITE_ERROR there and the extended result code in `errcode`, whose
-// low byte is 19 (SQLITE_CONSTRAINT) or 20 (SQLITE_MISMATCH). Same rules
-// as fasten-core's sqlstate_rejects_row and the Python and Go drainers.
-// An AuditRowRejectedError is the store refusing the row itself.
-export function rejectsRow(err) {
-	if (err instanceof AuditRowRejectedError) return true;
+/**
+ * A store error as fasten_queue_settle takes it: its type, and what the
+ * driver says of it, from which fasten-core tells a row the store refused,
+ * which no retry can store, from a failure worth retrying. `pg` puts the
+ * SQLSTATE in `code`; node:sqlite puts ERR_SQLITE_ERROR there and the
+ * extended result code in `errcode`. The message is left out: a driver
+ * message can quote row values.
+ * @param {any} err
+ */
+export function settleFailure(err) {
+	const out = { ok: false, error_type: errorType(err) };
+	if (err instanceof AuditRowRejectedError) out.rejected = true;
 	const code = err?.code;
-	if (code === "ERR_SQLITE_ERROR" && typeof err.errcode === "number") {
-		const primary = err.errcode & 0xff;
-		return primary === 19 || primary === 20;
+	if (code === "ERR_SQLITE_ERROR" && Number.isInteger(err.errcode)) {
+		out.sqlite_code = err.errcode;
+	} else if (typeof code === "string") {
+		const sqlite = SQLITE_CODES.find(([name]) => code.startsWith(name));
+		if (sqlite) out.sqlite_code = sqlite[1];
+		else if (code.length === 5) out.sqlstate = code;
 	}
-	if (typeof code !== "string") return false;
-	if (code.startsWith("SQLITE_CONSTRAINT") || code === "SQLITE_MISMATCH") {
-		return true;
-	}
-	return code.length === 5 && ["22", "23", "54"].includes(code.slice(0, 2));
+	return out;
 }
 
 /**
@@ -87,37 +88,36 @@ export class AuditStoreError extends Error {
 	}
 }
 
-// fasten-core's drainer with `store` as its callback store. The drain thread
-// waits on the JS thread for each insert; what stays here is what fasten-core
-// cannot see: the store's error type, counts for close, and keeping the
-// process alive while rows are held.
+// A fasten-core pull-mode queue over `store`. Its pump hands each insert
+// here; what stays here is driving the store, its error type, and keeping
+// the process alive while rows are held.
 class AuditQueueDrainer {
 	constructor({
 		store,
 		sysLog,
-		capacity,
-		retryInitialMs,
-		retryMaxMs,
-		retryJitter,
+		capacity = 100,
+		retryInitialMs = 100,
+		retryMaxMs = 60_000,
+		retryJitter = true,
 		maxAttempts = 50,
+		replaces = null,
 	}) {
 		this._store = store;
 		this._sysLog = sysLog;
-		this._stopped = false;
-		this._closing = null;
-		this._lastError = "Error";
+		this._queued = 0; // rows put on the queue
+		this._finished = 0; // of those, rows stored, dead-lettered or lost
 		this._unstored = 0;
-		this._held = 0; // rows fasten-core holds
 		this._waits = 0; // flush and close calls not yet settled
 		this._inStore = false;
 		this._refd = false;
-		this._givenUp = new Promise((r) => {
-			this._giveUp = () => r(false);
+		this._open = true;
+		/** Resolves once the queue is closed and every insert settled. */
+		this.done = new Promise((r) => {
+			this._closed = r;
 		});
 		const ms = (v) => Math.max(1, Math.ceil(v));
-		this._h = native().drainerStart(
-			(kind, text, id) =>
-				kind === 0 ? this._insert(text, id) : this._event(text),
+		this._h = native().queueOpen(
+			(text) => this._item(text),
 			JSON.stringify({
 				capacity: capacity > 0 ? Math.ceil(capacity) : 2 ** 31 - 1,
 				retry_initial_ms: ms(retryInitialMs),
@@ -127,119 +127,109 @@ class AuditQueueDrainer {
 				max_attempts: Math.min(ms(maxAttempts), 2 ** 32 - 1),
 				on_full: "warn_only",
 			}),
+			replaces?._h ?? null,
 		);
 	}
 
-	// False when fasten-core refused the row, for the caller to store it.
+	// False once the queue is closed, for the caller to store the row
+	// itself. A row a closing queue refuses is stored here, inline.
 	put(row) {
-		if (this._stopped) {
-			this._sysLog("error", "audit_drain_abandoned", {
-				reason: "drainer_stopped",
-				row_id: row?.id ?? null,
-			});
-			return true;
-		}
-		const [rc, events] = native().drainerEnqueue(
+		const [rc, text] = native().queueSubmit(
 			this._h,
 			JSON.stringify(row, bigintReplacer),
 		);
-		for (const e of events) this._event(e);
-		if (rc === 0) this._hold(1);
-		return rc === 0 || rc === DRAINER_STOPPED;
+		if (rc !== 0) return false;
+		const r = JSON.parse(text);
+		if (r.queued) {
+			this._queued++;
+			this._ref();
+		} else if (r.insert_token !== undefined) {
+			this._insert(row, r.insert_token, false);
+		}
+		return true;
 	}
 
 	stats() {
-		const s = JSON.parse(native().drainerStats(this._h) ?? "null");
-		if (s?.last_error) s.last_error = this._type(s.last_error);
+		const text = native().queueStats(this._h);
+		if (text === null) return null;
+		const s = JSON.parse(text);
+		if (typeof s.last_error === "string") s.last_error = _type(s.last_error);
+		this._unstored = s.unstored_total;
 		return s;
 	}
 
 	// Rows dead-lettered or lost at stop.
 	unstoredTotal() {
-		return this._unstored;
+		return this.stats()?.unstored_total ?? this._unstored;
 	}
 
 	async flush(timeoutMs = 5000) {
-		if (this._closing) {
-			return _within(
-				this._closing.then(() => true),
-				timeoutMs,
-			);
-		}
-		return this._wait(native().drainerFlush(this._h, timeoutMs));
+		return this._wait(native().queueFlush(this._h, timeoutMs));
 	}
 
 	// Spec §10: rows still queued get one attempt each, and an insert
-	// still running at timeoutMs is reported lost (audit_drain_lost_at_stop).
-	// Resolves false if a row was lost. A later stop with a shorter timeout
-	// gives up at its own deadline, and ends every stop still waiting.
-	stop(timeoutMs = 5000) {
-		this._stopped = true;
-		if (!this._closing) {
-			this._closing = this._wait(
-				native().drainerClose(this._h, timeoutMs),
-			).then((text) => {
-				const r = JSON.parse(text);
-				return r.stopped && r.lost_row_ids.length === 0;
-			});
-			return Promise.race([this._closing, this._givenUp]);
-		}
-		return _within(this._closing, timeoutMs).then((ok) => {
-			if (!ok) this._giveUp();
-			return ok;
-		});
+	// still running at timeoutMs is reported lost (fasten-core's bounded
+	// close). Resolves false if a row was lost. A second stop waits for the
+	// first up to its own timeout.
+	async stop(timeoutMs = 5000) {
+		const text = await this._wait(native().queueClose(this._h, timeoutMs));
+		const r = JSON.parse(text);
+		return r.stopped && r.lost_row_ids.length === 0;
 	}
 
-	_insert(text, id) {
-		this._inStore = true;
-		this._ref();
-		const reply = (rc) => {
-			this._inStore = false;
-			if (rc === 0) this._hold(-1);
-			else this._ref();
-			native().drainerReply(this._h, id, rc);
+	_item(text) {
+		const item = JSON.parse(text, bigintReviver);
+		switch (item.kind) {
+			case "insert":
+				this._insert(item.row, item.token, true);
+				break;
+			case "sys":
+				this._event(item.line);
+				break;
+			case "finished":
+				this._finished = item.rows;
+				this._ref();
+				break;
+			case "closed":
+				this._open = false;
+				this._refd = false;
+				this._closed();
+				break;
+		}
+	}
+
+	// Stores a row the pump handed over (`pumped`) or a closing queue
+	// refused, and settles its token.
+	_insert(row, token, pumped) {
+		if (pumped) {
+			this._inStore = true;
+			this._ref();
+		}
+		let settled = false;
+		const settle = (result) => {
+			if (settled) return;
+			settled = true;
+			if (pumped) this._inStore = false;
+			native().queueSettle(this._h, token, JSON.stringify(result));
+			this._ref();
 		};
-		const failed = (err) => {
-			this._lastError = errorType(err);
-			reply(rejectsRow(err) ? -1 : 1);
-		};
+		const failed = (err) => settle(settleFailure(err));
 		try {
-			const p = this._store.insert(JSON.parse(text, bigintReviver));
-			Promise.resolve(p).then(() => reply(0), failed);
+			Promise.resolve(this._store.insert(row)).then(
+				() => settle({ ok: true }),
+				failed,
+			);
 		} catch (err) {
 			failed(err);
 		}
 	}
 
-	_event(text) {
-		const { level, event, ...fields } = JSON.parse(text);
-		delete fields.shape;
-		delete fields.timestamp;
+	_event(line) {
+		const { level, event, shape: _s, timestamp: _t, ...fields } = line;
 		for (const k of ["error", "last_error", "error_type"]) {
-			if (typeof fields[k] === "string") fields[k] = this._type(fields[k]);
-		}
-		if (
-			event === "audit_drain_dead_letter" ||
-			event === "audit_drain_lost_at_stop"
-		) {
-			this._unstored++;
-			this._hold(-1);
+			if (typeof fields[k] === "string") fields[k] = _type(fields[k]);
 		}
 		this._sysLog(level ?? "info", event, fields);
-	}
-
-	// fasten-core names a failed insert callback by its rc and a stop
-	// timeout "stop_timeout"; events name the store's error type.
-	_type(t) {
-		if (t === "stop_timeout") return "TimeoutError";
-		return t === "CallbackFailed" || t.startsWith("insert callback returned")
-			? this._lastError
-			: t;
-	}
-
-	_hold(n) {
-		this._held = Math.max(0, this._held + n);
-		this._ref();
 	}
 
 	_wait(p) {
@@ -251,25 +241,22 @@ class AuditQueueDrainer {
 		});
 	}
 
-	// Keeps the process alive while fasten-core holds rows, as a pending
+	// Keeps the process alive while the queue holds rows, as a pending
 	// retry did, but not during a store call: that call keeps the process
 	// alive itself or not.
 	_ref() {
-		const on = this._waits > 0 || (this._held > 0 && !this._inStore);
+		const held = this._queued > this._finished;
+		const on = this._open && (this._waits > 0 || (held && !this._inStore));
 		if (on === this._refd) return;
 		this._refd = on;
-		native().drainerRef(this._h, on);
+		native().queueRef(this._h, on);
 	}
 }
 
-// What `p` resolves to, or false if timeoutMs runs out first.
-function _within(p, timeoutMs) {
-	let timer;
-	const late = new Promise((r) => {
-		timer = setTimeout(() => r(false), timeoutMs);
-		timer.unref?.();
-	});
-	return Promise.race([p, late]).finally(() => clearTimeout(timer));
+// fasten-core names an insert a bounded close gave up on "stop_timeout";
+// events name it as JS names a timeout.
+function _type(t) {
+	return t === "stop_timeout" ? "TimeoutError" : t;
 }
 
 // Module-level helpers that act on the default Engine (set by index.js).

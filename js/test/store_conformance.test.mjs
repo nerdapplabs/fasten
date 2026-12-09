@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import { SqliteStore } from '../src/store/sqlite.js';
 import { PostgresStore } from '../src/store/postgres.js';
 import { verifyChain } from '../src/chain.js';
-import { rejectsRow } from '../src/audit_queue.js';
+import { AuditRowRejectedError } from '../src/audit_queue.js';
 
 const SPEC = JSON.parse(readFileSync(new URL('../../spec/store-conformance.json', import.meta.url), 'utf8'));
 
@@ -50,7 +50,7 @@ async function step(store, s, hashes) {
             stored = await store.insert(r);
         } catch (err) {
             assert.equal(want, 'rejected', `refused: ${err.message}`);
-            assert.ok(rejectsRow(err), `refused, but not as a row that cannot be stored: ${err.message}`);
+            assert.ok(err instanceof AuditRowRejectedError, `refused, but not as a row that cannot be stored: ${err.message}`);
             return;
         }
         assert.notEqual(want, 'rejected', 'stored, expected a refusal');

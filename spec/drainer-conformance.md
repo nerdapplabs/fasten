@@ -15,7 +15,8 @@ backoff on insert failures, and sys events that report its state.
   the implementation.
 - Python, Go, C++ and Swift bind to it over FFI (ctypes, cgo,
   `extern "C"`, a Swift C module).
-- JS reaches it through its native addon, which links fasten-core.
+- JS drains through fasten-core's pull-mode queues (§11), its store in
+  JS.
 - Rust links fasten-core as a crate and runs its queues (§11) over its own
   stores, called on fasten-core's drain thread.
 
@@ -122,8 +123,8 @@ returning a negative code (`FASTEN_INSERT_REJECTED`); any positive code is
 retried as usual. fasten-core's native stores, the Rust SDK's Postgres
 store and store adapter, and the Python and Go drainers apply these
 rules, and so do the JS queue for a row its store refuses
-(`AuditRowRejectedError` or a SQLSTATE or SQLite code above, returned to
-fasten-core as `FASTEN_INSERT_REJECTED`), the C++ drainer for a row its
+(`AuditRowRejectedError` or a SQLSTATE or SQLite code above, settled with
+`rejected`, `sqlstate` or `sqlite_code`, §11), the C++ drainer for a row its
 store or sink refuses (`InsertRejected`, returned the same way) and
 the Swift queue for a row its store refuses (`RowRejectedError`, settled
 with `"rejected": true`, §11). Where
@@ -188,8 +189,8 @@ its message: a driver message can carry row values, SQL or the database
 host.
 JS drains through fasten-core too, and its events and `last_error` name the
 store error's name (its class name when it has none, or when a custom
-store's driver names it a bare `error`) in place of fasten-core's
-callback text, and `TimeoutError` in place of `stop_timeout`; the Rust SDK
+store's driver names it a bare `error`), which it settles each insert
+with, and `TimeoutError` in place of `stop_timeout`; the Rust SDK
 records the variant of its error, such as
 `AuditStoreInsert` or `AuditStoreRejected`. Python, Go and C++
 drain through fasten-core over the C ABI, where the insert callback returns

@@ -3,11 +3,11 @@
 import { test, describe, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { register, init, emit, log, registry } from '../src/index.js';
+import { register, init, emit, log, _clearCatalog } from '../src/index.js';
 
 describe('detail cap', () => {
     beforeEach(() => {
-        registry().clear();
+        _clearCatalog();
         delete process.env.FASTEN_MAX_DETAIL_BYTES;
         register('user', { USER_SEEN: { domain: 'user', action: 'read', severity: 'info' } });
         init({ serviceId: 'svc', nodeId: 'node' });
