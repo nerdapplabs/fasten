@@ -81,9 +81,9 @@ type Transport struct {
 	bootMu        sync.Mutex
 	bootOver      bool
 
-	// redact is set by Init to the Engine's redactDetail and applied to sys
+	// redact is set by Init to the Engine's redactLine and applied to sys
 	// and api rows before they are stored anywhere. Nil before Init.
-	redact func(map[string]any) map[string]any
+	redact func(row map[string]any, kind string) map[string]any
 
 	// output receives each NDJSON line instead of stdout (Config.Output).
 	// Nil writes to stdout.
@@ -186,7 +186,7 @@ func (t *Transport) PushSyslog(row SyslogRow) {
 		defer t.pushes.Done()
 	}
 	t.stampRequestID(row)
-	row = SyslogRow(t.redactRow(row, sysEnvelope))
+	row = SyslogRow(t.redactRow(row, "sys"))
 	t.Syslog.Push(row)
 	if current && t.SyslogStore != nil {
 		if err := t.SyslogStore.Insert(row); err != nil {
@@ -211,7 +211,7 @@ func (t *Transport) PushAPI(row APIRow) {
 		defer t.pushes.Done()
 	}
 	t.stampRequestID(row)
-	row = APIRow(t.redactRow(row, apiEnvelope))
+	row = APIRow(t.redactRow(row, "api"))
 	t.API.Push(row)
 	if current && t.APIStore != nil {
 		if err := t.APIStore.Insert(row); err != nil {
@@ -243,13 +243,13 @@ func (t *Transport) retire(next *Transport) <-chan struct{} {
 	return insertsDone(&t.pushes)
 }
 
-// redactRow applies the redact hook, if set, keeping the row's envelope
-// when it is over the size cap.
-func (t *Transport) redactRow(row map[string]any, envelope []string) map[string]any {
+// redactRow applies the redact hook, if set, to a line of kind "sys" or
+// "api".
+func (t *Transport) redactRow(row map[string]any, kind string) map[string]any {
 	if t.redact == nil {
 		return row
 	}
-	return redactKeepingEnvelope(t.redact, row, envelope)
+	return t.redact(row, kind)
 }
 
 // SyslogDepth returns the current number of syslog rows in the ring buffer.

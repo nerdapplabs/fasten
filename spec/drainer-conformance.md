@@ -121,8 +121,8 @@ which a retry can outlast. Connection and resource errors are retried too.
 Over the shared C ABI, an insert callback signals a rejected row by
 returning a negative code (`FASTEN_INSERT_REJECTED`); any positive code is
 retried as usual. fasten-core's native stores, the Rust SDK's Postgres
-store and store adapter, and the Python and Go drainers apply these
-rules, and so do the JS queue for a row its store refuses
+store and store adapter, the Python drainer, and fasten-core's pull queues
+(§11), which the Go SDK settles, apply these rules, and so do the JS queue for a row its store refuses
 (`AuditRowRejectedError` or a SQLSTATE or SQLite code above, settled with
 `rejected`, `sqlstate` or `sqlite_code`, §11), the C++ drainer for a row its
 store or sink refuses (`InsertRejected`, returned the same way) and
@@ -192,13 +192,19 @@ store error's name (its class name when it has none, or when a custom
 store's driver names it a bare `error`), which it settles each insert
 with, and `TimeoutError` in place of `stop_timeout`; the Rust SDK
 records the variant of its error, such as
-`AuditStoreInsert` or `AuditStoreRejected`. Python, Go and C++
+`AuditStoreInsert` or `AuditStoreRejected`. Python and C++
 drain through fasten-core over the C ABI, where the insert callback returns
 only a code, so their events carry fasten-core's `insert callback returned
 non-zero rc=<n>` in place of a type; the exception itself goes to their own
 logger, redacted. Swift settles each insert of its fasten-core queue (§11)
 with the error's type name, such as `FastenError` or `RowRejectedError`,
 and writes the message to stderr, redacted.
+Go drains through a fasten-core queue
+(§11). Over a fasten-core store its events carry fasten-core's error kind,
+such as `Sqlite`, `Postgres` or `StoreClosed`; over a Go store they carry
+`Store` or `RowRejected`, and `audit_sync_fallback_failed` for a row stored
+inline carries the Go type of the store's error, such as
+`*errors.errorString`.
 
 **`audit_drain_failed` fields:**
 
@@ -650,6 +656,9 @@ never recorded. Keys the settle does not know are ignored. A settle that
 cannot be read fails its token as a store error, `SettleUnreadable`, so
 the drainer retries the row, and the call still fails with
 `FASTEN_ERR_BAD_JSON`. A token settled twice, or never issued, is refused.
+The host settles before it writes the row's sealed line: until the settle
+the row holds its queue slot, and an output that emits from that line
+would wait for it.
 
 **Refused submits.** A queue refuses a row while it is closing and, in pull
 mode, when it is full in `block` mode and the caller is the pump thread,

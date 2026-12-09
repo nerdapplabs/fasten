@@ -166,6 +166,49 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - JS: the undocumented `registry()` export is removed; use `metaOf()`,
   `dump()` and `piiCodes()`.
 
+### Changed: Go redaction, catalog and queue run in fasten-core
+
+- Go: `Register`, `Load` and `Reload` hand codes to fasten-core, which
+  applies the defaults and checks for every SDK. A code declared in two
+  catalog files, or in a file and a `Register` call, is refused by `Load`
+  as well as `Reload`. Errors are fasten-core's and name the file, code and
+  field, as `fleet.codes.yaml:FLEET_X: high_volume must be a bool`.
+- Go: a catalog file's null field loads as absent. An empty `severity`,
+  `retention_class` or `domain`, or a field of the wrong type such as
+  `category: 2024`, is refused, and an empty `emitter` stays empty instead
+  of taking the file's.
+- Go: `Register`, `Load` and `Reload` write a warning to stderr for each
+  code whose `PiiInDetail` forces its retention class to short.
+- Go: the size cap is fasten-core's, `MaxDetailBytesDefault` (64 KiB)
+  unless `FASTEN_MAX_DETAIL_BYTES` sets it, which may have surrounding
+  whitespace and a leading `+`.
+- Go: `Init` fails when `FASTEN_REDACT_KEYS` or `FASTEN_REDACT_REPLACEMENT`
+  is not valid UTF-8, and `RedactDetail` before `Init` applies the
+  `FASTEN_REDACT_*` variables.
+- Go: queue mode runs on a fasten-core queue. Over `SQLiteStore` and
+  `PostgresStore` fasten-core writes the rows itself; any other store is
+  written by a goroutine that pumps the queue, and a store that panics
+  fails that insert. Drain events over the first two carry fasten-core's
+  error kind, as `Sqlite`, `Postgres` or `StoreClosed`. Over any other
+  store they carry `Store` or `RowRejected`, and the
+  `audit_sync_fallback_failed` of a row stored inline carries the store
+  error's Go type, as `*errors.errorString`.
+- Go: `Close` gives each queued row one more attempt and reports a row
+  that fails it lost; the row is not tried again after the queue stops.
+  `Close` returns within its timeout; a sealed line the output has not
+  taken by then is written after.
+- Go: a re-`Init` returns without waiting for the old queue, which
+  fasten-core flushes for up to 5 s and closes within 2 s; `Flush` and
+  `Close` wait for it, and for any queue it was still retiring. After
+  those 7 s the old queue's context is cancelled, so an insert blocked in
+  a store that heeds it returns.
+- Go: `Flush` returns once the events of the rows it drained, and their
+  sealed lines, are written.
+- Go: `Config.Output` may emit audit rows: in queue mode a row's sealed
+  line is written once its insert is settled, so an emit from it never
+  waits on its own row's slot.
+- Go: `QueueStats` adds `LostTotal`, `UnstoredTotal` and `EventsDropped`.
+
 ### Added: an option to send fasten's output lines somewhere other than stdout
 
 - All SDKs: a new option takes a function that receives each NDJSON line
@@ -173,9 +216,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   through fasten), one JSON object per call without a newline. Without it,
   lines go to stdout as before. If the function throws (or panics, in Go
   and Rust, or returns a promise that rejects, in JS), only that line is
-  lost; the row is still stored. The function must not emit audit rows: a
-  sealed line is written on the background writer, and once the queue is
-  full an emit there would wait for that same writer.
+  lost; the row is still stored. Except in Go, the function must not emit
+  audit rows: a sealed line is written on the background writer, and once
+  the queue is full an emit there would wait for that same writer.
 - Python `fasten.init(output=...)`, Go `Config.Output`, JS
   `init({ output })`, Rust `Config::output`, C++ `Config::output`, Swift
   `Fasten.configure(output:)`. SDK self-reports stay on stderr, except in
