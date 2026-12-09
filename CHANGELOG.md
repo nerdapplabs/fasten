@@ -53,7 +53,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   A queue never calls back into the host: sys events, stored rows and
   inserts wait until the host's pump thread takes them with
   `fasten_queue_next`. A call on a closed or unknown id fails with
-  `FASTEN_ERR_DRAINER_STOPPED`.
+  `FASTEN_ERR_DRAINER_STOPPED`, as does a call in a forked child on a queue
+  its parent opened, so the child opens a queue of its own.
 - fasten-core: a pull-mode queue drains into a store in the host language.
   The pump writes each row and settles its token, and fasten-core keeps the
   retry, backoff, dead-letter and drain events. A settle with SQLSTATE
@@ -1153,6 +1154,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   JSON text given and read back unchanged, so a large integer or a float
   written `1.0` comes back as written. `{"wal": false}` turns off SQLite's
   WAL.
+- fasten-core: on PostgreSQL, whose text cannot hold a NUL, a log row whose
+  `path`, `event` or other lifted field holds one is stored with that
+  column NULL and the value kept in its payload, and a filter value
+  holding a NUL matches no row.
 - Every SDK's stores: search on SQLite, audit and log stores alike,
   ignores case for every letter, as on PostgreSQL: `école` finds `ÉCOLE`.
 - Every SDK's stores: a search term holding a NUL matches no row, on

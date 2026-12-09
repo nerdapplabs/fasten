@@ -73,7 +73,7 @@ impl Default for DrainerConfig {
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct QueueStats {
     pub depth: usize,
     pub capacity: usize,

@@ -459,6 +459,10 @@ enum CloseState {
 
 pub struct Queue {
     id: u64,
+    /// The process that opened the queue. A forked child inherits the
+    /// queue without its drain thread, and with its locks in whatever state
+    /// other threads held them, so the queue refuses every call there.
+    pid: u32,
     drainer: Arc<Drainer>,
     shared: Arc<Shared>,
     /// The core store for inline writes; `None` in pull mode.
@@ -536,9 +540,10 @@ mod fork {
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-/// The queue with this id, until its pump has been handed `Closed`.
+/// The queue with this id, until its pump has been handed `Closed`. A
+/// queue opened by another process (this one's parent) is `DrainerStopped`.
 pub fn lookup(id: u64) -> Result<Arc<Queue>, Error> {
-    lock(table()).get(&id).cloned().ok_or(Error::DrainerStopped)
+    lock(table()).get(&id).filter(|q| q.owned()).cloned().ok_or(Error::DrainerStopped)
 }
 
 impl Queue {
@@ -586,6 +591,7 @@ impl Queue {
         });
         let q = Arc::new(Queue {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            pid: std::process::id(),
             drainer,
             shared,
             core,
@@ -597,7 +603,7 @@ impl Queue {
             retiring_cv: Condvar::new(),
         });
         lock(table()).insert(q.id, Arc::clone(&q));
-        if let Some(old) = replaces.filter(|o| matches!(*lock(&o.state), CloseState::Open) && o.id != q.id) {
+        if let Some(old) = replaces.filter(|o| o.owned() && matches!(*lock(&o.state), CloseState::Open) && o.id != q.id) {
             lock(&q.retiring).push(Arc::clone(&old));
             let (new, old2) = (Arc::clone(&q), Arc::clone(&old));
             let spawned = thread::Builder::new()
@@ -612,6 +618,12 @@ impl Queue {
 
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Whether this process opened the queue. Checked before any of the
+    /// queue's own locks are taken.
+    fn owned(&self) -> bool {
+        self.pid == std::process::id()
     }
 
     fn retire(&self, old: &Arc<Queue>) {
@@ -649,8 +661,12 @@ impl Queue {
     /// refuses it: `audit_drain_abandoned`, then the row is stored inline
     /// (`audit_drain_stored_inline` or `audit_sync_fallback_failed`), or in
     /// pull mode handed back for the caller to store and settle. A closed
-    /// queue is `DrainerStopped`, with nothing emitted.
+    /// queue, or one another process opened, is `DrainerStopped`, with
+    /// nothing emitted.
     pub fn submit(&self, row_json: &str) -> Result<Submitted, Error> {
+        if !self.owned() {
+            return Err(Error::DrainerStopped);
+        }
         let (row, detail) = crate::ffi::row_and_detail(row_json)?;
         let closing = match &*lock(&self.state) {
             CloseState::Closed(_) => return Err(Error::DrainerStopped),
@@ -738,6 +754,9 @@ impl Queue {
                 self.0.store(false, Ordering::SeqCst);
             }
         }
+        if !self.owned() {
+            return Err(Error::DrainerStopped);
+        }
         let shared = &self.shared;
         if shared.pumping.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             return Err(Error::QueueMisuse("another thread is in fasten_queue_next on this queue"));
@@ -791,6 +810,9 @@ impl Queue {
     /// Report the outcome of the insert or inline insert handed out as
     /// `token`. A token settled already, or never handed out, is refused.
     pub fn settle(&self, token: u64, outcome: Settle) -> Result<(), Error> {
+        if !self.owned() {
+            return Err(Error::DrainerStopped);
+        }
         let shared = &self.shared;
         let mut g = lock(&shared.m);
         if let Some(a) = g.attempt.as_mut().filter(|a| a.token == token && a.delivered && a.result.is_none()) {
@@ -829,8 +851,12 @@ impl Queue {
     }
 
     /// Wait until the rows queued now, and those of a queue this one is
-    /// retiring, are handled.
+    /// retiring, are handled. False at once in a process that did not open
+    /// the queue.
     pub fn flush(&self, timeout: Duration) -> bool {
+        if !self.owned() {
+            return false;
+        }
         let timeout = timeout.min(MAX_WAIT);
         let deadline = Instant::now() + timeout;
         let retiring = lock(&self.retiring).clone();
@@ -841,12 +867,20 @@ impl Queue {
         drained
     }
 
+    /// All zero in a process that did not open the queue.
     pub fn stats(&self) -> QueueStats {
+        if !self.owned() {
+            return QueueStats::default();
+        }
         self.drainer.stats()
     }
 
-    /// Sys and stored items the outbox has dropped since the queue opened.
+    /// Sys and stored items the outbox has dropped since the queue opened;
+    /// zero in a process that did not open the queue.
     pub fn events_dropped(&self) -> u64 {
+        if !self.owned() {
+            return 0;
+        }
         lock(&self.shared.m).dropped_total
     }
 
@@ -858,6 +892,9 @@ impl Queue {
             drainer: QueueStats,
             events_dropped: u64,
         }
+        if !self.owned() {
+            return Err(Error::DrainerStopped);
+        }
         Ok(serde_json::to_string(&Stats { drainer: self.stats(), events_dropped: self.events_dropped() })?)
     }
 
@@ -867,8 +904,13 @@ impl Queue {
     /// with `audit_drain_recovered_at_stop`. Queues this one is retiring
     /// are closed within the same deadline, and the rows they lose are in
     /// the report. A second close brings the first's deadline forward to
-    /// its own if that is earlier, and returns the first's report.
+    /// its own if that is earlier, and returns the first's report. In a
+    /// process that did not open the queue it does nothing and reports
+    /// `stopped: false` with no rows.
     pub fn close(&self, timeout: Duration) -> StopReport {
+        if !self.owned() {
+            return StopReport { stopped: false, lost_row_ids: Vec::new() };
+        }
         let timeout = timeout.min(MAX_WAIT);
         let deadline = Instant::now() + timeout;
         // Taken as the state goes to Closing: a retirement that finishes
