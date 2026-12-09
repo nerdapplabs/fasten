@@ -261,10 +261,17 @@ fn a_statement_timeout_is_not_a_lost_connection() {
     // same node would fail an insert that should succeed.
     let node = format!("node-{table}");
     let node = node.as_str();
-    let timed = with_param(&dsn, &format!("application_name={app}&options=-c%20statement_timeout%3D300"));
+    // The table and the node's first row are made without the timeout: on a
+    // slow server either can take longer than it.
+    PostgresStore::with_pool_size(&dsn, table.clone(), 1)
+        .unwrap()
+        .allocate_and_insert_originated(&row("t-1", node))
+        .unwrap();
+    // Long enough for the store's own statements on a slow server; the
+    // insert waiting on the held lock still runs past it.
+    let timed = with_param(&dsn, &format!("application_name={app}&options=-c%20statement_timeout%3D2000"));
     // One connection, so the same one is checked before and after.
     let store = PostgresStore::with_pool_size(&timed, table, 1).unwrap();
-    store.allocate_and_insert_originated(&row("t-1", node)).unwrap();
     let before = pids(&dsn, &app);
     assert_eq!(before.len(), 1);
 
