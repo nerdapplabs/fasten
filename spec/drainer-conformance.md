@@ -15,9 +15,10 @@ backoff on insert failures, and sys events that report its state.
   the implementation.
 - Python, Go, C++ and Swift bind to it over FFI (ctypes, cgo,
   `extern "C"`, a Swift C module).
-- Rust implements it natively and is the reference implementation.
 - JS drains through fasten-core's pull-mode queues (§11), its store in
   JS.
+- Rust links fasten-core as a crate and runs its queues (§11) over its own
+  stores, called on fasten-core's drain thread.
 
 This document is the single source of truth for the externally visible
 drainer contract. Where an SDK differs from it, the spec wins.
