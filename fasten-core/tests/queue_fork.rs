@@ -94,14 +94,15 @@ fn row_json(id: &str) -> String {
     serde_json::to_string(&Row { id: id.into(), ..Row::default() }).unwrap()
 }
 
-/// Waits for `pid`, killing it after 10 s; its exit code, or -1 if it hung.
+/// Waits for `pid`, killing it after 10 s; its exit code, or -1 if it hung
+/// or a signal ended it.
 fn exit_code(pid: c_int) -> c_int {
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut status: c_int = 0;
     loop {
         // SAFETY: pid is this process's child.
         if unsafe { waitpid(pid, &mut status, WNOHANG) } == pid {
-            return (status >> 8) & 0xff;
+            return if status & 0x7f == 0 { (status >> 8) & 0xff } else { -1 };
         }
         if Instant::now() > deadline {
             unsafe {
@@ -158,7 +159,7 @@ fn a_child_refuses_the_queues_it_inherits_and_the_parent_keeps_them() {
         let code = child_checks(&q);
         unsafe { _exit(code) }
     }
-    assert_eq!(exit_code(pid), 0, "the child's check of that number failed (-1: it hung)");
+    assert_eq!(exit_code(pid), 0, "the child's check of that number failed (-1: it hung or crashed)");
     assert_eq!(q.submit(&row_json("evt-parent")).unwrap(), Submitted::Queued);
     match q.next(Duration::from_secs(2)).unwrap() {
         Item::Insert { row, .. } => assert!(row.contains("evt-parent"), "{row}"),
