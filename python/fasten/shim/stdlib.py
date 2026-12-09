@@ -11,9 +11,10 @@ Go's equivalent is ``fasten.NewSlogHandler``.
 """
 from __future__ import annotations
 
+import json
 import logging
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable
 
 from ..canonical_ts import canonical_ts
 
@@ -23,11 +24,46 @@ from ..canonical_ts import canonical_ts
 _FASTEN_RECORD_TAG = "_fasten_internal"
 
 
+# fasten-core's longest envelope text, in code points.
+_ENVELOPE_TEXT_MAX = 256
+
+
+def _is_marker(value: Any) -> bool:
+    return isinstance(value, dict) and (value.get("_truncated") is True
+                                        or value.get("_redact_failed") is True)
+
+
+def _keep_envelope(redact: Callable[[Any], Any], row: dict[str, Any]) -> Any:
+    """``redact(row)``; when that is a marker, the sys envelope fields go
+    back beside it, each redacted on its own, as fasten-core keeps them for
+    a ``fasten.Redactor``: a scalar, text cut to 256 code points, and an
+    event that cannot be kept as ``"<truncated>"``."""
+    out = redact(row)
+    if not _is_marker(out):
+        return out
+    from .. import core_ffi
+    from ..transport.stdout import SYS_ENVELOPE
+    head: dict[str, Any] = {}
+    for key in SYS_ENVELOPE:
+        if key not in row or key in out:
+            continue
+        value = redact({key: row[key]})
+        v = value.get(key, ()) if isinstance(value, dict) and not _is_marker(value) else ()
+        if isinstance(v, str):
+            head[key] = v[:_ENVELOPE_TEXT_MAX]
+        elif v is None or isinstance(v, (bool, int, float)):
+            head[key] = v
+        elif key == "event":
+            head[key] = json.loads(core_ffi.redact_marker("truncated"))
+    return {**head, **out}
+
+
 class LoggingHandler(logging.Handler):
     """Push stdlib log records to fasten's sys stream. Writes nothing to
     stdout; other handlers keep doing that. Does nothing before init().
     Records are redacted with ``redactor``, or ``fasten.redactor()`` when
-    none is given."""
+    none is given. A record over the size cap keeps its sys envelope beside
+    the marker with either."""
 
     def __init__(self, level: int = logging.NOTSET, redactor: Any = None) -> None:
         super().__init__(level)
@@ -89,8 +125,11 @@ class LoggingHandler(logging.Handler):
 
             # Apply redaction to scrub secrets from any extras, keeping the
             # line's envelope when the row is over the size cap.
-            from ..transport.stdout import SYS_ENVELOPE, redact_keeping_envelope
-            row = redact_keeping_envelope((self._redactor or _redactor()).redact, row, SYS_ENVELOPE)
+            redactor = self._redactor or _redactor()
+            if hasattr(redactor, "_redact"):
+                row = redactor._redact(row, "sys")
+            else:   # a redactor of the caller's own
+                row = _keep_envelope(redactor.redact, row)
 
             transport.push_syslog(row)
         except Exception:

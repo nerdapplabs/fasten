@@ -15,6 +15,8 @@ backoff on insert failures, and sys events that report its state.
   the implementation.
 - Python, Go, C++ and Swift bind to it over FFI (ctypes, cgo,
   `extern "C"`, a Swift C module).
+  Python opens its queues in pull mode (§11): its stores are Python
+  objects, called on a Python pump thread.
 - JS drains through fasten-core's pull-mode queues (§11), its store in
   JS.
 - Rust links fasten-core as a crate and runs its queues (§11) over its own
@@ -132,7 +134,7 @@ with `"rejected": true`, §11). Where
 they differ:
 
 - Python also takes any DB-API `DataError` or `IntegrityError` as a
-  rejected row, whatever its SQLSTATE.
+  rejected row, whatever its SQLSTATE, and settles it with `rejected`.
 - fasten-core also dead-letters a row with its own `monotonic_seq` when
   another row holds that seq on its node.
 
@@ -193,11 +195,7 @@ store error's name (its class name when it has none, or when a custom
 store's driver names it a bare `error`), which it settles each insert
 with, and `TimeoutError` in place of `stop_timeout`; the Rust SDK
 records the variant of its error, such as
-`AuditStoreInsert` or `AuditStoreRejected`. Python
-drains through fasten-core over the C ABI, where the insert callback returns
-only a code, so its events carry fasten-core's `insert callback returned
-non-zero rc=<n>` in place of a type; the exception itself goes to its own
-logger, redacted. Swift settles each insert of its fasten-core queue (§11)
+`AuditStoreInsert` or `AuditStoreRejected`. Swift settles each insert of its fasten-core queue (§11)
 with the error's type name, such as `FastenError` or `RowRejectedError`,
 and writes the message to stderr, redacted.
 Go drains through a fasten-core queue
@@ -209,6 +207,9 @@ inline carries the Go type of the store's error, such as
 C++ drains through a pull-mode queue (§11) and settles a failed insert
 with no type, so its events carry `RowRejected` for a row its sink refuses
 and `Store` otherwise.
+Python settles each insert of its pull-mode queue with the exception's
+class name as `error_type`, so its events carry that type, and logs the
+exception itself, redacted.
 
 **`audit_drain_failed` fields:**
 
@@ -666,7 +667,8 @@ would wait for it.
 
 **Refused submits.** A queue refuses a row while it is closing and, in pull
 mode, when it is full in `block` mode and the caller is the pump thread,
-which the drainer is waiting on. The row gets `audit_drain_abandoned` with
+which the drainer is waiting on: the last thread to call
+`fasten_queue_next` on the queue. The row gets `audit_drain_abandoned` with
 reason `drainer_stopped` or `queue_full_on_pump_thread`. Over a core store
 fasten-core then stores it inline: `audit_drain_stored_inline`, or
 `audit_sync_fallback_failed` when that fails. In pull mode the submit

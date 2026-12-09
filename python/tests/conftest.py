@@ -66,16 +66,15 @@ def register_test_codes():
 
 
 def sync_core_registry():
-    """Make fasten-core's registry hold exactly the programmatic codes in
-    _registry. Core refuses a code it already holds and checks catalog files
-    against it, so a code dropped from _registry alone would stay there."""
+    """Make fasten-core's registry hold exactly the codes in _registry, all
+    as registered codes; no catalog file may be loaded. Core refuses a code
+    it already holds, so a code dropped from _registry alone would stay
+    there."""
     from fasten import core_ffi
     from fasten.codes import _meta_to_dict, _registry
-    from fasten.codes_yaml import _yaml_codes
     by_domain: dict = {}
     for name, meta in _registry.items():
-        if name not in _yaml_codes:
-            by_domain.setdefault(meta.domain, {})[name] = _meta_to_dict(name, meta)
+        by_domain.setdefault(meta.domain, {})[name] = _meta_to_dict(name, meta)
     core_ffi.registry_clear()
     for domain, codes in by_domain.items():
         core_ffi.register_codes(domain, json.dumps(codes))

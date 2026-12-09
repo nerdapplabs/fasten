@@ -72,6 +72,28 @@ def test_numbers_kept_without_check_numbers():
     }
 
 
+def test_a_bare_redactor_takes_every_setting_from_the_environment(monkeypatch):
+    import fasten
+    monkeypatch.setenv("FASTEN_REDACT_KEYS", "acct")
+    monkeypatch.setenv("FASTEN_REDACT_REPLACEMENT", "[X]")
+    monkeypatch.setenv("FASTEN_REDACT_NUMBERS", "1")
+    value = {"acct": "a-1", "card": 4111111111111111}
+    want = {"acct": "[X]", "card": "***CC***"}
+    assert Redactor().redact(value) == want
+    assert fasten.redactor().redact(value) == want
+    assert Redactor(replacement="<r>", check_numbers=False).redact(value) == {
+        "acct": "<r>", "card": 4111111111111111}
+
+
+def test_with_extra_keys_keeps_the_environments_keys(monkeypatch):
+    monkeypatch.setenv("FASTEN_REDACT_KEYS", "private_field")
+    value = {"private_field": "p", "another": "a", "kept": "k"}
+    want = {"private_field": "***", "another": "***", "kept": "k"}
+    assert Redactor().with_extra_keys(["another"]).redact(value) == want
+    assert Redactor(extra_keys=["kept"]).with_extra_keys(["another"]).redact(value) == {
+        "private_field": "p", "another": "***", "kept": "***"}
+
+
 def test_redact_numbers_env_and_argument(monkeypatch):
     from fasten.engine import Engine
     e = Engine()

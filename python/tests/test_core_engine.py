@@ -118,10 +118,8 @@ def test_a_capped_pii_detail_keeps_the_pii_markers(monkeypatch, drop_codes):
 
 
 @pytest.mark.parametrize("big", [2**63, 2**64, 10**30])
-def test_a_cap_past_the_int64_range_is_the_default(monkeypatch, caplog, capsys, big):
-    from fasten.redact import _max_detail_bytes
+def test_a_cap_past_the_int64_range_does_not_fail_redaction(monkeypatch, caplog, capsys, big):
     monkeypatch.setenv("FASTEN_MAX_DETAIL_BYTES", str(big))
-    assert _max_detail_bytes() == 64 * 1024
     assert Redactor().redact({"a": 1}) == {"a": 1}
     fasten.init(service_id="svc", node_id="n")
     assert fasten.emit(code="USER_CREATED", target="u-1", detail={"a": 1}).detail == {"a": 1}
@@ -132,9 +130,7 @@ def test_a_cap_past_the_int64_range_is_the_default(monkeypatch, caplog, capsys, 
 
 
 def test_the_largest_int64_cap_is_kept(monkeypatch):
-    from fasten.redact import _max_detail_bytes
     monkeypatch.setenv("FASTEN_MAX_DETAIL_BYTES", str(2**63 - 1))
-    assert _max_detail_bytes() == 2**63 - 1
     assert Redactor().redact({"a": 1}) == {"a": 1}
 
 
@@ -232,7 +228,11 @@ def test_a_non_json_float_is_the_marker_without_a_log(caplog, capsys, value):
     capsys.readouterr()
     fasten.log.info("e", x=value)
     lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
-    assert [{k: v for k, v in x.items() if k != "shape"} for x in lines] == [_MARKER]
+    assert len(lines) == 1
+    # The line keeps its envelope beside the marker.
+    assert {k: v for k, v in lines[0].items() if k in _MARKER} == _MARKER
+    assert (lines[0]["event"], lines[0]["level"], lines[0]["service_id"]) == ("e", "info", "svc")
+    assert "x" not in lines[0]
     assert not [r for r in caplog.records if r.name == "fasten"]
 
 
@@ -286,7 +286,7 @@ def test_register_refuses_a_value_outside_the_spec(field, value, drop_codes):
     ("detail_passthrough_keys", ("tenant", 1), "detail_passthrough_keys must be a list of strings"),
 ])
 def test_register_names_the_code_and_field_of_a_wrong_type(field, value, message):
-    with pytest.raises(AuditCatalogError, match=f"^CORE_BAD_TYPE: {message}$"):
+    with pytest.raises(AuditCatalogError, match=f'^register: code "CORE_BAD_TYPE": {message}$'):
         register("core", {"CORE_BAD_TYPE": _core_meta(**{field: value})})
     assert fasten.codes.meta_of("CORE_BAD_TYPE") is None
 

@@ -113,13 +113,10 @@ def test_tui_sys_pane_shows_the_event_of_a_row_without_a_message(monkeypatch):
 def catalog(tmp_path, monkeypatch):
     """A catalog file, with the registry and yaml state restored after."""
     pytest.importorskip("yaml")
-    from fasten import codes_yaml
-    from fasten.codes import _registry
+    from fasten import codes_yaml, core_ffi
+    from fasten.codes import _apply, _lock
 
-    for name in ("_loaded_paths", "_yaml_codes", "_yaml_code_origins"):
-        saved = getattr(codes_yaml, name)
-        monkeypatch.setattr(codes_yaml, name, type(saved)(saved))
-    saved_registry = dict(_registry)
+    monkeypatch.setattr(codes_yaml, "_loaded_paths", list(codes_yaml._loaded_paths))
     p = tmp_path / "dumptest.codes.yaml"
     p.write_text(textwrap.dedent("""\
         domain: dumptest
@@ -132,8 +129,8 @@ def catalog(tmp_path, monkeypatch):
             description: Job finished
     """))
     yield p
-    _registry.clear()
-    _registry.update(saved_registry)
+    with _lock:
+        _apply(core_ffi.catalog_reload("[]"))
 
 
 def test_dump_prints_the_catalog_codes(catalog, capsys):

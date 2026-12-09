@@ -482,9 +482,56 @@ impl Drop for Queue {
     }
 }
 
-fn table() -> &'static Mutex<HashMap<u64, Arc<Queue>>> {
-    static TABLE: OnceLock<Mutex<HashMap<u64, Arc<Queue>>>> = OnceLock::new();
-    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+type Table = HashMap<u64, Arc<Queue>>;
+
+fn table() -> &'static Mutex<Table> {
+    static TABLE: OnceLock<Mutex<Table>> = OnceLock::new();
+    let mut fresh = false;
+    let table = TABLE.get_or_init(|| {
+        fresh = true;
+        Mutex::new(HashMap::new())
+    });
+    #[cfg(unix)]
+    if fresh {
+        fork::hold_table_across_fork();
+    }
+    table
+}
+
+/// A child forked while another thread held the table lock would inherit
+/// it locked, and its first queue call would wait forever. The forking
+/// thread holds the lock across `fork()` and lets go on both sides.
+#[cfg(unix)]
+mod fork {
+    use std::cell::RefCell;
+    use std::os::raw::c_int;
+    use std::sync::MutexGuard;
+
+    type Hook = Option<unsafe extern "C" fn()>;
+
+    extern "C" {
+        fn pthread_atfork(prepare: Hook, parent: Hook, child: Hook) -> c_int;
+    }
+
+    thread_local! {
+        static HELD: RefCell<Option<MutexGuard<'static, super::Table>>> = const { RefCell::new(None) };
+    }
+
+    unsafe extern "C" fn prepare() {
+        let guard = super::lock(super::table());
+        HELD.with(|h| *h.borrow_mut() = Some(guard));
+    }
+
+    unsafe extern "C" fn release() {
+        HELD.with(|h| drop(h.borrow_mut().take()));
+    }
+
+    pub(super) fn hold_table_across_fork() {
+        // SAFETY: the hooks are plain functions that live for the process.
+        unsafe {
+            pthread_atfork(Some(prepare), Some(release), Some(release));
+        }
+    }
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);

@@ -44,35 +44,28 @@ def fasten_yaml(tmp_path: Path) -> Path:
     return p
 
 
+def _drop_catalog_files():
+    from fasten import codes_yaml, core_ffi
+    from fasten.codes import _apply, _lock
+    codes_yaml._loaded_paths.clear()
+    with _lock:
+        _apply(core_ffi.catalog_reload("[]"))
+
+
 @pytest.fixture
 def clean_yaml_paths():
-    """Reset yaml-load state and FLEET_/EXTRA_ codes around a test.
+    """Drop loaded catalog files and FLEET_/EXTRA_ codes around a test.
     conftest's fresh_state does not touch the catalog."""
-    from fasten.codes_yaml import _loaded_paths, _yaml_codes, _yaml_code_origins
-    saved_paths = list(_loaded_paths)
-    saved_yaml_codes = set(_yaml_codes)
-    saved_origins = dict(_yaml_code_origins)
+    _drop_catalog_files()
     saved_registry = dict(_registry)
-    _loaded_paths.clear()
-    _yaml_codes.clear()
-    _yaml_code_origins.clear()
     for code in list(_registry):
         if code.startswith(("FLEET_", "EXTRA_")):
             del _registry[code]
     sync_core_registry()
     yield
-    _loaded_paths.clear()
-    _loaded_paths.extend(saved_paths)
-    _yaml_codes.clear()
-    _yaml_codes.update(saved_yaml_codes)
-    _yaml_code_origins.clear()
-    _yaml_code_origins.update(saved_origins)
-    for code in list(_registry):
-        if code.startswith(("FLEET_", "EXTRA_")):
-            del _registry[code]
-    for k, v in saved_registry.items():
-        if k not in _registry:
-            _registry[k] = v
+    _drop_catalog_files()
+    _registry.clear()
+    _registry.update(saved_registry)
     sync_core_registry()
 
 
@@ -293,12 +286,20 @@ def test_reload_no_op_without_load(clean_yaml_paths):
     reload()  # must not raise
 
 
-@pytest.mark.parametrize("value", ["null", "", "[1, true]", "tenant", "[tenant, 1.5]"])
-def test_load_passthrough_keys_null_empty_or_non_string(tmp_path, clean_yaml_paths, value):
+@pytest.mark.parametrize("value", ["[1, true]", "tenant", "[tenant, 1.5]"])
+def test_load_passthrough_keys_non_string(tmp_path, clean_yaml_paths, value):
     p = tmp_path / "bad.codes.yaml"
     p.write_text(f"domain: x\ncodes:\n  BAD_PASS:\n    detail_passthrough_keys: {value}\n")
     with pytest.raises(AuditCatalogError, match=_BAD_PASS):
         load(str(p))
+
+
+@pytest.mark.parametrize("value", ["null", ""])
+def test_load_passthrough_keys_null_is_absent(tmp_path, clean_yaml_paths, value):
+    p = tmp_path / "null.codes.yaml"
+    p.write_text(f"domain: x\ncodes:\n  NULL_PASS:\n    detail_passthrough_keys: {value}\n")
+    load(str(p))
+    assert registry()["NULL_PASS"].detail_passthrough_keys == ()
 
 
 def test_load_passthrough_keys_through_an_anchor(tmp_path, clean_yaml_paths):
@@ -389,37 +390,35 @@ def test_register_waits_for_the_registry_lock(clean_yaml_paths):
 def test_load_holds_the_lock_while_it_changes_the_registry(fasten_yaml, clean_yaml_paths, monkeypatch):
     import fasten.codes_yaml as cy
     from fasten.codes import _lock
-    held = []
+    held, real = [], cy._apply
 
-    class Spy(set):
-        def update(self, *args):
-            held.append(_held_by_another_thread(_lock))
-            super().update(*args)
+    def spy(result):
+        held.append(_held_by_another_thread(_lock))
+        real(result)
 
-    monkeypatch.setattr(cy, "_yaml_codes", Spy(cy._yaml_codes))
+    monkeypatch.setattr(cy, "_apply", spy)
     load(str(fasten_yaml))
     assert held == [True]
 
 
 def test_a_register_during_a_reload_is_kept(fasten_yaml, clean_yaml_paths, monkeypatch):
-    """reload() takes a snapshot of the registered codes, then swaps in the
-    new catalog. A register() that arrives in between waits for the swap,
-    so the snapshot cannot drop it."""
+    """reload() swaps in the new catalog under the registry lock. A
+    register() that arrives meanwhile waits for the swap, so the swap
+    cannot drop it."""
     import fasten.codes_yaml as cy
     from fasten.codes import meta_of, register
     load(str(fasten_yaml))
     code = _code("FLEET_MID_RELOAD")
-    started = []
+    started, real = [], cy._apply
 
-    class Spy(set):
-        def __contains__(self, key):
-            if not started:
-                started.append(_in_thread(lambda: register("fleet", {code: _meta()})))
-                started[0][0].join(0.1)
-                assert started[0][0].is_alive(), "register() did not wait for the swap"
-            return super().__contains__(key)
+    def spy(result):
+        if not started:
+            started.append(_in_thread(lambda: register("fleet", {code: _meta()})))
+            started[0][0].join(0.1)
+            assert started[0][0].is_alive(), "register() did not wait for the swap"
+        real(result)
 
-    monkeypatch.setattr(cy, "_yaml_codes", Spy(cy._yaml_codes))
+    monkeypatch.setattr(cy, "_apply", spy)
     reload()
     started[0][1]()
     assert meta_of(code) is not None
@@ -442,17 +441,17 @@ def test_a_load_during_a_reload_is_kept(fasten_yaml, tmp_path, clean_yaml_paths,
             severity: info
             description: Loaded while a reload parsed
     """))
-    real_build = cy._build_registry_from_paths
+    real_parse = cy._parse
     first, started = [True], []
 
-    def build(paths):
+    def parse(path):
         if first:  # the reload's parse
             first.clear()
             started.append(_in_thread(lambda: load(str(extra))))
             started[0][0].join(0.1)
-        return real_build(paths)
+        return real_parse(path)
 
-    monkeypatch.setattr(cy, "_build_registry_from_paths", build)
+    monkeypatch.setattr(cy, "_parse", parse)
     reload()
     started[0][1]()
     assert meta_of("EXTRA_ADDED_MID_RELOAD") is not None
@@ -461,11 +460,12 @@ def test_a_load_during_a_reload_is_kept(fasten_yaml, tmp_path, clean_yaml_paths,
 
 
 def test_register_refuses_a_code_loaded_from_yaml(fasten_yaml, clean_yaml_paths):
-    """Yaml codes are not in fasten-core, so it would accept one; a reload
-    would then put the yaml entry back over it."""
+    """Every code has one source: a register() of a code a catalog file
+    gave is refused, naming the file."""
     from fasten.codes import meta_of, register
     load(str(fasten_yaml))
-    with pytest.raises(AuditCatalogError, match="already loaded from a catalog file"):
+    with pytest.raises(AuditCatalogError, match=r'duplicate code "FLEET_NODE_REGISTERED" '
+                                               r'\(already loaded from .*fleet\.codes\.yaml\)'):
         register("fleet", {"FLEET_NODE_REGISTERED": _meta()})
     assert meta_of("FLEET_NODE_REGISTERED").emitter == "fleet-service"
 
@@ -567,18 +567,18 @@ def _run_with_handler(fn, fasten_yaml, monkeypatch, handler):
     rather than hangs if fn() never returns."""
     import threading
     import fasten.codes_yaml as cy
-    real = cy._build_registry_from_paths
+    real = cy._parse
     fired = []
 
-    def parse(paths):
-        out = real(paths)
+    def parse(path):
+        out = real(path)
         if not fired:
             fired.append(True)
             fasten_yaml.write_text(_NEWER)
             handler()
         return out
 
-    monkeypatch.setattr(cy, "_build_registry_from_paths", parse)
+    monkeypatch.setattr(cy, "_parse", parse)
     errors = []
 
     def run():
