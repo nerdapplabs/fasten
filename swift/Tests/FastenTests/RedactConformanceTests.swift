@@ -108,6 +108,7 @@ final class RedactConformanceTests: FastenTestCase {
     func testConformance() throws {
         let cases = try loadCases()
 
+        XCTAssertFalse(cases.isEmpty)
         for c in cases {
             let redactor = Redactor(checkNumbers: c.check_numbers ?? false)
             guard let input = c.input.value as? [String: Any] else {

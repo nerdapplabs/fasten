@@ -56,6 +56,6 @@ final class PublicAPITests: FastenTestCase {
         let dead = lines.named("audit_drain_dead_letter")
         XCTAssertEqual(dead.count, 1)
         XCTAssertEqual(dead.first?["attempt_count"] as? Int, 1)
-        XCTAssertEqual(dead.first?["last_error"] as? String, "insert callback returned non-zero rc=-1", "\(dead)")
+        XCTAssertEqual(dead.first?["last_error"] as? String, "RowRejectedError", "\(dead)")
     }
 }
