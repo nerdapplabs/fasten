@@ -1257,6 +1257,9 @@ fn route_doctor(ctx: &Ctx<'_>, tenant: Option<&str>) -> Value {
     } else {
         let queue = ctx.reader.engine.queue_stats().map_or(Value::Null, |q| {
             let mut v = serde_json::to_value(&q).unwrap_or(Value::Null);
+            if let Some(n) = ctx.reader.engine.queue_events_dropped() {
+                v["events_dropped"] = json!(n);
+            }
             // The type of the drainer's last error, without its message.
             if let Some(Value::String(e)) = v.get("last_error") {
                 let t = e.split(':').next().unwrap_or("").to_string();
