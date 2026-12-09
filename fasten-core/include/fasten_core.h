@@ -1859,6 +1859,14 @@ FastenErrorCode fasten_drainer_close_within(
  * call is safe from any thread, and a close on one thread never frees what
  * a call on another is using.
  *
+ * A queue belongs to the process that opened it. A child of fork()
+ * inherits the parent's queues without their drain threads, so in the
+ * child every fasten_queue_* call on an inherited id is
+ * FASTEN_ERR_DRAINER_STOPPED and leaves the queue untouched, and an
+ * inherited replaces_id is ignored. The parent's queues are unaffected. A
+ * child that audits opens a queue of its own; fasten_queue_open() is safe
+ * in a child forked while other threads were inside queue calls.
+ *
  * The outbox holds at most 10000 sys and stored items. Stored rows, and
  * sys lines that are errors, name rows or are
  * audit_drain_install_incomplete, are kept over other lines: past the
@@ -1894,8 +1902,9 @@ FastenErrorCode fasten_drainer_close_within(
  *                     this queue's pump gets audit_drain_install_incomplete
  *                     if it could not drain. Until then fasten_queue_flush()
  *                     and fasten_queue_close() on this queue cover it too.
- *                     An id that names no queue is ignored. The old queue's
- *                     pump keeps pumping it until it gets "closed".
+ *                     An id that names no queue in this process is
+ *                     ignored. The old queue's pump keeps pumping it until
+ *                     it gets "closed".
  * @param out_id       Non-null; set to the new queue's id.
  * @param out_err      Set on error; may be NULL.
  */

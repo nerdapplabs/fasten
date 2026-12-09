@@ -53,7 +53,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   A queue never calls back into the host: sys events, stored rows and
   inserts wait until the host's pump thread takes them with
   `fasten_queue_next`. A call on a closed or unknown id fails with
-  `FASTEN_ERR_DRAINER_STOPPED`.
+  `FASTEN_ERR_DRAINER_STOPPED`, as does a call in a forked child on a queue
+  its parent opened, so the child opens a queue of its own.
 - fasten-core: a pull-mode queue drains into a store in the host language.
   The pump writes each row and settles its token, and fasten-core keeps the
   retry, backoff, dead-letter and drain events. A settle with SQLSTATE
