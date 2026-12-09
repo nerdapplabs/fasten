@@ -58,14 +58,17 @@ def _rows(store):
 
 def _hold_first_insert(store):
     """Block the store's first insert until the returned event is set, so
-    the queue fills to a known depth."""
+    the queue fills to a known depth. Its ``entered`` event is set once that
+    insert is waiting."""
     gate, insert = threading.Event(), store.allocate_and_insert_originated
+    gate.entered = threading.Event()
     first = [True]
 
     def held(row):
         if first[0]:
             first[0] = False
-            assert gate.wait(5)
+            gate.entered.set()
+            assert gate.wait(30)
         return insert(row)
     store.allocate_and_insert_originated = held
     return gate
@@ -545,17 +548,27 @@ def test_v11_drain_state_events_fire_in_order(tmp_path):
     assert drain == ["audit_drain_failed", "audit_drain_degraded", "audit_drain_recovered"]
 
 
-def _block_a_submit(store, target):
-    """With the store's first insert held and the queue's one slot taken,
-    start an emit of ``target`` that waits in submit; return its thread."""
+def _block_a_submit(monkeypatch, gate, target):
+    """With the store's first insert held by ``gate`` and the queue's one
+    slot taken by it, start an emit of ``target`` and return its thread
+    once that emit has read the installed queue and is submitting to it.
+    Flushes give up at once, so a closer that starts next closes the queue
+    while the gate is still held, refusing the waiting submit."""
+    from fasten import core_ffi
+    submit, submitting = core_ffi.queue_submit, threading.Event()
+
+    def watched(qid, row_json):
+        if json.loads(row_json)["target"] == target:
+            submitting.set()
+        return submit(qid, row_json)
+    monkeypatch.setattr(core_ffi, "queue_submit", watched)
+    monkeypatch.setattr(core_ffi, "queue_flush", lambda qid, timeout_ms: False)
     fasten.emit(code="USER_CREATED", target="held")          # takes the only slot
+    assert gate.entered.wait(30)
     blocked = threading.Thread(target=fasten.emit,
                                kwargs={"code": "USER_CREATED", "target": target})
     blocked.start()
-    deadline = time.monotonic() + 5
-    while fasten.queue_stats()["depth"] < 1 and time.monotonic() < deadline:
-        time.sleep(0.005)
-    time.sleep(0.05)                # the second emit waits in submit for the slot
+    assert submitting.wait(30)
     return blocked
 
 
@@ -738,14 +751,15 @@ def test_concurrent_inits_retire_every_queue(tmp_path, monkeypatch):
     assert len(opened) == 4 and _default._queues == []
 
 
-def test_v12_row_refused_at_stop_is_stored_inline_and_reported_once(tmp_path):
+def test_v12_row_refused_at_stop_is_stored_inline_and_reported_once(tmp_path, monkeypatch):
     # Core refuses a row while the queue is closing: one
     # audit_drain_abandoned, and the settle of the emit's inline store
     # sends audit_drain_stored_inline.
+    monkeypatch.setattr(_default, "_reset_timeout", 30.0, raising=False)
     store = FlakyStore(str(tmp_path / "a.db"))
     gate = _hold_first_insert(store)
     _init(store, queue_capacity=1)
-    blocked = _block_a_submit(store, "blocked")
+    blocked = _block_a_submit(monkeypatch, gate, "blocked")
     closer = threading.Thread(target=_default._uninstall_queue)
     closer.start()
     blocked.join(timeout=10)        # refused once the close begins, and stored inline
@@ -1348,7 +1362,7 @@ def test_close_waits_for_a_lost_report_still_being_written(tmp_path, monkeypatch
     lost = [e["row_id"] for e in err if e.get("event") == "audit_drain_lost_at_stop"]
     assert sorted(lost) == sorted(r.id for r in rows)
 
-def test_close_returns_false_when_a_racing_emit_fails_inline(tmp_path):
+def test_close_returns_false_when_a_racing_emit_fails_inline(tmp_path, monkeypatch):
     # The queue refuses the row because close is stopping it, and the
     # inline store fails too.
     store = FlakyStore(str(tmp_path / "a.db"))
@@ -1361,9 +1375,9 @@ def test_close_returns_false_when_a_racing_emit_fails_inline(tmp_path):
         return held(row)
     store.allocate_and_insert_originated = insert
     _init(store, queue_capacity=1)
-    blocked = _block_a_submit(store, "racing")
+    blocked = _block_a_submit(monkeypatch, gate, "racing")
     result = []
-    closer = threading.Thread(target=lambda: result.append(fasten.close(timeout=5.0)))
+    closer = threading.Thread(target=lambda: result.append(fasten.close(timeout=30.0)))
     closer.start()
     blocked.join(timeout=10)        # refused once the close begins; its inline store fails
     assert not blocked.is_alive()
