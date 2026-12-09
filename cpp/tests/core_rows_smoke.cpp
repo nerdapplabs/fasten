@@ -1,6 +1,7 @@
-// Rows, ids, redaction options and catalog checks come from fasten-core:
-// fasten_row_build, fasten_mint_id, fasten_redact_opts and
-// fasten_catalog_validate. These check what the C++ SDK writes through them.
+// Rows, ids, redaction settings and catalog checks come from fasten-core:
+// fasten_row_build, fasten_mint_id, fasten_redact_config, fasten_redact_opts
+// and fasten_register_codes_ex. These check what the C++ SDK writes through
+// them.
 #include "fasten.hpp"
 
 #include <cassert>
@@ -19,7 +20,6 @@ std::vector<std::string> g_lines;
 void setup(const char* max_bytes = nullptr) {
     fasten::detail_::globals().reset_for_tests();
     fasten_registry_clear();
-    fasten::detail_::globals().registry.clear();
     if (max_bytes) setenv("FASTEN_MAX_DETAIL_BYTES", max_bytes, 1);
     else unsetenv("FASTEN_MAX_DETAIL_BYTES");
     fasten::Meta m;
@@ -134,11 +134,11 @@ void oversize_pii_detail_keeps_pii_markers() {
     std::cout << "oversize pii detail keeps pii markers: PASS\n";
 }
 
-// A FASTEN_MAX_DETAIL_BYTES that is junk, negative, zero or past int64 gives
+// A FASTEN_MAX_DETAIL_BYTES that is junk, negative, zero or past u64 gives
 // the 64 KiB default and breaks neither emit nor log lines.
 void bad_cap_values_give_the_default() {
     for (const char* v : {"junk", "-5", "0", "99999999999999999999", "18446744073709551616",
-                          "9223372036854775808", "12abc", ""}) {
+                          "12abc", "64k", ""}) {
         setup(v);
         auto small = fasten::emit("USER_CREATED", fasten::target("u-1"),
             fasten::detail({{"plan", "pro"}}));
@@ -157,6 +157,10 @@ void bad_cap_values_give_the_default() {
     row = fasten::emit("USER_CREATED", fasten::target("u-1"),
         fasten::detail({{"blob", std::string(200, 'x')}}));
     assert(row.detail["blob"] == std::string(200, 'x'));
+    setup("18446744073709551615");
+    row = fasten::emit("USER_CREATED", fasten::target("u-1"),
+        fasten::detail({{"blob", std::string(70 * 1024, 'x')}}));
+    assert(row.detail["blob"] == std::string(70 * 1024, 'x'));
     unsetenv("FASTEN_MAX_DETAIL_BYTES");
     std::cout << "bad cap values give the default: PASS\n";
 }
@@ -217,7 +221,12 @@ void log_message_is_redacted_and_capped() {
     setup("64");
     fasten::log::info(std::string(200, 'e'));
     assert(member(last_line(), "event") == "\"<truncated>\"");
+    assert(member(last_line(), "_truncated") == "true");
     assert(fasten::query_syslog(1)[0]["event"] == "<truncated>");
+    // Under 256 code points and the cap on its own, the message is kept
+    // beside the marker.
+    fasten::log::info("disk_full", {{"dump", std::string(200, 'd')}});
+    assert(member(last_line(), "event") == "\"disk_full\"");
     setup();
     const std::string jwt =
         "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
@@ -227,48 +236,63 @@ void log_message_is_redacted_and_capped() {
     std::cout << "log message is redacted and capped: PASS\n";
 }
 
-// When core refuses the redaction options every value is replaced, and the
-// size cap still holds, on emit and on log lines.
-void refused_options_keep_the_cap() {
+// fasten-core checks the redaction settings when init() runs, so settings it
+// refuses fail init() instead of every redaction after it.
+void bad_redaction_settings_fail_init() {
     setup();
     fasten::detail_::globals().reset_for_tests();
-    setenv("FASTEN_MAX_DETAIL_BYTES", "64", 1);
-    g_lines.clear();
     fasten::Config c{"svc", "node", ""};
     c.audit_store_failure_strategy = "raise";
-    c.output = [](const std::string& line) { g_lines.push_back(line); };
-    // Too long for core's key pattern, so core refuses every redaction.
+    // Too long for core's key pattern.
     c.extra_redact_keys = {std::string(200000, 'k')};
-    fasten::init(c);
-    const std::string big(200, 'K');
+    bool threw = false;
+    try {
+        fasten::init(c);
+    } catch (const fasten::InitError& e) {
+        threw = std::string(e.what()).find("redaction settings") != std::string::npos;
+    }
+    assert(threw);
+    setenv("FASTEN_REDACT_KEYS", "acct,\xff", 1);
+    threw = false;
+    try {
+        fasten::init(fasten::Config{"svc", "node", ""});
+    } catch (const fasten::InitError& e) {
+        threw = std::string(e.what()).find("FASTEN_REDACT_KEYS") != std::string::npos;
+    }
+    unsetenv("FASTEN_REDACT_KEYS");
+    assert(threw);
+    std::cout << "bad redaction settings fail init: PASS\n";
+}
 
-    auto row = fasten::emit("USER_CREATED", fasten::target("u-1"), fasten::detail({{big, "v"}}));
-    assert(row.detail["_truncated"] == "true");
-    assert(last_line().find(big) == std::string::npos);
-    row = fasten::emit("USER_CREATED", fasten::target("u-1"), fasten::detail({{"plan", "pro"}}));
-    assert(row.detail["plan"] == fasten::kRedactReplacement);
-
-    fasten::log::info("tick", {{big, "v"}});
-    assert(member(last_line(), "_truncated") == "true");
-    assert(last_line().find(big) == std::string::npos);
-
-    // Replaced, the message is under the cap.
-    assert(fasten::detail_::redact_event_(big) == fasten::kRedactReplacement);
-    unsetenv("FASTEN_MAX_DETAIL_BYTES");
-    std::cout << "refused options keep the cap: PASS\n";
+// Core fails a redaction with checked settings only on an internal fault;
+// the object is then the unredactable marker, and redact_failed goes to the
+// sys stream.
+void core_error_gives_the_unredactable_marker() {
+    setup();
+    const std::string out = fasten::detail_::redact_object_(
+        "{\"password\":\"hunter2\"}", "{\"not_an_option\":true}");
+    assert(out == "{\"_redact_failed\":true,\"_summary\":\"<unredactable>\"}");
+    bool logged = false;
+    for (auto& r : fasten::query_syslog(10)) {
+        if (r["event"] == "redact_failed" && r["error_type"] == "bad_json") logged = true;
+    }
+    assert(logged);
+    std::cout << "core error gives the unredactable marker: PASS\n";
 }
 
 // Audit details are redacted with core's detail depth, one level stricter
 // than other JSON, since a detail sits one level down inside its row.
 void detail_depth_limit() {
     setup();
-    const auto& cfg = fasten::detail_::globals().redaction();
+    const std::string opts = fasten::detail_::globals().redact_options(false);
+    // The sys options have no detail depth.
+    const std::string sys_opts = fasten::detail_::globals().redact_options(true);
     const auto run = [&](int depth, bool detail) {
         const std::string in = std::string(depth, '[') + std::string(depth, ']');
         char* out = nullptr;
         char* err = nullptr;
         const int32_t rc = fasten_redact_opts(("{\"a\":" + in + "}").c_str(),
-            fasten::detail_::redact_options_json_(cfg, detail).c_str(), &out, &err);
+            (detail ? opts : sys_opts).c_str(), &out, &err);
         fasten::detail_::take_core_str_(err);
         assert(rc == 0);
         return fasten::detail_::take_core_str_(out);
@@ -347,7 +371,8 @@ int main() {
     oversize_log_line_keeps_its_envelope();
     oversize_log_line_is_redacted_whole();
     log_message_is_redacted_and_capped();
-    refused_options_keep_the_cap();
+    bad_redaction_settings_fail_init();
+    core_error_gives_the_unredactable_marker();
     detail_depth_limit();
     ids_come_from_core();
     catalog_refusals();

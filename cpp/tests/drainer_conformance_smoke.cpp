@@ -25,7 +25,6 @@ using std::chrono::milliseconds;
 void reset_state() {
     fasten::detail_::globals().reset_for_tests();
     fasten_registry_clear();
-    fasten::detail_::globals().registry.clear();
     fasten::Meta m;
     m.domain = "user"; m.category = "account"; m.action = "create";
     m.severity = fasten::Sev::Info; m.description = "x"; m.emitter = "t";
@@ -78,6 +77,18 @@ bool syslog_has(const std::string& event) {
         if (it != r.end() && it->second == event) return true;
     }
     return false;
+}
+
+// The queue's pump thread passes on core's sys events after the call that
+// caused them returns, so a test waits for them before it reads stderr.
+void await_events(std::initializer_list<const char*> events) {
+    const auto deadline = std::chrono::steady_clock::now() + milliseconds(3000);
+    for (const char* e : events) {
+        while (!syslog_has(e) && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(milliseconds(5));
+        }
+    }
+    std::this_thread::sleep_for(milliseconds(50));
 }
 
 void v1_happy_path() {
@@ -214,6 +225,7 @@ void v10_dead_letter() {
     emit_one();
     fasten::flush(milliseconds(2000));
     auto s = fasten::queue_stats();
+    await_events({"audit_drain_dead_letter"});
     auto out = err.stop();
     assert(s->dead_lettered_total == 1);
     assert(s->depth == 0);
@@ -235,6 +247,7 @@ void v11_events_in_order() {
     fasten::init(c);
     emit_one();
     fasten::flush(milliseconds(5000));
+    await_events({"audit_drain_failed", "audit_drain_degraded", "audit_drain_recovered"});
     auto out = err.stop();
     assert(count(out, "audit_drain_failed") == 1);
     assert(count(out, "audit_drain_degraded") == 1);
@@ -246,43 +259,61 @@ void v11_events_in_order() {
     std::cout << "V-11: PASS\n";
 }
 
-// A put() on a drainer that has been shut down (an emit that took it before a
-// re-init swapped it out) is reported, not dropped.
+const char* kQueueConfig = "{\"capacity\":10,\"retry_initial_ms\":10,"
+                           "\"retry_max_ms\":50,\"retry_jitter\":false}";
+
+// A queue that has closed takes no row and reports nothing (spec §11): the
+// caller stores the row itself.
 void v12_abandoned_after_stop() {
     reset_state();
     fasten::init(cfg("raise"));
-    fasten::detail_::CFastenDrainer d([](const fasten::Row&) {}, 10,
-        milliseconds(10), milliseconds(50), false);
-    d.shutdown(milliseconds(1000));
+    fasten::detail_::Queue d([](const fasten::Row&) {}, nullptr, kQueueConfig, 0);
+    d.close(milliseconds(1000));
     fasten::Row row;
     row.id = "evt-abandoned";
     Stderr err; err.start();
     assert(!d.put(row));
-    err.stop();
-    bool found = false;
-    for (auto& r : fasten::query_syslog(100)) {
-        if (r["event"] == "audit_drain_abandoned" && r["row_id"] == "evt-abandoned") found = true;
-    }
-    assert(found);
+    const std::string out = err.stop();
+    assert(count(out, "audit_drain_abandoned") == 0);
     std::cout << "V-12: PASS\n";
 }
 
-// An emit that still holds a drainer a re-init has stopped stores its row
-// synchronously, and the refusal is reported once, followed by the inline store.
+// An emit while the queue is closing has its row refused and stored
+// synchronously: the refusal is reported once, followed by the inline store.
 void refused_row_is_stored_synchronously() {
     reset_state();
+    std::mutex mu;
     std::vector<std::string> stored;
-    fasten::set_audit_sink([&](const fasten::Row& r) { stored.push_back(r.target); });
+    std::atomic<bool> held{false}, release{false};
+    fasten::set_audit_sink([&](const fasten::Row& r) {
+        if (r.target == "u-held") {
+            held = true;
+            while (!release) std::this_thread::sleep_for(milliseconds(5));
+        }
+        std::lock_guard<std::mutex> lk(mu);
+        stored.push_back(r.target);
+    });
     fasten::init(cfg("queue"));
+    Stderr err; err.start();
+    emit_one("u-held");
+    while (!held) std::this_thread::sleep_for(milliseconds(5));
+    std::shared_ptr<fasten::detail_::Queue> q;
     {
         auto& g = fasten::detail_::globals();
         std::lock_guard<std::mutex> lk(g.drainer_mu);
-        g.drainer->shutdown(milliseconds(1000));
+        q = g.drainer;
     }
-    Stderr err; err.start();
+    std::thread closer([&] { q->close(milliseconds(5000)); });
+    std::this_thread::sleep_for(milliseconds(100));
     emit_one("u-refused");
+    release = true;
+    closer.join();
+    await_events({"audit_drain_abandoned", "audit_drain_stored_inline"});
     std::string out = err.stop();
-    assert(stored.size() == 1 && stored[0] == "u-refused");
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        assert(stored.size() == 2 && stored[0] == "u-refused" && stored[1] == "u-held");
+    }
     assert(count(out, "audit_drain_abandoned") == 1);
     assert(count(out, "audit_drain_stored_inline") == 1);
     assert(out.find("audit_drain_abandoned") < out.find("audit_drain_stored_inline"));
@@ -333,45 +364,51 @@ void within(milliseconds limit, Fn fn) {
 }
 
 // A put() blocked on a full queue during a store outage must not hold
-// shutdown() up: the core's close wakes it.
+// close() up: the core's close wakes it.
 void shutdown_with_a_put_blocked_on_a_full_queue() {
     reset_state();
     fasten::init(cfg("raise"));
-    fasten::detail_::CFastenDrainer d([](const fasten::Row&) {
+    fasten::detail_::Queue d([](const fasten::Row&) {
         throw std::runtime_error("down");
-    }, 1, milliseconds(10), milliseconds(50), false);
+    }, nullptr, "{\"capacity\":1,\"retry_initial_ms\":10,\"retry_max_ms\":50,\"retry_jitter\":false}", 0);
     fasten::Row a; a.id = "evt-a";
     fasten::Row b; b.id = "evt-b";
     Stderr err; err.start();
     d.put(a);
     std::thread blocked([&] { d.put(b); });
     std::this_thread::sleep_for(milliseconds(100));
-    within(milliseconds(3000), [&] { d.shutdown(milliseconds(1000)); });
+    within(milliseconds(3000), [&] { d.close(milliseconds(1000)); });
     blocked.join();
     err.stop();
     std::cout << "shutdown with a blocked put: PASS\n";
 }
 
-// A sink that puts a follow-up row while shutdown() drains the queue must not
-// deadlock it; that put is reported as abandoned.
+// A sink that puts a follow-up row while close() drains the queue must not
+// deadlock it; that put is refused and stored inline.
 void shutdown_with_a_sink_that_puts() {
     reset_state();
     fasten::init(cfg("raise"));
-    fasten::detail_::CFastenDrainer* self = nullptr;
-    fasten::detail_::CFastenDrainer d([&](const fasten::Row& r) {
+    fasten::detail_::Queue* self = nullptr;
+    std::atomic<int> follow_ups{0};
+    fasten::detail_::Queue d([&](const fasten::Row& r) {
         if (r.id == "evt-first") {
             std::this_thread::sleep_for(milliseconds(100));
             fasten::Row next; next.id = "evt-follow-up";
             self->put(next);
+        } else if (r.id == "evt-follow-up") {
+            ++follow_ups;
         }
-    }, 10, milliseconds(10), milliseconds(50), false);
+    }, nullptr, kQueueConfig, 0);
     self = &d;
     fasten::Row first; first.id = "evt-first";
     Stderr err; err.start();
     d.put(first);
     std::this_thread::sleep_for(milliseconds(20));
-    within(milliseconds(3000), [&] { d.shutdown(milliseconds(1000)); });
-    err.stop();
+    within(milliseconds(3000), [&] { d.close(milliseconds(1000)); });
+    await_events({"audit_drain_stored_inline"});
+    const std::string out = err.stop();
+    assert(follow_ups == 1);
+    assert(count(out, "audit_drain_stored_inline") == 1);
     std::cout << "shutdown with a re-entrant sink: PASS\n";
 }
 
@@ -454,6 +491,7 @@ void core_events_keep_json_types() {
     fasten::init(c);
     emit_one();
     fasten::flush(milliseconds(2000));
+    await_events({"audit_drain_dead_letter", "audit_drain_degraded"});
     auto out = err.stop();
     const auto dead = line_of(out, "audit_drain_dead_letter");
     const auto degraded = line_of(out, "audit_drain_degraded");
@@ -468,7 +506,8 @@ void core_events_keep_json_types() {
 void core_event_fields_are_redacted() {
     reset_state();
     fasten::init(cfg("raise"));
-    auto f = fasten::detail_::redact_json_fields_({
+    auto f = fasten::detail_::redact_sys_row_({
+        {"level", "\"info\""}, {"event", "\"audit_drain_failed\""},
         {"depth", "1"}, {"in_backoff_seconds", "0.25"}, {"flushed", "true"},
         {"row_id", "null"}, {"password", "\"hunter2\""}, {"row_ids", "[\"a\",\"b\"]"}});
     std::string line;
@@ -478,59 +517,31 @@ void core_event_fields_are_redacted() {
     assert(line.find("flushed=true;") != std::string::npos);
     assert(line.find("row_id=null;") != std::string::npos);
     assert(line.find("row_ids=[\"a\",\"b\"];") != std::string::npos);
+    assert(line.find("event=\"audit_drain_failed\";") != std::string::npos);
     assert(line.find("hunter2") == std::string::npos);
     std::cout << "core event fields are redacted: PASS\n";
 }
 
-// When the core fails (here, an extra key too long for its key pattern),
-// the fallback keeps true, false and null; numbers are replaced only when
-// the option checks them, as the core would.
-std::string fallback_fields(int redact_numbers) {
-    reset_state();
-    auto c = cfg("raise");
-    c.redact_numbers = redact_numbers;
-    c.extra_redact_keys = {std::string(200000, 'k')};
-    fasten::init(c);
-    const std::string deep = std::string(20, '[') + std::string(20, ']');
-    Stderr err; err.start();
-    auto f = fasten::detail_::redact_json_fields_({
-        {"rows", deep}, {"card", "4111111111111111"}, {"depth", "1"},
-        {"flushed", "true"}, {"row_id", "null"}, {"note", "\"x\""}});
-    err.stop();
-    std::string line;
-    for (auto& x : f) line += x.key + "=" + x.json + ";";
-    assert(line.find("flushed=true;") != std::string::npos);
-    assert(line.find("row_id=null;") != std::string::npos);
-    assert(line.find("note=\"***\";") != std::string::npos);
-    assert(line.find("[[") == std::string::npos);
-    return line;
-}
-
-// Fields nested deeper than the core reads become its unredactable marker,
-// with its JSON types.
+// Fields nested deeper than the core reads make the row its unredactable
+// marker, with its JSON types and its envelope put back.
 void core_event_fields_unredactable_marker() {
     reset_state();
     fasten::init(cfg("raise"));
     const std::string deep = std::string(200, '[') + std::string(200, ']');
-    auto f = fasten::detail_::redact_json_fields_({{"rows", deep}, {"flushed", "true"}});
+    auto f = fasten::detail_::redact_sys_row_({
+        {"level", "\"info\""}, {"event", "\"e\""}, {"rows", deep}, {"flushed", "true"}});
     std::string line;
     for (auto& x : f) line += x.key + "=" + x.json + ";";
-    assert(line == "_redact_failed=true;_summary=\"<unredactable>\";");
+    assert(line.find("_redact_failed=true;") != std::string::npos);
+    assert(line.find("_summary=\"<unredactable>\";") != std::string::npos);
+    assert(line.find("level=\"info\";") != std::string::npos);
+    assert(line.find("rows=") == std::string::npos);
+    assert(line.find("flushed=") == std::string::npos);
+    assert(fasten::detail_::redacted_event_(f) == "e");
     std::cout << "core event fields unredactable marker: PASS\n";
 }
 
-void core_event_fields_fallback_numbers() {
-    std::string line = fallback_fields(1);
-    assert(line.find("4111111111111111") == std::string::npos);
-    assert(line.find("card=\"***\";") != std::string::npos);
-    assert(line.find("depth=\"***\";") != std::string::npos);
-    line = fallback_fields(0);
-    assert(line.find("card=4111111111111111;") != std::string::npos);
-    assert(line.find("depth=1;") != std::string::npos);
-    std::cout << "core event fields fallback numbers: PASS\n";
-}
-
-// The sink's error text is redacted in the sys line.
+// The sys line names the sink's error type, never its message.
 void sync_fallback_error_is_redacted() {
     reset_state();
     const std::string jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1In0.c2lnbmF0dXJl";
@@ -544,6 +555,14 @@ void sync_fallback_error_is_redacted() {
     auto out = err.stop();
     assert(count(out, "audit_sync_fallback_failed") == 1);
     assert(out.find(jwt) == std::string::npos);
+    assert(out.find("insert failed") == std::string::npos);
+    assert(out.find("\"error_type\":\"Store\"") != std::string::npos);
+    fasten::set_audit_sink([](const fasten::Row&) { throw fasten::InsertRejected("id taken"); });
+    err.start();
+    emit_one();
+    out = err.stop();
+    assert(out.find("\"error_type\":\"RowRejected\"") != std::string::npos);
+    assert(out.find("id taken") == std::string::npos);
     for (auto& r : fasten::query_syslog(1000)) {
         for (auto& kv : r) assert(kv.second.find(jwt) == std::string::npos);
     }
@@ -560,8 +579,9 @@ void reinit_reports_unstored_rows() {
     Stderr err; err.start();
     fasten::init(c);
     emit_one();
-    // The old drainer's flush sees the row dead-lettered.
+    // The old queue's flush sees the row dead-lettered.
     fasten::init(cfg("queue"));
+    await_events({"audit_drain_install_incomplete"});
     auto out = err.stop();
     const auto line = line_of(out, "audit_drain_install_incomplete");
     assert(line.find("\"flushed\":true") != std::string::npos);
@@ -570,21 +590,21 @@ void reinit_reports_unstored_rows() {
     std::cout << "re-init reports unstored rows: PASS\n";
 }
 
-// A flush() while shutdown() is still making its last attempts waits for it,
+// A flush() while close() is still making its last attempts waits for it,
 // and returns false if it does not finish in time.
 void flush_during_shutdown_waits_for_close() {
     reset_state();
     fasten::init(cfg("raise"));
     std::atomic<bool> in_sink{false};
-    fasten::detail_::CFastenDrainer d([&](const fasten::Row&) {
+    fasten::detail_::Queue d([&](const fasten::Row&) {
         in_sink = true;
         std::this_thread::sleep_for(milliseconds(800));
-    }, 10, milliseconds(10), milliseconds(50), false);
+    }, nullptr, kQueueConfig, 0);
     fasten::Row a; a.id = "evt-a";
     d.put(a);
     while (!in_sink) std::this_thread::sleep_for(milliseconds(5));
-    std::thread stopper([&] { d.shutdown(milliseconds(1000)); });
-    while (!d.stopping()) std::this_thread::sleep_for(milliseconds(1));
+    std::thread stopper([&] { d.close(milliseconds(2000)); });
+    std::this_thread::sleep_for(milliseconds(20));
     bool early = d.flush(milliseconds(100));
     bool later = d.flush(milliseconds(3000));
     stopper.join();
@@ -617,7 +637,6 @@ int main() {
     zero_flush_with_idle_drainer();
     core_events_keep_json_types();
     core_event_fields_are_redacted();
-    core_event_fields_fallback_numbers();
     core_event_fields_unredactable_marker();
     sync_fallback_error_is_redacted();
     reinit_reports_unstored_rows();

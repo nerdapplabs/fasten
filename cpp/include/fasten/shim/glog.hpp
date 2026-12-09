@@ -58,11 +58,8 @@ public:
         std::string event(message, message_len);
         std::string logger_name = base_filename ? std::string(base_filename) : "glog";
 
-        fasten::Fields row;
-        row["event"]      = fasten::detail_::redact_event_(event);
-        row["level"]      = level_str;
-        row["logger"]     = logger_name;
-        fasten::detail_::push_sys_row(row);
+        fasten::detail_::push_sys_row(
+            fasten::detail_::redacted_log_row_(level_str, event, logger_name));
 
         detail_::sink_active = false;
     }

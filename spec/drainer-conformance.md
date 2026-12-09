@@ -125,7 +125,8 @@ store and store adapter, the Python drainer, and fasten-core's pull queues
 (§11), which the Go SDK settles, apply these rules, and so do the JS queue for a row its store refuses
 (`AuditRowRejectedError` or a SQLSTATE or SQLite code above, settled with
 `rejected`, `sqlstate` or `sqlite_code`, §11), the C++ drainer for a row its
-store or sink refuses (`InsertRejected`, returned the same way) and
+store or sink refuses (`InsertRejected`, settled with `"rejected": true` on its
+fasten-core queue, §11) and
 the Swift queue for a row its store refuses (`RowRejectedError`, settled
 with `"rejected": true`, §11). Where
 they differ:
@@ -192,10 +193,10 @@ store error's name (its class name when it has none, or when a custom
 store's driver names it a bare `error`), which it settles each insert
 with, and `TimeoutError` in place of `stop_timeout`; the Rust SDK
 records the variant of its error, such as
-`AuditStoreInsert` or `AuditStoreRejected`. Python and C++
-drain through fasten-core over the C ABI, where the insert callback returns
-only a code, so their events carry fasten-core's `insert callback returned
-non-zero rc=<n>` in place of a type; the exception itself goes to their own
+`AuditStoreInsert` or `AuditStoreRejected`. Python
+drains through fasten-core over the C ABI, where the insert callback returns
+only a code, so its events carry fasten-core's `insert callback returned
+non-zero rc=<n>` in place of a type; the exception itself goes to its own
 logger, redacted. Swift settles each insert of its fasten-core queue (§11)
 with the error's type name, such as `FastenError` or `RowRejectedError`,
 and writes the message to stderr, redacted.
@@ -205,6 +206,9 @@ such as `Sqlite`, `Postgres` or `StoreClosed`; over a Go store they carry
 `Store` or `RowRejected`, and `audit_sync_fallback_failed` for a row stored
 inline carries the Go type of the store's error, such as
 `*errors.errorString`.
+C++ drains through a pull-mode queue (§11) and settles a failed insert
+with no type, so its events carry `RowRejected` for a row its sink refuses
+and `Store` otherwise.
 
 **`audit_drain_failed` fields:**
 

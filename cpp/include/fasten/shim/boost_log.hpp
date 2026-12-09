@@ -68,11 +68,8 @@ public:
             }
         }
 
-        fasten::Fields row;
-        row["event"]  = fasten::detail_::redact_event_(formatted_message);
-        row["level"]      = level_str;
-        row["logger"]     = "boost_log";
-        fasten::detail_::push_sys_row(row);
+        fasten::detail_::push_sys_row(
+            fasten::detail_::redacted_log_row_(level_str, formatted_message, "boost_log"));
 
         detail_::sink_active = false;
     }
