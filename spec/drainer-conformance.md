@@ -1,7 +1,7 @@
 # Drainer conformance spec
 
-**Version:** 1.1  
-**Date:** 2026-05-14  
+**Version:** 1.2  
+**Date:** 2026-12-09  
 **Status:** Normative. All SDK drainer implementations MUST conform.
 
 ---
@@ -35,8 +35,10 @@ do not drift apart again unnoticed.
 **Queue.** A bounded in-memory FIFO of audit `Row` objects waiting to be
 inserted into the store.
 
-**Drainer thread.** One long-lived background thread (goroutine, Worker
-thread) that pops rows from the queue and calls `store.insert(row)`.
+**Drain thread.** fasten-core's long-lived background thread that takes
+rows from the queue and stores each one. Over a fasten-core store it calls
+the store itself; in pull mode the host's pump thread performs each insert
+and settles it (§11).
 
 **Slot.** One unit of capacity. A slot is _occupied_ from the moment
 `put()` acquires it until `store.insert` succeeds, or until the row is
@@ -74,7 +76,7 @@ emit()
   slot full   -> block until a slot is released
   slot free   -> acquire a slot, push the row onto the queue
 
-drainer thread
+drain thread
   pop row from queue
   store.insert(row)
     success                           -> _on_success(): release slot
@@ -123,7 +125,7 @@ which a retry can outlast. Connection and resource errors are retried too.
 Over the shared C ABI, an insert callback signals a rejected row by
 returning a negative code (`FASTEN_INSERT_REJECTED`); any positive code is
 retried as usual. fasten-core's native stores, the Rust SDK's Postgres
-store and store adapter, the Python drainer, and fasten-core's pull queues
+store and store adapter, Python's pull queue, and fasten-core's pull queues
 (§11), which the Go SDK settles, apply these rules, and so do the JS queue for a row its store refuses
 (`AuditRowRejectedError` or a SQLSTATE or SQLite code above, settled with
 `rejected`, `sqlstate` or `sqlite_code`, §11), the C++ drainer for a row its
@@ -142,13 +144,16 @@ they differ:
 
 ## §4 Sys-stream events
 
-All events MUST be written to **stderr**, not stdout. A slow stdout
-consumer would stall the drainer thread, the queue would fill, and every
-`emit()` would block.
-
 Events are JSON objects with `shape:"sys"`, the same shape as the
-structured log output. They are emitted through the `sys_log` callback
-passed in when the drainer is constructed.
+structured log output. A drainer on a store handle sends them to the
+`sys_log` callback passed to `fasten_drainer_start`, or to stderr without
+one. A queue (§11) puts them in its outbox, and the host's pump thread
+takes them and writes them.
+
+The SDKs MUST write them to **stderr**, not stdout: a slow stdout consumer
+would stall the thread writing them, the queue would fill, and every
+`emit()` would block. Swift is the documented exception: it writes its own
+events to stdout, and so to its `output` function.
 
 ### Capacity threshold events
 
@@ -180,7 +185,7 @@ early warning again. A dip into the 50 to 80 % band re-arms neither flag.
 | `audit_drain_recovered` | `info` | An insert succeeds after one or more failures |
 | `audit_drain_dead_letter` | `error` | A row uses up `max_attempts`, or the store rejects it (§3) |
 | `audit_drain_abandoned` | `error` | `put()` is called after the drainer has stopped |
-| `audit_drain_stop_slow` | `warn` | Joining the drainer thread at stop took longer than the stop timeout (§10) |
+| `audit_drain_stop_slow` | `warn` | Joining the drain thread at stop took longer than the stop timeout (§10) |
 | `audit_drain_install_incomplete` | `warn` | Re-install could not flush the old drainer in time, or rows it held were not stored (§10) |
 | `audit_drain_lost_at_stop` | `error` | Row not stored at shutdown (§10) |
 | `audit_drain_recovered_at_stop` | `info` | Rows the drainer still held at shutdown were stored after it stopped |
@@ -310,10 +315,11 @@ Each SDK can send these lines to an `output` function in place of stdout.
 A failed call is reported as a failed stdout write is, with two additions:
 Go and C++ say a panicking or throwing function once on stderr, and Python,
 JS and Rust say a failed sys or api line once on stderr. The function runs
-on the thread that wrote the line, which for a sealed line can be the
-drainer thread, so a slow one stalls the drainer as a slow stdout consumer
-would (§4), and an audit row emitted from it waits, once the queue is full,
-for the drainer that is running it. The function must not emit audit rows.
+on the thread that wrote the line, which for a sealed line is the SDK's
+pump or writer thread (§11), so a slow one stalls that thread as a slow
+stdout consumer would (§4). Except in Go, whose sealed line is written
+after the settle, the function must not emit audit rows: once the queue is
+full, a row emitted from it waits for the thread that is running it.
 In JS a returned promise that rejects is a failed call.
 
 ---
@@ -369,7 +375,7 @@ strategy is `raise`.
 
 These scenarios are the normative conformance corpus. Each SDK's test
 suite SHOULD cover all of them. The reference implementation is
-`python/tests/test_audit_queue.py`.
+`fasten-core/tests/queue.rs`.
 
 ### V-1 Happy path: queue mode drains within 1 second
 
@@ -570,7 +576,7 @@ first five delays are 100 ms, 200 ms, 400 ms, 800 ms and 1600 ms.
 2. Interrupt any backoff sleep in progress immediately.
 3. Drain the remaining queue entries with at most one attempt each. There
    is no retry on the shutdown path.
-4. Join the drainer thread. Where the thread may be inside a host store
+4. Join the drain thread. Where the thread may be inside a host store
    callback (the shared C ABI), the join has no timeout, since the host
    may release that callback once stop returns; if it takes longer than
    the stop timeout, emit `audit_drain_stop_slow`. Other implementations
@@ -627,6 +633,19 @@ taken, every token is settled, no refused submit is still storing its row
 inline, a queue this one replaced has finished retiring, and the drain
 thread has exited. Every call on an id that names no queue fails with
 `FASTEN_ERR_DRAINER_STOPPED`.
+
+**Pump.** While the queue is open, a pump keeps taking after a failed
+`fasten_queue_next`: it takes again after 100 ms and reports the failure
+on stderr at most once every 10 s, redacted, with the number of failures
+since the last report where the SDK counts them. Only
+`FASTEN_ERR_DRAINER_STOPPED` or a `closed` item ends the pump.
+
+**Fork.** A queue belongs to the process that opened it. A child of
+`fork()` inherits the parent's queues without their drain threads, so in
+the child every `fasten_queue_*` call on an inherited id fails with
+`FASTEN_ERR_DRAINER_STOPPED` and leaves the queue untouched, and an
+inherited `replaces_id` is ignored. The parent's queues are unaffected. A
+child that audits opens a queue of its own.
 
 **Outbox bound.** The outbox holds at most 10000 sys and stored items. A
 stored row, and a sys line that is an error, names rows (`row_id`,

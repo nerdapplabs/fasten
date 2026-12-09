@@ -244,6 +244,11 @@ _LOST_LINE_REPORT_INTERVAL_S = 60.0
 # wakes it for every item.
 _PUMP_WAIT_MS = 1000
 
+# How long the pump waits after a failure before it takes again, and how
+# often it logs a run of failures.
+_PUMP_RETRY_WAIT_S = 0.1
+_PUMP_REPORT_EVERY_S = 10.0
+
 
 def _rejects_row(exc: BaseException) -> bool:
     """The store refused the row itself, as only its Python type says:
@@ -1277,6 +1282,7 @@ class Engine:
         until it is closed. Only Python code runs on this thread, so a store
         call can hang through interpreter exit without a Rust frame on it."""
         wait_ms = 0
+        last_report: Optional[float] = None
         try:
             while True:
                 try:
@@ -1294,9 +1300,12 @@ class Engine:
                         return
                     self._handle(q, item, background=q.deadline is not None)
                 except Exception as e:  # noqa: BLE001  # the pump must keep pumping
-                    self._stdlib_logger.error("audit queue pump failed: %s",
-                                              describe_error(e, q.redactor))
-                    time.sleep(0.01)
+                    now = time.monotonic()
+                    if last_report is None or now - last_report >= _PUMP_REPORT_EVERY_S:
+                        last_report = now
+                        self._stdlib_logger.error("audit queue pump failed: %s",
+                                                  describe_error(e, q.redactor))
+                    time.sleep(_PUMP_RETRY_WAIT_S)
         finally:
             with self._queue_lock:
                 if q in self._queues:

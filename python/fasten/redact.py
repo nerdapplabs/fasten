@@ -16,7 +16,7 @@ import sys
 from typing import Any, Callable, Optional
 
 from . import core_ffi
-from .errors import describe_error as describe_error  # its import path before fasten.errors
+from .errors import describe_error as describe_error  # public: fasten.redact.describe_error
 from .errors import frames
 
 _noted_redact_failures: set[str] = set()

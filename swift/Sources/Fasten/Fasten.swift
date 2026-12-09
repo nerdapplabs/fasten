@@ -108,8 +108,8 @@ public enum Fasten {
     ///                `nil` writes to stdout.
     /// - Throws: `FastenError` when fasten-core refuses the redaction
     ///   settings in the environment (`FASTEN_REDACT_KEYS`,
-    ///   `FASTEN_REDACT_REPLACEMENT`, `FASTEN_REDACT_NUMBERS`), with
-    ///   nothing changed.
+    ///   `FASTEN_REDACT_REPLACEMENT`, `FASTEN_REDACT_NUMBERS`), or cannot
+    ///   open the `.queue` audit queue, with nothing changed.
     public static func configure(
         serviceID: String,
         nodeID: String,
@@ -127,7 +127,7 @@ public enum Fasten {
         } catch {
             throw FastenError("redaction settings from the environment refused: \(error.localizedDescription)")
         }
-        _defaultEngine.configure(
+        try _defaultEngine.configure(
             serviceID: serviceID, nodeID: nodeID, tenantID: tenantID,
             store: store, extraRedactKeys: extraRedactKeys,
             redactReplacement: redactReplacement, redactNumbers: redactNumbers,

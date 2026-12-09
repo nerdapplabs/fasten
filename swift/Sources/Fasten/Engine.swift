@@ -33,14 +33,14 @@ final class Engine: @unchecked Sendable {
         strategy: FailureStrategy = .queue,
         queueCapacity: Int = 500,
         output: (@Sendable (String) -> Void)? = nil
-    ) {
+    ) throws {
         // Spec §10: build the new queue and swap it in under the lock, so no
         // emit sees the slot empty. A new queue retires the one it replaces
         // in fasten-core, and its flush and close cover the old one.
         let current = lock.withLock { drainer }
         var next: QueueDrainer? = nil
         if strategy == .queue, let s = store {
-            next = QueueDrainer(
+            next = try QueueDrainer(
                 store:          s,
                 capacity:       queueCapacity,
                 tuning:         queueTuning,
@@ -49,7 +49,9 @@ final class Engine: @unchecked Sendable {
                     self?.log(level: level, event: event, fields: fields)
                 },
                 onStored: { [weak self] row in self?.writeSealed(row) },
-                onInsertError: { [weak self] row, error in self?.reportInsertError(row, error) }
+                onInsertError: { [weak self] row, error in self?.reportInsertError(row, error) },
+                onFlushError: { [weak self] error in self?.reportFlushError(error) },
+                onPumpError: { [weak self] error in self?.reportPumpError(error) }
             )
         }
         let (old, unstoredBefore): (QueueDrainer?, Int) = lock.withLock {
@@ -62,10 +64,9 @@ final class Engine: @unchecked Sendable {
                                       checkNumbers: redactNumbers)
             let old = drainer
             drainer = next
-            // Left to stop here: no new queue (or one that did not open),
-            // or a re-init on another thread swapped in a queue this one
-            // did not replace.
-            guard let old, next?.id ?? 0 == 0 || old !== current else { return (nil, 0) }
+            // Left to stop here: no new queue, or a re-init on another
+            // thread swapped in a queue this one did not replace.
+            guard let old, next == nil || old !== current else { return (nil, 0) }
             retiring.append(old)
             return (old, old.unstoredTotal ?? 0)
         }
@@ -146,6 +147,16 @@ final class Engine: @unchecked Sendable {
 
     // The store's message, which drainer events leave out (spec §4), to
     // stderr, redacted as a log line is: it can carry row values or a DSN.
+    private func reportFlushError(_ error: Error) {
+        let redactor = lock.withLock { self.redactor }
+        transport.warn("fasten: audit queue flush failed: \(redactor.redactText(describeError(error)))")
+    }
+
+    private func reportPumpError(_ error: Error) {
+        let redactor = lock.withLock { self.redactor }
+        transport.warn("fasten: audit queue pump failed: \(redactor.redactText(describeError(error)))")
+    }
+
     private func reportInsertError(_ row: AuditRow, _ error: Error) {
         let redactor = lock.withLock { self.redactor }
         transport.warn("fasten: audit row \(row.id) not stored: \(redactor.redactText(describeError(error)))")

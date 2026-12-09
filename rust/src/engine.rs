@@ -410,6 +410,12 @@ impl Engine {
             store_from_env(cfg.syslog_store.take(), env, "FASTEN_SYSLOG_DSN", &held.syslog, |dsn| {
                 crate::streams::open_stream_store("FASTEN_SYSLOG_DSN", dsn, "syslog")
             })?;
+        // Started before anything changes, so an init whose pump cannot
+        // start leaves the last one's queue and stores as they were.
+        let pump = match &audit_store {
+            Some(_) if strategy == "queue" => Some(spawn_pump(&cfg)?),
+            _ => None,
+        };
         let installs = held.installs.wrapping_add(1);
         *held = EnvStores { audit: audit_env, api: api_env, syslog: syslog_env, installs };
         cfg.audit_store = audit_store;
@@ -486,8 +492,8 @@ impl Engine {
             self.sys_event("error", "audit_chain_unavailable", serde_json::json!({ "reason": reason }));
         }
 
-        match store {
-            Some(s) if strategy == "queue" => self.install_queue(s, &cfg_stored, drainer_cfg),
+        match (store, pump) {
+            (Some(s), Some(pump)) => self.install_queue(s, &cfg_stored, drainer_cfg, &pump)?,
             _ => self.uninstall_drainer(),
         }
 
@@ -568,19 +574,18 @@ impl Engine {
     }
 
     /// Open a queue over `store` in place of the current one, which
-    /// fasten-core retires in the background, and start its pump.
-    fn install_queue(&self, store: Arc<dyn AuditStore>, cfg: &Config, drainer: DrainerConfig) {
+    /// fasten-core retires in the background, and hand it to `pump`.
+    fn install_queue(&self, store: Arc<dyn AuditStore>, cfg: &Config, drainer: DrainerConfig, pump: &PumpStart) -> Result<(), Error> {
         let backing = Backing::Core {
             store: Arc::new(SdkStoreAdapter(store, cfg.output.clone())),
             returns_rows: true,
         };
         let mut slot = self.queue.lock_or_recover();
-        let opened = Queue::open(backing, QueueConfig { drainer, notify_stored: false }, slot.take());
-        // Only a notify_stored misconfiguration fails; rows then go inline.
-        *slot = opened.ok();
-        if let Some(q) = slot.as_ref() {
-            spawn_pump(Arc::clone(q), cfg, Arc::clone(self.streams()), self.swallowed());
-        }
+        let q = Queue::open(backing, QueueConfig { drainer, notify_stored: false }, slot.clone())
+            .map_err(|e| Error::InvalidConfig(format!("fasten: the audit queue did not start: {e}")))?;
+        *slot = Some(Arc::clone(&q));
+        let _ = pump.send((q, Arc::clone(self.streams()), self.swallowed()));
+        Ok(())
     }
 
     /// Close the queue within 2 s. Rows emitted afterwards are inserted
@@ -816,10 +821,34 @@ impl Drop for Engine {
     }
 }
 
-/// Take a queue's items until it is closed: its sys events go to stderr and
-/// the sys stream as the engine's own do. The queue writes sealed lines
-/// itself, through the store adapter.
-fn spawn_pump(q: Arc<Queue>, cfg: &Config, streams: SharedStreams, swallowed: Arc<AtomicBool>) {
+/// What a pump thread waits for: the queue it takes items from, and where
+/// it writes them.
+type PumpStart = std::sync::mpsc::SyncSender<(Arc<Queue>, SharedStreams, Arc<AtomicBool>)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Makes the next pump on this thread fail to start, as when the OS
+    /// refuses a thread.
+    pub(crate) static PUMP_SPAWN_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Makes the first takes of the next pump started on this thread fail.
+    pub(crate) static PUMP_NEXT_FAILS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// What pumps did, by service: a take failed for a test (`"failed"`), the
+/// first take after those (`"taken"`), a failure reported (`"reported"`).
+#[cfg(test)]
+pub(crate) static PUMP_LOG: Mutex<Vec<(String, &'static str, std::time::Instant)>> = Mutex::new(Vec::new());
+
+/// How long a pump waits after a failed take before it takes again, and
+/// how often it reports a run of such failures.
+const PUMP_RETRY_WAIT: Duration = Duration::from_millis(100);
+const PUMP_REPORT_EVERY: Duration = Duration::from_secs(10);
+
+/// Start a pump thread that takes the items of the queue sent to it until
+/// that queue is closed: its sys events go to stderr and the sys stream as
+/// the engine's own do. The queue writes sealed lines itself, through the
+/// store adapter. With nothing sent the thread ends.
+fn spawn_pump(cfg: &Config) -> Result<PumpStart, Error> {
     // Only what a sys line reads, so the pump holds no store.
     let cfg = Config {
         service_id: cfg.service_id.clone(),
@@ -829,23 +858,90 @@ fn spawn_pump(q: Arc<Queue>, cfg: &Config, streams: SharedStreams, swallowed: Ar
         redact_numbers: cfg.redact_numbers,
         ..Default::default()
     };
-    let _ = std::thread::Builder::new().name("fasten-queue-pump".into()).spawn(move || loop {
-        match q.next(fasten_core::queue::MAX_WAIT) {
+    let (start, started) = std::sync::mpsc::sync_channel::<(Arc<Queue>, SharedStreams, Arc<AtomicBool>)>(1);
+    #[cfg(test)]
+    if PUMP_SPAWN_FAILS.with(|f| f.replace(false)) {
+        return Err(pump_refused(std::io::Error::other("refused for a test")));
+    }
+    #[cfg(test)]
+    let mut fails = PUMP_NEXT_FAILS.with(|f| f.replace(0));
+    let pump = move || {
+        let Ok((q, streams, swallowed)) = started.recv() else { return };
+        #[cfg(test)]
+        let service = cfg.service_id.clone();
+        #[cfg(test)]
+        let mut failed = false;
+        let next = |q: &Queue| {
+            #[cfg(test)]
+            {
+                let kind = match (fails, failed) {
+                    (0, false) => None,
+                    (0, true) => { failed = false; Some("taken") }
+                    _ => { fails -= 1; failed = true; Some("failed") }
+                };
+                if let Some(kind) = kind {
+                    PUMP_LOG.lock_or_recover().push((service.clone(), kind, std::time::Instant::now()));
+                }
+                if kind == Some("failed") {
+                    return Err(fasten_core::Error::QueueMisuse("failed for a test"));
+                }
+            }
+            q.next(fasten_core::queue::MAX_WAIT)
+        };
+        pump_items(&q, &cfg, &streams, &swallowed, next);
+    };
+    std::thread::Builder::new().name("fasten-queue-pump".into()).spawn(pump).map_err(pump_refused)?;
+    Ok(start)
+}
+
+fn pump_refused(e: std::io::Error) -> Error {
+    Error::Io(std::io::Error::new(e.kind(), format!("fasten: the audit queue did not start: cannot start its pump thread: {e}")))
+}
+
+/// Takes the queue's items until it is closed (spec §11, Pump): a failed
+/// take is retried after `PUMP_RETRY_WAIT` while the queue is open.
+fn pump_items(
+    q: &Queue,
+    cfg: &Config,
+    streams: &SharedStreams,
+    swallowed: &AtomicBool,
+    mut next: impl FnMut(&Queue) -> Result<Item, fasten_core::Error>,
+) {
+    let mut last_report: Option<std::time::Instant> = None;
+    loop {
+        match next(q) {
             Ok(Item::Sys(line)) => {
                 let current = streams.lock_or_recover().clone();
-                if queue_sys_line(&cfg, current.as_deref(), &line) {
+                if queue_sys_line(cfg, current.as_deref(), &line) {
                     swallowed.store(true, Ordering::Relaxed);
                 }
             }
             Ok(Item::Timeout | Item::Stored(_) | Item::Insert { .. }) => {}
-            Ok(Item::Closed) | Err(_) => {
+            Ok(Item::Closed) | Err(fasten_core::Error::DrainerStopped) => {
                 if q.stats().unstored_total > 0 {
                     swallowed.store(true, Ordering::Relaxed);
                 }
                 return;
             }
+            Err(e) => {
+                if last_report.is_none_or(|t| t.elapsed() >= PUMP_REPORT_EVERY) {
+                    last_report = Some(std::time::Instant::now());
+                    report_pump_failure(cfg, &e);
+                }
+                std::thread::sleep(PUMP_RETRY_WAIT);
+            }
         }
-    });
+    }
+}
+
+// The code only: the message can quote a row.
+#[cfg_attr(not(test), allow(unused_variables))]
+fn report_pump_failure(cfg: &Config, e: &fasten_core::Error) {
+    #[cfg(test)]
+    PUMP_LOG.lock_or_recover().push((cfg.service_id.clone(), "reported", std::time::Instant::now()));
+    use std::io::Write as _;
+    let code = fasten_core::FastenErrorCode::from(e) as i32;
+    let _ = writeln!(std::io::stderr().lock(), "fasten: audit queue pump failed: fasten-core error {code}");
 }
 
 /// A sys line from a queue, written as the engine writes its own events.
@@ -1044,6 +1140,34 @@ mod tests {
         let row = sdk_row_to_core(&row);
         let err = SdkStoreAdapter(Arc::new(FailStore), None).insert(&row).unwrap_err();
         assert!(matches!(&err, fasten_core::Error::Store(t) if t == "AuditStoreInsert"), "{err:?}");
+    }
+
+    struct OkStore;
+    impl AuditStore for OkStore {
+        fn insert(&self, _: &crate::Row) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    // Without a pump the queue's events are never written, so init fails
+    // rather than run that queue, and the last init's queue stays in place.
+    #[test]
+    fn init_fails_when_the_queue_pump_cannot_start() {
+        let engine = Engine::new();
+        let cfg = || Config {
+            service_id: "s".into(),
+            node_id: "n".into(),
+            audit_store: Some(Arc::new(OkStore)),
+            ..Default::default()
+        };
+        engine.init_with_env(cfg(), &[]).unwrap();
+        let before = engine.active_queue().expect("a queue");
+
+        PUMP_SPAWN_FAILS.with(|f| f.set(true));
+        let err = engine.init_with_env(cfg(), &[]).unwrap_err();
+        assert!(matches!(&err, Error::Io(e) if e.to_string().contains("the audit queue did not start")), "{err:?}");
+        assert!(Arc::ptr_eq(&engine.active_queue().expect("a queue"), &before));
+        assert!(engine.close(Duration::from_secs(2)));
     }
 }
 

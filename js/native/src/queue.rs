@@ -13,11 +13,14 @@
 //! after the call returned, so the promise settles after the sys events
 //! the call caused. While a result waits, the pump polls without waiting,
 //! so a moment the outbox is empty releases it under steady traffic too.
+//! While `fasten_queue_next` keeps failing the pump cannot find the outbox
+//! empty, so a result is released once the call's deadline has passed.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::ptr::null_mut;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use napi::bindgen_prelude::BigInt;
 use napi::{check_status, sys, Env, JsFunction, JsUnknown, NapiRaw, NapiValue};
@@ -47,6 +50,14 @@ const GONE_CLOSE_MS: u64 = 1000;
 /// The settle of an insert JS can no longer answer: its env is torn down,
 /// or the handler could not be called.
 const UNANSWERED: &CStr = c"{\"ok\":false,\"error_type\":\"Unanswered\"}";
+/// The settle of an insert item the pump cannot read: no store can take it.
+const UNREADABLE: &CStr = c"{\"ok\":false,\"error_type\":\"UnreadableItem\",\"rejected\":true}";
+/// `FASTEN_ERR_DRAINER_STOPPED`.
+const ERR_DRAINER_STOPPED: Code = 10;
+/// How long the pump waits before it asks again after fasten_queue_next
+/// fails, and how often it reports such failures on stderr.
+const RETRY_AFTER_ERROR: Duration = Duration::from_millis(100);
+const REPORT_EVERY: Duration = Duration::from_secs(10);
 const CLOSED_REPORT: &str = r#"{"stopped":true,"lost_row_ids":[]}"#;
 
 struct Tsfn(sys::napi_threadsafe_function);
@@ -84,11 +95,47 @@ struct State {
     /// Flush and close calls whose result is not handed over yet.
     jobs: usize,
     /// Results waiting for the pump to find the outbox empty in a
-    /// `fasten_queue_next` call started after the `seq` they were left at.
-    dones: Vec<(u64, Deferred, Done)>,
+    /// `fasten_queue_next` call started after the `seq` they were left at,
+    /// or for the call's deadline to pass while that call keeps failing.
+    dones: Vec<(u64, Option<Instant>, Deferred, Done)>,
     /// Rows the queue finished (stored, dead-lettered, lost), as last
     /// posted to JS.
     finished: Option<u64>,
+    /// Faults `queueFault` asked for, taken one per `fasten_queue_next`.
+    faults: Vec<Fault>,
+}
+
+#[derive(Clone, Copy)]
+enum Fault {
+    /// The call fails, as a refused or panicking `fasten_queue_next` does.
+    Error,
+    /// The next insert item comes back with its kind unreadable.
+    Garble,
+}
+
+/// Reports `fasten_queue_next` failures on stderr: the first at once, then
+/// at most one line per `REPORT_EVERY` with how many there were.
+struct Reports {
+    last: Option<Instant>,
+    unreported: u64,
+}
+
+impl Reports {
+    fn report(&mut self, what: &str) {
+        self.unreported += 1;
+        if self.last.is_some_and(|t| t.elapsed() < REPORT_EVERY) {
+            return;
+        }
+        let input = serde_json::json!({ "error": what }).to_string();
+        let redacted = fasten_core::redact::redact_with(&input, &fasten_core::redact::RedactOptions::default())
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
+            .unwrap_or_else(|| "unreadable".into());
+        eprintln!("fasten: the audit queue pump failed {} time(s), retrying: {redacted}", self.unreported);
+        self.last = Some(Instant::now());
+        self.unreported = 0;
+    }
 }
 
 struct Pump {
@@ -109,7 +156,7 @@ impl Pump {
     /// A close always wakes the pump, which takes "closed" at the latest,
     /// and an event core pushes just before the close returns can find
     /// the pump still idle.
-    fn hand(&self, d: Deferred, done: Done, wakes: bool) {
+    fn hand(&self, d: Deferred, done: Done, wakes: bool, deadline: Option<Instant>) {
         let mut st = self.lock();
         st.jobs -= 1;
         if !st.gone {
@@ -117,7 +164,7 @@ impl Pump {
                 post(&st, Msg::Done(d, done));
             } else {
                 let seq = st.seq;
-                st.dones.push((seq, d, done));
+                st.dones.push((seq, deadline, d, done));
             }
         }
         drop(st);
@@ -183,9 +230,10 @@ fn run(p: &Arc<Pump>) {
     // The last `fasten_queue_next` found the outbox empty, started after a
     // check that no row was in flight.
     let mut quiet = false;
+    let mut reports = Reports { last: None, unreported: 0 };
     loop {
         let s = stats(p.id).and_then(|t| serde_json::from_str::<Stats>(&t).ok());
-        let (seq, wait, busy) = {
+        let (seq, wait, busy, fail) = {
             let mut st = p.lock();
             if let Some(s) = &s {
                 let n = s.drained_total + s.dead_lettered_total + s.lost_total;
@@ -208,22 +256,62 @@ fn run(p: &Arc<Pump>) {
             } else {
                 0
             };
-            (st.seq, wait, busy)
+            let fail = matches!(st.faults.first(), Some(Fault::Error));
+            if fail {
+                st.faults.remove(0);
+            }
+            (st.seq, wait, busy, fail)
         };
         let (mut out, mut err) = (null_mut(), null_mut());
-        let rc = unsafe { fasten_queue_next(p.id, wait, &mut out, &mut err) };
-        let text = unsafe { take(out) };
-        drop(unsafe { take(err) });
-        let item = text.as_deref().and_then(|t| serde_json::from_str::<Item>(t).ok());
+        let out_arg = if fail { null_mut() } else { &raw mut out };
+        let rc = unsafe { fasten_queue_next(p.id, wait, out_arg, &mut err) };
+        let mut text = unsafe { take(out) };
+        let why = unsafe { take(err) };
         let mut st = p.lock();
         st.idle = false;
+        if let (Some(Fault::Garble), Some(t)) = (st.faults.first(), text.as_mut()) {
+            if t.starts_with(r#"{"kind":"insert""#) {
+                *t = t.replacen("\"kind\"", "\"kind_\"", 1);
+                st.faults.remove(0);
+            }
+        }
+        let item = text.as_deref().and_then(|t| serde_json::from_str::<Item>(t).ok());
+        if rc != 0 && rc != ERR_DRAINER_STOPPED {
+            // The queue is still open: stopping here would leave its rows
+            // with no pump while emits keep queueing them.
+            let now = Instant::now();
+            let (due, waiting): (Vec<_>, Vec<_>) =
+                std::mem::take(&mut st.dones).into_iter().partition(|(_, at, _, _)| at.is_some_and(|t| t <= now));
+            st.dones = waiting;
+            for (_, _, d, done) in due {
+                post(&st, Msg::Done(d, done));
+            }
+            drop(st);
+            reports.report(why.as_deref().unwrap_or("unknown"));
+            std::thread::sleep(RETRY_AFTER_ERROR);
+            continue;
+        }
+        if rc == 0 && item.is_none() {
+            quiet = false;
+            let token = text
+                .as_deref()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
+                .and_then(|v| v.get("token").and_then(serde_json::Value::as_u64));
+            drop(st);
+            reports.report("an item the SDK cannot read");
+            // An insert left unsettled holds up the queue's drain thread.
+            if let Some(token) = token {
+                p.settle(token, UNREADABLE);
+            }
+            continue;
+        }
         match (rc, item, text) {
             (0, Some(Item { kind, .. }), _) if kind == "timeout" => {
                 quiet = !busy;
                 let (ready, waiting): (Vec<_>, Vec<_>) =
-                    std::mem::take(&mut st.dones).into_iter().partition(|(at, _, _)| *at < seq);
+                    std::mem::take(&mut st.dones).into_iter().partition(|(at, _, _, _)| *at < seq);
                 st.dones = waiting;
-                for (_, d, done) in ready {
+                for (_, _, d, done) in ready {
                     post(&st, Msg::Done(d, done));
                 }
             }
@@ -235,10 +323,15 @@ fn run(p: &Arc<Pump>) {
                     p.settle(token, UNANSWERED);
                 }
             }
+            (0, Some(Item { kind, .. }), _) if kind == "insert" => {
+                drop(st);
+                reports.report("an insert item without a token");
+            }
             (0, Some(Item { kind, .. }), Some(text)) if kind != "closed" => {
                 quiet = false;
                 post(&st, Msg::Item(text));
             }
+            // Stopped, or "closed".
             _ => {
                 finish(p, st);
                 return;
@@ -254,7 +347,7 @@ fn finish(p: &Arc<Pump>, mut st: MutexGuard<'_, State>) {
     while st.jobs > 0 && !st.gone {
         st = p.cv.wait(st).unwrap_or_else(PoisonError::into_inner);
     }
-    for (_, d, done) in std::mem::take(&mut st.dones) {
+    for (_, _, d, done) in std::mem::take(&mut st.dones) {
         post(&st, Msg::Done(d, done));
     }
     post(&st, Msg::Item(r#"{"kind":"closed"}"#.into()));
@@ -436,6 +529,20 @@ pub fn queue_stats(h: BigInt) -> Option<String> {
     stats(id_of(&h))
 }
 
+/// For tests: faults the pump meets in turn. "error" fails its next
+/// `fasten_queue_next` call; "garble" makes the kind of its next insert
+/// item unreadable.
+#[napi]
+pub fn queue_fault(h: BigInt, faults: Vec<String>) {
+    let Some(p) = pump_of(&h) else { return };
+    let mut st = p.lock();
+    st.faults.extend(faults.iter().filter_map(|f| match f.as_str() {
+        "error" => Some(Fault::Error),
+        "garble" => Some(Fault::Garble),
+        _ => None,
+    }));
+}
+
 /// Whether the queue keeps the event loop alive.
 #[napi]
 pub fn queue_ref(env: Env, h: BigInt, on: bool) {
@@ -481,14 +588,17 @@ fn ms(v: f64) -> u64 {
 }
 
 /// Runs `call` on the pool, counted by the queue's pump so it hands the
-/// result over; resolves to `closed` at once for a queue already closed.
+/// result over, at the latest once `timeout` ms from now have passed;
+/// resolves to `closed` at once for a queue already closed.
 fn job(
     env: &Env,
     h: &BigInt,
     closed: Done,
     wakes: bool,
+    timeout: u64,
     call: impl FnOnce(u64) -> Done + Send + 'static,
 ) -> napi::Result<JsUnknown> {
+    let deadline = Instant::now().checked_add(Duration::from_millis(timeout));
     let (d, promise) = promise(env)?;
     let open = pump_of(h).filter(|p| {
         let mut st = p.lock();
@@ -504,7 +614,7 @@ fn job(
     };
     pool::submit(Box::new(move |_| {
         let done = call(p.id);
-        p.hand(d, done, wakes);
+        p.hand(d, done, wakes, deadline);
     }));
     Ok(promise)
 }
@@ -514,7 +624,7 @@ fn job(
 #[napi]
 pub fn queue_flush(env: Env, h: BigInt, timeout_ms: f64) -> napi::Result<JsUnknown> {
     let timeout = ms(timeout_ms);
-    job(&env, &h, Done::Flag(true), false, move |id| {
+    job(&env, &h, Done::Flag(true), false, timeout, move |id| {
         let (mut drained, mut err) = (0, null_mut());
         unsafe { fasten_queue_flush(id, timeout, &mut drained, &mut err) };
         drop(unsafe { take(err) });
@@ -527,7 +637,7 @@ pub fn queue_flush(env: Env, h: BigInt, timeout_ms: f64) -> napi::Result<JsUnkno
 #[napi]
 pub fn queue_close(env: Env, h: BigInt, timeout_ms: f64) -> napi::Result<JsUnknown> {
     let timeout = ms(timeout_ms);
-    job(&env, &h, Done::Text(CLOSED_REPORT.into()), true, move |id| {
+    job(&env, &h, Done::Text(CLOSED_REPORT.into()), true, timeout, move |id| {
         let (mut out, mut err) = (null_mut(), null_mut());
         unsafe { fasten_queue_close(id, timeout, &mut out, &mut err) };
         drop(unsafe { take(err) });

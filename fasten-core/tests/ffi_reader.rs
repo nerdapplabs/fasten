@@ -119,6 +119,19 @@ fn check(label: &str, s: &Store) {
         let found = call(|out, err| unsafe { fasten_store_search(s.0, cs(q).as_ptr(), out, err) }).unwrap();
         assert_eq!(found, "[]", "{label}: {q}");
     }
+    // PostgreSQL text cannot hold a NUL, so there a value holding one
+    // matches no row; SQLite compares it as given.
+    let pg = label == "postgres";
+    for q in [r#"{"since": "2026\u0000"}"#, r#"{"until": "2027\u0000"}"#, r#"{"source_node_id": "node-a\u0000"}"#, r#"{"tenant_id": "\u0000"}"#] {
+        let rows = s.read(Some(q)).unwrap_or_else(|e| panic!("{label}: {q}: {e:?}"));
+        let n = s.count(Some(q)).unwrap_or_else(|e| panic!("{label}: {q}: {e:?}"));
+        assert_eq!(u64::try_from(rows.len()).unwrap(), n, "{label}: {q}");
+        assert!(!pg || n == 0, "{label}: {q}");
+    }
+    for q in [r#"{"q": "e", "since": "2026\u0000"}"#, r#"{"q": "e", "until": "2027\u0000"}"#, r#"{"q": "e", "tenant_id": "\u0000"}"#] {
+        let found = call(|out, err| unsafe { fasten_store_search(s.0, cs(q).as_ptr(), out, err) }).unwrap_or_else(|e| panic!("{label}: {q}: {e:?}"));
+        assert!(!pg || found == "[]", "{label}: {q}: {found}");
+    }
     let sources = call(|out, err| unsafe { fasten_store_sources(s.0, null(), cs("").as_ptr(), out, err) }).unwrap();
     let sources: Vec<Value> = serde_json::from_str(&sources).unwrap();
     assert_eq!(sources[0]["source_node_id"], "node-a", "{label}: {sources:?}");

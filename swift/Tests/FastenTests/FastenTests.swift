@@ -373,7 +373,7 @@ final class SQLiteStoreTests: FastenTestCase {
         let path = tempDBPath(self)
         let store = try SQLiteStore(path: path)
         try SQLiteCLI.run(path, "DROP TABLE audit_log")
-        let drainer = QueueDrainer(store: store, tuning: ["retry_initial_ms": 20, "retry_max_ms": 20, "retry_jitter": false])
+        let drainer = try QueueDrainer(store: store, tuning: ["retry_initial_ms": 20, "retry_max_ms": 20, "retry_jitter": false])
         defer { drainer.close() }
         drainer.enqueue(testRow("evt-gone"))
         XCTAssertFalse(drainer.flush(timeout: 0.2))
@@ -391,7 +391,7 @@ final class SQLiteStoreTests: FastenTestCase {
         let lock = Lock()
         var warnings: [String] = []
         engine.transport.warn = { w in lock.withLock { warnings.append(w) } }
-        engine.configure(serviceID: "svc", nodeID: "node", store: MessageFailingStore())
+        try engine.configure(serviceID: "svc", nodeID: "node", store: MessageFailingStore())
         defer { _ = engine.close(timeout: 1) }
         try engine.emit(code: "USER_CREATED", target: "res-1", actor: "admin")
         XCTAssertFalse(engine.flush(timeout: 0.3))
@@ -432,12 +432,12 @@ final class ContextTests: FastenTestCase {
     }
 
     // Captures the stdout lines an Engine writes, parsed as JSON objects.
-    private func capturingEngine() -> (Engine, () throws -> [[String: Any]]) {
+    private func capturingEngine() throws -> (Engine, () throws -> [[String: Any]]) {
         let engine = Engine()
         let lock = Lock()
         var lines: [String] = []
         engine.transport.write = { line in lock.withLock { lines.append(line) } }
-        engine.configure(serviceID: "svc", nodeID: "node")
+        try engine.configure(serviceID: "svc", nodeID: "node")
         try? CodeRegistry.shared.register("ctxtest", ["CTX_TEST_EVENT": Meta(
             id: "CTX_TEST_EVENT", domain: "ctxtest", category: "c", action: "a",
             description: "d", emitter: "e")])
@@ -450,7 +450,7 @@ final class ContextTests: FastenTestCase {
     }
 
     func testStdoutLinesCarryShapeAndIDs() throws {
-        let (engine, rows) = capturingEngine()
+        let (engine, rows) = try capturingEngine()
         try engine.emit(code: "CTX_TEST_EVENT", target: "x", actor: "a")
         engine.log(level: "info", event: "e", fields: [:])
 
@@ -466,7 +466,7 @@ final class ContextTests: FastenTestCase {
     }
 
     func testScopedRequestIDReachesBothLines() throws {
-        let (engine, rows) = capturingEngine()
+        let (engine, rows) = try capturingEngine()
         let scope = RequestScope(id: "abcdef012345")
         try engine.emit(code: "CTX_TEST_EVENT", target: "x", actor: "a")
         engine.log(level: "info", event: "e", fields: [:])
@@ -482,7 +482,7 @@ final class ContextTests: FastenTestCase {
     // A detail fasten-core cannot redact (NaN) is the unredactable marker,
     // and a log field with no JSON form is written as its description.
     func testValuesJSONCannotHoldStillWriteTheirLines() throws {
-        let (engine, rows) = capturingEngine()
+        let (engine, rows) = try capturingEngine()
         let lock = Lock()
         var warnings: [String] = []
         engine.transport.warn = { w in lock.withLock { warnings.append(w) } }
@@ -504,7 +504,7 @@ final class ContextTests: FastenTestCase {
 
     func testCallerFieldsOnALogLine() throws {
         // A caller's request_id wins, as in the other SDKs; shape does not.
-        let (engine, rows) = capturingEngine()
+        let (engine, rows) = try capturingEngine()
         engine.log(level: "info", event: "e", fields: ["request_id": "job-123", "shape": "x"])
 
         let sys = try XCTUnwrap(try rows().first { $0["event"] as? String == "e" })
@@ -515,7 +515,7 @@ final class ContextTests: FastenTestCase {
     func testAnOversizeLogLineKeepsItsEnvelope() throws {
         // Over the 64 KiB cap the fields become the truncation marker, but the
         // line keeps its timestamp, level, event and request_id.
-        let (engine, rows) = capturingEngine()
+        let (engine, rows) = try capturingEngine()
         let scope = RequestScope(id: "req-big")
         engine.log(level: "warn", event: "big.payload",
                    fields: ["blob": String(repeating: "x", count: 70 * 1024)])
@@ -682,7 +682,7 @@ final class ChainTests: FastenTestCase {
         let path = tempDBPath(self)
         let engines = try (0..<2).map { _ -> Engine in
             let e = Engine()
-            e.configure(serviceID: "svc", nodeID: "node",
+            try e.configure(serviceID: "svc", nodeID: "node",
                         store: try SQLiteStore(path: path), strategy: .raise)
             return e
         }
@@ -747,12 +747,12 @@ final class SealedLineTests: FastenTestCase {
         }
     }
 
-    private func engine(store: (any AuditStore)?, strategy: FailureStrategy) -> (Engine, Lines) {
+    private func engine(store: (any AuditStore)?, strategy: FailureStrategy) throws -> (Engine, Lines) {
         try? CodeRegistry.shared.register("user", userCreated)
         let engine = Engine()
         let lines = Lines()
         engine.transport.write = { lines.add($0) }
-        engine.configure(serviceID: "svc", nodeID: "node", store: store, strategy: strategy)
+        try engine.configure(serviceID: "svc", nodeID: "node", store: store, strategy: strategy)
         return (engine, lines)
     }
 
@@ -762,7 +762,7 @@ final class SealedLineTests: FastenTestCase {
 
     private func assertTwoLinesPerEmit(_ strategy: FailureStrategy) throws {
         let store = try SQLiteStore(path: ":memory:")
-        let (engine, lines) = engine(store: store, strategy: strategy)
+        let (engine, lines) = try engine(store: store, strategy: strategy)
         for i in 0..<3 { try engine.emit(code: "USER_CREATED", target: "r\(i)", actor: "a") }
         XCTAssertTrue(engine.flush(timeout: 5))
 
@@ -803,7 +803,7 @@ final class SealedLineTests: FastenTestCase {
         try CodeRegistry.shared.register("user", userCreated)
         let engine = Engine()
         let lines = Lines()
-        engine.configure(serviceID: "svc", nodeID: "node", store: try SQLiteStore(path: ":memory:"),
+        try engine.configure(serviceID: "svc", nodeID: "node", store: try SQLiteStore(path: ":memory:"),
                          output: { line in
             if line.contains("\"canonical_form_id\"") { Thread.sleep(forTimeInterval: 0.3) }
             lines.add(line)
@@ -821,7 +821,7 @@ final class SealedLineTests: FastenTestCase {
         let engine = Engine()
         let lines = Lines()
         let fired = Lines()
-        engine.configure(serviceID: "svc", nodeID: "node", store: try SQLiteStore(path: ":memory:"),
+        try engine.configure(serviceID: "svc", nodeID: "node", store: try SQLiteStore(path: ":memory:"),
                          queueCapacity: 1, output: { line in
             lines.add(line)
             guard line.contains("\"target\":\"r0\""), line.contains("\"canonical_form_id\""),
@@ -847,7 +847,7 @@ final class SealedLineTests: FastenTestCase {
 
     func testSealedLinesVerifyWithFastenCore() throws {
         for strategy in [FailureStrategy.raise, .queue] {
-            let (engine, lines) = engine(store: try SQLiteStore(path: ":memory:"), strategy: strategy)
+            let (engine, lines) = try engine(store: try SQLiteStore(path: ":memory:"), strategy: strategy)
             for i in 0..<5 { try engine.emit(code: "USER_CREATED", target: "r\(i)", actor: "a") }
             XCTAssertTrue(engine.flush(timeout: 5))
             let sealed = lines.audit.filter { isSealed($0.obj) }.map(\.line)
@@ -860,7 +860,7 @@ final class SealedLineTests: FastenTestCase {
     }
 
     func testATamperedSealedLineFailsVerification() throws {
-        let (engine, lines) = engine(store: try SQLiteStore(path: ":memory:"), strategy: .raise)
+        let (engine, lines) = try engine(store: try SQLiteStore(path: ":memory:"), strategy: .raise)
         for i in 0..<3 { try engine.emit(code: "USER_CREATED", target: "r\(i)", actor: "a") }
         var sealed = lines.audit.filter { isSealed($0.obj) }.map(\.line)
         XCTAssertEqual(sealed.count, 3)
@@ -881,7 +881,7 @@ final class SealedLineTests: FastenTestCase {
                        "obj": ["x": 1e20, "y": -1] as [String: Any]] as [String: Any],
         ]
         for strategy in [FailureStrategy.raise, .queue] {
-            let (engine, lines) = engine(store: try SQLiteStore(path: ":memory:"), strategy: strategy)
+            let (engine, lines) = try engine(store: try SQLiteStore(path: ":memory:"), strategy: strategy)
             for i in 0..<3 {
                 try engine.emit(code: "USER_CREATED", target: "r\(i)", actor: "a", detail: detail)
             }
@@ -923,7 +923,7 @@ final class SealedLineTests: FastenTestCase {
     }
 
     func testAStoreThatDoesNotSealWritesOneLine() throws {
-        let (engine, lines) = engine(store: MemoryStore(), strategy: .raise)
+        let (engine, lines) = try engine(store: MemoryStore(), strategy: .raise)
         try engine.emit(code: "USER_CREATED", target: "r", actor: "a")
         XCTAssertEqual(lines.audit.count, 1, "\(lines.all)")
     }
@@ -936,7 +936,7 @@ final class SealedLineTests: FastenTestCase {
         ]
         for (name, store, logged) in cases {
             for strategy in [FailureStrategy.raise, .queue] {
-                let (engine, lines) = engine(store: store, strategy: strategy)
+                let (engine, lines) = try engine(store: store, strategy: strategy)
                 let events = lines.events("audit_chain_unavailable")
                 XCTAssertEqual(events.count, logged ? 1 : 0, "\(name) \(strategy): \(lines.all)")
                 if logged { XCTAssertEqual(events.first?["store"] as? String, name) }
@@ -951,7 +951,7 @@ final class SealedLineTests: FastenTestCase {
         try store.insert(testRow("evt-dup"))
         let lock = Lock()
         var events: [(String, [String: Any])] = []
-        let drainer = QueueDrainer(store: store, tuning: ["retry_initial_ms": 1, "retry_max_ms": 1, "retry_jitter": false, "max_attempts": 5],
+        let drainer = try QueueDrainer(store: store, tuning: ["retry_initial_ms": 1, "retry_max_ms": 1, "retry_jitter": false, "max_attempts": 5],
                                    sysLog: { _, name, fields in lock.withLock { events.append((name, fields)) } })
         defer { drainer.close() }
         drainer.enqueue(testRow("evt-dup", target: "other"))
@@ -968,7 +968,7 @@ final class SealedLineTests: FastenTestCase {
     func testDrainerHandsTheStoredRowToOnStored() throws {
         let lock = Lock()
         var stored: [AuditRow] = []
-        let drainer = QueueDrainer(store: try SQLiteStore(path: ":memory:"),
+        let drainer = try QueueDrainer(store: try SQLiteStore(path: ":memory:"),
                                    onStored: { row in lock.withLock { stored.append(row) } })
         defer { drainer.close() }
         drainer.enqueue(testRow("evt-s"))
@@ -1092,7 +1092,7 @@ final class RedactionTests: FastenTestCase {
         let path = tempDBPath(self)
         let store = try SQLiteStore(path: path)
         let engine = Engine()
-        engine.configure(serviceID: "svc", nodeID: "node", store: store, strategy: .raise)
+        try engine.configure(serviceID: "svc", nodeID: "node", store: store, strategy: .raise)
         let lines = Lock()
         var captured: [String] = []
         engine.transport.write = { line in lines.withLock { captured.append(line) } }
@@ -1136,7 +1136,7 @@ final class RedactionTests: FastenTestCase {
         let path = tempDBPath(self)
         let store = try SQLiteStore(path: path)
         let engine = Engine()
-        engine.configure(serviceID: "svc", nodeID: "node", store: store, strategy: .raise)
+        try engine.configure(serviceID: "svc", nodeID: "node", store: store, strategy: .raise)
         let logs = captureLogs(engine)
         let email: [String: AnyCodable] = ["email": AnyCodable("a@example.com")]
         let f2 = try store.insert(testRow("f2", code: "USER_EMAIL_SEEN",
@@ -1218,7 +1218,7 @@ final class RedactionTests: FastenTestCase {
     func testRedactExpiredWithNoCodesWarns() throws {
         let store = MemoryStore()
         let engine = Engine()
-        engine.configure(serviceID: "svc", nodeID: "node", store: store, strategy: .raise)
+        try engine.configure(serviceID: "svc", nodeID: "node", store: store, strategy: .raise)
         let lines = Lock()
         var captured: [String] = []
         engine.transport.write = { line in lines.withLock { captured.append(line) } }
@@ -1383,11 +1383,11 @@ final class OutputTests: FastenTestCase {
     func testConfiguringAgainWithoutAnOutputGoesBackToStdout() throws {
         let sink = Sink()
         let engine = Engine()
-        engine.configure(serviceID: "svc", nodeID: "node", output: { sink.add($0) })
+        try engine.configure(serviceID: "svc", nodeID: "node", output: { sink.add($0) })
         engine.log(level: "info", event: "first", fields: [:])
         let seen = sink.all.count
         XCTAssertGreaterThan(seen, 0)
-        engine.configure(serviceID: "svc", nodeID: "node")
+        try engine.configure(serviceID: "svc", nodeID: "node")
         let captured = Sink()
         engine.transport.write = { captured.add($0) }
         engine.log(level: "info", event: "second", fields: [:])
@@ -1395,10 +1395,10 @@ final class OutputTests: FastenTestCase {
         XCTAssertTrue(captured.all.contains { $0.contains("\"second\"") })
     }
 
-    func testResetDropsTheOutput() {
+    func testResetDropsTheOutput() throws {
         let sink = Sink()
         let engine = Engine()
-        engine.configure(serviceID: "svc", nodeID: "node", output: { sink.add($0) })
+        try engine.configure(serviceID: "svc", nodeID: "node", output: { sink.add($0) })
         let seen = sink.all.count
         engine.reset()
         let captured = Sink()
@@ -1431,7 +1431,7 @@ final class CoreRowTests: FastenTestCase {
         let lock = Lock()
         var lines: [String] = []
         engine.transport.write = { line in lock.withLock { lines.append(line) } }
-        engine.configure(serviceID: "svc", nodeID: "node")
+        try engine.configure(serviceID: "svc", nodeID: "node")
         try emits(engine)
         return try lock.withLock { lines }.compactMap {
             try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any])
@@ -1580,7 +1580,7 @@ final class CoreRowTests: FastenTestCase {
         try CodeRegistry.shared.register("user", ["USER_CREATED": meta("USER_CREATED")])
         let engine = Engine()
         engine.transport.write = { _ in }
-        engine.configure(serviceID: "", nodeID: "node")
+        try engine.configure(serviceID: "", nodeID: "node")
         XCTAssertThrowsError(try engine.emit(code: "USER_CREATED", target: "u", actor: "a")) { error in
             XCTAssertTrue(error is FastenError, "\(error)")
             XCTAssertTrue("\(error)".contains("service_id"), "\(error)")
@@ -1594,7 +1594,7 @@ final class CoreRowTests: FastenTestCase {
         let lock = Lock()
         var lines: [String] = []
         engine.transport.write = { line in lock.withLock { lines.append(line) } }
-        engine.configure(serviceID: "svc", nodeID: "node")
+        try engine.configure(serviceID: "svc", nodeID: "node")
         try engine.emit(code: "USER_CREATED", target: "u", actor: "a",
                         detail: ["e16": 1e16, "whole": 75.0, "i64": Int64(-7), "u64": UInt64.max,
                                  "f": Float(0.1), "cg": CGFloat(1.5), "flag": true, "none": NSNull()])

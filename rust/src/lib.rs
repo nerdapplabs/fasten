@@ -2742,6 +2742,30 @@ mod tests {
         e.reset_for_tests();
     }
 
+    // §11 Pump: after a failed take the pump waits 100 ms and takes again,
+    // reporting a run of failures once, so the queue's events still go out.
+    #[test]
+    fn the_pump_keeps_taking_after_a_failed_take() {
+        register("pump_retry".into(), [("PUMP_RETRY".into(), plain_meta("pump_retry"))]).unwrap();
+        let cfg = Config {
+            queue_drain_max_attempts: Some(1),
+            ..queue_config("svc-pump-retry", Arc::new(IdStore { fail: true, ..Default::default() }))
+        };
+        let e = Engine::new();
+        engine::PUMP_NEXT_FAILS.with(|f| f.set(4));
+        e.init(cfg).unwrap();
+        EmitBuilder::new("PUMP_RETRY", "t").submit_to(&e).expect("submit");
+        assert_eq!(wait_for_sys_lines("svc-pump-retry", "audit_drain_dead_letter").len(), 1);
+        e.reset_for_tests();
+        let log: Vec<_> = engine::PUMP_LOG.lock().unwrap().iter()
+            .filter(|(s, _, _)| s == "svc-pump-retry").map(|(_, k, t)| (*k, *t)).collect();
+        let at = |kind| log.iter().find(|(k, _)| *k == kind).map(|(_, t)| *t).unwrap();
+        assert_eq!(log.iter().filter(|(k, _)| *k == "failed").count(), 4, "{log:?}");
+        assert_eq!(log.iter().filter(|(k, _)| *k == "reported").count(), 1, "rate limited: {log:?}");
+        // Four failed takes, each followed by a 100 ms wait.
+        assert!(at("taken") - at("failed") >= Duration::from_millis(400), "{log:?}");
+    }
+
     // A gap in one store's history says nothing about another: rows the old
     // queue fails to store after a re-init to a different store leave the
     // new store's history whole.

@@ -630,6 +630,74 @@ void exit_with_rows_queued(const char* self) {
 
 }  // namespace
 
+std::atomic<int> next_failures{0};
+std::atomic<Clock::rep> first_failure{0};
+std::atomic<Clock::rep> first_take{0};
+
+int32_t failing_next(uint64_t id, uint64_t timeout_ms, char** out, char** err) {
+    Clock::rep none = 0;
+    if (next_failures.fetch_sub(1) > 0) {
+        first_failure.compare_exchange_strong(none, Clock::now().time_since_epoch().count());
+        return fasten::kErrBadJson;
+    }
+    first_take.compare_exchange_strong(none, Clock::now().time_since_epoch().count());
+    return fasten_queue_next(id, timeout_ms, out, err);
+}
+
+int32_t failing_flush(uint64_t, uint64_t, int* drained, char**) {
+    if (drained) *drained = 1;
+    return fasten::kErrBadJson;
+}
+
+// A failed take while the queue is open is reported, rate limited, and the
+// pump takes again after 100 ms: the row is stored and flush() is true.
+void pump_keeps_taking_after_a_next_error() {
+    reset_state();
+    std::atomic<int> stored{0};
+    fasten::set_audit_sink([&](const fasten::Row&) { ++stored; });
+    next_failures = 3;
+    first_failure = 0;
+    first_take = 0;
+    auto& next = fasten::detail_::queue_next_fn_();
+    const auto orig = next.exchange(&failing_next);
+    Stderr err; err.start();
+    fasten::init(cfg());
+    emit_one();
+    const bool flushed = fasten::flush(milliseconds(3000));
+    fasten::shutdown();
+    const std::string out = err.stop();
+    next.store(orig);
+    assert(flushed);
+    assert(stored == 1);
+    const std::string line = "fasten: audit queue pump failed: fasten-core error 3";
+    const size_t first = out.find(line);
+    assert(first != std::string::npos);
+    assert(out.find(line, first + 1) == std::string::npos);
+    const auto retried = Clock::duration(first_take - first_failure);
+    assert(retried >= milliseconds(300));
+    (void)flushed; (void)first; (void)retried;
+    std::cout << "the pump keeps taking after a failed take: PASS\n";
+}
+
+// flush() is false when fasten-core's flush fails on an open queue.
+void flush_is_false_when_core_flush_fails() {
+    reset_state();
+    fasten::set_audit_sink([](const fasten::Row&) {});
+    fasten::init(cfg());
+    emit_one();
+    auto& flush = fasten::detail_::queue_flush_fn_();
+    const auto orig = flush.exchange(&failing_flush);
+    Stderr err; err.start();
+    const bool flushed = fasten::flush(milliseconds(1000));
+    const std::string out = err.stop();
+    flush.store(orig);
+    fasten::shutdown();
+    assert(!flushed);
+    assert(out.find("fasten: audit queue flush failed: fasten-core error 3") != std::string::npos);
+    (void)flushed;
+    std::cout << "flush is false when fasten-core's flush fails: PASS\n";
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "exit-child") return exit_child(argv[2]);
     exit_with_rows_queued(argv[0]);
@@ -647,6 +715,8 @@ int main(int argc, char** argv) {
     output_emits_from_sealed_line_with_queue_full();
     sink_emits_with_queue_full();
     custom_sink_writes_no_sealed_line();
+    flush_is_false_when_core_flush_fails();
+    pump_keeps_taking_after_a_next_error();
     std::cout << "\nALL QUEUE PUMP TESTS PASSED\n";
     return 0;
 }

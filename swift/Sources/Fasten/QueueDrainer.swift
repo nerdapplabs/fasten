@@ -41,9 +41,18 @@ final class QueueDrainer: @unchecked Sendable {
     // Queues this one replaced: their pumps still write events that a
     // flush or close here waits for.
     private var retiring: [QueueDrainer] = []
+    private let onFlushError: (Error) -> Void
+    private let coreFlush: CoreFlush
+
+    typealias CoreFlush = (UInt64, UInt64, UnsafeMutablePointer<Int32>?, CoreOut) -> FastenErrorCode
+    typealias CoreNext = (UInt64, UInt64, CoreOut, CoreOut) -> FastenErrorCode
 
     /// A capacity of 0 or less is no limit. `tuning` holds more of
     /// fasten-core's queue settings, for tests; unset ones take its defaults.
+    /// Throws when fasten-core cannot open the queue. A flush that fasten-core
+    /// fails goes to `onFlushError`, and a failed take to `onPumpError`, at
+    /// most once every 10 s; `coreFlush` and `coreNext` stand in for
+    /// fasten_queue_flush and fasten_queue_next in tests.
     init(
         store:          any AuditStore,
         capacity:       Int     = 500,
@@ -51,21 +60,30 @@ final class QueueDrainer: @unchecked Sendable {
         replacing old:  QueueDrainer? = nil,
         sysLog: @escaping (String, String, [String: Any]) -> Void = { _, _, _ in },
         onStored: @escaping (AuditRow) -> Void = { _ in },
-        onInsertError: @escaping (AuditRow, Error) -> Void = { _, _ in }
-    ) {
+        onInsertError: @escaping (AuditRow, Error) -> Void = { _, _ in },
+        onFlushError: @escaping (Error) -> Void = { fputs("fasten: audit queue flush failed: \(describeError($0))\n", stderr) },
+        // The code only: the message can quote a row.
+        onPumpError: @escaping (Error) -> Void = { e in
+            fputs("fasten: audit queue pump failed: \((e as? CoreError).map { "fasten-core error \($0.code)" } ?? "\(type(of: e))")\n", stderr)
+        },
+        coreFlush: @escaping CoreFlush = { fasten_queue_flush($0, $1, $2, $3) },
+        coreNext: @escaping CoreNext = { fasten_queue_next($0, $1, $2, $3) }
+    ) throws {
         self.store = store
+        self.onFlushError = onFlushError
+        self.coreFlush = coreFlush
         var config = tuning
         config["capacity"] = capacity > 0 ? capacity : Int(Int32.max)
         var id: UInt64 = 0
         var err: UnsafeMutablePointer<CChar>?
-        if fasten_queue_open_pull(jsonText(config), old?.id ?? 0, &id, &err).rawValue != 0 {
-            // Every emit then stores its row inline.
-            fputs("fasten: the audit queue did not start: \(err.map { String(cString: $0) } ?? "unknown")\n", stderr)
-            id = 0
+        let rc = fasten_queue_open_pull(jsonText(config), old?.id ?? 0, &id, &err)
+        do {
+            try coreCheck(rc, err)
+        } catch {
+            throw FastenError("the audit queue did not start: \(error.localizedDescription)")
         }
-        fasten_store_free_str(err)
-        pump = Pump(id: id, store: store, sysLog: sysLog, onStored: onStored, onInsertError: onInsertError)
-        guard id != 0 else { return }
+        pump = Pump(id: id, store: store, sysLog: sysLog, onStored: onStored, onInsertError: onInsertError,
+                    onPumpError: onPumpError, coreNext: coreNext)
         if let old {
             old.lock.withLock { old.replaced = true }
             retiring = [old]
@@ -77,14 +95,14 @@ final class QueueDrainer: @unchecked Sendable {
     // and pump running. A replaced queue is fasten-core's to retire.
     deinit {
         let id = pump.id
-        guard id != 0, !replaced, closeResult == nil else { return }
+        guard !replaced, closeResult == nil else { return }
         DispatchQueue.global().async { _ = fasten_queue_close(id, 1000, nil, nil) }
     }
 
     var id: UInt64 { pump.id }
 
     func submit(_ row: AuditRow) -> Submission {
-        guard pump.id != 0, let json = try? SQLiteStore.rowJSON(row) else { return .stopped }
+        guard let json = try? SQLiteStore.rowJSON(row) else { return .stopped }
         var out: UnsafeMutablePointer<CChar>?
         var err: UnsafeMutablePointer<CChar>?
         let rc = fasten_queue_submit(pump.id, json, &out, &err)
@@ -108,16 +126,23 @@ final class QueueDrainer: @unchecked Sendable {
     /// the events they sent.
     @discardableResult
     func flush(timeout: TimeInterval) -> Bool {
-        guard pump.id != 0 else { return true }
         let deadline = Date().addingTimeInterval(timeout)
         var drained: Int32 = 0
         var err: UnsafeMutablePointer<CChar>?
         // 0 is no limit to fasten-core.
-        let rc = fasten_queue_flush(pump.id, max(1, Self.millis(timeout)), &drained, &err)
-        fasten_store_free_str(err)
+        let rc = coreFlush(pump.id, max(1, Self.millis(timeout)), &drained, &err)
+        var gone = false
+        do {
+            try coreCheck(rc, err)
+        } catch let e as CoreError where e.code == FASTEN_ERR_DRAINER_STOPPED {
+            // A queue already gone has nothing pending.
+            gone = true
+        } catch {
+            onFlushError(error)
+            return false
+        }
         let written = drainEvents(until: deadline)
-        // A queue already gone has nothing pending.
-        return (rc.rawValue != 0 || drained != 0) && written
+        return (gone || drained != 0) && written
     }
 
     /// Closes the queue within `timeout` (spec §10): queued rows get one
@@ -127,7 +152,6 @@ final class QueueDrainer: @unchecked Sendable {
     /// the first one's result.
     @discardableResult
     func close(timeout: TimeInterval = 5.0) -> Bool {
-        guard pump.id != 0 else { return true }
         let deadline = Date().addingTimeInterval(timeout)
         var out: UnsafeMutablePointer<CChar>?
         var err: UnsafeMutablePointer<CChar>?
@@ -189,13 +213,20 @@ final class QueueDrainer: @unchecked Sendable {
 /// concurrent next. Inserts go to their own serial queue, one at a time as
 /// fasten-core hands them out, so no thread taking items waits on the
 /// store; the pump waits for nothing but the gate, which a flush or close
-/// holds while it writes the events already waiting.
+/// holds while it writes the events already waiting. While the queue is
+/// open a failed take is retried after 100 ms (spec §11, Pump).
 private final class Pump: @unchecked Sendable {
+    static let retryWait: TimeInterval = 0.1
+    static let reportEvery: TimeInterval = 10
+
     let id: UInt64
     private let store: any AuditStore
     private let sysLog: (String, String, [String: Any]) -> Void
     private let onStored: (AuditRow) -> Void
     private let onInsertError: (AuditRow, Error) -> Void
+    private let onPumpError: (Error) -> Void
+    private let coreNext: QueueDrainer.CoreNext
+    private var lastReport: Date?
 
     private let inserts = DispatchQueue(label: "fasten-queue-insert")
     private let cond = NSCondition()
@@ -209,12 +240,16 @@ private final class Pump: @unchecked Sendable {
     init(id: UInt64, store: any AuditStore,
          sysLog: @escaping (String, String, [String: Any]) -> Void,
          onStored: @escaping (AuditRow) -> Void,
-         onInsertError: @escaping (AuditRow, Error) -> Void) {
+         onInsertError: @escaping (AuditRow, Error) -> Void,
+         onPumpError: @escaping (Error) -> Void,
+         coreNext: @escaping QueueDrainer.CoreNext) {
         self.id = id
         self.store = store
         self.sysLog = sysLog
         self.onStored = onStored
         self.onInsertError = onInsertError
+        self.onPumpError = onPumpError
+        self.coreNext = coreNext
     }
 
     var finished: Bool { guarded { done } }
@@ -231,9 +266,12 @@ private final class Pump: @unchecked Sendable {
         while true {
             // The pump gives way to a flush or close waiting for the gate.
             guard acquire(until: .distantFuture, yielding: true) else { continue }
-            let more = handle(take(waitMs: 50))
+            let item = take(waitMs: 50)
+            let more = handle(item)
             release()
             if !more { return }
+            // Off the gate, so a flush or close is not held up by the wait.
+            if case .failed = item { Thread.sleep(forTimeInterval: Self.retryWait) }
         }
     }
 
@@ -245,8 +283,10 @@ private final class Pump: @unchecked Sendable {
         defer { if !reentrant { release() } }
         while Date() < deadline {
             let item = take(waitMs: 0)
-            if case .timeout = item { return }
-            if !handle(item) { return }
+            switch item {
+            case .timeout, .failed: return
+            default: if !handle(item) { return }
+            }
         }
     }
 
@@ -293,17 +333,19 @@ private final class Pump: @unchecked Sendable {
         case sys(String)
         case stored(String)
         case timeout
+        case failed
         case closed
     }
 
     private func take(waitMs: UInt64) -> Item {
         let text: String
         do {
-            text = try coreText { out, err in fasten_queue_next(id, waitMs, out, err) }
+            text = try coreText { out, err in coreNext(id, waitMs, out, err) }
         } catch let e as CoreError where e.code == FASTEN_ERR_DRAINER_STOPPED {
             return .closed
         } catch {
-            return .timeout
+            reportFailure(error)
+            return .failed
         }
         switch memberText("kind", in: text) {
         case "\"insert\"":
@@ -330,13 +372,23 @@ private final class Pump: @unchecked Sendable {
             sysLog(level, event, fields)
         case .stored(let text):
             if let row = try? AuditRow.fromCore(text) { onStored(row) }
-        case .timeout:
+        case .timeout, .failed:
             break
         case .closed:
             guarded { done = true }
             return false
         }
         return true
+    }
+
+    private func reportFailure(_ error: Error) {
+        let now = Date()
+        let due = guarded { () -> Bool in
+            if let last = lastReport, now.timeIntervalSince(last) < Self.reportEvery { return false }
+            lastReport = now
+            return true
+        }
+        if due { onPumpError(error) }
     }
 
     private func insert(_ token: UInt64, _ text: String) {
