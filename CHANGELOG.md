@@ -148,6 +148,11 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   when fasten-core fails the flush.
 - Swift: `Fasten.configure` throws `FastenError`, with nothing changed,
   when fasten-core cannot open the queue.
+- Swift: when fasten-core fails to hand the queue's pump an item, the pump
+  keeps taking while the queue is open, trying again after 100 ms, and
+  writes the redacted reason to stderr at most once every 10 seconds, so
+  the rows behind it are still stored and `flush` waits for them; `flush`
+  and `close` still return by their timeout.
 
 ### Changed: JS redaction, catalog and audit queue run in fasten-core
 

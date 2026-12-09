@@ -45,12 +45,14 @@ final class QueueDrainer: @unchecked Sendable {
     private let coreFlush: CoreFlush
 
     typealias CoreFlush = (UInt64, UInt64, UnsafeMutablePointer<Int32>?, CoreOut) -> FastenErrorCode
+    typealias CoreNext = (UInt64, UInt64, CoreOut, CoreOut) -> FastenErrorCode
 
     /// A capacity of 0 or less is no limit. `tuning` holds more of
     /// fasten-core's queue settings, for tests; unset ones take its defaults.
     /// Throws when fasten-core cannot open the queue. A flush that fasten-core
-    /// fails goes to `onFlushError`; `coreFlush` stands in for
-    /// fasten_queue_flush in tests.
+    /// fails goes to `onFlushError`, and a failed take to `onPumpError`, at
+    /// most once every 10 s; `coreFlush` and `coreNext` stand in for
+    /// fasten_queue_flush and fasten_queue_next in tests.
     init(
         store:          any AuditStore,
         capacity:       Int     = 500,
@@ -60,7 +62,12 @@ final class QueueDrainer: @unchecked Sendable {
         onStored: @escaping (AuditRow) -> Void = { _ in },
         onInsertError: @escaping (AuditRow, Error) -> Void = { _, _ in },
         onFlushError: @escaping (Error) -> Void = { fputs("fasten: audit queue flush failed: \(describeError($0))\n", stderr) },
-        coreFlush: @escaping CoreFlush = { fasten_queue_flush($0, $1, $2, $3) }
+        // The code only: the message can quote a row.
+        onPumpError: @escaping (Error) -> Void = { e in
+            fputs("fasten: audit queue pump failed: \((e as? CoreError).map { "fasten-core error \($0.code)" } ?? "\(type(of: e))")\n", stderr)
+        },
+        coreFlush: @escaping CoreFlush = { fasten_queue_flush($0, $1, $2, $3) },
+        coreNext: @escaping CoreNext = { fasten_queue_next($0, $1, $2, $3) }
     ) throws {
         self.store = store
         self.onFlushError = onFlushError
@@ -75,7 +82,8 @@ final class QueueDrainer: @unchecked Sendable {
         } catch {
             throw FastenError("the audit queue did not start: \(error.localizedDescription)")
         }
-        pump = Pump(id: id, store: store, sysLog: sysLog, onStored: onStored, onInsertError: onInsertError)
+        pump = Pump(id: id, store: store, sysLog: sysLog, onStored: onStored, onInsertError: onInsertError,
+                    onPumpError: onPumpError, coreNext: coreNext)
         if let old {
             old.lock.withLock { old.replaced = true }
             retiring = [old]
@@ -205,13 +213,20 @@ final class QueueDrainer: @unchecked Sendable {
 /// concurrent next. Inserts go to their own serial queue, one at a time as
 /// fasten-core hands them out, so no thread taking items waits on the
 /// store; the pump waits for nothing but the gate, which a flush or close
-/// holds while it writes the events already waiting.
+/// holds while it writes the events already waiting. While the queue is
+/// open a failed take is retried after 100 ms (spec §11, Pump).
 private final class Pump: @unchecked Sendable {
+    static let retryWait: TimeInterval = 0.1
+    static let reportEvery: TimeInterval = 10
+
     let id: UInt64
     private let store: any AuditStore
     private let sysLog: (String, String, [String: Any]) -> Void
     private let onStored: (AuditRow) -> Void
     private let onInsertError: (AuditRow, Error) -> Void
+    private let onPumpError: (Error) -> Void
+    private let coreNext: QueueDrainer.CoreNext
+    private var lastReport: Date?
 
     private let inserts = DispatchQueue(label: "fasten-queue-insert")
     private let cond = NSCondition()
@@ -225,12 +240,16 @@ private final class Pump: @unchecked Sendable {
     init(id: UInt64, store: any AuditStore,
          sysLog: @escaping (String, String, [String: Any]) -> Void,
          onStored: @escaping (AuditRow) -> Void,
-         onInsertError: @escaping (AuditRow, Error) -> Void) {
+         onInsertError: @escaping (AuditRow, Error) -> Void,
+         onPumpError: @escaping (Error) -> Void,
+         coreNext: @escaping QueueDrainer.CoreNext) {
         self.id = id
         self.store = store
         self.sysLog = sysLog
         self.onStored = onStored
         self.onInsertError = onInsertError
+        self.onPumpError = onPumpError
+        self.coreNext = coreNext
     }
 
     var finished: Bool { guarded { done } }
@@ -247,9 +266,12 @@ private final class Pump: @unchecked Sendable {
         while true {
             // The pump gives way to a flush or close waiting for the gate.
             guard acquire(until: .distantFuture, yielding: true) else { continue }
-            let more = handle(take(waitMs: 50))
+            let item = take(waitMs: 50)
+            let more = handle(item)
             release()
             if !more { return }
+            // Off the gate, so a flush or close is not held up by the wait.
+            if case .failed = item { Thread.sleep(forTimeInterval: Self.retryWait) }
         }
     }
 
@@ -261,8 +283,10 @@ private final class Pump: @unchecked Sendable {
         defer { if !reentrant { release() } }
         while Date() < deadline {
             let item = take(waitMs: 0)
-            if case .timeout = item { return }
-            if !handle(item) { return }
+            switch item {
+            case .timeout, .failed: return
+            default: if !handle(item) { return }
+            }
         }
     }
 
@@ -309,17 +333,19 @@ private final class Pump: @unchecked Sendable {
         case sys(String)
         case stored(String)
         case timeout
+        case failed
         case closed
     }
 
     private func take(waitMs: UInt64) -> Item {
         let text: String
         do {
-            text = try coreText { out, err in fasten_queue_next(id, waitMs, out, err) }
+            text = try coreText { out, err in coreNext(id, waitMs, out, err) }
         } catch let e as CoreError where e.code == FASTEN_ERR_DRAINER_STOPPED {
             return .closed
         } catch {
-            return .timeout
+            reportFailure(error)
+            return .failed
         }
         switch memberText("kind", in: text) {
         case "\"insert\"":
@@ -346,13 +372,23 @@ private final class Pump: @unchecked Sendable {
             sysLog(level, event, fields)
         case .stored(let text):
             if let row = try? AuditRow.fromCore(text) { onStored(row) }
-        case .timeout:
+        case .timeout, .failed:
             break
         case .closed:
             guarded { done = true }
             return false
         }
         return true
+    }
+
+    private func reportFailure(_ error: Error) {
+        let now = Date()
+        let due = guarded { () -> Bool in
+            if let last = lastReport, now.timeIntervalSince(last) < Self.reportEvery { return false }
+            lastReport = now
+            return true
+        }
+        if due { onPumpError(error) }
     }
 
     private func insert(_ token: UInt64, _ text: String) {

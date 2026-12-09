@@ -50,7 +50,8 @@ final class Engine: @unchecked Sendable {
                 },
                 onStored: { [weak self] row in self?.writeSealed(row) },
                 onInsertError: { [weak self] row, error in self?.reportInsertError(row, error) },
-                onFlushError: { [weak self] error in self?.reportFlushError(error) }
+                onFlushError: { [weak self] error in self?.reportFlushError(error) },
+                onPumpError: { [weak self] error in self?.reportPumpError(error) }
             )
         }
         let (old, unstoredBefore): (QueueDrainer?, Int) = lock.withLock {
@@ -149,6 +150,11 @@ final class Engine: @unchecked Sendable {
     private func reportFlushError(_ error: Error) {
         let redactor = lock.withLock { self.redactor }
         transport.warn("fasten: audit queue flush failed: \(redactor.redactText(describeError(error)))")
+    }
+
+    private func reportPumpError(_ error: Error) {
+        let redactor = lock.withLock { self.redactor }
+        transport.warn("fasten: audit queue pump failed: \(redactor.redactText(describeError(error)))")
     }
 
     private func reportInsertError(_ row: AuditRow, _ error: Error) {

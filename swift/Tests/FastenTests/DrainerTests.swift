@@ -662,6 +662,56 @@ final class DrainerStopTests: FastenTestCase {
         XCTAssertTrue(gone.flush(timeout: 1))
     }
 
+    // §11 Pump: after a failed take the pump waits 100 ms and takes again,
+    // reporting a run of failures once, so the rows behind it are stored.
+    func testThePumpKeepsTakingAfterAFailedTake() throws {
+        let state = Lock()
+        var calls = 0, reports = 0, stored = 0
+        var firstFailure = Date(), firstTake = Date()
+        let drainer = try QueueDrainer(
+            store: MemoryStore(),
+            onStored: { _ in state.withLock { stored += 1 } },
+            onPumpError: { _ in state.withLock { reports += 1 } },
+            coreNext: { id, wait, out, err in
+                let n = state.withLock { () -> Int in
+                    calls += 1
+                    if calls == 1 { firstFailure = Date() }
+                    if calls == 5 { firstTake = Date() }
+                    return calls
+                }
+                if n <= 4 { return FASTEN_ERR_UNKNOWN }
+                return fasten_queue_next(id, wait, out, err)
+            })
+        defer { drainer.close() }
+        XCTAssertTrue(drainer.enqueue(row("r1")))
+        XCTAssertTrue(drainer.flush(timeout: 5), drainer.statsJSON)
+        XCTAssertTrue(waitUntil { state.withLock { stored } == 1 })
+        XCTAssertEqual(state.withLock { reports }, 1, "reported once in 10 s")
+        // Four failed takes, each followed by a 100 ms wait.
+        XCTAssertGreaterThanOrEqual(state.withLock { firstTake.timeIntervalSince(firstFailure) }, 0.4)
+    }
+
+    // While every take fails, flush and close still return by their deadlines.
+    func testFlushAndCloseKeepTheirDeadlinesWhileTakesFail() throws {
+        let healthy = Flag()
+        let drainer = try QueueDrainer(
+            store: MemoryStore(),
+            onPumpError: { _ in },
+            coreNext: { id, wait, out, err in
+                if !healthy.isSet { return FASTEN_ERR_UNKNOWN }
+                return fasten_queue_next(id, wait, out, err)
+            })
+        // So the pump sees the queue closed and ends.
+        defer { healthy.set() }
+        XCTAssertTrue(drainer.enqueue(row("r1")))
+        var start = Date()
+        XCTAssertFalse(drainer.flush(timeout: 0.3))
+        XCTAssertLessThan(Date().timeIntervalSince(start), 1.0)
+        start = Date()
+        XCTAssertFalse(drainer.close(timeout: 0.3))
+        XCTAssertLessThan(Date().timeIntervalSince(start), 1.0)
+    }
+
     // A queue fasten-core will not open fails configure, which leaves the
     // last configuration and its queue in place.
     func testConfigureThrowsWhenTheQueueDoesNotOpen() throws {
