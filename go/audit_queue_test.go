@@ -984,3 +984,43 @@ func TestQueueEmitAfterCloseIsStoredWithoutAbandonedEvent(t *testing.T) {
 		t.Fatalf("stored_inline events after Close = %v", ev)
 	}
 }
+
+func TestQueueDrainEventsOverAGoStoreNameStoreOrRowRejected(t *testing.T) {
+	// The Go type a settle carries, such as *errors.errorString, is not an
+	// identifier, so fasten-core records the error by its kind.
+	registerTestCodes(t)
+	resetGlobals(t)
+	store := newFlakyStore(t, 0)
+	store.failIf = func(r Row) bool { return r.Target == "down" && store.attempts <= 2 }
+	initQueue(t, store, Config{QueueRetryInitial: 500 * time.Millisecond, QueueRetryMax: 500 * time.Millisecond})
+	Emit(context.Background(), "USER_CREATED", Target("down"))
+	waitInBackoff(t)
+	if s := GetQueueStats(); s == nil || s.LastError != "Store" {
+		t.Fatalf("last_error = %+v, want Store", s)
+	}
+	if !Flush(5 * time.Second) {
+		t.Fatal("Flush timed out")
+	}
+	failed := sysEvents(t, "audit_drain_failed")
+	if len(failed) == 0 {
+		t.Fatal("no audit_drain_failed event")
+	}
+	for _, ev := range failed {
+		if ev["error"] != "Store" {
+			t.Fatalf("audit_drain_failed error = %v, want Store", ev["error"])
+		}
+	}
+
+	store.mu.Lock()
+	store.failIf = func(r Row) bool { return r.Target == "bad" }
+	store.failWith = sqlStateErr("22021")
+	store.mu.Unlock()
+	Emit(context.Background(), "USER_CREATED", Target("bad"))
+	if !Flush(2 * time.Second) {
+		t.Fatal("Flush timed out")
+	}
+	dead := sysEvents(t, "audit_drain_dead_letter")
+	if len(dead) != 1 || dead[0]["last_error"] != "RowRejected" {
+		t.Fatalf("audit_drain_dead_letter = %v, want one with last_error RowRejected", dead)
+	}
+}
