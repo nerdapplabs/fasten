@@ -19,8 +19,6 @@ thiserror   = "1"
 chrono      = { version = "0.4", features = ["serde"] }
 uuid        = { version = "1", features = ["v4"] }
 tokio       = { version = "1", features = ["rt", "macros", "sync"], optional = true }
-# `store-postgres` uses the sync `postgres` client because `AuditStore` is a
-# sync trait.
 serde_yaml  = { version = "0.9", optional = true }
 
 # The crate is published as fasten-sdk; code still says `use fasten::`.
@@ -30,9 +28,9 @@ name = "fasten"
 [features]
 default = []
 async = ["tokio"]
-# tokio, already a dependency of pg, tells the store when it is called from a
-# runtime thread, where the sync client cannot run. Named without `dep:` so
-# the crate keeps its implicit `tokio` feature.
+# tokio tells fasten-core's PostgresStore when it is called from a runtime
+# thread, where its sync client panics, so the call runs on another thread.
+# Named without `dep:` so the crate keeps its implicit `tokio` feature.
 store-postgres = ["tokio", "fasten-core/postgres-tls"]
 # SQLite is compiled in, so the build needs a C compiler.
 store-sqlite = ["fasten-core/sqlite"]
