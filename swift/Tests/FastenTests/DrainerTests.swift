@@ -182,7 +182,7 @@ final class DrainerConformanceTests: FastenTestCase {
     func testReinitLeavesTheOldQueueToDrainIntoItsStore() throws {
         let old = TestStore(gateOpen: false)
         let engine = Engine()
-        engine.configure(serviceID: "svc", nodeID: "node", store: old)
+        try engine.configure(serviceID: "svc", nodeID: "node", store: old)
         let log = SysLog()
         log.capture(engine)
         try engine.emit(code: "USER_CREATED", target: "a", actor: "x")
@@ -191,7 +191,7 @@ final class DrainerConformanceTests: FastenTestCase {
 
         let start = Date()
         let next = MemoryStore()
-        engine.configure(serviceID: "svc", nodeID: "node", store: next)
+        try engine.configure(serviceID: "svc", nodeID: "node", store: next)
         XCTAssertLessThan(Date().timeIntervalSince(start), 1.0)
         try engine.emit(code: "USER_CREATED", target: "c", actor: "x")
         XCTAssertFalse(engine.flush(timeout: 0.2))
@@ -210,14 +210,14 @@ final class DrainerConformanceTests: FastenTestCase {
         let engine = Engine()
         engine.queueTuning["retry_initial_ms"] = 1
         engine.queueTuning["max_attempts"] = 2
-        engine.configure(serviceID: "svc", nodeID: "node", store: store)
+        try engine.configure(serviceID: "svc", nodeID: "node", store: store)
         let log = SysLog()
         log.capture(engine)
         try engine.emit(code: "USER_CREATED", target: "a", actor: "x")
         XCTAssertTrue(engine.flush(timeout: 2))
         XCTAssertEqual(log.named("audit_drain_dead_letter").count, 1)
         try engine.emit(code: "USER_CREATED", target: "b", actor: "x")
-        engine.configure(serviceID: "svc", nodeID: "node", store: MemoryStore())
+        try engine.configure(serviceID: "svc", nodeID: "node", store: MemoryStore())
         XCTAssertTrue(engine.flush(timeout: 2))
         XCTAssertEqual(store.stored.count, 1)
         XCTAssertTrue(engine.close(timeout: 1))
@@ -230,7 +230,7 @@ final class DrainerConformanceTests: FastenTestCase {
         let first = TestStore(gateOpen: false)
         let second = TestStore(gateOpen: false)
         let engine = Engine()
-        engine.configure(serviceID: "svc", nodeID: "node", store: first)
+        try engine.configure(serviceID: "svc", nodeID: "node", store: first)
         let log = SysLog()
         log.capture(engine)
         try engine.emit(code: "USER_CREATED", target: "a", actor: "x")
@@ -238,7 +238,11 @@ final class DrainerConformanceTests: FastenTestCase {
 
         let reinit = expectation(description: "re-init returns")
         DispatchQueue.global().async {
-            engine.configure(serviceID: "svc", nodeID: "node", store: second)
+            do {
+                try engine.configure(serviceID: "svc", nodeID: "node", store: second)
+            } catch {
+                XCTFail("\(error)")
+            }
             reinit.fulfill()
         }
         // Logged after the swap, before the old drainer is retired.
@@ -259,7 +263,7 @@ final class DrainerConformanceTests: FastenTestCase {
     func testCloseFlushesBeforeStopping() throws {
         let store = TestStore(downFor: 0.3)
         let engine = Engine()
-        engine.configure(serviceID: "svc", nodeID: "node", store: store)
+        try engine.configure(serviceID: "svc", nodeID: "node", store: store)
         let log = SysLog()
         log.capture(engine)
         try engine.emit(code: "USER_CREATED", target: "a", actor: "x")
@@ -272,7 +276,7 @@ final class DrainerConformanceTests: FastenTestCase {
     func testCloseWithTheStoreDownReturnsFalseWithinTheTimeout() throws {
         let store = TestStore(failures: 1_000)
         let engine = Engine()
-        engine.configure(serviceID: "svc", nodeID: "node", store: store)
+        try engine.configure(serviceID: "svc", nodeID: "node", store: store)
         try engine.emit(code: "USER_CREATED", target: "a", actor: "x")
         let start = Date()
         XCTAssertFalse(engine.close(timeout: 1))
@@ -285,7 +289,7 @@ final class DrainerConformanceTests: FastenTestCase {
         let first = TestStore(gateOpen: false)
         let second = TestStore(failures: 1_000)
         let engine = Engine()
-        engine.configure(serviceID: "svc", nodeID: "node", store: first)
+        try engine.configure(serviceID: "svc", nodeID: "node", store: first)
         let log = SysLog()
         log.capture(engine)
         try engine.emit(code: "USER_CREATED", target: "a", actor: "x")
@@ -293,7 +297,11 @@ final class DrainerConformanceTests: FastenTestCase {
 
         let reinit = expectation(description: "re-init returns")
         DispatchQueue.global().async {
-            engine.configure(serviceID: "svc", nodeID: "node", store: second)
+            do {
+                try engine.configure(serviceID: "svc", nodeID: "node", store: second)
+            } catch {
+                XCTFail("\(error)")
+            }
             reinit.fulfill()
         }
         XCTAssertTrue(waitUntil { !log.named("audit_chain_unavailable").isEmpty })
@@ -309,10 +317,10 @@ final class DrainerConformanceTests: FastenTestCase {
     }
 
     // §6: flush() returns only after the event that settled the row.
-    func testFlushWaitsForTheSettlingEvent() {
+    func testFlushWaitsForTheSettlingEvent() throws {
         for (failures, event) in [(1, "audit_drain_recovered"), (1_000, "audit_drain_dead_letter")] {
             let log = SysLog()
-            let drainer = QueueDrainer(
+            let drainer = try QueueDrainer(
                 store: TestStore(failures: failures), tuning: ["retry_initial_ms": 1, "retry_max_ms": 1, "retry_jitter": false, "max_attempts": 2],
                 sysLog: { level, name, fields in
                     if name == event { Thread.sleep(forTimeInterval: 0.2) }
@@ -328,7 +336,7 @@ final class DrainerConformanceTests: FastenTestCase {
 
     // §4: a row stored straight after a dead letter reports recovery, and
     // each failing row reports its own first failure.
-    func testRecoveryIsReportedAfterADeadLetter() {
+    func testRecoveryIsReportedAfterADeadLetter() throws {
         let cases: [(Int, [String])] = [
             (2, ["audit_drain_failed", "audit_drain_dead_letter", "audit_drain_recovered"]),
             (3, ["audit_drain_failed", "audit_drain_dead_letter", "audit_drain_failed",
@@ -336,7 +344,7 @@ final class DrainerConformanceTests: FastenTestCase {
         ]
         for (failures, want) in cases {
             let log = SysLog()
-            let drainer = QueueDrainer(
+            let drainer = try QueueDrainer(
                 store: TestStore(failures: failures), tuning: ["retry_initial_ms": 1, "retry_max_ms": 1, "retry_jitter": false, "max_attempts": 2],
                 sysLog: { level, name, fields in log.add(level, name, fields) })
             drainer.enqueue(row("a"))
@@ -351,7 +359,7 @@ final class DrainerConformanceTests: FastenTestCase {
     func testRowFailingItsStopAttemptIsReportedLost() throws {
         let store = TestStore(failures: 1_000)
         let engine = Engine()
-        engine.configure(serviceID: "svc", nodeID: "node", store: store)
+        try engine.configure(serviceID: "svc", nodeID: "node", store: store)
         let log = SysLog()
         log.capture(engine)
         try engine.emit(code: "USER_CREATED", target: "a", actor: "x")
@@ -365,8 +373,8 @@ final class DrainerConformanceTests: FastenTestCase {
     }
 
     // §6: rows emitted after flush() is called do not move its target.
-    func testFlushIgnoresRowsQueuedAfterTheCall() {
-        let drainer = QueueDrainer(store: SlowStore(delay: 0.01), capacity: 10_000)
+    func testFlushIgnoresRowsQueuedAfterTheCall() throws {
+        let drainer = try QueueDrainer(store: SlowStore(delay: 0.01), capacity: 10_000)
         defer { drainer.close(timeout: 0.5) }
         let lock = Lock()
         var queued = 0
@@ -389,8 +397,8 @@ final class DrainerConformanceTests: FastenTestCase {
     }
 
     // §6: a dead-lettered row counts toward flush().
-    func testFlushReturnsOnceAPendingRowIsDeadLettered() {
-        let drainer = QueueDrainer(store: TestStore(failures: 1_000), tuning: ["retry_initial_ms": 1, "retry_max_ms": 5, "retry_jitter": false, "max_attempts": 3])
+    func testFlushReturnsOnceAPendingRowIsDeadLettered() throws {
+        let drainer = try QueueDrainer(store: TestStore(failures: 1_000), tuning: ["retry_initial_ms": 1, "retry_max_ms": 5, "retry_jitter": false, "max_attempts": 3])
         defer { drainer.close() }
         drainer.enqueue(row("r1"))
         XCTAssertTrue(drainer.flush(timeout: 2))
@@ -402,7 +410,7 @@ final class DrainerConformanceTests: FastenTestCase {
     func testCapacityThresholdEvents() throws {
         let store = TestStore(gateOpen: false)
         let engine = Engine()
-        engine.configure(serviceID: "svc", nodeID: "node", store: store, queueCapacity: 4)
+        try engine.configure(serviceID: "svc", nodeID: "node", store: store, queueCapacity: 4)
         let log = SysLog()
         log.capture(engine)
         for i in 0..<4 { try engine.emit(code: "USER_CREATED", target: "t\(i)", actor: "x") }
@@ -433,7 +441,7 @@ final class DrainerConformanceTests: FastenTestCase {
     func testDrainStateEventsFireInOrder() throws {
         let store = TestStore(failures: 5)
         let engine = Engine()
-        engine.configure(serviceID: "svc", nodeID: "node", store: store)
+        try engine.configure(serviceID: "svc", nodeID: "node", store: store)
         let log = SysLog()
         log.capture(engine)
         try engine.emit(code: "USER_CREATED", target: "a", actor: "x")
@@ -459,9 +467,9 @@ final class DrainerStopTests: FastenTestCase {
     }
 
     // V-10
-    func testDeadLetterEvent() {
+    func testDeadLetterEvent() throws {
         let log = SysLog()
-        let drainer = QueueDrainer(store: TestStore(failures: 1_000), tuning: ["retry_initial_ms": 1, "retry_max_ms": 5, "retry_jitter": false, "max_attempts": 3],
+        let drainer = try QueueDrainer(store: TestStore(failures: 1_000), tuning: ["retry_initial_ms": 1, "retry_max_ms": 5, "retry_jitter": false, "max_attempts": 3],
                                    sysLog: log.add)
         defer { drainer.close() }
         drainer.enqueue(row("r1"))
@@ -475,9 +483,9 @@ final class DrainerStopTests: FastenTestCase {
 
     // §11: once the close has finished the queue is gone: a submit is
     // refused with no event, and the caller stores the row.
-    func testSubmitAfterCloseIsRefused() {
+    func testSubmitAfterCloseIsRefused() throws {
         let log = SysLog()
-        let drainer = QueueDrainer(store: MemoryStore(), sysLog: log.add)
+        let drainer = try QueueDrainer(store: MemoryStore(), sysLog: log.add)
         XCTAssertTrue(drainer.close())
         XCTAssertTrue(waitUntil { drainer.statsJSON == "null" })
         guard case .stopped = drainer.submit(row("late")) else { return XCTFail("queued after close") }
@@ -492,7 +500,7 @@ final class DrainerStopTests: FastenTestCase {
         let store = TestStore(gateOpen: false)
         var engine: Engine? = Engine()
         engine?.transport.write = { _ in }
-        engine?.configure(serviceID: "svc", nodeID: "node", store: store)
+        try engine?.configure(serviceID: "svc", nodeID: "node", store: store)
         for t in ["a", "b", "c"] { try engine?.emit(code: "USER_CREATED", target: t, actor: "x") }
         XCTAssertTrue(waitUntil { store.insertCalls == 1 })
         weak var gone = engine
@@ -509,7 +517,7 @@ final class DrainerStopTests: FastenTestCase {
         let engine = Engine()
         let log = SysLog()
         let once = Once()
-        engine.configure(serviceID: "svc", nodeID: "node", store: store, queueCapacity: 1, output: { line in
+        try engine.configure(serviceID: "svc", nodeID: "node", store: store, queueCapacity: 1, output: { line in
             log.add(line)
             if line.contains("audit_queue_near_full") && once.first() {
                 try? engine.emit(code: "USER_CREATED", target: "inline", actor: "x")
@@ -525,9 +533,9 @@ final class DrainerStopTests: FastenTestCase {
         XCTAssertEqual(store.stored.sorted(), ["a", "inline"])
     }
 
-    func testCloseReturnsFalseWhenARowIsLost() {
+    func testCloseReturnsFalseWhenARowIsLost() throws {
         let log = SysLog()
-        let drainer = QueueDrainer(store: TestStore(failures: 1_000), sysLog: log.add)
+        let drainer = try QueueDrainer(store: TestStore(failures: 1_000), sysLog: log.add)
         drainer.enqueue(row("r1"))
         XCTAssertTrue(waitUntil { log.events.contains("audit_drain_failed") })
         XCTAssertFalse(drainer.close(timeout: 2))
@@ -535,9 +543,9 @@ final class DrainerStopTests: FastenTestCase {
     }
 
     // close() waits for an insert in progress.
-    func testCloseWaitsForAnInsertInProgress() {
+    func testCloseWaitsForAnInsertInProgress() throws {
         let store = TestStore(gateOpen: false)
-        let drainer = QueueDrainer(store: store)
+        let drainer = try QueueDrainer(store: store)
         drainer.enqueue(row("r1"))
         XCTAssertTrue(waitUntil { store.insertCalls == 1 })
         DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) { store.setGate(true) }
@@ -545,10 +553,10 @@ final class DrainerStopTests: FastenTestCase {
         XCTAssertEqual(store.stored, ["r1"])
     }
 
-    func testCloseTimeoutReportsTheRowsStillHeld() {
+    func testCloseTimeoutReportsTheRowsStillHeld() throws {
         let log = SysLog()
         let store = TestStore(gateOpen: false)
-        let drainer = QueueDrainer(store: store, sysLog: log.add)
+        let drainer = try QueueDrainer(store: store, sysLog: log.add)
         drainer.enqueue(row("r1"))
         drainer.enqueue(row("r2"))
         XCTAssertTrue(waitUntil { store.insertCalls == 1 })
@@ -561,10 +569,10 @@ final class DrainerStopTests: FastenTestCase {
 
     // An insert left running at the close deadline keeps the drainer alive,
     // and releasing the drainer does not wait for it.
-    func testDrainerOutlivesACloseTimeout() {
+    func testDrainerOutlivesACloseTimeout() throws {
         let log = SysLog()
         let store = TestStore(gateOpen: false)
-        var drainer: QueueDrainer? = QueueDrainer(store: store, sysLog: log.add)
+        var drainer: QueueDrainer? = try QueueDrainer(store: store, sysLog: log.add)
         drainer?.enqueue(row("r1"))
         XCTAssertTrue(waitUntil { store.insertCalls == 1 })
 
@@ -605,15 +613,15 @@ final class DrainerStopTests: FastenTestCase {
             let engine = Engine()
             engine.installFlushTimeout = 0.2
             engine.stopTimeout = 0.2
-            engine.configure(serviceID: "svc", nodeID: "node", store: store)
+            try engine.configure(serviceID: "svc", nodeID: "node", store: store)
             let log = SysLog()
             log.capture(engine)
             try engine.emit(code: "USER_CREATED", target: "a", actor: "x")
             XCTAssertTrue(waitUntil { store.insertCalls >= 1 })
             if drop == "raise" {
-                engine.configure(serviceID: "svc", nodeID: "node", store: MemoryStore(), strategy: .raise)
+                try engine.configure(serviceID: "svc", nodeID: "node", store: MemoryStore(), strategy: .raise)
             } else {
-                engine.configure(serviceID: "svc", nodeID: "node")
+                try engine.configure(serviceID: "svc", nodeID: "node")
             }
             let incomplete = log.named("audit_drain_install_incomplete")
             XCTAssertEqual(incomplete.count, 1, "\(drop): \(log.events)")
@@ -626,19 +634,38 @@ final class DrainerStopTests: FastenTestCase {
     // A dropping re-init whose old queue stored every row is complete.
     func testReinitDroppingADrainedQueueIsComplete() throws {
         let engine = Engine()
-        engine.configure(serviceID: "svc", nodeID: "node", store: MemoryStore())
+        try engine.configure(serviceID: "svc", nodeID: "node", store: MemoryStore())
         let log = SysLog()
         log.capture(engine)
         try engine.emit(code: "USER_CREATED", target: "a", actor: "x")
-        engine.configure(serviceID: "svc", nodeID: "node", store: MemoryStore(), strategy: .raise)
+        try engine.configure(serviceID: "svc", nodeID: "node", store: MemoryStore(), strategy: .raise)
         XCTAssertTrue(log.named("audit_drain_install_incomplete").isEmpty, "\(log.events)")
     }
 
+    // A queue fasten-core will not open fails configure, which leaves the
+    // last configuration and its queue in place.
+    func testConfigureThrowsWhenTheQueueDoesNotOpen() throws {
+        let engine = Engine()
+        let first = MemoryStore()
+        try engine.configure(serviceID: "svc", nodeID: "node", store: first)
+        engine.queueTuning = ["no_such_option": 1]
+        let second = MemoryStore()
+        XCTAssertThrowsError(try engine.configure(serviceID: "other", nodeID: "node", store: second)) { error in
+            XCTAssertTrue("\(error)".contains("the audit queue did not start"), "\(error)")
+        }
+        try engine.emit(code: "USER_CREATED", target: "a", actor: "x")
+        XCTAssertTrue(engine.flush(timeout: 2))
+        XCTAssertEqual(first.maxMonotonicSeq(), 1)
+        XCTAssertEqual(second.maxMonotonicSeq(), 0)
+        XCTAssertEqual(engine.serviceID, "svc")
+        XCTAssertTrue(engine.close(timeout: 2))
+    }
+
     // §6: flush promises the events are written, sealed lines included.
-    func testFlushIsFalseWhileASealedLineIsStillBeingWritten() {
+    func testFlushIsFalseWhileASealedLineIsStillBeingWritten() throws {
         let entered = Flag()
         let gate = Gate()
-        let drainer = QueueDrainer(store: MemoryStore(), onStored: { _ in
+        let drainer = try QueueDrainer(store: MemoryStore(), onStored: { _ in
             entered.set()
             gate.wait(10)
         })
@@ -652,19 +679,19 @@ final class DrainerStopTests: FastenTestCase {
 
     // A queue a re-init replaced counts until its sealed lines are written,
     // even once fasten-core has retired it.
-    func testFlushWaitsForTheSealedLinesOfARetiredQueue() {
+    func testFlushWaitsForTheSealedLinesOfARetiredQueue() throws {
         let entered = Flag()
         let gate = Gate()
         let lines = Lock()
         var written: [String] = []
-        let old = QueueDrainer(store: MemoryStore(), onStored: { row in
+        let old = try QueueDrainer(store: MemoryStore(), onStored: { row in
             entered.set()
             gate.wait(10)
             lines.withLock { written.append(row.id) }
         })
         old.enqueue(row("r1"))
         XCTAssertTrue(waitUntil { entered.isSet })
-        let next = QueueDrainer(store: MemoryStore(), replacing: old)
+        let next = try QueueDrainer(store: MemoryStore(), replacing: old)
         defer { gate.open(); next.close(timeout: 2) }
         XCTAssertTrue(waitUntil { old.statsJSON == "null" })
         XCTAssertFalse(next.flush(timeout: 0.3))
@@ -674,10 +701,10 @@ final class DrainerStopTests: FastenTestCase {
     }
 
     // §10: close returns within its timeout with a sealed line pending.
-    func testCloseKeepsItsBoundWithASealedLinePending() {
+    func testCloseKeepsItsBoundWithASealedLinePending() throws {
         let entered = Flag()
         let gate = Gate()
-        let drainer = QueueDrainer(store: MemoryStore(), onStored: { _ in
+        let drainer = try QueueDrainer(store: MemoryStore(), onStored: { _ in
             entered.set()
             gate.wait(10)
         })
@@ -699,7 +726,7 @@ final class DrainerStopTests: FastenTestCase {
         let warnings = Lock()
         var warned: [String] = []
         engine.transport.warn = { w in warnings.withLock { warned.append(w) } }
-        engine.configure(serviceID: "svc", nodeID: "node", store: store, queueCapacity: 1, output: { line in
+        try engine.configure(serviceID: "svc", nodeID: "node", store: store, queueCapacity: 1, output: { line in
             log.add(line)
             if line.contains("audit_queue_near_full") && once.first() {
                 try? engine.emit(code: "USER_CREATED", target: "inline", actor: "x")

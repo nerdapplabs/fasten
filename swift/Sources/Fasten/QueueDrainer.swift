@@ -44,6 +44,7 @@ final class QueueDrainer: @unchecked Sendable {
 
     /// A capacity of 0 or less is no limit. `tuning` holds more of
     /// fasten-core's queue settings, for tests; unset ones take its defaults.
+    /// Throws when fasten-core cannot open the queue.
     init(
         store:          any AuditStore,
         capacity:       Int     = 500,
@@ -52,20 +53,19 @@ final class QueueDrainer: @unchecked Sendable {
         sysLog: @escaping (String, String, [String: Any]) -> Void = { _, _, _ in },
         onStored: @escaping (AuditRow) -> Void = { _ in },
         onInsertError: @escaping (AuditRow, Error) -> Void = { _, _ in }
-    ) {
+    ) throws {
         self.store = store
         var config = tuning
         config["capacity"] = capacity > 0 ? capacity : Int(Int32.max)
         var id: UInt64 = 0
         var err: UnsafeMutablePointer<CChar>?
-        if fasten_queue_open_pull(jsonText(config), old?.id ?? 0, &id, &err).rawValue != 0 {
-            // Every emit then stores its row inline.
-            fputs("fasten: the audit queue did not start: \(err.map { String(cString: $0) } ?? "unknown")\n", stderr)
-            id = 0
+        let rc = fasten_queue_open_pull(jsonText(config), old?.id ?? 0, &id, &err)
+        do {
+            try coreCheck(rc, err)
+        } catch {
+            throw FastenError("the audit queue did not start: \(error.localizedDescription)")
         }
-        fasten_store_free_str(err)
         pump = Pump(id: id, store: store, sysLog: sysLog, onStored: onStored, onInsertError: onInsertError)
-        guard id != 0 else { return }
         if let old {
             old.lock.withLock { old.replaced = true }
             retiring = [old]
@@ -77,14 +77,14 @@ final class QueueDrainer: @unchecked Sendable {
     // and pump running. A replaced queue is fasten-core's to retire.
     deinit {
         let id = pump.id
-        guard id != 0, !replaced, closeResult == nil else { return }
+        guard !replaced, closeResult == nil else { return }
         DispatchQueue.global().async { _ = fasten_queue_close(id, 1000, nil, nil) }
     }
 
     var id: UInt64 { pump.id }
 
     func submit(_ row: AuditRow) -> Submission {
-        guard pump.id != 0, let json = try? SQLiteStore.rowJSON(row) else { return .stopped }
+        guard let json = try? SQLiteStore.rowJSON(row) else { return .stopped }
         var out: UnsafeMutablePointer<CChar>?
         var err: UnsafeMutablePointer<CChar>?
         let rc = fasten_queue_submit(pump.id, json, &out, &err)
@@ -108,7 +108,6 @@ final class QueueDrainer: @unchecked Sendable {
     /// the events they sent.
     @discardableResult
     func flush(timeout: TimeInterval) -> Bool {
-        guard pump.id != 0 else { return true }
         let deadline = Date().addingTimeInterval(timeout)
         var drained: Int32 = 0
         var err: UnsafeMutablePointer<CChar>?
@@ -127,7 +126,6 @@ final class QueueDrainer: @unchecked Sendable {
     /// the first one's result.
     @discardableResult
     func close(timeout: TimeInterval = 5.0) -> Bool {
-        guard pump.id != 0 else { return true }
         let deadline = Date().addingTimeInterval(timeout)
         var out: UnsafeMutablePointer<CChar>?
         var err: UnsafeMutablePointer<CChar>?

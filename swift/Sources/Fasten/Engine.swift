@@ -33,14 +33,14 @@ final class Engine: @unchecked Sendable {
         strategy: FailureStrategy = .queue,
         queueCapacity: Int = 500,
         output: (@Sendable (String) -> Void)? = nil
-    ) {
+    ) throws {
         // Spec §10: build the new queue and swap it in under the lock, so no
         // emit sees the slot empty. A new queue retires the one it replaces
         // in fasten-core, and its flush and close cover the old one.
         let current = lock.withLock { drainer }
         var next: QueueDrainer? = nil
         if strategy == .queue, let s = store {
-            next = QueueDrainer(
+            next = try QueueDrainer(
                 store:          s,
                 capacity:       queueCapacity,
                 tuning:         queueTuning,
@@ -62,10 +62,9 @@ final class Engine: @unchecked Sendable {
                                       checkNumbers: redactNumbers)
             let old = drainer
             drainer = next
-            // Left to stop here: no new queue (or one that did not open),
-            // or a re-init on another thread swapped in a queue this one
-            // did not replace.
-            guard let old, next?.id ?? 0 == 0 || old !== current else { return (nil, 0) }
+            // Left to stop here: no new queue, or a re-init on another
+            // thread swapped in a queue this one did not replace.
+            guard let old, next == nil || old !== current else { return (nil, 0) }
             retiring.append(old)
             return (old, old.unstoredTotal ?? 0)
         }
