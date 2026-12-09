@@ -8,19 +8,20 @@ package fasten
 */
 import "C"
 import (
-	"errors"
+	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"unsafe"
 )
 
 // coreRedactOpts redacts inJSON with fasten_redact_opts and optsJSON, the
-// options object.
+// options object; "" is the defaults.
 func coreRedactOpts(inJSON, optsJSON string) (string, error) {
 	var cs cstrings
 	defer cs.free()
 	var out, cerr *C.char
-	rc := C.fasten_redact_opts(cs.of(inJSON), cs.of(optsJSON), &out, &cerr)
+	rc := C.fasten_redact_opts(cs.of(inJSON), cs.orNil(optsJSON), &out, &cerr)
 	s := takeString(out)
 	if err := coreResult(rc, cerr); err != nil {
 		return "", err
@@ -58,17 +59,13 @@ func coreMintID(kind, serviceID string) (string, error) {
 	return s, nil
 }
 
-// coreCatalogValidate is fasten_catalog_validate: the codes as
-// fasten_meta_of would return them once registered, keyed by code, or the
-// error fasten_register_codes would return. Nothing is registered.
-func coreCatalogValidate(domain, codesJSON string) (string, error) {
-	if err := noNUL("the domain", domain); err != nil {
-		return "", err
-	}
+// coreRedactConfig is fasten_redact_config: the fasten_redact_opts
+// options for these explicit settings over the redaction environment.
+func coreRedactConfig(overridesJSON string) (string, error) {
 	var cs cstrings
 	defer cs.free()
 	var out, cerr *C.char
-	rc := C.fasten_catalog_validate(cs.of(domain), cs.of(codesJSON), &out, &cerr)
+	rc := C.fasten_redact_config(cs.of(overridesJSON), &out, &cerr)
 	s := takeString(out)
 	if err := coreResult(rc, cerr); err != nil {
 		return "", err
@@ -76,36 +73,92 @@ func coreCatalogValidate(domain, codesJSON string) (string, error) {
 	return s, nil
 }
 
-// coreDuplicateCode reports whether err is fasten-core refusing a code
-// already registered (FASTEN_ERR_DUPLICATE_CODE).
-func coreDuplicateCode(err error) bool {
-	var ce *coreError
-	return errors.As(err, &ce) && ce.code == C.FASTEN_ERR_DUPLICATE_CODE
+// coreRedactMarker is fasten_redact_marker: the JSON of a marker kind.
+func coreRedactMarker(kind string) (string, error) {
+	var cs cstrings
+	defer cs.free()
+	var out, cerr *C.char
+	rc := C.fasten_redact_marker(cs.of(kind), &out, &cerr)
+	s := takeString(out)
+	if err := coreResult(rc, cerr); err != nil {
+		return "", err
+	}
+	return s, nil
 }
 
-// coreRegisterCodes registers codes in fasten-core's catalog. Validation
-// errors from the core are returned as Go errors.
-func coreRegisterCodes(domain, codesJSON string) error {
+// catalogResult is what fasten-core's catalog calls return.
+type catalogResult struct {
+	Warnings []struct {
+		Message string `json:"message"`
+	} `json:"warnings"`
+}
+
+// logWarnings writes the catalog's warnings to stderr; core words them.
+func (r catalogResult) logWarnings() {
+	for _, w := range r.Warnings {
+		fmt.Fprintln(os.Stderr, w.Message)
+	}
+}
+
+func catalogCall(call func(out, cerr **C.char) C.FastenErrorCode) (catalogResult, error) {
+	text, err := jsonOut(call)
+	if err != nil {
+		return catalogResult{}, err
+	}
+	var r catalogResult
+	if err := json.Unmarshal([]byte(text), &r); err != nil {
+		return catalogResult{}, fmt.Errorf("fasten: %w", err)
+	}
+	return r, nil
+}
+
+// coreRegisterCodesEx is fasten_register_codes_ex with source "register".
+func coreRegisterCodesEx(domain, codesJSON string) (catalogResult, error) {
 	if err := noNUL("the domain", domain); err != nil {
-		return fmt.Errorf("fasten.Register: %s", strings.TrimPrefix(err.Error(), "fasten: "))
+		return catalogResult{}, err
 	}
-	cDomain := C.CString(domain)
-	defer C.free(unsafe.Pointer(cDomain))
-	cCodes := C.CString(codesJSON)
-	defer C.free(unsafe.Pointer(cCodes))
-	var outErr *C.char
-	rc := C.fasten_register_codes(cDomain, cCodes, &outErr)
-	if outErr != nil {
-		defer C.fasten_store_free_str(outErr)
+	var cs cstrings
+	defer cs.free()
+	d, c := cs.of(domain), cs.of(codesJSON)
+	return catalogCall(func(out, cerr **C.char) C.FastenErrorCode {
+		return C.fasten_register_codes_ex(d, c, nil, out, cerr)
+	})
+}
+
+// coreCatalogLoadDoc is fasten_catalog_load_doc.
+func coreCatalogLoadDoc(source, docJSON string) (catalogResult, error) {
+	if err := noNUL("the catalog path", source); err != nil {
+		return catalogResult{}, err
 	}
-	if rc != C.FASTEN_OK {
-		msg := "register failed"
-		if outErr != nil {
-			msg = C.GoString(outErr)
-		}
-		return fmt.Errorf("fasten.Register: %s", msg)
+	var cs cstrings
+	defer cs.free()
+	src, doc := cs.of(source), cs.of(docJSON)
+	return catalogCall(func(out, cerr **C.char) C.FastenErrorCode {
+		return C.fasten_catalog_load_doc(src, doc, out, cerr)
+	})
+}
+
+// coreCatalogReload is fasten_catalog_reload.
+func coreCatalogReload(docsJSON string) (catalogResult, error) {
+	var cs cstrings
+	defer cs.free()
+	docs := cs.of(docsJSON)
+	return catalogCall(func(out, cerr **C.char) C.FastenErrorCode {
+		return C.fasten_catalog_reload(docs, out, cerr)
+	})
+}
+
+// coreRegistryPiiCodes is fasten_registry_pii_codes.
+func coreRegistryPiiCodes() ([]Code, error) {
+	text, err := jsonOut(func(out, cerr **C.char) C.FastenErrorCode {
+		return C.fasten_registry_pii_codes(out, cerr)
+	})
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	var codes []Code
+	err = json.Unmarshal([]byte(text), &codes)
+	return codes, err
 }
 
 // coreMetaOfJSON returns the code's metadata as JSON, or "{}" if unknown.
