@@ -13,8 +13,9 @@ import CFastenCore
 /// Infinity, nesting too deep for a row to seal) the unredactable marker.
 public final class Redactor: @unchecked Sendable {
 
-    // The options without max_bytes and detail, which each call adds.
-    private let options: String
+    private let detailOptions: String
+    private let lineOptions: String
+    private let textOptions: String
 
     /// `extraValuePatterns` are (name, pattern, replacement), the pattern in
     /// fasten-core's (Rust) regex syntax. A pattern fasten-core refuses
@@ -34,13 +35,20 @@ public final class Redactor: @unchecked Sendable {
                   + "redacted as \"\(replacement)\": \(reason)\n", stderr)
             return ["pattern": "(?s).+", "replacement": replacement]
         }
-        options = jsonText([
+        var options: [String: Any] = [
             "extra_keys": extraKeys,
             "replacement": replacement,
             "extra_value_patterns": patterns,
             "check_numbers": checkNumbers,
+            "max_bytes": "env",
             "unredactable_marker": true,
-        ] as [String: Any])
+        ]
+        textOptions = jsonText(options)
+        options["envelope"] = "sys"
+        lineOptions = jsonText(options)
+        options["envelope"] = nil
+        options["detail"] = true
+        detailOptions = jsonText(options)
     }
 
     // fasten-core's reason for refusing the pattern, or nil when it compiles.
@@ -58,43 +66,35 @@ public final class Redactor: @unchecked Sendable {
 
     /// Redacted copy of `dict`, as an audit row's detail.
     public func redact(_ dict: [String: Any]) -> [String: Any] {
-        redactObject(dict, detail: true)
+        redactObject(dict, options: detailOptions)
     }
 
-    /// Redacted copy of a whole log line, which is not a row's detail.
+    /// Redacted copy of a whole sys line, which keeps its envelope beside
+    /// a marker (spec persistent-streams §1.3).
     func redactLine(_ dict: [String: Any]) -> [String: Any] {
-        redactObject(dict, detail: false)
+        redactObject(dict, options: lineOptions)
+    }
+
+    /// `text` redacted as a line's field, or the marker's JSON in its place.
+    func redactText(_ text: String) -> String {
+        let out = redactObject(["error": text], options: textOptions)
+        return out["error"] as? String ?? jsonText(out)
     }
 
     /// The options fasten_row_build redacts a detail with, as JSON.
     func rowOptions() -> String {
-        withCap(detail: true)
+        detailOptions
     }
 
-    private func redactObject(_ dict: [String: Any], detail: Bool) -> [String: Any] {
-        let opts = withCap(detail: detail)
+    private func redactObject(_ dict: [String: Any], options: String) -> [String: Any] {
         let input = jsonText(dict)
-        guard let text = try? coreText({ out, err in fasten_redact_opts(input, opts, out, err) }),
+        guard let text = try? coreText({ out, err in fasten_redact_opts(input, options, out, err) }),
               let obj = parseJSON(text) as? [String: Any]
         else { return Redactor.unredactable }
         return obj
     }
 
-    private func withCap(detail: Bool) -> String {
-        "{\"max_bytes\":\(Redactor.maxDetailBytes()),\"detail\":\(detail)," + options.dropFirst()
-    }
-
-    static let unredactable: [String: Any] = ["_redact_failed": true, "_summary": "<unredactable>"]
-
-    static let maxDetailBytesDefault = 64 * 1024
-
-    /// FASTEN_MAX_DETAIL_BYTES. A missing, malformed, non-positive or out
-    /// of range value gives the default, so there is always a cap.
-    static func maxDetailBytes() -> Int {
-        if let raw = ProcessInfo.processInfo.environment["FASTEN_MAX_DETAIL_BYTES"],
-           let n = Int(raw), n > 0 {
-            return n
-        }
-        return maxDetailBytesDefault
-    }
+    private static let unredactable: [String: Any] =
+        (try? coreText { out, err in fasten_redact_marker("unredactable", out, err) })
+            .flatMap { parseJSON($0) as? [String: Any] } ?? [:]
 }

@@ -28,7 +28,9 @@ final class CodesTests: FastenTestCase {
                               store: store, strategy: .raise)
         XCTAssertThrowsError(
             try Fasten.emit("UNKNOWN_CODE", target: "res", actor: "admin")
-        )
+        ) {
+            XCTAssertEqual(($0 as? FastenError)?.message, "unknown code UNKNOWN_CODE; call Fasten.register() first")
+        }
     }
 }
 
@@ -76,8 +78,37 @@ final class RedactorTests: FastenTestCase {
     func testRedactEnvDefaultsWhenUnset() {
         unsetenv("FASTEN_REDACT_KEYS")
         unsetenv("FASTEN_REDACT_REPLACEMENT")
+        unsetenv("FASTEN_REDACT_NUMBERS")
         XCTAssertEqual(Fasten.envRedactKeys(), [])
         XCTAssertEqual(Fasten.envRedactReplacement(), "***")
+        XCTAssertFalse(Fasten.envRedactNumbers())
+    }
+
+    func testRedactNumbersFromEnv() {
+        defer { unsetenv("FASTEN_REDACT_NUMBERS") }
+        for (raw, want) in [(" YES ", true), ("on", true), ("1", true), ("0", false), ("nope", false)] {
+            setenv("FASTEN_REDACT_NUMBERS", raw, 1)
+            XCTAssertEqual(Fasten.envRedactNumbers(), want, raw)
+        }
+    }
+
+    // fasten-core refuses the whole environment config for one bad value;
+    // configure must not go on without the keys it names.
+    func testRefusedEnvRedactionFailsConfigureAndKeepsPatterns() throws {
+        setenv("FASTEN_REDACT_KEYS", "customer", 1)
+        let bad: [CChar] = [CChar(bitPattern: 0xFF), CChar(bitPattern: 0xFE), 0]
+        setenv("FASTEN_REDACT_REPLACEMENT", bad, 1)
+        defer {
+            unsetenv("FASTEN_REDACT_KEYS")
+            unsetenv("FASTEN_REDACT_REPLACEMENT")
+            Fasten._resetForTests()
+        }
+        XCTAssertThrowsError(try Fasten.configure(serviceID: "svc", nodeID: "node")) { error in
+            let message = (error as? FastenError)?.message ?? "\(error)"
+            XCTAssertTrue(message.contains("FASTEN_REDACT_REPLACEMENT"), message)
+        }
+        let r = Redactor(extraValuePatterns: [("ord", #"ORD-[0-9]{4}"#, "***ORD***")])
+        XCTAssertEqual(r.redact(["note": "ORD-1234"])["note"] as? String, "***ORD***")
     }
 
     func testNestedRedaction() {
@@ -342,11 +373,11 @@ final class SQLiteStoreTests: FastenTestCase {
         let path = tempDBPath(self)
         let store = try SQLiteStore(path: path)
         try SQLiteCLI.run(path, "DROP TABLE audit_log")
-        let drainer = QueueDrainer(store: store, retryInitialMs: 20, retryMaxMs: 20, retryJitter: false)
+        let drainer = QueueDrainer(store: store, tuning: ["retry_initial_ms": 20, "retry_max_ms": 20, "retry_jitter": false])
         defer { drainer.close() }
         drainer.enqueue(testRow("evt-gone"))
         XCTAssertFalse(drainer.flush(timeout: 0.2))
-        XCTAssertTrue(drainer.statsJSON.contains(#""last_error":"insert callback returned non-zero rc=1""#),
+        XCTAssertTrue(drainer.statsJSON.contains(#""last_error":"CoreError""#),
                       drainer.statsJSON)
     }
 
@@ -355,7 +386,7 @@ final class SQLiteStoreTests: FastenTestCase {
     func testQueuedInsertFailureReportsTheStoreMessageRedacted() throws {
         Fasten.register("user", codes: userCreated)
         let engine = Engine()
-        engine.retryInitialMs = 20
+        engine.queueTuning["retry_initial_ms"] = 20
         engine.transport.write = { _ in }
         let lock = Lock()
         var warnings: [String] = []
@@ -768,6 +799,52 @@ final class SealedLineTests: FastenTestCase {
         try assertTwoLinesPerEmit(.queue)
     }
 
+    func testFlushWaitsForASlowSealedLine() throws {
+        try CodeRegistry.shared.register("user", userCreated)
+        let engine = Engine()
+        let lines = Lines()
+        engine.configure(serviceID: "svc", nodeID: "node", store: try SQLiteStore(path: ":memory:"),
+                         output: { line in
+            if line.contains("\"canonical_form_id\"") { Thread.sleep(forTimeInterval: 0.3) }
+            lines.add(line)
+        })
+        try engine.emit(code: "USER_CREATED", target: "r0", actor: "a")
+        XCTAssertTrue(engine.flush(timeout: 3))
+        XCTAssertEqual(lines.audit.filter { isSealed($0.obj) }.count, 1, "\(lines.all)")
+        XCTAssertTrue(engine.close(timeout: 2))
+    }
+
+    // The sealed line goes out after the row's slot is freed, so an emit
+    // from the output there with the queue full does not wait on itself.
+    func testEmitFromASealedLineWithTheQueueFullDoesNotWaitOnItself() throws {
+        try CodeRegistry.shared.register("user", userCreated)
+        let engine = Engine()
+        let lines = Lines()
+        let fired = Lines()
+        engine.configure(serviceID: "svc", nodeID: "node", store: try SQLiteStore(path: ":memory:"),
+                         queueCapacity: 1, output: { line in
+            lines.add(line)
+            guard line.contains("\"target\":\"r0\""), line.contains("\"canonical_form_id\""),
+                  fired.all.isEmpty else { return }
+            fired.add(line)
+            // Another thread takes the slot the row freed first.
+            DispatchQueue.global().async { try? engine.emit(code: "USER_CREATED", target: "other", actor: "a") }
+            Thread.sleep(forTimeInterval: 0.2)
+            try? engine.emit(code: "USER_CREATED", target: "nested", actor: "a")
+        })
+        try engine.emit(code: "USER_CREATED", target: "r0", actor: "a")
+        XCTAssertTrue(engine.flush(timeout: 3), "\(lines.all)")
+        // The other rows were queued after the first flush began.
+        let deadline = Date().addingTimeInterval(3)
+        while lines.audit.filter({ !isSealed($0.obj) }).count < 3, Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertTrue(engine.flush(timeout: 3), "\(lines.all)")
+        let sealed = lines.audit.filter { isSealed($0.obj) }.compactMap { $0.obj["target"] as? String }
+        XCTAssertEqual(sealed.sorted(), ["nested", "other", "r0"], "\(lines.all)")
+        XCTAssertTrue(engine.close(timeout: 2))
+    }
+
     func testSealedLinesVerifyWithFastenCore() throws {
         for strategy in [FailureStrategy.raise, .queue] {
             let (engine, lines) = engine(store: try SQLiteStore(path: ":memory:"), strategy: strategy)
@@ -874,8 +951,7 @@ final class SealedLineTests: FastenTestCase {
         try store.insert(testRow("evt-dup"))
         let lock = Lock()
         var events: [(String, [String: Any])] = []
-        let drainer = QueueDrainer(store: store, retryInitialMs: 1, retryMaxMs: 1,
-                                   retryJitter: false, maxAttempts: 5,
+        let drainer = QueueDrainer(store: store, tuning: ["retry_initial_ms": 1, "retry_max_ms": 1, "retry_jitter": false, "max_attempts": 5],
                                    sysLog: { _, name, fields in lock.withLock { events.append((name, fields)) } })
         defer { drainer.close() }
         drainer.enqueue(testRow("evt-dup", target: "other"))
@@ -886,7 +962,7 @@ final class SealedLineTests: FastenTestCase {
         XCTAssertEqual(dead.count, 1, "\(logged)")
         XCTAssertEqual(dead.first?["row_id"] as? String, "evt-dup")
         XCTAssertEqual(dead.first?["attempt_count"] as? Int, 1)
-        XCTAssertEqual(dead.first?["last_error"] as? String, "insert callback returned non-zero rc=-1", "\(dead)")
+        XCTAssertEqual(dead.first?["last_error"] as? String, "RowRejectedError", "\(dead)")
     }
 
     func testDrainerHandsTheStoredRowToOnStored() throws {
@@ -921,11 +997,15 @@ final class RedactionTests: FastenTestCase {
         ])
     }
 
-    /// A piiInDetail Meta is short retention, as in the other SDKs.
-    func testPiiMetaIsShortRetention() {
-        let m = Meta(id: "USER_PII_LONG", domain: "user", category: "account", action: "read",
-                     description: "PII", emitter: "test", retentionClass: .long_, piiInDetail: true)
-        XCTAssertEqual(m.retentionClass, .short_)
+    /// A piiInDetail code registers as short retention, as in the other SDKs.
+    func testPiiCodeRegistersAsShortRetention() {
+        Fasten.register("user", codes: [
+            "USER_PII_LONG": Meta(id: "USER_PII_LONG", domain: "user", category: "account", action: "read",
+                                  description: "PII", emitter: "test", retentionClass: .long_, piiInDetail: true),
+        ])
+        let meta = parseJSON(CodeRegistry.shared.metaJSON("USER_PII_LONG") ?? "") as? [String: Any]
+        XCTAssertEqual(meta?["retention_class"] as? String, "short")
+        XCTAssertEqual(Fasten.piiCodes(), ["USER_PII_LONG"])
     }
 
     /// A nested dictionary or array in detail is written as JSON, not null.
@@ -1482,17 +1562,18 @@ final class CoreRowTests: FastenTestCase {
         // The good code of a refused batch is not kept, and registers after.
         let batch = ["USER_OK": meta("USER_OK"), "USER_X": meta("USER_X", domain: "billing")]
         XCTAssertThrowsError(try CodeRegistry.shared.register("user", batch))
-        XCTAssertNil(CodeRegistry.shared.lookup("USER_OK"))
+        XCTAssertNil(CodeRegistry.shared.metaJSON("USER_OK"))
         XCTAssertNoThrow(try CodeRegistry.shared.register("user", ["USER_OK": meta("USER_OK")]))
         XCTAssertNotNil(CodeRegistry.shared.metaJSON("USER_OK"))
         // A code already registered is refused, and its first Meta kept.
         XCTAssertThrowsError(try CodeRegistry.shared.register("user", ["USER_OK": meta("USER_OK", pii: true)])) {
             XCTAssertTrue("\($0)".contains("USER_OK"), "\($0)")
         }
-        XCTAssertEqual(CodeRegistry.shared.lookup("USER_OK")?.piiInDetail, false)
+        let kept = parseJSON(CodeRegistry.shared.metaJSON("USER_OK") ?? "") as? [String: Any]
+        XCTAssertEqual(kept?["pii_in_detail"] as? Bool, false)
         // The public register reports it and keeps nothing of the batch.
         Fasten.register("user", codes: ["USER_NEW": meta("USER_NEW"), "USER_OK": meta("USER_OK")])
-        XCTAssertNil(CodeRegistry.shared.lookup("USER_NEW"))
+        XCTAssertNil(CodeRegistry.shared.metaJSON("USER_NEW"))
     }
 
     func testAnEmitFastenCoreRefusesThrowsFastenError() throws {

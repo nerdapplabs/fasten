@@ -127,7 +127,8 @@ rules, and so do the JS queue for a row its store refuses
 (`AuditRowRejectedError` or a SQLSTATE or SQLite code above, returned to
 fasten-core as `FASTEN_INSERT_REJECTED`), the C++ drainer for a row its
 store or sink refuses (`InsertRejected`, returned the same way) and
-the Swift drainer for a row its store refuses (`RowRejectedError`). Where
+the Swift queue for a row its store refuses (`RowRejectedError`, settled
+with `"rejected": true`, §11). Where
 they differ:
 
 - Python also takes any DB-API `DataError` or `IntegrityError` as a
@@ -192,13 +193,16 @@ store error's name (its class name when it has none, or when a custom
 store's driver names it a bare `error`) in place of fasten-core's
 callback text, and `TimeoutError` in place of `stop_timeout`; the Rust SDK
 records the variant of its error, such as
-`AuditStoreInsert` or `AuditStoreRejected`. Go, C++ and Swift
+`AuditStoreInsert` or `AuditStoreRejected`. Go and C++
 drain through fasten-core over the C ABI, where the insert callback returns
 only a code, so their events carry fasten-core's `insert callback returned
 non-zero rc=<n>` in place of a type; the exception itself goes to their own
-logger (stderr for Swift), redacted. Python settles each insert of its
-pull-mode queue with the exception's class name as `error_type`, so its
-events carry that type, and logs the exception itself, redacted.
+logger, redacted. Swift settles each insert of its fasten-core queue (§11)
+with the error's type name, such as `FastenError` or `RowRejectedError`,
+and writes the message to stderr, redacted.
+Python settles each insert of its pull-mode queue with the exception's
+class name as `error_type`, so its events carry that type, and logs the
+exception itself, redacted.
 
 **`audit_drain_failed` fields:**
 
