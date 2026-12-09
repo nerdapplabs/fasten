@@ -141,6 +141,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ### Changed: JS redaction, catalog and audit queue run in fasten-core
 
+- JS: in queue mode, rows are queued, retried and dead-lettered by a
+  fasten-core queue on its own thread, as in the other SDKs. The store's
+  `insert()`, a store of your own included, runs on the JS thread.
 - JS: `extraRedactKeys: []` reads `FASTEN_REDACT_KEYS` as leaving it out
   does, and each key is trimmed, empty ones dropped, as in the other SDKs.
 - JS: a log line, api row or sys row with a field JSON cannot write (a
@@ -614,7 +617,7 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - fasten-core: `fasten_drainer_start` takes `"on_full": "warn_only"`: an
   enqueue never waits, the queue grows past `capacity`, and capacity only
   sets the `audit_queue_high_water` and `audit_queue_near_full` thresholds,
-  as in the JS drainer. Stats report `"capacity_semantics": "warn_only"`.
+  as in JS's audit queue. Stats report `"capacity_semantics": "warn_only"`.
   `"block"`, the default, waits for a slot. Rust: `DrainerConfig::on_full`.
 
 ### Added: fasten-core closes its drainer within a deadline
@@ -709,8 +712,6 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - Python: a `register` or catalog file field of the wrong type, such as a
   `detail_passthrough_keys` that is not a list of strings, raises
   `AuditCatalogError` naming the code and field (and the file).
-- Python: a `FASTEN_MAX_DETAIL_BYTES` past the 64-bit signed range gives
-  the default cap, as in Go.
 - Python: `fasten.go()` raises `OSError` in the caller, and starts no
   thread, when it needs a sentinel request id and libfasten_core can't be
   loaded.
@@ -759,8 +760,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `Row::to_json()`. A log line keeps its envelope beside the marker, its
   message cut to 256 code points, and a message over the cap on its own
   through `fasten::log` or the spdlog, glog or Boost.Log shim is
-  `"<truncated>"`. A missing, malformed, non-positive or
-  past-int64 value gives the default. The cap holds when fasten-core
+  `"<truncated>"`. A missing, malformed or non-positive value, or one
+  above 2^64 - 1, gives the default. The cap holds when fasten-core
   refuses the redaction options.
 - C++: the message of a `fasten::log` line is redacted, as a shim's is.
 - C++: a log line whose fields fasten-core cannot redact (nesting past its
@@ -860,12 +861,6 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   (Rust's `regex` crate). A pattern it refuses, such as one with a
   lookbehind, fails closed: the reason goes to stderr and every string
   value that `Redactor` redacts becomes the pattern's replacement.
-- Swift: drainer events and `last_error` hold the error's type, as
-  spec/drainer-conformance.md asks: a failed store insert reads
-  `insert callback returned non-zero rc=1` (`rc=-1` for a
-  `RowRejectedError`), and `audit_drain_lost_at_stop` has `error_type`
-  `CallbackFailed` or `stop_timeout`. The store's error, type and
-  message, goes to stderr, redacted, on each failed insert.
 - Swift: a custom `AuditStore` receives the row the queue holds as
   fasten-core wrote it, so its detail values are JSON values (`Int`,
   `Double`, `String`, `Bool`, `NSNull`, arrays and dictionaries).
@@ -981,14 +976,6 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   or `service=`, and refuses libpq-only parameters such as `sslrootcert`:
   put everything in the connection string. `sslmode=require` checks the
   server certificate and host name, as `verify-full` does.
-
-### Changed: JS's audit queue is fasten-core's drainer
-
-- JS: in queue mode, rows are queued, retried and dead-lettered by
-  fasten-core's drainer on its own thread, as in the other SDKs. The
-  store's `insert()`, a store of your own included, still runs on the JS
-  thread, and the queue's options, `queueStats()`, `flush()`, `close()` and
-  sys events are unchanged.
 
 ### Changed: JS's stores are fasten-core's
 
@@ -1312,8 +1299,8 @@ A DSN's scheme is read only at its start, as JS, Go and Rust read it:
   `Config.AuditStore` is nil, as Python, JS and Rust do: `postgres://` or
   `postgresql://`, `sqlite:///rel.db`, `sqlite:////abs.db` or a bare path,
   with `?table=` and `?wal=false`. `FASTEN_API_DSN` and `FASTEN_SYSLOG_DSN`
-  take the same forms, now including Postgres. A store passed in `Config`
-  still wins.
+  take the same forms, Postgres included. A store passed in `Config`
+  wins.
 - `Init` checks every DSN, and everything else it can refuse, before
   opening any store. An unknown scheme, libpq's keyword form, a missing
   path or directory, or an invalid table name is an `Init` error naming the
@@ -1724,8 +1711,8 @@ A DSN's scheme is read only at its start, as JS, Go and Rust read it:
 ### Changed: fasten-core Postgres store under `sslmode=prefer`
 
 - With `sslmode` unset or `prefer`, the fasten-core store
-  (`fasten_store_connect`) now connects to a server whose certificate it can't
-  verify, as libpq does, instead of refusing it. Use `sslmode=verify-full`
+  (`fasten_store_connect`) connects to a server whose certificate it can't
+  verify, as libpq does. Use `sslmode=verify-full`
   (or `require`) to check the certificate and host name; `verify-full` is
   the value that is strict in every SDK.
 - `sslmode=verify-ca` and `sslmode=verify-full` are accepted, as in libpq.
@@ -2712,17 +2699,15 @@ be replaced now.
 
 ### Changed: shared drainer stop, install and close (fasten-core C ABI)
 
-- `fasten_drainer_install` on a handle that already has a drainer now
-  flushes the old one (up to 5 s) before stopping it, and reports rows it
-  could not write in an `audit_drain_install_incomplete` sys event.
+- `fasten_drainer_start` on a handle that already has a drainer flushes
+  the old one (up to 5 s) before stopping it, and reports rows it could
+  not write in an `audit_drain_install_incomplete` sys event.
 - `fasten_drainer_close` and `fasten_store_close` wait for the drain thread,
   including a store callback in progress, and for an old drainer a
   concurrent install is still stopping. A slow stop emits
   `audit_drain_stop_slow` instead of returning early.
 - `fasten_drainer_enqueue` returns the new `FASTEN_ERR_DRAINER_STOPPED` (10)
   when the drainer is stopping and the row was not queued.
-- New `fasten_drainer_install_with_sys_log` sends sys events to a host
-  callback instead of stderr.
 - An insert callback can return `FASTEN_INSERT_REJECTED` (any negative code)
   for a row the store will never accept; it is dead-lettered at once
   instead of being retried for the whole retry budget.
@@ -2735,81 +2720,73 @@ be replaced now.
 - The queue is no longer allocated up front, so a large `capacity` costs
   nothing until rows arrive.
 
-### Changed: Python queue mode goes through the shared drainer
+### Changed: Python queue mode stores rows in the background
 
-- In queue mode (the default), `emit()` now hands the row to the fasten-core
-  drainer and returns it before it is stored: `monotonic_seq` is 0 and
+- In queue mode (the default), `emit()` hands the row to a fasten-core
+  queue and returns it before it is stored: `monotonic_seq` is 0 and
   `hash` is empty, and the store seals the row when it lands. Use
-  `audit_store_failure_strategy="raise"` to get the
-  sealed row back.
+  `audit_store_failure_strategy="raise"` to get the sealed row back.
 - A failed insert is retried with backoff and dead-lettered after
-  `queue_drain_max_attempts`, instead of being dropped after one try. A row
-  the store rejects outright (DB-API `DataError` / `IntegrityError`) is
-  dead-lettered at once.
+  `queue_drain_max_attempts`. A row the store rejects outright (DB-API
+  `DataError` / `IntegrityError`) is dead-lettered at once.
 - `emit()` blocks while the queue is full.
-- A forked child (gunicorn `--preload`, Celery prefork) installs its own
-  drainer. `fork()` waits up to 1 s for an in-flight store insert, so a
-  child no longer stops storing after inheriting SQLite mid-insert, and an
-  insert stuck on a database lock does not hold up `fork()`; the parent then
-  emits `audit_drain_fork_during_insert`, stored from another thread so a
-  stalled syslog store does not hold up `fork()` either. A failed reinstall
-  in the child emits `audit_drain_reinstall_failed`.
+- A forked child (gunicorn `--preload`, Celery prefork) opens its own
+  queue. `fork()` waits up to 1 s for an in-flight store insert, so a
+  child does not inherit SQLite mid-insert, and an insert stuck on a
+  database lock does not hold up `fork()`; the parent then emits
+  `audit_drain_fork_during_insert`, stored from another thread so a
+  stalled syslog store does not hold up `fork()` either. A child that
+  cannot open its queue emits `audit_drain_reinstall_failed`.
 - `fasten.close(timeout=5.0)` (and `Engine.close`) flushes for up to half
-  of `timeout`, then stops the drainer and stores the rows it still holds.
-  It returns within about `timeout`: no store call starts after that, one
-  still running is left behind, and rows not stored are reported as
-  `audit_drain_lost_at_stop`. It returns False only if a row was lost,
-  including one an emit racing `close` failed to store inline, and every
-  row counted lost is reported before it returns.
+  of `timeout`, then closes the queue, which gives each row it still holds
+  one more try. It returns within about `timeout`: no store call starts
+  after that, one still running is left behind, and rows not stored are
+  reported as `audit_drain_lost_at_stop`. It returns False only if a row
+  was lost, including one an emit racing `close` failed to store inline,
+  and every row counted lost is reported before it returns.
   Sys events past the deadline go to stderr and the ring but not the
   syslog store, which is then marked degraded. A row reported lost and
   stored later, by a left-behind call, retire or an inline emit, gets
   `audit_drain_recovered_at_stop`, unless the process exits first, so a
   row reported lost may still have been stored. The exit hook calls
-  `close(5.0)`, so a hanging store no longer holds interpreter exit, and
+  `close(5.0)`, so a hanging store does not hold interpreter exit, and
   the process exits normally: exit status and other atexit hooks are
-  unaffected. Emits after `close` are stored inline without an
-  `audit_drain_abandoned` event.
-- Re-`init` waits at most 10 s for the drainer it replaces (flushing it
-  for up to 5 s, as before), and reports rows still held then as
-  `audit_drain_lost_at_stop`, so a hanging store no longer blocks
-  `fasten.init()`, and a store call stuck in the old store no longer holds
-  up the new drainer's inserts. If the old drainer's flush timed out or a
-  row it held was not stored, re-init emits `audit_drain_install_incomplete`
-  (`flushed`, `unstored`). While it retires, `flush()` also waits for its
-  rows, and `close()` waits for it within its own timeout and reports the
-  rows it still holds then as lost. Rows the old drainer loses keep the engine's
+  unaffected.
+- Re-`init` waits at most 10 s for the queue it replaces, which
+  fasten-core flushes for up to 5 s, and reports rows still held then as
+  `audit_drain_lost_at_stop`, so a hanging store does not block
+  `fasten.init()`, and a store call stuck in the old store does not hold
+  up the new queue's inserts. If the old queue's flush timed out or a row
+  it held was not stored, the new queue emits
+  `audit_drain_install_incomplete` (`flushed`, `unstored`). While the old
+  queue retires, `flush()` also waits for its rows, and `close()` waits for
+  it within its own timeout and reports the rows it still holds then as
+  lost. Rows the old queue loses keep the engine's
   `audit_write_swallowed()` flag set when re-init builds a new store over
   the same database (the same SQLite file or Postgres DSN and table, as
   `FASTEN_AUDIT_DSN` does); only a different store clears it.
-- The drainer's store calls run on a Python thread (`fasten-store`, one
-  per drainer); fasten-core's drain thread waits for each. A store call
-  left behind at exit can no longer abort the process during interpreter
-  finalization (CPython before 3.14 on Linux).
-- Drainer sys events are written to stderr before the syslog store, so a
-  hung syslog store can't hold them back. The events fasten-core sends
-  while a drainer stops (`audit_drain_stop_slow`, `audit_drain_abandoned`)
-  go to stderr and the ring only, and the syslog store is marked degraded.
-- A flush that fails in fasten-core is reported as
-  `audit_drain_flush_failed` (and `flush()` returns False) instead of
-  looking like a timeout.
+- Only Python code runs on the queue's thread, so a store call left
+  behind at exit cannot abort the process during interpreter finalization
+  (CPython before 3.14 on Linux).
+- The queue's sys events are written to stderr before the syslog store,
+  so a hung syslog store can't hold them back.
 
-### Changed: Go queue mode goes through the shared drainer
+### Changed: Go queue mode stores rows in the background
 
-- In queue mode (the default), `Emit` now hands the row to the fasten-core
-  drainer and returns it before it is stored: `MonotonicSeq` and `Hash`
+- In queue mode (the default), `Emit` hands the row to a fasten-core
+  queue and returns it before it is stored: `MonotonicSeq` and `Hash`
   are zero, and the store seals the row when it lands. Use
   `AuditStoreFailureStrategy: "raise"` to get the sealed row back.
 - A failed insert is retried with backoff and dead-lettered after
-  `QueueDrainMaxAttempts`, instead of being dropped after one try. A row
-  the store rejects outright (Postgres SQLSTATE class 22/23, a SQLite
-  constraint) is dead-lettered at once.
+  `QueueDrainMaxAttempts`. A row the store rejects outright (Postgres
+  SQLSTATE class 22/23, a SQLite constraint) is dead-lettered at once.
 - `Emit` blocks while the queue is full, and that wait does not observe
   `ctx`.
-- New `fasten.Close(timeout)` flushes and stops the drainer; call it on
+- `fasten.Close(timeout)` flushes and stops the queue; call it on
   shutdown instead of `Flush` so a row still being retried is stored or
   reported. It returns within about `timeout`, even when a store call
-  ignores `ctx` (lib/pq waiting on a server that stopped answering);
+  ignores `ctx` (a store of your own waiting on a server that stopped
+  answering);
   that call finishes in the background. It reports rows not stored by
   then as `audit_drain_lost_at_stop`, and returns false only if a row
   was lost. A second `Close` while one runs waits for it and returns the
@@ -2987,22 +2964,6 @@ be replaced now.
   updated the OpenAI pattern to include `sk-proj-...` with a 32-char
   threshold, restricted Stripe to `sk_live_` only (matches Rust), and
   extended the CC range to 13 to 19 digits (was 13 to 16).
-
-### Changed: shared drainer (Python / Go / C++) and pure-language drainers (JS / Swift)
-
-- The Python, Go and C++ drainers were replaced by FFI bindings to the
-  shared `fasten-core` C ABI drainer (`fasten_store_from_callback` +
-  `fasten_drainer_install/enqueue/flush/stats_json/close`).
-  - **Python**: `ctypes` binding in `fasten/drainer.py`; `audit_queue.py` deleted (427 lines)
-  - **Go**: `cgo` binding in `go/drainer.go`; `audit_queue.go` deleted (429 lines)
-  - **C++**: `CFastenDrainer` class in `fasten.hpp` replaces `AuditQueueDrainer`; `audit_queue_smoke.cpp` deleted (310 lines)
-  - **Rust**: remains the reference implementation inside `fasten-core`
-  - **JS**: spec-conformant drainer loop in pure JS, in-process; `koffi` and all native deps removed
-  - **Swift**: spec-conformant drainer loop in pure Swift, in-process (`QueueDrainer.swift`); `CFastenDrainer.swift` and the `libfasten_core` dependency removed
-- Net reduction: about 3,200 lines of duplicated drainer code removed
-  (Python/Go/C++).
-- Drainer conformance spec (`spec/drainer-conformance.md`) updated for the
-  shared-ABI architecture (v1.1).
 
 ### Added: value-shape redaction (all SDKs)
 
