@@ -132,6 +132,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - Swift: drain events name the store error's type, such as `FastenError`,
   `RowRejectedError` or `CoreError`, in `error`, `last_error` and
   `error_type`.
+- Swift: each failed insert writes the store's error, its type and
+  message, redacted, to stderr as `fasten: audit row <id> not stored:
+  ...`.
 - Swift: re-running `configure` returns without waiting for the old queue,
   which drains into its store in the background; `flush` and `close` wait
   for it. A re-run that drops the queue (the raise strategy or no store)
