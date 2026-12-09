@@ -79,6 +79,37 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   counting the rest.
 - Rust: `queue_stats()` also reports `lost_total` and `unstored_total`.
 
+### Changed: the Rust SDK runs on fasten-core's redaction, catalog and queues
+
+- Rust: a `detail` over `FASTEN_MAX_DETAIL_BYTES` (64 KiB by default)
+  becomes the truncation marker, and a sys or api line over it keeps its
+  envelope beside the marker.
+- Rust: `Config::extra_redact_keys`, `redact_replacement` and
+  `redact_numbers` left as `None` take `FASTEN_REDACT_KEYS`,
+  `FASTEN_REDACT_REPLACEMENT` and `FASTEN_REDACT_NUMBERS` at `init`, as the
+  other SDKs do; a variable set later changes nothing. `config_from_env`
+  leaves them `None`, and `init` fails when one of those variables is not
+  valid UTF-8.
+- Rust: `register` and `codes::load` share fasten-core's registry. A code
+  declared in two yaml files, or in a yaml file and a `register` call, is
+  refused, and loading a file again replaces the codes it gave before.
+- Rust: queue events (`audit_drain_*`) carry `service_id`, are redacted
+  and reach the sys stream as the SDK's own events do. A queue a re-init
+  still retires writes them to the streams that re-init opened.
+- Rust: `queue_events_dropped()` returns the sys events the queue dropped
+  once 10000 were waiting, and `/audit/doctor` reports them as the queue's
+  `events_dropped`.
+- Rust: `/audit/doctor` reports `degraded` once a queue reports a row lost
+  or dead-lettered, also while a retiring queue still waits on its store.
+  Rows lost by a queue of another store leave the current one undegraded,
+  though `close` returns false for them.
+- Rust: `init` on a running engine returns without waiting for the old
+  queue; fasten-core flushes and closes it in the background, and `flush`
+  and `close` wait for it.
+- Rust: a store that panics on an inline insert while the queue closes
+  costs that row, reported with `audit_sync_fallback_failed` and
+  `error_type` `"panic"`, and `submit` returns.
+
 ### Changed: Swift redaction, codes and queue run in fasten-core
 
 - Swift: `Fasten.envRedactKeys()`, `envRedactReplacement()` and

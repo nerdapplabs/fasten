@@ -5,12 +5,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 
-use fasten_core::drainer::{Drainer, DrainerConfig};
+use fasten_core::drainer::DrainerConfig;
+use fasten_core::queue::{Backing, Item, Queue, QueueConfig, Submitted};
 
 use crate::retention::{parse_duration, Purger};
 use crate::streams::{StreamPurger, StreamStore, Streams};
@@ -21,6 +22,9 @@ const STREAM_PURGE_INTERVAL: Duration = Duration::from_secs(3600);
 
 /// How long re-init waits for the previous streams' queued writes.
 const STREAM_RETIRE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long `uninstall_drainer` and dropping an engine wait for the queue.
+const QUEUE_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Python's repr of a sorted list of names, for error texts that match it.
 fn py_list(names: &[&str]) -> String {
@@ -180,22 +184,31 @@ pub(crate) fn store_row(
 
 static UNSEALED_REPORTED: AtomicBool = AtomicBool::new(false);
 
-// Lets the fasten-core drainer write through an SDK `AuditStore`.
+// Lets a fasten-core queue write through an SDK `AuditStore`, on its own
+// threads: the store is Rust, so no row crosses a language boundary.
 
 struct SdkStoreAdapter(Arc<dyn AuditStore>, Option<crate::Output>);
 
-impl fasten_core::store::Store for SdkStoreAdapter {
-    fn insert(&self, row: &fasten_core::Row) -> Result<(), fasten_core::Error> {
-        let sdk_row = core_to_sdk_row(row);
+impl SdkStoreAdapter {
+    fn store(&self, row: &fasten_core::Row) -> Result<crate::Row, fasten_core::Error> {
         // Type only: a store error message can quote row values. The
         // drainer retries the row, unless the store rejected it.
-        store_row(&*self.0, &sdk_row, self.1.as_ref()).map(|_| ()).map_err(|e| {
+        store_row(&*self.0, &core_to_sdk_row(row), self.1.as_ref()).map_err(|e| {
             let kind = crate::retention::error_type(&e).into();
             match e {
                 crate::Error::AuditStoreRejected(_) => fasten_core::Error::RowRejected(kind),
                 _ => fasten_core::Error::Store(kind),
             }
         })
+    }
+}
+
+impl fasten_core::store::Store for SdkStoreAdapter {
+    fn insert(&self, row: &fasten_core::Row) -> Result<(), fasten_core::Error> {
+        self.store(row).map(|_| ())
+    }
+    fn insert_stored(&self, row: &fasten_core::Row) -> Result<fasten_core::Row, fasten_core::Error> {
+        self.store(row).map(|stored| sdk_row_to_core(&stored))
     }
     fn ping(&self) -> Result<(), fasten_core::Error> { Ok(()) }
     fn query(&self, _: &fasten_core::store::Filter)
@@ -269,30 +282,44 @@ pub(crate) fn adapter_for_tests(store: Arc<dyn AuditStore>) -> impl fasten_core:
     SdkStoreAdapter(store, None)
 }
 
+type SharedStreams = Arc<Mutex<Option<Arc<Streams>>>>;
+
 pub struct Engine {
     pub(crate) config:  Mutex<Option<Config>>,
-    pub(crate) drainer: Mutex<Option<Arc<Drainer>>>,
+    queue:              Mutex<Option<Arc<Queue>>>,
     purger:             Mutex<Option<Purger>>,
     env_stores:         Mutex<EnvStores>,
-    streams:            Mutex<Option<Arc<Streams>>>,
+    /// Shared with the queue pumps: a pump writes to the streams current
+    /// when its line comes, so a queue still retiring after a re-init
+    /// writes to the streams that re-init opened.
+    streams:            OnceLock<SharedStreams>,
     stream_purgers:     Mutex<Vec<StreamPurger>>,
-    /// An audit row failed to reach the current store: a failed inline
-    /// insert, or rows a stopped drainer left. Cleared by an init with a
-    /// different store.
-    audit_swallowed:    AtomicBool,
+    /// Set when an audit row failed to reach the current store: a failed
+    /// inline insert, or rows a closed queue left. An init with a different
+    /// store starts a new flag, so a queue of the old store still being
+    /// retired sets only the old one.
+    audit_swallowed:    Mutex<Option<Arc<AtomicBool>>>,
 }
 
 impl Engine {
     pub const fn new() -> Self {
         Self {
             config:  Mutex::new(None),
-            drainer: Mutex::new(None),
+            queue:   Mutex::new(None),
             purger:  Mutex::new(None),
             env_stores: Mutex::new(EnvStores { audit: None, api: None, syslog: None, installs: 0 }),
-            streams: Mutex::new(None),
+            streams: OnceLock::new(),
             stream_purgers: Mutex::new(Vec::new()),
-            audit_swallowed: AtomicBool::new(false),
+            audit_swallowed: Mutex::new(None),
         }
+    }
+
+    fn streams(&self) -> &SharedStreams {
+        self.streams.get_or_init(Default::default)
+    }
+
+    fn swallowed(&self) -> Arc<AtomicBool> {
+        Arc::clone(self.audit_swallowed.lock_or_recover().get_or_insert_with(Default::default))
     }
 
     /// Initialise with `cfg`. With no `cfg.audit_store`, the audit store is
@@ -310,6 +337,7 @@ impl Engine {
         if cfg.service_id.is_empty() || cfg.node_id.is_empty() {
             return Err(Error::NotInitialised);
         }
+        crate::resolve_redaction(&mut cfg)?;
         let strategy = cfg
             .audit_store_failure_strategy
             .clone()
@@ -332,11 +360,6 @@ impl Engine {
         let retention_syslog = env_or(&cfg.retention_syslog, "FASTEN_RETENTION_SYSLOG");
         let api_horizon = retention_api.as_deref().map(parse_duration).transpose()?;
         let sys_horizon = retention_syslog.as_deref().map(parse_duration).transpose()?;
-        let redact_numbers = cfg.redact_numbers.unwrap_or_else(|| {
-            std::env::var("FASTEN_REDACT_NUMBERS").is_ok_and(|v| {
-                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
-            })
-        });
         let search_enabled = cfg.search_enabled
             || std::env::var("FASTEN_SEARCH_ENABLED")
                 .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
@@ -392,11 +415,15 @@ impl Engine {
         cfg.audit_store = audit_store;
 
         let store = cfg.audit_store.clone();
-        let capacity     = cfg.queue_capacity.unwrap_or(100);
-        let retry_initial = cfg.queue_retry_initial.unwrap_or(Duration::from_millis(100));
-        let retry_max     = cfg.queue_retry_max.unwrap_or(Duration::from_secs(60));
-        let retry_jitter  = !cfg.disable_queue_jitter;
-        let max_attempts  = cfg.queue_drain_max_attempts.unwrap_or(50);
+        let defaults = DrainerConfig::default();
+        let drainer_cfg = DrainerConfig {
+            capacity: cfg.queue_capacity.unwrap_or(defaults.capacity),
+            retry_initial: cfg.queue_retry_initial.unwrap_or(defaults.retry_initial),
+            retry_max: cfg.queue_retry_max.unwrap_or(defaults.retry_max),
+            retry_jitter: !cfg.disable_queue_jitter,
+            max_attempts: cfg.queue_drain_max_attempts.unwrap_or(defaults.max_attempts),
+            ..defaults
+        };
 
         let mut cfg_stored = cfg;
         cfg_stored.audit_store_failure_strategy = Some(strategy.clone());
@@ -404,7 +431,6 @@ impl Engine {
         cfg_stored.retention_api = retention_api;
         cfg_stored.retention_syslog = retention_syslog;
         cfg_stored.search_enabled = search_enabled;
-        cfg_stored.redact_numbers = Some(redact_numbers);
         cfg_stored.persist_streams = persist_streams;
         cfg_stored.api_store = api_store.clone();
         cfg_stored.syslog_store = syslog_store.clone();
@@ -425,11 +451,11 @@ impl Engine {
             _ => false,
         };
         if !same_store {
-            self.audit_swallowed.store(false, Ordering::Relaxed);
+            *self.audit_swallowed.lock_or_recover() = None;
         }
 
         let streams = Arc::new(Streams::new(&cfg_stored.service_id, api_store.clone(), syslog_store.clone()));
-        let old_streams = self.streams.lock_or_recover().replace(streams);
+        let old_streams = self.streams().lock_or_recover().replace(streams);
         if let Some(old) = old_streams {
             old.close(std::time::Instant::now() + STREAM_RETIRE_TIMEOUT);
         }
@@ -460,17 +486,9 @@ impl Engine {
             self.sys_event("error", "audit_chain_unavailable", serde_json::json!({ "reason": reason }));
         }
 
-        if strategy == "queue" {
-            if let Some(s) = store {
-                self.install_drainer(s, cfg_stored.output.clone(), DrainerConfig {
-                    capacity, retry_initial, retry_max, retry_jitter, max_attempts,
-                    ..DrainerConfig::default()
-                });
-            } else {
-                self.uninstall_drainer();
-            }
-        } else {
-            self.uninstall_drainer();
+        match store {
+            Some(s) if strategy == "queue" => self.install_queue(s, &cfg_stored, drainer_cfg),
+            _ => self.uninstall_drainer(),
         }
 
         if let Some(horizon) = pii_horizon.filter(|_| cfg_stored.audit_store.is_some()) {
@@ -545,55 +563,51 @@ impl Engine {
         self.config.lock_or_recover().clone().ok_or(Error::NotInitialised)
     }
 
-    pub(crate) fn active_drainer(&self) -> Option<Arc<Drainer>> {
-        self.drainer.lock_or_recover().clone()
+    pub(crate) fn active_queue(&self) -> Option<Arc<Queue>> {
+        self.queue.lock_or_recover().clone()
     }
 
-    pub(crate) fn install_drainer(
-        &self,
-        store: Arc<dyn AuditStore>,
-        output: Option<crate::Output>,
-        cfg: DrainerConfig,
-    ) {
-        let new = Drainer::new(Box::new(SdkStoreAdapter(store, output)), cfg);
-        let old = { let mut slot = self.drainer.lock_or_recover(); slot.replace(new) };
-        if let Some(old) = old {
-            let unstored_before = old.unstored_total();
-            let flushed = old.flush(Duration::from_secs(5));
-            old.stop(Duration::from_secs(2));
-            let unstored = old.unstored_total() - unstored_before;
-            if unstored > 0 {
-                self.audit_swallowed.store(true, Ordering::Relaxed);
-            }
-            if !flushed || unstored > 0 {
-                self.sys_event("warn", "audit_drain_install_incomplete", serde_json::json!({
-                    "flushed": flushed,
-                    "unstored": unstored,
-                }));
-            }
+    /// Open a queue over `store` in place of the current one, which
+    /// fasten-core retires in the background, and start its pump.
+    fn install_queue(&self, store: Arc<dyn AuditStore>, cfg: &Config, drainer: DrainerConfig) {
+        let backing = Backing::Core {
+            store: Arc::new(SdkStoreAdapter(store, cfg.output.clone())),
+            returns_rows: true,
+        };
+        let mut slot = self.queue.lock_or_recover();
+        let opened = Queue::open(backing, QueueConfig { drainer, notify_stored: false }, slot.take());
+        // Only a notify_stored misconfiguration fails; rows then go inline.
+        *slot = opened.ok();
+        if let Some(q) = slot.as_ref() {
+            spawn_pump(Arc::clone(q), cfg, Arc::clone(self.streams()), self.swallowed());
         }
     }
 
+    /// Close the queue within 2 s. Rows emitted afterwards are inserted
+    /// inline.
     pub fn uninstall_drainer(&self) {
-        let old = { let mut slot = self.drainer.lock_or_recover(); slot.take() };
-        if let Some(d) = old {
-            d.stop(Duration::from_secs(2));
+        let old = self.queue.lock_or_recover().take();
+        if let Some(q) = old {
+            q.close(QUEUE_CLOSE_TIMEOUT);
         }
     }
 
     pub fn queue_stats(&self) -> Option<fasten_core::drainer::QueueStats> {
-        Some(self.active_drainer()?.stats())
+        Some(self.active_queue()?.stats())
+    }
+
+    /// Sys events the queue dropped once 10000 were waiting for its pump
+    /// (`spec/drainer-conformance.md` section 11).
+    pub fn queue_events_dropped(&self) -> Option<u64> {
+        Some(self.active_queue()?.events_dropped())
     }
 
     /// Block until queued audit rows and stream writes are stored, or
     /// `timeout` elapses. True when nothing is left.
     pub fn flush(&self, timeout: Duration) -> bool {
         let deadline = std::time::Instant::now() + timeout;
-        let drained = match self.active_drainer() {
-            Some(d) => d.flush(timeout),
-            None    => true,
-        };
-        let streams = self.streams.lock_or_recover().clone();
+        let drained = self.active_queue().is_none_or(|q| q.flush(timeout));
+        let streams = self.streams().lock_or_recover().clone();
         let written = streams.is_none_or(|s| s.flush(deadline));
         drained && written
     }
@@ -616,18 +630,19 @@ impl Engine {
         let flushed = self.flush(timeout);
         self.stop_purger();
         self.stop_stream_purgers();
-        let streams = self.streams.lock_or_recover().take();
+        let streams = self.streams().lock_or_recover().take();
         let written = streams.is_none_or(|s| s.close(deadline));
-        let old = { let mut slot = self.drainer.lock_or_recover(); slot.take() };
-        // Spec §10: close returns false when a row was lost at stop, as
-        // install_drainer already reports for a drainer it retires.
+        let old = self.queue.lock_or_recover().take();
+        // Spec §10: close returns false when a row was lost at stop, also
+        // by a queue this one was retiring. Only this queue's own losses
+        // are a gap in the current store: a retired one's pump flags its
+        // own store.
         let mut stored = true;
-        if let Some(d) = old {
-            let unstored_before = d.unstored_total();
-            d.stop(deadline.saturating_duration_since(std::time::Instant::now()));
-            if d.unstored_total() > unstored_before {
-                self.audit_swallowed.store(true, Ordering::Relaxed);
-                stored = false;
+        if let Some(q) = old {
+            let report = q.close(deadline.saturating_duration_since(std::time::Instant::now()));
+            stored = report.lost_row_ids.is_empty();
+            if q.stats().unstored_total > 0 {
+                self.swallowed().store(true, Ordering::Relaxed);
             }
         }
         #[cfg(test)]
@@ -674,10 +689,10 @@ impl Engine {
         self.stop_purger();
         self.stop_stream_purgers();
         self.uninstall_drainer();
-        if let Some(s) = self.streams.lock_or_recover().take() {
+        if let Some(s) = self.streams().lock_or_recover().take() {
             s.close(std::time::Instant::now() + Duration::from_secs(2));
         }
-        self.audit_swallowed.store(false, Ordering::Relaxed);
+        *self.audit_swallowed.lock_or_recover() = None;
         *self.config.lock_or_recover() = None;
         let mut env = self.env_stores.lock_or_recover();
         let installs = env.installs;
@@ -694,7 +709,7 @@ impl Engine {
     /// Write a log line (`fasten::log`) to stdout, and to the sys stream.
     pub fn log_sys(&self, level: &str, event: &str, fields: serde_json::Value) {
         let cfg = self.config.lock_or_recover().clone();
-        let streams = self.streams.lock_or_recover().clone();
+        let streams = self.streams().lock_or_recover().clone();
         write_sys(true, cfg.as_ref(), level, event, fields, streams.as_deref());
     }
 
@@ -706,7 +721,7 @@ impl Engine {
     /// redacted first, as sys lines are.
     pub fn log_api(&self, fields: serde_json::Value) {
         let cfg = self.config.lock_or_recover().clone();
-        let streams = self.streams.lock_or_recover().clone();
+        let streams = self.streams().lock_or_recover().clone();
         let mut row = match fields {
             serde_json::Value::Object(m) => m,
             _ => serde_json::Map::new(),
@@ -721,7 +736,7 @@ impl Engine {
         if let Some(s) = &streams {
             s.stamp(&mut row);
         }
-        let row = redact_map(row, cfg.as_ref());
+        let row = redact_map(row, cfg.as_ref(), "api");
         if let Some(s) = &streams {
             s.api.push(row.clone());
         }
@@ -736,7 +751,7 @@ impl Engine {
     /// Write an SDK sys event to stderr, and to the sys stream.
     pub(crate) fn sys_event(&self, level: &str, event: &str, fields: serde_json::Value) {
         let cfg = self.config.lock_or_recover().clone();
-        let streams = self.streams.lock_or_recover().clone();
+        let streams = self.streams().lock_or_recover().clone();
         write_sys(false, cfg.as_ref(), level, event, fields, streams.as_deref());
     }
 
@@ -744,45 +759,107 @@ impl Engine {
     pub(crate) fn reader_state(&self) -> ReaderState {
         ReaderState {
             cfg: self.config.lock_or_recover().clone(),
-            streams: self.streams.lock_or_recover().clone(),
+            streams: self.streams().lock_or_recover().clone(),
         }
     }
 
     /// Whether stored audit history has gaps: a row failed to reach the
-    /// store, or the drainer dead-lettered one.
+    /// store, or the queue dead-lettered or lost one.
     pub(crate) fn audit_degraded(&self) -> bool {
-        self.audit_swallowed.load(Ordering::Relaxed)
-            || self.queue_stats().is_some_and(|q| q.dead_lettered_total > 0)
+        self.swallowed().load(Ordering::Relaxed)
+            || self.queue_stats().is_some_and(|q| q.unstored_total > 0)
     }
 
-    /// Store a row the drainer refused and return it as stored. A failure
-    /// is reported, not returned, and gives the row back as it was.
-    pub(crate) fn store_inline(&self, store: &dyn AuditStore, row: crate::Row) -> crate::Row {
-        let output = self.config.lock_or_recover().as_ref().and_then(|c| c.output.clone());
-        match store_row(store, &row, output.as_ref()) {
-            // Follows the drainer's audit_drain_abandoned.
-            Ok(stored) => {
-                self.sys_event("info", "audit_drain_stored_inline", serde_json::json!({
+    /// Queue `row` in queue mode and return it: as built when queued, as
+    /// stored when it was stored inline instead.
+    pub(crate) fn submit_queued(&self, cfg: &Config, row: crate::Row) -> crate::Row {
+        let Some(store) = cfg.audit_store.as_ref() else { return row };
+        let Some(q) = self.active_queue() else { return self.store_unqueued(cfg, &**store, row) };
+        let submitted = serde_json::to_string(&row).map_err(Error::from).and_then(|json| {
+            q.submit(&json).map_err(|e| Error::AuditStoreInsert(e.to_string()))
+        });
+        match submitted {
+            Ok(Submitted::Stored(json)) => crate::parse_built_row(&json).unwrap_or(row),
+            Ok(Submitted::Failed { .. }) => {
+                self.swallowed().store(true, Ordering::Relaxed);
+                row
+            }
+            Ok(Submitted::Queued | Submitted::Insert { .. }) => row,
+            // The queue finished closing since it was read: fasten-core
+            // leaves the row to the caller.
+            Err(_) => self.store_unqueued(cfg, &**store, row),
+        }
+    }
+
+    /// Insert a queue-mode row with no queue to take it, and return it as
+    /// stored. A failure is reported, not returned, and gives the row back
+    /// as it was.
+    fn store_unqueued(&self, cfg: &Config, store: &dyn AuditStore, row: crate::Row) -> crate::Row {
+        match store_row(store, &row, cfg.output.as_ref()) {
+            Ok(stored) => stored,
+            Err(e) => {
+                self.swallowed().store(true, Ordering::Relaxed);
+                // Type only: a store error message can quote row values.
+                self.sys_event("error", "audit_sync_fallback_failed", serde_json::json!({
+                    "error_type": crate::retention::error_type(&e),
                     "row_id": row.id,
                 }));
-                stored
-            }
-            Err(e) => {
-                self.fallback_failed(&row, e);
                 row
             }
         }
     }
+}
 
-    /// Report a queue-mode row submit could not store inline.
-    pub(crate) fn fallback_failed(&self, row: &crate::Row, e: Error) {
-        self.audit_swallowed.store(true, Ordering::Relaxed);
-        // Type only: a store error message can quote row values.
-        self.sys_event("error", "audit_sync_fallback_failed", serde_json::json!({
-            "error_type": crate::retention::error_type(&e),
-            "row_id": row.id,
-        }));
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.uninstall_drainer();
     }
+}
+
+/// Take a queue's items until it is closed: its sys events go to stderr and
+/// the sys stream as the engine's own do. The queue writes sealed lines
+/// itself, through the store adapter.
+fn spawn_pump(q: Arc<Queue>, cfg: &Config, streams: SharedStreams, swallowed: Arc<AtomicBool>) {
+    // Only what a sys line reads, so the pump holds no store.
+    let cfg = Config {
+        service_id: cfg.service_id.clone(),
+        node_id: cfg.node_id.clone(),
+        extra_redact_keys: cfg.extra_redact_keys.clone(),
+        redact_replacement: cfg.redact_replacement.clone(),
+        redact_numbers: cfg.redact_numbers,
+        ..Default::default()
+    };
+    let _ = std::thread::Builder::new().name("fasten-queue-pump".into()).spawn(move || loop {
+        match q.next(fasten_core::queue::MAX_WAIT) {
+            Ok(Item::Sys(line)) => {
+                let current = streams.lock_or_recover().clone();
+                if queue_sys_line(&cfg, current.as_deref(), &line) {
+                    swallowed.store(true, Ordering::Relaxed);
+                }
+            }
+            Ok(Item::Timeout | Item::Stored(_) | Item::Insert { .. }) => {}
+            Ok(Item::Closed) | Err(_) => {
+                if q.stats().unstored_total > 0 {
+                    swallowed.store(true, Ordering::Relaxed);
+                }
+                return;
+            }
+        }
+    });
+}
+
+/// A sys line from a queue, written as the engine writes its own events.
+/// True when it reports a row the store will not get.
+fn queue_sys_line(cfg: &Config, streams: Option<&Streams>, line: &str) -> bool {
+    let Ok(serde_json::Value::Object(mut fields)) = serde_json::from_str::<serde_json::Value>(line) else { return false };
+    let text = |v: Option<serde_json::Value>| v.and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+    let level = text(fields.remove("level"));
+    let event = text(fields.remove("event"));
+    fields.remove("shape");
+    fields.remove("timestamp");
+    let lost = matches!(event.as_str(), "audit_drain_lost_at_stop" | "audit_drain_dead_letter");
+    write_sys(false, Some(cfg), &level, &event, serde_json::Value::Object(fields), streams);
+    lost
 }
 
 /// Write an SDK sys event to stderr.
@@ -790,15 +867,22 @@ pub(crate) fn sys_line(cfg: Option<&Config>, level: &str, event: &str, fields: s
     write_sys(false, cfg, level, event, fields, None);
 }
 
-fn redact_map(row: serde_json::Map<String, serde_json::Value>, cfg: Option<&Config>) -> serde_json::Map<String, serde_json::Value> {
-    let v = crate::redact_value(
-        &serde_json::Value::Object(row),
-        cfg.and_then(|c| c.extra_redact_keys.as_deref()),
-        cfg.and_then(|c| c.redact_replacement.as_deref()),
-        cfg.is_some_and(|c| c.redact_numbers == Some(true)),
-    );
-    match v {
-        serde_json::Value::Object(m) => m,
+/// `row`, a sys or api line, redacted by fasten-core with the `envelope`
+/// it keeps when over the size cap. Settings that fail to resolve give
+/// the unredactable marker, so a line never goes out unredacted.
+pub(crate) fn redact_map(
+    row: serde_json::Map<String, serde_json::Value>,
+    cfg: Option<&Config>,
+    envelope: &str,
+) -> serde_json::Map<String, serde_json::Value> {
+    use fasten_core::redact::{marker_json, redact_with, RedactOptions};
+    let text = serde_json::Value::Object(row).to_string();
+    let redacted = crate::redact_options(cfg, Some(envelope)).ok()
+        .and_then(|o| serde_json::from_str::<RedactOptions>(&o).ok())
+        .and_then(|o| redact_with(&text, &o).ok())
+        .or_else(|| marker_json("unredactable").ok());
+    match redacted.and_then(|out| serde_json::from_str(&out).ok()) {
+        Some(serde_json::Value::Object(m)) => m,
         _ => serde_json::Map::new(),
     }
 }
@@ -826,7 +910,7 @@ fn write_sys(
     if let Some(s) = streams {
         s.stamp(&mut row);
     }
-    let mut row = redact_map(row, cfg);
+    let mut row = redact_map(row, cfg, "sys");
     if let Some(s) = streams {
         s.sys.push(row.clone());
     }
