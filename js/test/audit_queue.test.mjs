@@ -854,6 +854,42 @@ test('close resolves false for a row in backoff, and a second close agrees', asy
     assert.equal(captured.filter(r => r.event === 'audit_drain_lost_at_stop' && r.row_id === row.id).length, 1);
 });
 
+// A row emitted while the queue is closing is refused by fasten-core and
+// stored inline: one audit_drain_abandoned, then audit_drain_stored_inline.
+test('an emit into a closing queue is stored inline and reported once', async () => {
+    let release;
+    const held = new Promise(r => { release = r; });
+    let holding = false;
+    const store = {
+        rows: [],
+        async insert(row) {
+            if (row.target === 'u-held') { holding = true; await held; }
+            this.rows.push(row.target);
+        },
+    };
+    let refused;
+    let closed;
+    const captured = await captureSys(async (seen) => {
+        _initQueue(store);
+        emit({ code: 'USER_CREATED', target: 'u-held' });
+        while (!holding) await new Promise(r => setTimeout(r, 5));
+        const closing = defaultEngine._drainer.stop(5000);
+        await new Promise(r => setTimeout(r, 100));
+        refused = emit({ code: 'USER_CREATED', target: 'u-refused' });
+        release();
+        closed = await closing;
+        const until = Date.now() + 5000;
+        while (!seen.some(r => r.event === 'audit_drain_stored_inline') && Date.now() < until) {
+            await new Promise(r => setTimeout(r, 5));
+        }
+    });
+    const of = captured.filter(r => r.row_id === refused.id);
+    assert.equal(closed, true);
+    assert.deepEqual([...store.rows].sort(), ['u-held', 'u-refused']);
+    assert.deepEqual(of.map(r => r.event), ['audit_drain_abandoned', 'audit_drain_stored_inline']);
+    assert.equal(of[0].reason, 'drainer_stopped');
+});
+
 test('flush counts a dead-lettered row as done', async () => {
     _initQueue(new BrokenStore(), {
         queueRetryInitialMs: 1,
