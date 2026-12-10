@@ -518,6 +518,33 @@ def _sys_events():
     return [r.get("event") for r in reversed(fasten.transport().query_syslog(limit=1000))]  # oldest first
 
 
+class LeakyStoreError(Exception):
+    pass
+
+
+def test_drain_event_errors_name_the_type_never_the_message(tmp_path):
+    secret = "insert failed: bearer eyJhbGciOiJIUzI1NiJ9.c2VjcmV0"
+    store = FlakyStore(str(tmp_path / "a.db"))
+
+    def fail(row, seal=None):
+        with store.lock:
+            store.attempts += 1
+        raise LeakyStoreError(secret)
+    store.allocate_and_insert_originated = fail
+    _init(store, queue_drain_max_attempts=6)
+    fasten.emit(code="USER_CREATED", target="u-1")
+    assert fasten.flush(timeout=5.0)
+    lines = list(reversed(fasten.transport().query_syslog(limit=1000)))
+    errors = {(e["event"], k): e[k] for e in lines for k in ("error", "last_error") if k in e}
+    assert errors == {
+        ("audit_drain_failed", "error"): "LeakyStoreError",
+        ("audit_drain_degraded", "last_error"): "LeakyStoreError",
+        ("audit_drain_dead_letter", "last_error"): "LeakyStoreError",
+    }
+    assert fasten.queue_stats()["last_error"] == "LeakyStoreError"
+    assert not any("bearer" in json.dumps(e) for e in lines)
+
+
 def test_v8_threshold_events_are_debounced(tmp_path):
     store = FlakyStore(str(tmp_path / "a.db"))
     gate = _hold_first_insert(store)

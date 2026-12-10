@@ -74,6 +74,19 @@ private final class TestStore: AuditStore, @unchecked Sendable {
     var insertCalls: Int { lock.withLock { calls } }
 }
 
+private struct LeakyStoreError: Error {
+    let message: String
+}
+
+/// Fails every insert with an error whose message carries a credential.
+private final class FailingStore: AuditStore, @unchecked Sendable {
+    private let message: String
+    init(_ message: String) { self.message = message }
+    func insert(_ row: AuditRow) throws -> AuditRow { throw LeakyStoreError(message: message) }
+    func ping() throws {}
+    func maxMonotonicSeq(sourceNodeID: String?) -> Int { 0 }
+}
+
 private final class SlowStore: AuditStore, @unchecked Sendable {
     private let delay: TimeInterval
     init(delay: TimeInterval) { self.delay = delay }
@@ -480,6 +493,30 @@ final class DrainerStopTests: FastenTestCase {
         XCTAssertEqual(dead.first?["row_id"] as? String, "r1")
         XCTAssertEqual(dead.first?["attempt_count"] as? Int, 3)
         XCTAssertEqual(dead.first?["last_error"] as? String, "FastenError")
+    }
+
+    func testDrainEventErrorsNameTheTypeNeverTheMessage() throws {
+        let secret = "insert failed: bearer eyJhbGciOiJIUzI1NiJ9.c2VjcmV0"
+        let log = SysLog()
+        let drainer = try QueueDrainer(store: FailingStore(secret),
+                                       tuning: ["retry_initial_ms": 1, "retry_max_ms": 5, "retry_jitter": false, "max_attempts": 6],
+                                       sysLog: log.add)
+        defer { drainer.close() }
+        drainer.enqueue(row("r1"))
+        XCTAssertTrue(drainer.flush(timeout: 5))
+        var errors: [String: String] = [:]
+        for line in log.all {
+            for key in ["error", "last_error"] {
+                if let v = line[key] as? String { errors["\(line["event"] ?? "")." + key] = v }
+            }
+            let text = String(data: try JSONSerialization.data(withJSONObject: line), encoding: .utf8) ?? ""
+            XCTAssertFalse(text.contains("bearer"), text)
+        }
+        XCTAssertEqual(errors, [
+            "audit_drain_failed.error": "LeakyStoreError",
+            "audit_drain_degraded.last_error": "LeakyStoreError",
+            "audit_drain_dead_letter.last_error": "LeakyStoreError",
+        ])
     }
 
     // §11: once the close has finished the queue is gone: a submit is

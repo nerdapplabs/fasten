@@ -766,6 +766,47 @@ func TestQueueSQLiteMismatchIsDeadLetteredAtOnce(t *testing.T) {
 	}
 }
 
+type leakyStoreErr struct{ msg string }
+
+func (e leakyStoreErr) Error() string { return e.msg }
+
+func TestQueueDrainEventErrorsNameTheTypeNeverTheMessage(t *testing.T) {
+	registerTestCodes(t)
+	resetGlobals(t)
+	const secret = "insert failed: bearer eyJhbGciOiJIUzI1NiJ9.c2VjcmV0"
+	store := newFlakyStore(t, math.MaxInt32)
+	store.failWith = leakyStoreErr{secret}
+	initQueue(t, store, Config{QueueDrainMaxAttempts: 6})
+	emitN(t, 1)
+	if !Flush(5 * time.Second) {
+		t.Fatal("Flush timed out")
+	}
+	// fasten-core records an error_type only when it is an identifier, so
+	// a Go type name such as fasten.leakyStoreErr is recorded as Store.
+	const want = "Store"
+	got := map[string]any{}
+	for _, ev := range []string{"audit_drain_failed", "audit_drain_degraded", "audit_drain_dead_letter"} {
+		for _, r := range sysEvents(t, ev) {
+			for _, k := range []string{"error", "last_error"} {
+				if v, ok := r[k]; ok {
+					got[ev+"."+k] = v
+				}
+			}
+			if strings.Contains(fmt.Sprint(r), "bearer") {
+				t.Fatalf("%s carries the store's message: %v", ev, r)
+			}
+		}
+	}
+	if fmt.Sprint(got) != fmt.Sprint(map[string]any{
+		"audit_drain_failed.error": want, "audit_drain_degraded.last_error": want, "audit_drain_dead_letter.last_error": want,
+	}) {
+		t.Fatalf("event errors = %v, want each %q", got, want)
+	}
+	if s := GetQueueStats(); s.LastError != want {
+		t.Fatalf("stats last_error = %q, want %q", s.LastError, want)
+	}
+}
+
 func TestQueueRejectedRowIsDeadLetteredAtOnce(t *testing.T) {
 	registerTestCodes(t)
 	resetGlobals(t)

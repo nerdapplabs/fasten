@@ -502,6 +502,31 @@ void core_events_keep_json_types() {
     std::cout << "core events keep JSON types: PASS\n";
 }
 
+// A drain event's error names the sink's error type, never its message.
+void drain_event_errors_name_the_type() {
+    reset_state();
+    const std::string secret = "insert failed: bearer eyJhbGciOiJIUzI1NiJ9.c2VjcmV0";
+    fasten::set_audit_sink([&](const fasten::Row&) { throw std::runtime_error(secret); });
+    auto c = cfg("queue");
+    c.queue_drain_max_attempts = 6;
+    c.queue_retry_initial_ms = 1; c.queue_retry_max_ms = 5; c.disable_queue_jitter = true;
+    Stderr err; err.start();
+    fasten::init(c);
+    emit_one();
+    fasten::flush(milliseconds(2000));
+    await_events({"audit_drain_failed", "audit_drain_degraded", "audit_drain_dead_letter"});
+    auto out = err.stop();
+    assert(line_of(out, "audit_drain_failed").find("\"error\":\"Store\"") != std::string::npos);
+    assert(line_of(out, "audit_drain_degraded").find("\"last_error\":\"Store\"") != std::string::npos);
+    assert(line_of(out, "audit_drain_dead_letter").find("\"last_error\":\"Store\"") != std::string::npos);
+    assert(out.find("bearer") == std::string::npos);
+    assert(out.find("insert failed") == std::string::npos);
+    for (auto& r : fasten::query_syslog(1000)) {
+        for (auto& kv : r) assert(kv.second.find("bearer") == std::string::npos);
+    }
+    std::cout << "drain event errors name the type: PASS\n";
+}
+
 // Core event values still go through the redactor, and only strings change.
 void core_event_fields_are_redacted() {
     reset_state();
@@ -636,6 +661,7 @@ int main() {
     short_flush_does_not_wait_for_a_stuck_row();
     zero_flush_with_idle_drainer();
     core_events_keep_json_types();
+    drain_event_errors_name_the_type();
     core_event_fields_are_redacted();
     core_event_fields_unredactable_marker();
     sync_fallback_error_is_redacted();
