@@ -37,9 +37,10 @@ How far that record is tamper-evident depends on the SDK:
   chain whose hashes were removed or rebuilt by someone who can write to
   the store. Catching those needs checkpoints published outside the store,
   which the same four SDKs publish and verify against.
-- **C++ and Swift** seal through fasten-core's stores as well, but do not
-  publish or verify checkpoints. A custom store that does not seal writes
-  unsealed rows, which the chain does not cover.
+- **C++ and Swift** seal through fasten-core's stores, and hand a custom
+  store fasten-core's seal, as well, but do not publish or verify
+  checkpoints. A custom store that does not seal writes unsealed rows, which
+  the chain does not cover.
 
 [docs/security.md](docs/security.md) has the details and what is outside
 the chain's scope.

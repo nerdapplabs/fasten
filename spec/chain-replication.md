@@ -311,7 +311,7 @@ break. A prefix leaves a purged head, which verifies (§3).
 
 The SDKs that verify name it `verify_chain(rows)` (Python),
 `VerifyChain(rows)` (Go), `verifyChain(rows)` (JS) and `fasten::verify_chain`
-(Rust); this spec uses the Python name. All follow these steps and give the same result for the same
+(Rust and C++); this spec uses the Python name. All follow these steps and give the same result for the same
 rows.
 
 `verify_chain(rows)`:
@@ -444,7 +444,8 @@ detail, numbers whose JS text differs from CPython's repr, and one row
 redacted after sealing; `spec/js-sealed-stdout.jsonl` is every audit line
 the engine wrote for them, two per row. Go's `encoding/json` reads an
 unpaired surrogate as U+FFFD, so Go verifies these files without the node
-whose detail holds one.
+whose detail holds one. The C++ and Swift suites verify each of these
+files and `go/xlang_form2.json`.
 
 ---
 
