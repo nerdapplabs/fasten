@@ -977,6 +977,8 @@ inline std::atomic<QueueFlushFn>& queue_flush_fn_() {
     return fn;
 }
 
+inline void warn_sink_failure_(const std::string& row_id, const std::string& what);
+
 // A fasten-core queue (spec/drainer-conformance.md §11) and the pump thread
 // that takes its items. Over a fasten-core store core writes each row, and
 // the pump writes the sealed row as a second audit line (spec
@@ -1189,9 +1191,14 @@ class Queue {
         try {
             sink(row);
             return "{\"ok\":true}";
-        } catch (const InsertRejected&) {
+        } catch (const InsertRejected& e) {
+            warn_sink_failure_(row.id, e.what());
             return "{\"ok\":false,\"rejected\":true}";
+        } catch (const std::exception& e) {
+            warn_sink_failure_(row.id, e.what());
+            return "{\"ok\":false}";
         } catch (...) {
+            warn_sink_failure_(row.id, "unknown exception");
             return "{\"ok\":false}";
         }
     }
@@ -1626,6 +1633,17 @@ inline std::string redacted_event_(const std::vector<SysField>& fields) {
         if (f.key == "_summary") summary = f.text;
     }
     return summary;
+}
+
+// A sink's failure on stderr, redacted: its events name only RowRejected
+// or Store, and this says what went wrong.
+inline void warn_sink_failure_(const std::string& row_id, const std::string& what) {
+    std::string msg;
+    for (const auto& f : redact_sys_row_({{"error", json_str(what)}})) {
+        if (f.key == "error") msg = f.text;
+    }
+    std::cerr << "fasten: audit row " << row_id << " not stored: "
+              << (msg.empty() ? "<unredactable>" : msg) << std::endl;
 }
 
 // A log shim's sys ring row: its message, level and logger, redacted whole.

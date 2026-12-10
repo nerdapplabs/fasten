@@ -194,6 +194,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ### Changed: JS redaction, catalog and audit queue run in fasten-core
 
+- JS: a failed store insert in queue mode writes `fasten: audit row <id>
+  not stored: <error>` to stderr, redacted; its events name only the
+  error's type.
 - JS: in queue mode, rows are queued, retried and dead-lettered by a
   fasten-core queue on its own thread, as in the other SDKs. The store's
   `insert()`, a store of your own included, runs on the JS thread.
@@ -890,6 +893,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ### Changed: C++ drains, redacts and keeps its catalog through fasten-core
 
+- C++: an audit sink that throws in queue mode has its message written to
+  stderr as `fasten: audit row <id> not stored: <message>`, redacted; its
+  events name only `RowRejected` or `Store`.
 - C++: the audit queue is a fasten-core queue. A background thread passes
   each row to the audit sink and settles it, and passes the queue's events
   to stderr and `query_syslog()` just after the call that caused them

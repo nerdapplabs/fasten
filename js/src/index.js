@@ -661,6 +661,7 @@ export class Engine {
 			this._installDrainer({
 				store: { insert: (row) => this._storeRow(store, row) },
 				sysLog: (l, e, f) => this._drainerSysLog(l, e, f),
+				onInsertError: (row, err) => this._warnInsertError(row, err),
 				capacity: opts.queueCapacity || 100,
 				retryInitialMs: opts.queueRetryInitialMs ?? 100,
 				retryMaxMs: opts.queueRetryMaxMs ?? 60_000,
@@ -1276,6 +1277,7 @@ export class Engine {
 		const retirer = new AuditQueueDrainer({
 			store: old._store,
 			sysLog: old._sysLog,
+			onInsertError: old._onInsertError,
 			replaces: old,
 		});
 		this._retire(retirer);
@@ -1294,6 +1296,20 @@ export class Engine {
 		return drainer
 			.stop(timeoutMs)
 			.finally(() => this._retiring.delete(drainer));
+	}
+
+	// A failed store insert on stderr, redacted: its events name only the
+	// error's type, and the message says what went wrong.
+	_warnInsertError(row, err) {
+		const text = `${errorType(err)}: ${err?.message ?? String(err)}`;
+		const redacted = JSON.parse(
+			redactText(JSON.stringify({ error: text }), this._redactSettings().sys),
+		);
+		const msg =
+			typeof redacted.error === "string"
+				? redacted.error
+				: JSON.stringify(redacted);
+		process.stderr.write(`fasten: audit row ${row.id} not stored: ${msg}\n`);
 	}
 
 	// The fasten_redact_opts options of the current init, or before init()

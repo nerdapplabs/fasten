@@ -101,9 +101,11 @@ class AuditQueueDrainer {
 		retryJitter = true,
 		maxAttempts = 50,
 		replaces = null,
+		onInsertError = () => {},
 	}) {
 		this._store = store;
 		this._sysLog = sysLog;
+		this._onInsertError = onInsertError;
 		this._queued = 0; // rows put on the queue
 		this._finished = 0; // of those, rows stored, dead-lettered or lost
 		this._unstored = 0;
@@ -213,7 +215,14 @@ class AuditQueueDrainer {
 			native().queueSettle(this._h, token, JSON.stringify(result));
 			this._ref();
 		};
-		const failed = (err) => settle(settleFailure(err));
+		const failed = (err) => {
+			settle(settleFailure(err));
+			try {
+				this._onInsertError(row, err);
+			} catch {
+				// Reporting must not fail the insert's settle.
+			}
+		};
 		try {
 			Promise.resolve(this._store.insert(row)).then(
 				() => settle({ ok: true }),

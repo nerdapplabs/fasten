@@ -891,6 +891,40 @@ test('an emit into a closing queue is stored inline and reported once', async ()
     assert.equal(of[0].reason, 'drainer_stopped');
 });
 
+// The events name only the error's type; the store's message goes to
+// stderr, redacted.
+test('a failed insert writes the store message to stderr, redacted', async () => {
+    const store = {
+        calls: 0,
+        insert() {
+            this.calls++;
+            if (this.calls === 1) throw new Error('disk full');
+            throw new Error('connect to postgres://app:hunter2@db.internal/audit failed');
+        },
+    };
+    const lines = [];
+    const origWrite = process.stderr.write.bind(process.stderr);
+    process.stderr.write = (chunk, ...rest) => {
+        const text = String(chunk);
+        if (text.startsWith('fasten: audit row ')) { lines.push(text); return true; }
+        return origWrite(chunk, ...rest);
+    };
+    let row;
+    try {
+        _initQueue(store, {
+            queueDrainMaxAttempts: 2, queueRetryInitialMs: 1, queueRetryMaxMs: 5, queueRetryJitter: false,
+        });
+        row = emit({ code: 'USER_CREATED', target: 'u-1' });
+        assert.equal(await flush(2000), true);
+    } finally {
+        process.stderr.write = origWrite;
+    }
+    assert.deepEqual(lines, [
+        `fasten: audit row ${row.id} not stored: Error: disk full\n`,
+        `fasten: audit row ${row.id} not stored: ***URL_CREDENTIALS***\n`,
+    ]);
+});
+
 test('flush counts a dead-lettered row as done', async () => {
     _initQueue(new BrokenStore(), {
         queueRetryInitialMs: 1,

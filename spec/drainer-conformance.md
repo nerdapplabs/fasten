@@ -198,7 +198,8 @@ host.
 JS drains through fasten-core too, and its events and `last_error` name the
 store error's name (its class name when it has none, or when a custom
 store's driver names it a bare `error`), which it settles each insert
-with, and `TimeoutError` in place of `stop_timeout`; the Rust SDK
+with, and `TimeoutError` in place of `stop_timeout`, and writes the
+store's message to stderr, redacted; the Rust SDK
 records the variant of its error, such as
 `AuditStoreInsert` or `AuditStoreRejected`. Swift settles each insert of its fasten-core queue (§11)
 with the error's type name, such as `FastenError` or `RowRejectedError`,
@@ -211,7 +212,7 @@ inline carries the Go type of the store's error, such as
 `*errors.errorString`.
 C++ drains through a pull-mode queue (§11) and settles a failed insert
 with no type, so its events carry `RowRejected` for a row its sink refuses
-and `Store` otherwise.
+and `Store` otherwise, and writes the sink's message to stderr, redacted.
 Python settles each insert of its pull-mode queue with the exception's
 class name as `error_type`, so its events carry that type, and logs the
 exception itself, redacted.
