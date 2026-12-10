@@ -23,6 +23,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - fasten-core: `fasten_redact_opts_marked` reports which marker, if any,
   the output is, and `fasten_redact_marker` returns the unredactable marker
   and the `"<truncated>"` envelope event.
+- fasten-core: `fasten_ring_max_bytes` returns the byte cap for an SDK's
+  sys and api rings, `FASTEN_RING_MAX_BYTES` read as
+  `FASTEN_MAX_DETAIL_BYTES` is, else 64 MiB.
 - fasten-core: a `_buf` call whose buffer is too small cuts its output, or
   its error message, at the end of a whole UTF-8 character.
 

@@ -32,6 +32,7 @@ extern "C" {
     fn fasten_store_purge(store: *mut FastenStore, before_iso8601: *const c_char, respect_unshipped: c_int, out_deleted: *mut u64, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_store_list_redaction_candidates(store: *mut FastenStore, before_iso8601: *const c_char, codes_json: *const c_char, out_json: *mut *mut c_char, out_skipped: *mut u64, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_store_version() -> *const c_char;
+    fn fasten_ring_max_bytes() -> u64;
     fn fasten_row_build(input_json: *const c_char, out_row_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_drainer_start(store: *mut FastenStore, config_json: *const c_char, sys_log: Option<RowFn>, sys_log_userdata: *mut c_void, on_stored: Option<RowFn>, on_stored_userdata: *mut c_void, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_drainer_enqueue(store: *mut FastenStore, row_json: *const c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
@@ -172,6 +173,18 @@ fn store_reads_ships_and_purges() {
 fn store_version_is_the_crate_version() {
     let v = unsafe { CStr::from_ptr(fasten_store_version()) }.to_str().unwrap();
     assert_eq!(v, env!("CARGO_PKG_VERSION"));
+}
+
+// No other test in this binary reads FASTEN_RING_MAX_BYTES.
+#[test]
+fn ring_max_bytes_reads_its_variable_at_each_call() {
+    std::env::remove_var("FASTEN_RING_MAX_BYTES");
+    assert_eq!(unsafe { fasten_ring_max_bytes() }, 64 << 20);
+    std::env::set_var("FASTEN_RING_MAX_BYTES", " 1048576 ");
+    assert_eq!(unsafe { fasten_ring_max_bytes() }, 1 << 20);
+    std::env::set_var("FASTEN_RING_MAX_BYTES", "big");
+    assert_eq!(unsafe { fasten_ring_max_bytes() }, 64 << 20);
+    std::env::remove_var("FASTEN_RING_MAX_BYTES");
 }
 
 #[test]

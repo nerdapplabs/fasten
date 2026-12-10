@@ -911,6 +911,13 @@ pub extern "C" fn fasten_store_version() -> *const c_char {
         .as_ptr()
 }
 
+/// The byte cap for an SDK's sys and api rings: `FASTEN_RING_MAX_BYTES`,
+/// read at each call. See the header.
+#[no_mangle]
+pub extern "C" fn fasten_ring_max_bytes() -> u64 {
+    crate::redact::ring_max_bytes_from_env()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
