@@ -122,10 +122,12 @@ final class Engine: @unchecked Sendable {
             case .queued:
                 break
             case .inline(let token):
-                // fasten-core sends the event for the outcome.
+                // fasten-core sends the event for the outcome. Settled
+                // before the sealed line is written (spec §11).
                 do {
-                    writeSealed(try d.store.insert(row))
+                    let stored = try d.store.insert(row)
                     d.settle(token, nil)
+                    writeSealed(stored)
                 } catch {
                     reportInsertError(row, error)
                     d.settle(token, error)

@@ -816,9 +816,10 @@ class Engine:
         if token is None:
             return row
         # Refused while closing: core sent the abandoned event, and the
-        # settle sends the one for how the inline store went.
+        # settle sends the one for how the inline store went. Settled before
+        # the sealed line is written (spec §11).
         try:
-            sealed = self._allocate_and_store(row, q.store, self._stdout)
+            sealed = self._allocate_and_store(row, q.store, None)
         except Exception as e:  # noqa: BLE001
             with q.lock:
                 q.failed_inline += 1
@@ -826,6 +827,7 @@ class Engine:
             self._settle(q, token, _settle_failure(e))
             return row
         self._settle(q, token, {"ok": True})
+        self._write_sealed(sealed, self._stdout)
         return sealed
 
     def _build_row(self, code: str, *, target: str, actor: str, actor_kind: str,
@@ -1387,9 +1389,11 @@ class Engine:
                                       describe_error(e, q.redactor))
             self._settle(q, token, _settle_failure(e))
             return
-        # After the lock: the output may block, or fork.
-        self._write_sealed(sealed, q.stdout)
+        # Settled first: until then the row holds its queue slot, and an
+        # output that emits would wait for it (spec §11). After the lock:
+        # the output may block, or fork.
         self._settle(q, token, {"ok": True})
+        self._write_sealed(sealed, q.stdout)
 
     def _settle(self, q: _Queue, token: int, result: dict[str, Any]) -> None:
         try:

@@ -1813,6 +1813,49 @@ def test_emit_from_a_sealed_line_after_another_thread_took_an_item_is_stored(tmp
     assert sorted(r.target for r in _rows(store)) == ["nested", "r0"]
 
 
+def _record_settles_and_lines(monkeypatch):
+    """Record, in order, each settle and each sealed line, as ("settle", ok)
+    and ("line", target)."""
+    seen = []
+    settle = _default._settle
+
+    def recorded(q, token, result):
+        seen.append(("settle", result.get("ok")))
+        settle(q, token, result)
+    monkeypatch.setattr(_default, "_settle", recorded)
+
+    def output(line):
+        obj = json.loads(line)
+        if obj.get("shape") == "audit" and obj.get("hash"):
+            seen.append(("line", obj["target"]))
+    return seen, output
+
+
+def test_a_pumped_row_is_settled_before_its_sealed_line(tmp_path, monkeypatch):
+    seen, output = _record_settles_and_lines(monkeypatch)
+    _init(FlakyStore(str(tmp_path / "a.db")), output=output)
+    fasten.emit(code="USER_CREATED", target="r0")
+    assert fasten.flush(timeout=5.0)
+    assert seen == [("settle", True), ("line", "r0")]
+
+
+def test_a_row_refused_at_stop_is_settled_before_its_sealed_line(tmp_path, monkeypatch):
+    seen, output = _record_settles_and_lines(monkeypatch)
+    store = FlakyStore(str(tmp_path / "a.db"))
+    gate = _hold_first_insert(store)
+    _init(store, queue_capacity=1, output=output)
+    blocked = _block_a_submit(monkeypatch, gate, "refused")
+    closer = threading.Thread(target=_default._uninstall_queue)
+    closer.start()
+    blocked.join(timeout=10)
+    assert not blocked.is_alive()
+    gate.set()
+    closer.join(timeout=10)
+    # The held row is not settled until the gate opens, after this one.
+    refused = seen.index(("line", "refused"))
+    assert seen[:refused + 1] == [("settle", True), ("line", "refused")], seen
+
+
 class _BadSqlstate(Exception):
     sqlstate = "\ud800"
 
