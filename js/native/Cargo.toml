@@ -18,7 +18,7 @@ napi = { version = "2", default-features = false, features = ["napi6"] }
 # OpenSSL compiled in, so a prebuilt binary needs no libssl of a matching
 # version where it runs. macOS uses the system's TLS and is unaffected.
 native-tls = { version = "0.2", features = ["vendored"] }
-napi-derive = "2"
+napi-derive = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
