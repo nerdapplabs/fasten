@@ -20,6 +20,11 @@ import { sqliteExec } from './_sqlite_tool.mjs';
 
 const DSN = process.env.FASTEN_TEST_POSTGRES_DSN;
 
+test('Postgres is configured when it is required', () => {
+    assert.ok(DSN || process.env.FASTEN_REQUIRE_POSTGRES !== '1',
+        'FASTEN_REQUIRE_POSTGRES=1 but FASTEN_TEST_POSTGRES_DSN is not set');
+});
+
 function row(seq, { target = 'u/1', id, node = 'node-1', detail = { k: 'v' } } = {}) {
     const rid = id ?? `evt-${seq}`;
     return {

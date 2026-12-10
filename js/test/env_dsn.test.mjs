@@ -23,6 +23,11 @@ const saved = Object.fromEntries(VARS.map((v) => [v, process.env[v]]));
 const DIR = mkdtempSync(join(tmpdir(), 'fasten-env-dsn-'));
 const engines = [];
 
+test('Postgres is configured when it is required', () => {
+    assert.ok(PG || process.env.FASTEN_REQUIRE_POSTGRES !== '1',
+        'FASTEN_REQUIRE_POSTGRES=1 but FASTEN_TEST_POSTGRES_DSN is not set');
+});
+
 register('envdsn', { ENVDSN_EVENT: { domain: 'envdsn', action: 'do', severity: 'info' } });
 
 function setEnv(vars) {

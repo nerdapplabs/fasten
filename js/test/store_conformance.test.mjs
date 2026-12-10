@@ -148,6 +148,11 @@ test('the SQLite store conforms', async () => {
 
 const DSN = process.env.FASTEN_TEST_POSTGRES_DSN;
 
+test('Postgres is configured when it is required', () => {
+    assert.ok(DSN || process.env.FASTEN_REQUIRE_POSTGRES !== '1',
+        'FASTEN_REQUIRE_POSTGRES=1 but FASTEN_TEST_POSTGRES_DSN is not set');
+});
+
 test('the Postgres store conforms', { skip: !DSN && 'set FASTEN_TEST_POSTGRES_DSN' }, async () => {
     await run(async (t) => new PostgresStore(DSN, { table: t }));
 });
