@@ -660,6 +660,23 @@ final class DrainerStopTests: FastenTestCase {
         XCTAssertEqual(store.all().map(\.target), ["b"])
     }
 
+    // A row stored inline after close whose insert fails: the event names
+    // the error's type, never its message.
+    func testInlineFallbackEventNamesTheErrorType() throws {
+        let engine = Engine()
+        let log = SysLog()
+        log.capture(engine)
+        engine.transport.warn = { _ in }
+        try engine.configure(serviceID: "svc", nodeID: "node", store: FailingStore("bearer secret-token"))
+        XCTAssertTrue(engine.close(timeout: 2))
+        try engine.emit(code: "USER_CREATED", target: "b", actor: "x")
+        let failed = log.named("audit_sync_fallback_failed")
+        XCTAssertEqual(failed.count, 1, "\(log.events)")
+        XCTAssertEqual(failed.first?["error_type"] as? String, "LeakyStoreError")
+        XCTAssertNil(failed.first?["error"])
+        XCTAssertFalse(log.all.contains { "\($0)".contains("secret-token") }, "\(log.all)")
+    }
+
     // §10 step 3: a re-init that drops the queue (raise, or no store)
     // reports an old queue it could not drain.
     func testReinitDroppingTheQueueReportsInstallIncomplete() throws {

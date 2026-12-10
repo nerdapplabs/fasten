@@ -148,6 +148,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ### Changed: Swift redaction, codes and queue run in fasten-core
 
+- Swift: `audit_sync_fallback_failed` for a row stored inline after close
+  carries `error_type`, the error's type, and the store's message goes to
+  stderr redacted, as for a queued insert.
 - Swift: `Fasten.envRedactKeys()`, `envRedactReplacement()` and
   `envRedactNumbers()` return fasten-core's reading of the environment.
   When fasten-core refuses those settings (a value that is not UTF-8),

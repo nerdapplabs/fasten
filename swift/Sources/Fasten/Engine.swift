@@ -174,8 +174,12 @@ final class Engine: @unchecked Sendable {
         do {
             writeSealed(try store.insert(row))
         } catch {
+            // The event names the error's type; its message, which can
+            // quote a row value, goes to stderr redacted, as a queued
+            // insert's does.
+            reportInsertError(row, error)
             log(level: "error", event: "audit_sync_fallback_failed",
-                fields: ["error": describeError(error), "row_id": row.id])
+                fields: ["error_type": "\(type(of: error))", "row_id": row.id])
         }
     }
 
