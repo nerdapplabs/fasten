@@ -123,6 +123,13 @@ if(FASTEN_BUILD_TESTS)
     endif()
     add_test(NAME redact_env_keys_smoke COMMAND redact_env_keys_smoke)
 
+    add_executable(ring_bytes_smoke tests/ring_bytes_smoke.cpp)
+    target_link_libraries(ring_bytes_smoke PRIVATE fasten)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(ring_bytes_smoke PRIVATE pthread)
+    endif()
+    add_test(NAME ring_bytes_smoke COMMAND ring_bytes_smoke)
+
     add_executable(output_smoke tests/output_smoke.cpp)
     target_link_libraries(output_smoke PRIVATE fasten)
     if(UNIX AND NOT APPLE)

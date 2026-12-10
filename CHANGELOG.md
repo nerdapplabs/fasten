@@ -934,6 +934,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ### Changed: C++ drains, redacts and keeps its catalog through fasten-core
 
+- C++: the sys and api rings behind `query_syslog()` and `query_api()`
+  drop their oldest rows while they hold more than `FASTEN_RING_MAX_BYTES`
+  of row JSON (64 MiB unset), as well as past 2000 rows.
 - C++: `shutdown()` returns false when a row is dead-lettered while it
   runs, as for a row lost at stop.
 - C++: an audit sink that throws in queue mode has its message written to
