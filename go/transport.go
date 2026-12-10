@@ -3,6 +3,7 @@ package fasten
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"sync"
@@ -10,17 +11,31 @@ import (
 )
 
 // RingBuffer is a thread-safe, fixed-capacity circular buffer. The oldest
-// entry is overwritten when full. Queries return newest-first.
+// entries are dropped while it holds more than its capacity, or more bytes
+// than its byte cap when it has one. Queries return newest-first.
 type RingBuffer[T any] struct {
-	buf   []T
-	mu    sync.RWMutex
-	cap   int
-	head  int // index of next-write slot in buf
-	count int // entries currently stored (<= cap)
+	buf      []T
+	sizes    []int
+	mu       sync.RWMutex
+	cap      int
+	head     int // index of next-write slot in buf
+	count    int // entries currently stored (<= cap)
+	bytes    int
+	maxBytes int
+	size     func(T) int
 }
 
 func newRingBuffer[T any](capacity int) *RingBuffer[T] {
-	return &RingBuffer[T]{cap: capacity, buf: make([]T, capacity)}
+	return &RingBuffer[T]{cap: capacity, buf: make([]T, capacity), sizes: make([]int, capacity), maxBytes: math.MaxInt}
+}
+
+// withByteCap caps the bytes rb holds, each entry counted as size gives.
+func (rb *RingBuffer[T]) withByteCap(maxBytes uint64, size func(T) int) *RingBuffer[T] {
+	rb.maxBytes, rb.size = math.MaxInt, size
+	if maxBytes < math.MaxInt {
+		rb.maxBytes = int(maxBytes)
+	}
+	return rb
 }
 
 func (rb *RingBuffer[T]) Push(item T) {
@@ -29,13 +44,36 @@ func (rb *RingBuffer[T]) Push(item T) {
 		// changes, so no lock is needed here.
 		return
 	}
+	n := 0
+	if rb.size != nil {
+		n = rb.size(item)
+	}
 	rb.mu.Lock()
 	defer rb.mu.Unlock()
-	rb.buf[rb.head] = item
-	rb.head = (rb.head + 1) % rb.cap
-	if rb.count < rb.cap {
-		rb.count++
+	if rb.count == rb.cap {
+		rb.bytes -= rb.sizes[rb.head]
+		rb.count--
 	}
+	rb.buf[rb.head], rb.sizes[rb.head] = item, n
+	rb.bytes += n
+	rb.head = (rb.head + 1) % rb.cap
+	rb.count++
+	var zero T
+	for rb.count > 0 && rb.bytes > rb.maxBytes {
+		oldest := (rb.head - rb.count + rb.cap) % rb.cap
+		rb.bytes -= rb.sizes[oldest]
+		rb.buf[oldest], rb.sizes[oldest] = zero, 0
+		rb.count--
+	}
+}
+
+// rowSize is a sys or api row's size in a ring: its JSON length.
+func rowSize[R ~map[string]any](row R) int {
+	b, err := json.Marshal(row)
+	if err != nil {
+		return 0
+	}
+	return len(b)
 }
 
 // All returns a snapshot newest-first.
@@ -102,10 +140,13 @@ type Transport struct {
 	replaced <-chan struct{}
 }
 
+// NewTransport returns a Transport whose rings hold at most maxlen rows
+// each, and at most FASTEN_RING_MAX_BYTES of their JSON (64 MiB unset).
 func NewTransport(maxlen int) *Transport {
+	maxBytes := coreRingMaxBytes()
 	return &Transport{
-		Syslog: newRingBuffer[SyslogRow](maxlen),
-		API:    newRingBuffer[APIRow](maxlen),
+		Syslog: newRingBuffer[SyslogRow](maxlen).withByteCap(maxBytes, rowSize[SyslogRow]),
+		API:    newRingBuffer[APIRow](maxlen).withByteCap(maxBytes, rowSize[APIRow]),
 	}
 }
 

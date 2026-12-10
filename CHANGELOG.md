@@ -259,6 +259,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ### Changed: Go redaction, catalog and queue run in fasten-core
 
+- Go: the sys and api rings drop their oldest rows while they hold more
+  than `FASTEN_RING_MAX_BYTES` of row JSON (64 MiB unset), as well as past
+  their row count.
 - Go: a reader built `WithoutAuth()` writes a `reader_no_auth_exposed`
   warning to the sys stream and stderr the first time it serves a request
   on a non-loopback address.
