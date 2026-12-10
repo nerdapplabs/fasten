@@ -1210,11 +1210,19 @@ class BlockingSyslogStore(StreamStore):
         super().__init__(":memory:", table="syslog")
         self.armed = threading.Event()
         self.release = threading.Event()
+        self.events: list = []
 
     def insert(self, row):
         if self.armed.is_set():
             self.release.wait(10)
-        return super().insert(row)
+        super().insert(row)
+        self.events.append(row.get("event"))
+
+    def wait_for(self, event, n):
+        deadline = time.monotonic() + 5
+        while self.events.count(event) < n and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert self.events.count(event) >= n, self.events
 
 
 def test_close_does_not_wait_on_a_hung_syslog_store(tmp_path, capsys):
@@ -1248,6 +1256,8 @@ def test_close_does_not_wait_on_a_hung_syslog_store_after_a_fast_failure(tmp_pat
     try:
         rows = [fasten.emit(code="USER_CREATED", target=f"u-{i}") for i in range(2)]
         _wait_in_backoff()
+        # The first failure written, so only close's own reports can hang.
+        syslog.wait_for("audit_drain_failed", 1)
         syslog.armed.set()
         start = time.monotonic()
         assert not fasten.close(timeout=0.5)

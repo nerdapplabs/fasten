@@ -3270,6 +3270,8 @@ pub mod sqlite_store;
 
 #[cfg(all(test, feature = "store-sqlite"))]
 mod replication_tests;
+#[cfg(all(test, feature = "store-sqlite"))]
+mod store_conformance_tests;
 
 #[cfg(all(test, feature = "store-postgres", feature = "store-sqlite"))]
 mod pg_recovery_tests;

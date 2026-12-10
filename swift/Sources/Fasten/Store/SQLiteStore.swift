@@ -4,7 +4,8 @@ import CFastenCore
 /// The store refused the row itself (a different row under a stored id, a
 /// row with its own seq at a taken seq, a timestamp that is not RFC 3339):
 /// no retry can store it, so the drainer dead-letters it at once. A custom
-/// `AuditStore` throws it from `insert(_:)` for a row it can never store.
+/// `AuditStore` throws it from `insert(_:)` or `allocateAndInsertOriginated`
+/// for a row it can never store.
 public struct RowRejectedError: Error, LocalizedError, CustomStringConvertible {
     public let message: String
     public init(_ message: String) { self.message = message }

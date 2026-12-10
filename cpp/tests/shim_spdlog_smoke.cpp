@@ -93,11 +93,12 @@ void test_recursion_guard() {
     // Verify re-entering the sink while it's active is a no-op.
     reset();
     fasten::init({"svc", "node"});
+    const auto before = fasten::detail_::globals().syslog_ring.size();
     fasten::shim::detail_::spdlog_sink_active = true;  // simulate re-entry
     TestSink sink;
     sink.fire(spdlog::level::info, "x", "should-not-land");
     fasten::shim::detail_::spdlog_sink_active = false;
-    assert(fasten::detail_::globals().syslog_ring.size() == 0);
+    assert(fasten::detail_::globals().syslog_ring.size() == before);
     std::cout << "ok test_recursion_guard\n";
 }
 

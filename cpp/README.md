@@ -211,7 +211,53 @@ fasten-core, and each sealed row goes to stdout (or `Config::output`) as a
 second audit line with its seq and hash (spec chain-replication §8), which
 `flush()` waits for: it returns false when they are not all written in
 time, as when the queue drops one it could not hand over
-(`audit_queue_events_dropped` with `stored_row_ids`).
+(`audit_queue_events_dropped` with `stored_row_ids`). In raise mode `emit()`
+returns the row as stored and writes its sealed line itself.
+
+## Hash chain
+
+A `Row` carries the chain fields: `canonical_form_id`, `prev_hash`, `hash`,
+`detail_salt` and `detail_commitment`, empty until a store seals the row.
+`store.insert(row)` returns the row as stored. `store.chain_rows_json(node)`
+reads a node's chain back as fasten-core's JSON text, and
+`fasten::verify_chain_json(text)` verifies it in fasten-core, whatever SDK
+sealed the rows, with each detail value as written:
+
+```cpp
+fasten::SqliteStore store("audit.db");
+auto v = fasten::verify_chain_json(store.chain_rows_json("host-01"));
+if (!v.ok) std::cerr << "break at seq " << v.first_break_at << ": " << v.reason << "\n";
+```
+
+`store.chain_rows(node)` returns `Row`s, whose `detail` holds strings, so
+`fasten::verify_chain(rows)` verifies rows whose detail values are all
+strings, such as rows C++ wrote. A row another SDK wrote with a number, bool
+or nested value in its detail breaks there.
+
+A store of your own seals its rows through fasten-core with
+`fasten::set_allocating_audit_sink`. Its sink gets each row and a
+`fasten::Sealer` bound to it, and, for a row with `monotonic_seq` 0, does
+in one transaction what spec chain-replication §2.1 says: take the node's
+lock, read its highest seq and its last sealed row's hash (`"genesis"` when
+there is none), seal, store and return the sealed row:
+
+```cpp
+fasten::set_allocating_audit_sink([&](const fasten::Row& row, const fasten::Sealer& seal) {
+    auto tx = db.begin_locked(row.source_node_id);   // your store's transaction
+    fasten::Row sealed = seal.seal(tx.last_hash_or("genesis"), tx.max_seq() + 1);
+    tx.insert(sealed);
+    tx.commit();
+    return sealed;
+});
+```
+
+The `Sealer` seals a copy of the row taken before the sink saw it, so an
+edit the sink makes is not sealed. No fasten SDK API seals a row its caller
+hands it; fasten-core's C ABI exports `fasten_chain_seal`, and checkpoints
+are what detect a chain rebuilt with it.
+The engine writes the sealed row as the row's second audit line. A sink set
+with `fasten::set_audit_sink` stores rows unsealed, and `init()` logs
+`audit_chain_unavailable`, as it does with no sink.
 
 A re-init that opens a new queue hands the old one to fasten-core, which
 flushes it for up to 5 s and then closes it; `flush()` waits for its rows

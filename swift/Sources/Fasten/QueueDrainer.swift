@@ -409,7 +409,7 @@ private final class Pump: @unchecked Sendable {
         }
         let stored: AuditRow
         do {
-            stored = try store.insert(row)
+            stored = try store.storeOriginated(row)
         } catch {
             onInsertError(row, error)
             settle(token, error)

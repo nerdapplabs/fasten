@@ -198,6 +198,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   and `close` still return by their timeout.
 - Swift: the queue's pump waits in fasten-core until it has work, instead
   of waking every 50 ms.
+- Swift: a custom `AuditStore` seals its rows. The engine writes every row
+  through `allocateAndInsertOriginated(_:seal:)`, whose default calls
+  `insert`; its `Sealer`, bound to the row the engine built, seals that row
+  in fasten-core, so a change the store makes to the row is not sealed.
 
 ### Changed: JS redaction, catalog and audit queue run in fasten-core
 
@@ -971,6 +975,24 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   as is a key given twice, a file holding more than one document, or one
   nested deeper than 64 levels, over a million nodes or over 8 MiB of
   scalars and keys once its aliases are expanded.
+- C++: `Row` carries the chain fields `canonical_form_id`, `prev_hash`,
+  `hash`, `detail_salt` and `detail_commitment`. `SqliteStore::insert` and
+  `PostgresStore::insert` return the row as stored, with its seq and chain
+  fields; `chain_rows_json()` reads a node's chain back as JSON text, which
+  `verify_chain_json()` verifies in fasten-core whatever SDK sealed it.
+  `chain_rows()` and `verify_chain()` take `Row`s, whose detail holds
+  strings, so they verify rows whose detail values are all strings, such
+  as rows C++ wrote.
+- C++: an audit store of your own seals its rows. `set_allocating_audit_sink()`
+  takes a sink that gets each row with a `Sealer` bound to it, which seals,
+  in fasten-core, a copy of the row taken before the sink saw it; the
+  sealed row the sink returns is written as the row's second audit line,
+  which `flush()` waits for. In raise mode, and when `emit` stores a row
+  with no queue running, `emit` writes that line and returns the row as
+  stored, with `SqliteStore::sink()` and `PostgresStore::sink()` too.
+- C++: `init()` logs `audit_chain_unavailable` (error) when no audit sink
+  is set, or a sink from `set_audit_sink()` that is not a bundled store's,
+  since those rows are not sealed.
 
 ### Changed: Swift builds its rows and checks its catalog through fasten-core
 

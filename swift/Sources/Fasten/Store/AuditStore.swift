@@ -17,13 +17,29 @@ public struct RedactionCandidate: Sendable, Equatable {
 /// `insert` with `monotonicSeq == 0` must assign the next seq for the row's
 /// `source_node_id` inside the insert transaction (spec 2.1), and returns the
 /// row as stored. A non-zero seq is written as given. A store that seals
-/// returns the sealed row, which the engine writes to stdout again (spec 8).
+/// implements `allocateAndInsertOriginated` and `seals` too.
 public protocol AuditStore: Sendable {
     @discardableResult
     func insert(_ row: AuditRow) throws -> AuditRow
     func ping() throws
 
-    /// True when `insert` seals rows into the node's hash chain (spec 2.1).
+    /// Insert a row this node originated and return it as stored. The
+    /// engine writes every row through this; the default calls `insert`.
+    ///
+    /// A store that seals does this for a row with `monotonicSeq` 0, in one
+    /// transaction (spec 2.1): take the node's lock; return the stored row
+    /// when `row.id` is already stored; read the node's highest seq
+    /// (counting unsealed rows) and the hash of its last sealed row
+    /// ("genesis" when there is none); call `seal.seal(prevHash:monotonicSeq:)`
+    /// with the next seq, which fasten-core seals; store the row it returns
+    /// and return it. The engine writes that row to stdout again (spec 8).
+    /// A row with a seq of its own is stored as given.
+    @discardableResult
+    func allocateAndInsertOriginated(_ row: AuditRow, seal: Sealer) throws -> AuditRow
+
+    /// True when `allocateAndInsertOriginated` seals rows into the node's
+    /// hash chain (spec 2.1). When false, `configure` logs
+    /// `audit_chain_unavailable`.
     var seals: Bool { get }
 
     /// Highest `monotonic_seq` stored for `sourceNodeID`, or across every
@@ -46,6 +62,16 @@ public protocol AuditStore: Sendable {
 
 extension AuditStore {
     public var seals: Bool { false }
+
+    @discardableResult
+    public func allocateAndInsertOriginated(_ row: AuditRow, seal: Sealer) throws -> AuditRow {
+        try insert(row)
+    }
+
+    /// How the engine stores a row it built.
+    func storeOriginated(_ row: AuditRow) throws -> AuditRow {
+        try allocateAndInsertOriginated(row, seal: Sealer(row))
+    }
 
     public func listRedactionCandidates(before: Date, codes: [Code]) throws -> [RedactionCandidate] {
         throw FastenError("\(type(of: self)) does not support redaction (spec 7.1)")

@@ -9,6 +9,20 @@ chain as it stores it, and the sealed row is written to stdout a second
 time. Without a store, or with a store that does not seal, the SDK logs
 `audit_chain_unavailable` at start.
 
+A custom `AuditStore` seals its rows through fasten-core by implementing
+`allocateAndInsertOriginated(_:seal:)` and returning `true` from `seals`.
+The engine writes every row through it with a `Sealer` bound to the row it
+built; for a row with `monotonicSeq` 0 the store, in one transaction, takes
+the node's lock, reads its highest seq and its last sealed row's hash
+(`"genesis"` when there is none), calls
+`seal.seal(prevHash:monotonicSeq:)` with the next seq, stores the row it
+returns and returns it (spec chain-replication §2.1). The `Sealer` holds
+its own copy of the row, so a change the store makes is not sealed. No
+fasten SDK API seals a row its caller hands it; fasten-core's C ABI
+exports `fasten_chain_seal`, and checkpoints are what detect a chain
+rebuilt with it. The default
+`allocateAndInsertOriginated` calls `insert`, which stores rows unsealed.
+
 ## Requirements
 
 - Swift 5.10 or later. CI builds and tests with Swift 5.10 on Ubuntu 24.04.
