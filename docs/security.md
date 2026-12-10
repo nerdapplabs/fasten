@@ -142,6 +142,7 @@ The runtime layout:
 - Use `sslmode=verify-full` in every SDK: it encrypts and checks the server certificate and host name in the Rust SDK and the fasten-core store (`fasten_store_connect`), which the Python, Go, JS and C++ Postgres stores are.
 - `sslmode=require` checks the certificate and host name in the Rust SDK and fasten-core (so Python, Go, JS and C++). `verify-ca` checks the certificate but not the host name.
 - A DSN with only `hostaddr` uses TLS as libpq does: the Rust SDK and fasten-core check the certificate against that address.
+- CI runs fasten-core against a Postgres that accepts only TLS (`fasten-core/tests/store_tls.rs`): `sslmode=require` connects once the certificate is trusted, and a plaintext connection is refused with the server's reason.
 
 **Not mitigated:**
 
