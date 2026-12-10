@@ -213,7 +213,7 @@ class AuditQueueDrainer {
 			if (settled) return;
 			settled = true;
 			if (pumped) this._inStore = false;
-			native().queueSettle(this._h, token, JSON.stringify(result));
+			this._settle(token, result);
 			this._ref();
 		};
 		const failed = (err) => {
@@ -231,6 +231,16 @@ class AuditQueueDrainer {
 			);
 		} catch (err) {
 			failed(err);
+		}
+	}
+
+	// A settle fasten-core refuses is reported on stderr by its code.
+	_settle(token, result) {
+		const rc = native().queueSettle(this._h, token, JSON.stringify(result));
+		if (rc !== 0) {
+			process.stderr.write(
+				`fasten: audit queue settle failed: fasten-core error ${rc}\n`,
+			);
 		}
 	}
 

@@ -7,7 +7,7 @@ import {
     AuditStoreError, queueStats, flush, close, defaultEngine,
 } from '../src/index.js';
 import { DatabaseSync } from 'node:sqlite';
-import { AuditQueueDrainer, uninstallDrainer, settleFailure } from '../src/audit_queue.js';
+import { AuditQueueDrainer, uninstallDrainer, settleFailure, activeDrainer } from '../src/audit_queue.js';
 import { native } from '../src/native.js';
 import { SqliteStore } from '../src/store/sqlite.js';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -1334,4 +1334,25 @@ test('an emit from the output of a sealed line, with the queue full, does not st
     assert.equal(stored.length, 11);
     assert.equal(await flush(1000), true);
     assert.equal(stored[0], 'first');
+});
+
+// A settle fasten-core refuses is reported on stderr by its code, not
+// dropped.
+test('a settle fasten-core refuses is reported on stderr', async () => {
+    _initQueue(new RecordingStore());
+    const lines = [];
+    const origWrite = process.stderr.write.bind(process.stderr);
+    process.stderr.write = (chunk, ...rest) => {
+        const text = String(chunk);
+        if (text.startsWith('fasten: audit queue settle')) { lines.push(text); return true; }
+        return origWrite(chunk, ...rest);
+    };
+    try {
+        // Stored, then settled under a token core never handed out.
+        activeDrainer()._insert({ id: 'evt-x' }, 2 ** 40, false);
+        await new Promise((r) => setImmediate(r));
+    } finally {
+        process.stderr.write = origWrite;
+    }
+    assert.deepEqual(lines, ['fasten: audit queue settle failed: fasten-core error 4\n']);
 });

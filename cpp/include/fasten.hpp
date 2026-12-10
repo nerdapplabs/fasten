@@ -958,10 +958,11 @@ constexpr std::chrono::milliseconds kQueueStopTimeout{2000};
 constexpr std::chrono::milliseconds kPumpRetryWait{100};
 constexpr std::chrono::milliseconds kPumpReportEvery{10000};
 
-// fasten_queue_next and fasten_queue_flush as a Queue calls them; tests
-// swap them to make a call fail.
-using QueueNextFn  = int32_t (*)(uint64_t, uint64_t, char**, char**);
-using QueueFlushFn = int32_t (*)(uint64_t, uint64_t, int*, char**);
+// fasten_queue_next, fasten_queue_flush and fasten_queue_settle as a Queue
+// calls them; tests swap them to make a call fail.
+using QueueNextFn   = int32_t (*)(uint64_t, uint64_t, char**, char**);
+using QueueFlushFn  = int32_t (*)(uint64_t, uint64_t, int*, char**);
+using QueueSettleFn = int32_t (*)(uint64_t, uint64_t, const char*, char**);
 inline int32_t core_queue_next_(uint64_t id, uint64_t timeout_ms, char** out, char** err) {
     return fasten_queue_next(id, timeout_ms, out, err);
 }
@@ -974,6 +975,13 @@ inline std::atomic<QueueNextFn>& queue_next_fn_() {
 }
 inline std::atomic<QueueFlushFn>& queue_flush_fn_() {
     static std::atomic<QueueFlushFn> fn{&core_queue_flush_};
+    return fn;
+}
+inline int32_t core_queue_settle_(uint64_t id, uint64_t token, const char* result, char** err) {
+    return fasten_queue_settle(id, token, result, err);
+}
+inline std::atomic<QueueSettleFn>& queue_settle_fn_() {
+    static std::atomic<QueueSettleFn> fn{&core_queue_settle_};
     return fn;
 }
 
@@ -1211,8 +1219,9 @@ class Queue {
         uint64_t t = 0;
         try { t = std::stoull(token); } catch (...) { return; }
         char* err = nullptr;
-        fasten_queue_settle(st.id, t, result.c_str(), &err);
+        const int32_t rc = queue_settle_fn_().load()(st.id, t, result.c_str(), &err);
         take_core_str_(err);
+        if (rc != 0) std::cerr << "fasten: audit queue settle failed: fasten-core error " << rc << std::endl;
     }
 
     static void write_sealed_(const std::string& row_json) {

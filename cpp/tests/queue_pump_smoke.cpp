@@ -644,6 +644,12 @@ int32_t failing_next(uint64_t id, uint64_t timeout_ms, char** out, char** err) {
     return fasten_queue_next(id, timeout_ms, out, err);
 }
 
+// Settles twice, so fasten-core refuses the second.
+int32_t double_settle(uint64_t id, uint64_t token, const char* result, char** err) {
+    fasten_queue_settle(id, token, result, nullptr);
+    return fasten_queue_settle(id, token, result, err);
+}
+
 int32_t failing_flush(uint64_t, uint64_t, int* drained, char**) {
     if (drained) *drained = 1;
     return fasten::kErrBadJson;
@@ -698,6 +704,23 @@ void flush_is_false_when_core_flush_fails() {
     std::cout << "flush is false when fasten-core's flush fails: PASS\n";
 }
 
+// A settle fasten-core refuses is reported on stderr by its code.
+void a_refused_settle_is_reported() {
+    reset_state();
+    fasten::set_audit_sink([](const fasten::Row&) {});
+    auto& settle = fasten::detail_::queue_settle_fn_();
+    const auto orig = settle.exchange(&double_settle);
+    Stderr err; err.start();
+    fasten::init(cfg());
+    emit_one();
+    fasten::flush(milliseconds(2000));
+    fasten::shutdown();
+    const std::string out = err.stop();
+    settle.store(orig);
+    assert(out.find("fasten: audit queue settle failed: fasten-core error ") != std::string::npos);
+    std::cout << "a settle fasten-core refuses is reported: PASS\n";
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "exit-child") return exit_child(argv[2]);
     exit_with_rows_queued(argv[0]);
@@ -717,6 +740,7 @@ int main(int argc, char** argv) {
     custom_sink_writes_no_sealed_line();
     flush_is_false_when_core_flush_fails();
     pump_keeps_taking_after_a_next_error();
+    a_refused_settle_is_reported();
     std::cout << "\nALL QUEUE PUMP TESTS PASSED\n";
     return 0;
 }
