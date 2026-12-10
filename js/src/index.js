@@ -8,13 +8,11 @@ import {
 	bigintReviver,
 	ChainError,
 	CURRENT_CANONICAL_FORM_ID,
-	canonicalJSON,
-	detailCommitment,
 	detailText,
 	GENESIS,
 	JsonNumber,
 	parseJson,
-	seal,
+	sealRow,
 	toChainRow,
 	verifyChain,
 } from "./chain.js";
@@ -29,12 +27,19 @@ import {
 	takeCheckpoints,
 } from "./checkpoints.js";
 import {
-	coreMetaOf,
-	coreRedact,
-	coreRedactFull,
-	coreRegisterCodes,
-	coreRegistryClear,
+	catalogClear,
+	catalogDump,
+	catalogMetaText,
+	catalogPiiCodes,
+	catalogRegister,
+	jsonText,
+	jsonTextByField,
+	redactSettings,
+	redactText,
+	rowBuild,
+	unredactableMarker,
 } from "./core.js";
+import { CoreError } from "./native.js";
 import { auditStoreFromDsn, streamStoreFromDsn } from "./store/dsn.js";
 import { isSentinel, mintSentinel, Stream } from "./streams.js";
 
@@ -72,21 +77,12 @@ function _usableRequestId(id) {
 
 // --- Code catalog ---------------------------------------------------------
 
-const _registry = new Map();
-// Codes loaded from yaml, so reload() can drop removed ones without
-// touching codes added with register(). Used by codes_yaml.js.
-export const _yamlCodes = new Set();
+// The catalog is fasten-core's, one per isolate (see core.js).
 
-export function registry() {
-	return _registry;
-}
-
-// Used by codes_yaml.js reload() to swap in the new registry.
-export function _resetRegistryForReload(newRegistry, newYamlCodes) {
-	_registry.clear();
-	for (const [k, v] of newRegistry) _registry.set(k, v);
-	_yamlCodes.clear();
-	for (const k of newYamlCodes) _yamlCodes.add(k);
+// Empties this isolate's catalog, codes loaded from yaml included. For
+// tests.
+export function _clearCatalog() {
+	catalogClear();
 }
 
 // Domain is a plain string chosen by the adopter. Kept so existing
@@ -143,32 +139,56 @@ export class AuditCatalogError extends Error {
 	}
 }
 
-// Largest serialised detail or log line that is redacted and kept; the
-// same variable and default as Python and Go.
-const MAX_DETAIL_BYTES_DEFAULT = 64 * 1024;
-function _maxDetailBytes() {
-	// Digits only, as Python's int() and Go's Atoi read it: "64k" is not 64.
-	const raw = (process.env.FASTEN_MAX_DETAIL_BYTES ?? "").trim();
-	const n = /^[0-9]+$/.test(raw) ? Number(raw) : 0;
-	return n > 0 ? n : MAX_DETAIL_BYTES_DEFAULT;
-}
-
 function _metaFromCore(rm) {
 	return {
 		id: rm.id,
 		domain: rm.domain,
-		category: rm.category ?? "",
-		action: rm.action ?? "",
-		severity: rm.severity ?? "info",
-		description: rm.description ?? "",
-		emitter: rm.emitter ?? "",
-		retentionClass: rm.retention_class ?? "medium",
-		highVolume: !!rm.high_volume,
-		piiInDetail: !!rm.pii_in_detail,
-		declaredUnused: !!rm.declared_unused,
-		detailPassthroughKeys: rm.detail_passthrough_keys ?? [],
+		category: rm.category,
+		action: rm.action,
+		severity: rm.severity,
+		description: rm.description,
+		emitter: rm.emitter,
+		retentionClass: rm.retention_class,
+		highVolume: rm.high_volume,
+		piiInDetail: rm.pii_in_detail,
+		declaredUnused: rm.declared_unused,
+		detailPassthroughKeys: rm.detail_passthrough_keys,
 	};
 }
+
+// A fasten-core refusal as AuditCatalogError, its message starting `where`.
+export function _catalogError(err, where = "") {
+	if (!(err instanceof CoreError)) return err;
+	const msg = err.message.replace(/^fasten: /, "");
+	return new AuditCatalogError(where ? `${where}${msg}` : msg, err.code);
+}
+
+// fasten-core's warnings for a batch it changed, such as a pii code's
+// retention class.
+export function _warnCatalog(outcome) {
+	for (const w of outcome.warnings ?? []) console.warn(w.message);
+}
+
+// Each Meta field as fasten-core names it, from either spelling.
+const _META_FIELDS = [
+	["id", "id"],
+	["domain", "domain"],
+	["category", "category"],
+	["action", "action"],
+	["severity", "severity"],
+	["description", "description"],
+	["emitter", "emitter"],
+	["retentionClass", "retention_class"],
+	["highVolume", "high_volume"],
+	["piiInDetail", "pii_in_detail"],
+	["declaredUnused", "declared_unused"],
+	["detailPassthroughKeys", "detail_passthrough_keys"],
+];
+const _META_BOOLS = new Set([
+	"high_volume",
+	"pii_in_detail",
+	"declared_unused",
+]);
 
 /**
  * Register codes for a domain. The object key is the code id; `meta.id`
@@ -179,58 +199,41 @@ function _metaFromCore(rm) {
  *     });
  *
  * Throws AuditCatalogError (with a numeric .code) on a bad key, id or
- * domain mismatch, or a duplicate.
+ * domain mismatch, a severity or retention class outside the spec's sets,
+ * a field of the wrong type, or a duplicate. A batch with any code refused
+ * registers none.
  */
 export function register(domain, codes) {
-	const codesObj = {};
+	const batch = {};
 	for (const [id, meta] of Object.entries(codes)) {
-		const rc =
-			meta.retentionClass ?? meta.retention_class ?? RetentionClass.MEDIUM;
-		const pii = !!(meta.piiInDetail ?? meta.pii_in_detail);
-		// core.js forces SHORT for pii codes; say so instead of doing it silently.
-		if (pii && rc !== RetentionClass.SHORT) {
-			console.warn(
-				`fasten: code ${id} has piiInDetail=true; ` +
-					`retentionClass forced to SHORT (was ${String(rc).toUpperCase()}).`,
-			);
+		const m = {};
+		for (const [camel, snake] of _META_FIELDS) {
+			const v = meta?.[camel] ?? meta?.[snake];
+			if (v == null) continue;
+			m[snake] = _META_BOOLS.has(snake) ? Boolean(v) : v;
 		}
-		if (_registry.has(id)) {
-			throw new AuditCatalogError(
-				`register: duplicate code '${id}'`,
-				CATALOG_ERR.DUPLICATE_CODE,
-			);
+		// The register() call's domain and the fields fasten-core requires
+		// may be left out of a meta.
+		m.domain ||= domain;
+		m.severity ??= Severity.INFO;
+		for (const f of ["category", "action", "description", "emitter"]) {
+			m[f] ??= "";
 		}
-		codesObj[id] = {
-			id: meta.id || id,
-			domain: meta.domain || domain,
-			category: meta.category ?? "",
-			action: meta.action ?? "",
-			severity: meta.severity ?? "info",
-			description: meta.description ?? "",
-			emitter: meta.emitter ?? "",
-			retention_class: rc,
-			high_volume: !!(meta.highVolume ?? meta.high_volume),
-			pii_in_detail: pii,
-			declared_unused: !!(meta.declaredUnused ?? meta.declared_unused),
-			detail_passthrough_keys:
-				meta.detailPassthroughKeys ?? meta.detail_passthrough_keys ?? [],
-		};
+		if (!m.id) delete m.id;
+		batch[id] = m;
 	}
+	let outcome;
 	try {
-		coreRegisterCodes(domain, JSON.stringify(codesObj));
-	} catch (e) {
-		throw new AuditCatalogError(e.message, e.catalogCode ?? 0);
+		outcome = catalogRegister(domain, batch);
+	} catch (err) {
+		throw _catalogError(err);
 	}
-	for (const id of Object.keys(codes)) {
-		const metaJson = coreMetaOf(id);
-		if (metaJson && metaJson !== "{}") {
-			_registry.set(id, _metaFromCore(JSON.parse(metaJson)));
-		}
-	}
+	_warnCatalog(outcome);
 }
 
 export function metaOf(code) {
-	return _registry.get(code);
+	const text = catalogMetaText(code);
+	return text === null ? undefined : _metaFromCore(JSON.parse(text));
 }
 
 /**
@@ -238,23 +241,11 @@ export function metaOf(code) {
  * piiInDetail or are classified SHORT. Sorted.
  */
 export function piiCodes() {
-	return [..._registry.values()]
-		.filter((m) => m.piiInDetail || m.retentionClass === RetentionClass.SHORT)
-		.map((m) => m.id)
-		.sort();
+	return catalogPiiCodes();
 }
 
 export function dump() {
-	return [..._registry.values()]
-		.map((m) => [m.id, m.domain, m.severity])
-		.sort()
-		.map(([i, d, s]) => `${i},${d},${s}`)
-		.join("\n");
-}
-
-// Test teardown only. Clears the core.js registry.
-export function _clearCoreRegistry() {
-	coreRegistryClear();
+	return catalogDump();
 }
 
 // --- Retention ------------------------------------------------------------
@@ -299,7 +290,7 @@ export function parseDuration(s) {
 const REDACTION_CODE = "AUDIT_ROW_REDACTED";
 
 function _ensureRedactionCode() {
-	if (_registry.has(REDACTION_CODE)) return;
+	if (catalogMetaText(REDACTION_CODE) !== null) return;
 	register("fasten", {
 		[REDACTION_CODE]: {
 			domain: "fasten",
@@ -314,6 +305,9 @@ function _ensureRedactionCode() {
 }
 
 const RETENTION_CHECK_MS = 3_600_000;
+// What close() keeps of its timeout for the current queue after the queues
+// a re-init is retiring, for fasten-core to report their loss through it.
+const RETIRE_REPORT_MS = 100;
 
 // --- Engine ---------------------------------------------------------------
 
@@ -333,10 +327,9 @@ export {
 	AuditStoreError,
 	ChainError,
 	Checkpoint,
+	CoreError,
 	CURRENT_CANONICAL_FORM_ID,
-	canonicalJSON,
 	checkpointsSince,
-	detailCommitment,
 	FileCheckpointSink,
 	GENESIS,
 	HttpCheckpointSink,
@@ -345,7 +338,6 @@ export {
 	PartialLastLineError,
 	parseJson,
 	publishCheckpoints,
-	seal,
 	takeCheckpoints,
 	toChainRow,
 	verifyChain,
@@ -354,27 +346,6 @@ export {
 // Streams the engine has put an 'error' listener on, so a failed write
 // such as EPIPE is logged rather than crashing the process.
 const _watched = new WeakSet();
-
-// The fields a sys or api line keeps beside the truncation marker when the
-// whole row is over the size cap (spec persistent-streams §1.3).
-const SYS_ENVELOPE = [
-	"timestamp",
-	"level",
-	"event",
-	"service_id",
-	"node_id",
-	"request_id",
-	"logger",
-];
-const API_ENVELOPE = [
-	"timestamp",
-	"method",
-	"path",
-	"status",
-	"duration_ms",
-	"request_id",
-];
-const ENVELOPE_TEXT_MAX = 256;
 
 // A sys or api line the output function could not take is said once per
 // process on stderr, as in Python and Rust; audit lines are logged as
@@ -404,6 +375,16 @@ function _callOutput(output, line, failed) {
 	}
 }
 
+// Whether `fields` has no JSON form at all, as undefined or a function.
+// One JSON cannot write (a cycle) does, and its line is the marker.
+function _noJsonForm(fields) {
+	try {
+		return JSON.stringify(fields, bigintReplacer) === undefined;
+	} catch {
+		return false;
+	}
+}
+
 // Whether `store` seals the rows it stores (spec §2.1). A store opts in
 // with a seals() method that returns true.
 function _seals(store) {
@@ -427,9 +408,6 @@ const _EMPTY_CONFIG = Object.freeze({
 	apiStore: null,
 	syslogStore: null,
 	searchEnabled: false,
-	extraRedactKeys: [],
-	redactReplacement: null,
-	redactNumbers: false,
 	output: null,
 	failureStrategy: "queue",
 });
@@ -512,6 +490,9 @@ async function _within(work, timeoutMs) {
 
 export class Engine {
 	#config = { ..._EMPTY_CONFIG };
+	// fasten_redact_opts options per kind of call, resolved by fasten-core
+	// from init()'s settings and the environment.
+	#redact = null;
 	// The api and sys streams of the current init; see streams.js.
 	#streams = null;
 	#bootRequestId = null;
@@ -520,7 +501,7 @@ export class Engine {
 	#auditWriteSwallowed = false;
 	_streamRetention = [];
 	_drainer = null; // also read by the audit_queue.js helpers
-	_retiring = new Set(); // drainers taken out of the slot, still stopping
+	_retiring = new Set(); // queues taken out of the slot, not closed yet
 	#closing = null;
 	_retentionTimer = null;
 	_retentionFirst = null;
@@ -540,12 +521,19 @@ export class Engine {
 			);
 		}
 		this.#warnUnknownDsnEnv();
-		const envExtra = (process.env.FASTEN_REDACT_KEYS ?? "")
-			.split(",")
-			.map((s) => s.trim())
-			.filter(Boolean);
-		const extraKeys =
-			opts.extraRedactKeys ?? (envExtra.length ? envExtra : null);
+		// Strings, as fasten-core takes them: one it refused would fail every
+		// emit and log line.
+		const overrides = {};
+		if (opts.extraRedactKeys != null) {
+			overrides.extra_keys = [...opts.extraRedactKeys].map(String);
+		}
+		if (opts.redactReplacement != null) {
+			overrides.replacement = String(opts.redactReplacement);
+		}
+		if (opts.redactNumbers != null) {
+			overrides.check_numbers = Boolean(opts.redactNumbers);
+		}
+		const redact = redactSettings(overrides);
 
 		const strategy = (
 			opts.auditStoreFailureStrategy ??
@@ -598,9 +586,6 @@ export class Engine {
 			streamRetention.push({ name, store: s, ms });
 		}
 		const envSearch = (process.env.FASTEN_SEARCH_ENABLED ?? "").toLowerCase();
-		const envNumbers = (process.env.FASTEN_REDACT_NUMBERS ?? "")
-			.trim()
-			.toLowerCase();
 
 		const prevStore = this.#config.auditStore;
 		this.#config = {
@@ -613,15 +598,10 @@ export class Engine {
 			syslogStore: streamStores.sys,
 			searchEnabled:
 				opts.searchEnabled === true || ["1", "true", "yes"].includes(envSearch),
-			extraRedactKeys: extraKeys ?? [],
-			redactReplacement:
-				opts.redactReplacement ?? process.env.FASTEN_REDACT_REPLACEMENT ?? null,
-			// Numbers with no fractional part get the card rule; off by default.
-			redactNumbers:
-				opts.redactNumbers ?? ["1", "true", "yes", "on"].includes(envNumbers),
 			output: opts.output ?? null,
 			failureStrategy: strategy,
 		};
+		this.#redact = redact;
 		// A gap in the previous store's history says nothing about another.
 		if (this.#config.auditStore !== prevStore) {
 			this.#auditWriteSwallowed = false;
@@ -681,6 +661,7 @@ export class Engine {
 			this._installDrainer({
 				store: { insert: (row) => this._storeRow(store, row) },
 				sysLog: (l, e, f) => this._drainerSysLog(l, e, f),
+				onInsertError: (row, err) => this._warnInsertError(row, err),
 				capacity: opts.queueCapacity || 100,
 				retryInitialMs: opts.queueRetryInitialMs ?? 100,
 				retryMaxMs: opts.queueRetryMaxMs ?? 60_000,
@@ -725,7 +706,7 @@ export class Engine {
 		this.#abandoned.clear();
 		if (stores.length === 0) return;
 		const waits = [
-			...[...this._retiring].map((e) => e.done),
+			...[...this._retiring].map((d) => d.done),
 			...[...this.#retiringStreams].map((st) => st.settle()),
 		];
 		Promise.all(waits)
@@ -777,10 +758,7 @@ export class Engine {
 				// caller changing the returned row (its detail, say) must not
 				// change what is stored, or undo its redaction.
 				const queued = structuredClone(row);
-				const d = this._drainer;
-				if (d) {
-					d.put(queued);
-				} else {
+				if (!this._drainer?.put(queued)) {
 					const failed = (err) => {
 						this.#auditWriteSwallowed = true;
 						this._drainerSysLog("error", "audit_sync_fallback_failed", {
@@ -842,7 +820,13 @@ export class Engine {
 			}
 			return out;
 		};
-		const p = store.insert(row);
+		// A store that seals is handed a seal bound to this row: fasten-core
+		// seals it at the seq the store allocated, after the tip it read.
+		// A copy, so a store that edits `row` cannot change what is sealed.
+		const bound = structuredClone(row);
+		const seal = (prevHash, monotonicSeq) =>
+			sealRow(prevHash, { ...bound, monotonic_seq: monotonicSeq });
+		const p = store.insert(row, seal);
 		return typeof p?.then === "function" ? p.then(done) : done(p);
 	}
 
@@ -889,7 +873,9 @@ export class Engine {
 		});
 	}
 
-	// Builds the row and writes it to stdout (spec §8 phase 1).
+	// Builds the row with fasten-core and writes it to stdout (spec §8
+	// phase 1). fasten-core refusing the row is ChainError: no store could
+	// take it.
 	_buildRow({
 		code,
 		target,
@@ -897,76 +883,98 @@ export class Engine {
 		actorKind = "service",
 		detail = {},
 		severity,
-		method = "sdk",
+		method,
 	}) {
 		const cfg = this.#config;
 		if (!cfg.serviceId)
 			throw new Error("fasten.init() must be called before emit()");
-		const meta = _registry.get(code);
-		if (!meta) throw new Error(`unknown audit code: ${code}`);
-		if (typeof target !== "string") {
-			throw new ChainError(
-				`emit: target must be a string (got ${typeof target})`,
-			);
-		}
-
-		const id = `evt-${randomUUID().replace(/-/g, "").slice(0, 20)}`;
-		let outDetail;
-		if (meta.piiInDetail) {
-			const passthrough = new Set(meta.detailPassthroughKeys ?? []);
-			const kept = {};
-			for (const [k, v] of Object.entries(detail)) {
-				if (passthrough.has(k)) kept[k] = v;
+		const meta = catalogMetaText(code);
+		if (meta === null) throw new Error(`unknown audit code: ${code}`);
+		// Named here, since fasten-core's JSON errors name only a column.
+		for (const [field, v] of [
+			["target", target],
+			["actor", actor],
+			["actorKind", actorKind],
+			["method", method ?? ""],
+			["severity", severity ?? ""],
+		]) {
+			if (typeof v !== "string") {
+				throw new ChainError(
+					`emit: ${field} must be a string (got ${typeof v})`,
+				);
 			}
-			// The markers last, so a passthrough key with a marker's name
-			// can't replace it.
-			outDetail = {
-				...this._redact(kept),
-				_redacted: REDACT_REPLACEMENT,
-				_pii_in_detail: true,
-			};
-		} else {
-			outDetail = this._redact(detail);
 		}
-
-		const row = {
-			wire_version: "1",
-			id,
-			origin_id: id,
-			// Spec §8: the store allocates the seq and seals the row on insert.
-			monotonic_seq: 0,
-			timestamp: canonicalTS(),
-			code,
-			action: meta.action,
-			severity: severity ?? meta.severity,
+		const fields = {
+			target,
+			actor,
+			actor_kind: actorKind,
+			// fasten-core's default applies only to an absent method.
+			method: method || Method.SDK,
+			severity: severity ?? null,
+			request_id: currentRequestID(),
 			service_id: cfg.serviceId,
 			source_node_id: cfg.nodeId,
 			tenant_id: cfg.tenantId,
-			actor,
-			actor_kind: actorKind,
-			target,
-			category: meta.category,
-			domain: meta.domain,
-			method,
-			request_id: currentRequestID() ?? mintID(),
-			detail: outDetail,
-			pii_in_detail: !!meta.piiInDetail,
 		};
-		// A row field no store can seal (not a string, or an unpaired
-		// surrogate) fails here, before the row is written anywhere.
-		try {
-			toChainRow(row);
-		} catch (err) {
-			throw new ChainError(`emit: ${err.message}`);
+		for (const [k, v] of Object.entries(fields)) {
+			if (v === null) continue;
+			if (typeof v !== "string") {
+				throw new ChainError(`emit: row field "${k}": not a string`);
+			}
+			if (!v.isWellFormed()) {
+				throw new ChainError(
+					`emit: row field "${k}": has an unpaired surrogate`,
+				);
+			}
 		}
-		// Not sealed yet (spec §8), so the hashes are empty. The
-		// store seals the row on insert and it is written again then.
-		this._writeStdout(
-			`${JSON.stringify({ shape: "audit", ...row, prev_hash: "", hash: "" }, bigintReplacer)}\n`,
-			{ row_id: id, sealed: false },
-		);
-
+		const head = JSON.stringify({ code, ...fields }, bigintReplacer);
+		const redact = this._redactSettings().detail;
+		let text;
+		try {
+			text = rowBuild(
+				`${head.slice(0, -1)},"meta":${meta},"redact":${redact},"detail":${this._detailJson(detail, meta)}}`,
+			);
+		} catch (err) {
+			if (err instanceof CoreError && err.code === CATALOG_ERR.BAD_JSON) {
+				throw new ChainError(
+					`emit: ${err.message.replace(/^fasten: (register: |row JSON: )?/, "")}`,
+				);
+			}
+			throw err;
+		}
+		const row = JSON.parse(text, bigintReviver);
+		// Not sealed yet (spec §8), so the hashes are empty. The store seals
+		// the row on insert and it is written again then.
+		this._writeStdout(`{"shape":"audit",${text.slice(1)}\n`, {
+			row_id: row.id,
+			sealed: false,
+		});
 		return row;
+	}
+
+	// The detail as JSON text for fasten_row_build. A detail JSON cannot
+	// write is the unredactable marker; for a pii code only its passthrough
+	// keys are written, since fasten-core keeps no others.
+	_detailJson(detail, metaText) {
+		const text = jsonText(detail);
+		if (text !== null) return text;
+		if (
+			detail === null ||
+			typeof detail !== "object" ||
+			Array.isArray(detail)
+		) {
+			throw new ChainError("emit: detail must be a JSON object");
+		}
+		const meta = JSON.parse(metaText);
+		if (meta.pii_in_detail) {
+			const kept = {};
+			for (const k of meta.detail_passthrough_keys) {
+				if (Object.hasOwn(detail, k)) kept[k] = detail[k];
+			}
+			const keptText = jsonText(kept);
+			if (keptText !== null) return keptText;
+		}
+		return unredactableMarker();
 	}
 
 	/**
@@ -1085,7 +1093,7 @@ export class Engine {
 	// streams a re-init replaced and rows pushed while it waits. Resolves
 	// false when any of them is not done by timeoutMs.
 	async flush(timeoutMs = 5000) {
-		const ds = [...this._retiring].map((e) => e.drainer);
+		const ds = [...this._retiring];
 		if (this._drainer) ds.push(this._drainer);
 		const ok = await Promise.all([
 			...ds.map((d) => d.flush(timeoutMs)),
@@ -1133,15 +1141,24 @@ export class Engine {
 		const left = () => Math.max(0, deadline - Date.now());
 		let ok = [true];
 		if (this._drainer || this._retiring.size > 0) {
+			// A row dead-lettered from here on is not stored either (spec §11).
+			const queues = [this._drainer, ...this._retiring].filter(Boolean);
+			const dead = () => queues.reduce((n, d) => n + d._deadLettered, 0);
+			const deadBefore = dead();
 			await this.flush(timeoutMs / 2);
-			// A drainer a re-init is retiring is stopped within this timeout
-			// too.
+			// A queue a re-init is retiring is closed within this timeout too,
+			// first: fasten-core reports what it lost from the queue that
+			// replaced it, which waits for that report.
 			const retiring = [...this._retiring];
-			ok = await Promise.all([
-				this._uninstallDrainer(left()),
-				...retiring.map((e) => e.stop(left())),
-			]);
-			await Promise.all(retiring.map((e) => e.done));
+			const reserve =
+				retiring.length > 0 && this._drainer
+					? Math.min(RETIRE_REPORT_MS, left() / 2)
+					: 0;
+			ok = await Promise.all(
+				retiring.map((d) => this._stopRetired(d, left() - reserve)),
+			);
+			ok.push(await this._uninstallDrainer(left()));
+			ok.push(dead() === deadBefore);
 		}
 		const settled = await this._settleStreams(left());
 		// Retention would go on purging and redacting stores closed here.
@@ -1158,11 +1175,14 @@ export class Engine {
 		const stopped = this._uninstallDrainer();
 		this._stopRetention();
 		this.#config = { ..._EMPTY_CONFIG };
+		this.#redact = null;
 		this.#streams = null;
 		this.#retiringStreams.clear();
 		this.#auditWriteSwallowed = false;
-		await Promise.all([stopped, ...retiring.map((e) => e.stop())]);
-		await Promise.all(retiring.map((e) => e.done));
+		await Promise.all([
+			stopped,
+			...retiring.map((d) => this._stopRetired(d, 5000)),
+		]);
 	}
 
 	// The in-flight pass lives on the engine, so a re-init can't start a second
@@ -1240,76 +1260,78 @@ export class Engine {
 		this._streamRetention.push({ timer, first });
 	}
 
+	// Spec §10: the new queue retires the old one, as fasten-core does a
+	// replaced queue: flushed for up to 5 s, then closed, with an
+	// install-incomplete event when rows were not stored. Until then
+	// flush() and close() cover it.
 	_installDrainer(opts) {
-		const next = new AuditQueueDrainer(opts);
 		const old = this._drainer;
-		this._drainer = next;
-		if (old) this._retire(old, true);
+		this._drainer = new AuditQueueDrainer({ ...opts, replaces: old });
+		if (old) this._retire(old);
 	}
 
-	_uninstallDrainer(timeoutMs, flush = false) {
+	// Takes the queue out of the slot and closes it within timeoutMs; with
+	// `flush`, as a re-init with no queue, retires it as _installDrainer
+	// does, through an empty queue that replaces it.
+	_uninstallDrainer(timeoutMs = 5000, flush = false) {
 		const old = this._drainer;
 		this._drainer = null;
-		return old
-			? this._retire(old, flush, timeoutMs).done
-			: Promise.resolve(true);
+		if (!old) return Promise.resolve(true);
+		this._retire(old);
+		if (!flush) return this._stopRetired(old, timeoutMs);
+		const retirer = new AuditQueueDrainer({
+			store: old._store,
+			sysLog: old._sysLog,
+			onInsertError: old._onInsertError,
+			replaces: old,
+		});
+		this._retire(retirer);
+		return old.done.then(() => this._stopRetired(retirer, timeoutMs));
 	}
 
-	// Spec §10: stops a drainer taken out of the slot, after a re-init
-	// flushing it for up to 5 s first. Until it has stopped, flush() and
-	// close() wait for it. A re-init whose flush timed out, or whose rows
-	// were not all stored, emits audit_drain_install_incomplete, and the
-	// next close() resolves false if rows were lost.
-	_retire(drainer, flush, timeoutMs = 5000) {
-		const entry = { drainer, stopped: null };
-		// close() stops it with what is left of its own timeout.
-		entry.stop = (ms) => {
-			entry.stopped = drainer.stop(ms);
-			return entry.stopped;
-		};
-		entry.done = (async () => {
-			const before = drainer.unstoredTotal();
-			const flushed = flush ? await drainer.flush(5000) : true;
-			const ok = await (entry.stopped ?? drainer.stop(timeoutMs));
-			const unstored = drainer.unstoredTotal() - before;
-			if (flush && (!flushed || unstored > 0)) {
-				this._drainerSysLog("warn", "audit_drain_install_incomplete", {
-					flushed,
-					unstored,
-				});
-			}
-			this._retiring.delete(entry);
-			return ok;
-		})();
-		this._retiring.add(entry);
-		return entry;
+	// Kept, for flush() and close(), until it is closed: its pump has taken
+	// everything, or a close of it returned, which an insert that never
+	// settles leaves its pump short of.
+	_retire(drainer) {
+		this._retiring.add(drainer);
+		drainer.done.then(() => this._retiring.delete(drainer));
 	}
 
-	// Redacted copy of obj. A value over FASTEN_MAX_DETAIL_BYTES (default
-	// 64 KiB) is replaced by a truncation marker, as in Python and Go.
-	_redact(obj) {
-		const {
-			extraRedactKeys: extra,
-			redactReplacement: repl,
-			redactNumbers: numbers,
-		} = this.#config;
-		const json = JSON.stringify(obj, bigintReplacer);
-		const cap = _maxDetailBytes();
-		const size = Buffer.byteLength(json, "utf8");
-		if (size > cap) {
-			return {
-				_truncated: true,
-				_truncated_bytes: size,
-				_max_detail_bytes: cap,
-				_summary: `<truncated ${size} bytes; cap ${cap}>`,
-			};
-		}
-		return JSON.parse(
-			extra.length || repl || numbers
-				? coreRedactFull(json, JSON.stringify(extra), repl, numbers)
-				: coreRedact(json),
-			bigintReviver,
+	_stopRetired(drainer, timeoutMs) {
+		return drainer
+			.stop(timeoutMs)
+			.finally(() => this._retiring.delete(drainer));
+	}
+
+	// A failed store insert on stderr, redacted: its events name only the
+	// error's type, and the message says what went wrong.
+	_warnInsertError(row, err) {
+		const text = `${errorType(err)}: ${err?.message ?? String(err)}`;
+		const redacted = JSON.parse(
+			redactText(JSON.stringify({ error: text }), this._redactSettings().sys),
 		);
+		const msg =
+			typeof redacted.error === "string"
+				? redacted.error
+				: JSON.stringify(redacted);
+		process.stderr.write(`fasten: audit row ${row.id} not stored: ${msg}\n`);
+	}
+
+	// The fasten_redact_opts options of the current init, or before init()
+	// the environment's.
+	_redactSettings() {
+		this.#redact ??= redactSettings({});
+		return this.#redact;
+	}
+
+	// A redacted copy of a sys or api row (`kind`), through fasten-core, as
+	// Go and Python redact it whole: a secret can be in the event. Over the
+	// size cap it is the truncation marker with the row's envelope beside
+	// it (spec persistent-streams §1.3); a value JSON cannot write is the
+	// unredactable marker.
+	_redactRow(row, kind) {
+		const text = redactText(jsonTextByField(row), this._redactSettings()[kind]);
+		return JSON.parse(text, bigintReviver);
 	}
 
 	_sysLine(stream, level, event, fields = {}) {
@@ -1320,11 +1342,10 @@ export class Engine {
 			request_id: currentRequestID(),
 			service_id: this.#config.serviceId || undefined,
 			timestamp: canonicalTS(),
-			// Fields that aren't JSON (none, or a function) log as {}.
-			...(JSON.stringify(fields, bigintReplacer) === undefined ? {} : fields),
+			// Fields with no JSON form (none, or a function) log as {}.
+			...(_noJsonForm(fields) ? {} : fields),
 		};
-		let out = this._redactKeepingEnvelope(line, SYS_ENVELOPE);
-		if (out._truncated) out = { shape: "sys", ...out };
+		const out = { shape: "sys", ...this._redactRow(line, "sys") };
 		const text = `${JSON.stringify(out, bigintReplacer)}\n`;
 		const output = stream === process.stdout ? this.#config.output : null;
 		if (output) {
@@ -1360,44 +1381,11 @@ export class Engine {
 	}
 
 	// A redacted copy of a row from the caller, with its request_id.
-	_streamRow(row, envelope) {
+	_streamRow(row, kind) {
 		if (row === null || typeof row !== "object" || Array.isArray(row)) {
 			throw new TypeError("fasten: a stream row must be an object");
 		}
-		return this._redactKeepingEnvelope(
-			this._stampRequestId({ ...row }),
-			envelope,
-		);
-	}
-
-	// The whole row redacted, as Go and Python do: a secret can be in the
-	// event. A row over the size cap comes back as the truncation marker;
-	// its envelope fields are then put back beside it, each redacted on its
-	// own (spec persistent-streams §1.3). Only a scalar value is put back,
-	// text cut to 256 code points; an event over the cap becomes "<truncated>".
-	_redactKeepingEnvelope(row, envelope) {
-		const out = this._redact(row);
-		if (!out?._truncated) return out;
-		const head = {};
-		for (const k of envelope) {
-			if (row[k] === undefined) continue;
-			const r = this._redact({ [k]: row[k] });
-			if (r && !r._truncated && k in r) {
-				const v = r[k];
-				if (typeof v === "string") {
-					// By code points, as Python and Go cut, so a surrogate pair
-					// is never split.
-					head[k] = Array.from(v).slice(0, ENVELOPE_TEXT_MAX).join("");
-					continue;
-				}
-				if (v === null || ["number", "boolean", "bigint"].includes(typeof v)) {
-					head[k] = v;
-					continue;
-				}
-			}
-			if (k === "event") head[k] = "<truncated>";
-		}
-		return { ...head, ...out };
+		return this._redactRow(this._stampRequestId({ ...row }), kind);
 	}
 
 	/**
@@ -1407,7 +1395,7 @@ export class Engine {
 	 */
 	pushSyslog(row) {
 		if (!this.#streams) return;
-		this.#streams.sys.push(this._streamRow(row, SYS_ENVELOPE));
+		this.#streams.sys.push(this._streamRow(row, "sys"));
 	}
 
 	/**
@@ -1418,7 +1406,7 @@ export class Engine {
 	 */
 	writeApi(row) {
 		if (!this.#streams) return;
-		const r = this._streamRow(row, API_ENVELOPE);
+		const r = this._streamRow(row, "api");
 		this.#streams.api.push(r);
 		this._writeStdout(
 			`${JSON.stringify({ shape: "api", ...r }, bigintReplacer)}\n`,
@@ -1429,7 +1417,7 @@ export class Engine {
 	/** writeApi() without the stdout line. */
 	pushApi(row) {
 		if (!this.#streams) return;
-		this.#streams.api.push(this._streamRow(row, API_ENVELOPE));
+		this.#streams.api.push(this._streamRow(row, "api"));
 	}
 
 	/** Streams with a store attached: "audit", "api", "sys". */
@@ -1658,13 +1646,11 @@ export default {
 	AuditRowRejectedError,
 	AuditSealError,
 	ChainError,
+	CoreError,
 	CURRENT_CANONICAL_FORM_ID,
 	GENESIS,
 	JsonNumber,
-	canonicalJSON,
-	detailCommitment,
 	parseJson,
-	seal,
 	toChainRow,
 	verifyChain,
 	Checkpoint,

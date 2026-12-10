@@ -87,6 +87,14 @@ let cfg = fasten::Config {
 };
 ```
 
+Rows and log lines are redacted by fasten-core. `Config::extra_redact_keys`,
+`redact_replacement` and `redact_numbers` win over `FASTEN_REDACT_KEYS`,
+`FASTEN_REDACT_REPLACEMENT` and `FASTEN_REDACT_NUMBERS`, read at `init` when
+they are `None` (or, for the keys, empty). A `detail`, sys line or api row over
+`FASTEN_MAX_DETAIL_BYTES` (64 KiB by default) becomes the truncation marker;
+a sys or api line keeps its envelope beside it
+(`spec/persistent-streams.md` section 1.3).
+
 ## Worked example: tiny_http service
 
 A minimal HTTP service with `X-Request-ID` propagation and one audit row per
@@ -129,11 +137,17 @@ there.
 ## Audit-store failure handling
 
 `EmitBuilder::submit()` defaults to **queue mode**: rows go onto a bounded
-queue, drained by a `std::thread` with exponential backoff (100 ms to 60 s,
-plus or minus 20 % jitter). Store failures stay off the request path. Set
+fasten-core queue, drained on a background thread with exponential backoff
+(100 ms to 60 s, plus or minus 20 % jitter). Store failures stay off the
+request path. The queue's sys events (`spec/drainer-conformance.md` section
+4) go to stderr and the sys stream with the service id, as the SDK's own
+do. A re-init hands the old queue to fasten-core, which flushes and closes
+it in the background; `flush` and `close` wait for it too, and its sys
+events go to the streams the re-init opened. Set
 `Config::audit_store_failure_strategy = Some("raise".into())` for
-synchronous writes that return `AuditStoreError`. `fasten::queue_stats()`
-and `fasten::flush(timeout)` complete the public surface.
+synchronous writes that return `AuditStoreError`. `fasten::queue_stats()`,
+`fasten::queue_events_dropped()` and `fasten::flush(timeout)` complete the
+public surface.
 
 ## Chain and retention
 
@@ -189,7 +203,7 @@ let rows = store.chain_rows("node-1")?;
 let result = fasten::verify_chain(&rows);
 assert!(result.ok, "node {:?} broken at seq {:?}: {:?}",
         result.first_break_node, result.first_break_at, result.reason);
-// `ok` alone is also true for no rows, and for rows that were never sealed.
+// `ok` is also true for no rows; a node with rows but none sealed breaks.
 println!("{} of {} rows are sealed and verify", result.sealed_rows, result.total_rows);
 ```
 
@@ -203,13 +217,15 @@ chain. It runs only when you call it, and on its own it does not show rows
 cut from the start or end of a chain, or a chain that was sealed again from
 its first row: that takes checkpoints (next section).
 
-A custom `AuditStore` seals rows only if it implements
-`allocate_and_insert_originated` and returns `true` from `seals()`; override
-both or neither. Inside its insert transaction it takes a per-node lock,
-reads the node's highest seq and the hash of its last sealed row
-(`fasten::GENESIS` when there is none) and stores what
-`fasten::seal_row(prev_hash, &row, seq)` returns. Its own failures go back
-as `fasten::Error::custom(e)`. Without a sealing store, or with no store at
+A custom `AuditStore` gets rows that fasten-core seals only if it implements
+`allocate_and_insert_originated(&self, row, seal)` and returns `true` from
+`seals()`; override both or neither. Inside its insert transaction it takes
+a per-node lock, returns the stored row when `row.id` is already stored,
+reads the node's highest seq (counting unsealed rows) and the hash of its
+last sealed row (`fasten::GENESIS` when there is none), and stores what
+`seal.seal(prev_hash, seq)` returns. The `fasten::Sealer` seals only the
+row the engine handed over. Its own failures go back as
+`fasten::Error::custom(e)`. Without a sealing store, or with no store at
 all, rows are unsealed and `init` logs `audit_chain_unavailable`. Rows
 written before sealing stay unsealed below the node's first sealed row and
 are not covered by the chain.
@@ -509,7 +525,8 @@ let res = reader.handle(&Request::new("GET", "/api/v1/logs/audit?limit=10")
   included, and a scoped doctor reports only the caller's row count and
   chain verdict.
 - `/audit/doctor` verifies the newest 50 rows of the node's chain, read
-  exactly as stored; `verified` is `null` when no sealed row was checked.
+  exactly as stored; `verified` is `null` when there are no rows, and
+  `false` when none of them is sealed.
 - Audit reads go through `AuditStore::query`, `count`, `search`, `sources`
   and `chain_tail`, which `SqliteStore` and `PostgresStore` implement. A
   custom store without them gets `Unsupported`, which the reader reports.

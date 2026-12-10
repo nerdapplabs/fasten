@@ -8,7 +8,7 @@ import java.io.IOException;
 import java.util.Map;
 
 /**
- * Thread-safe Java client for an audit store backed by libfasten_store_core.
+ * Thread-safe Java client for an audit store backed by libfasten_core.
  *
  * <p>Implements {@link AutoCloseable} for use with try-with-resources:
  * <pre>{@code
@@ -17,8 +17,8 @@ import java.util.Map;
  * }
  * }</pre>
  *
- * <p>Library loading: set {@code FASTEN_STORE_CORE_LIB} to the absolute path of
- * the .so/.dylib/.dll, or ensure {@code libfasten_store_core} is on
+ * <p>Library loading: set {@code FASTEN_CORE_LIB} to the absolute path of
+ * the .so/.dylib/.dll, or ensure {@code libfasten_core} is on
  * {@code LD_LIBRARY_PATH} / {@code DYLD_LIBRARY_PATH} / the system library path.
  */
 public final class FastenStore implements AutoCloseable {
@@ -44,11 +44,11 @@ public final class FastenStore implements AutoCloseable {
      */
     public static FastenStore open(String backend, String connstr, String table) {
         var errRef = new PointerByReference(Pointer.NULL);
-        Pointer h = LIB.fasten_store_open(backend, connstr, table, errRef);
-        if (h == null) {
+        var storeRef = new PointerByReference(Pointer.NULL);
+        if (LIB.fasten_store_connect(backend, connstr, table, null, storeRef, errRef) != 0) {
             throw new FastenStoreException(takeError(errRef));
         }
-        return new FastenStore(h);
+        return new FastenStore(storeRef.getValue());
     }
 
     /** Uses {@code "audit_log"} as the table name. */

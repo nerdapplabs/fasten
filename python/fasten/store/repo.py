@@ -42,12 +42,24 @@ class AuditRepository(Protocol):
         """Insert a row this node ORIGINATED (origin_id == id)."""
         ...
 
-    def allocate_and_insert_originated(self, row: AuditRow) -> AuditRow:
+    def allocate_and_insert_originated(
+        self, row: AuditRow, seal: Callable[[str, int], AuditRow] | None = None,
+    ) -> AuditRow:
         """Allocate monotonic_seq + prev_hash and insert atomically (spec §2.1).
 
         Returns the sealed row. Implementations must serialise concurrent
         allocations for the same source_node_id, so that N writers on one node
         produce ONE verifiable chain rather than N rows claiming seq 1.
+
+        A store of your own seals with ``seal``, which the engine binds to
+        ``row``: in one transaction it takes a lock per source_node_id that
+        every writer on the node shares, returns the stored row when
+        ``row.id`` is already stored, reads the node's highest monotonic_seq
+        (counting unsealed rows) and the hash of its last sealed row
+        ("genesis" when there is none), calls ``seal(prev_hash, highest + 1)``,
+        which fasten-core seals, stores the row it returns and returns that
+        row. ``seal`` seals only ``row``, so a store cannot mint a hash over
+        content of its own.
         """
         ...
 
@@ -164,9 +176,10 @@ def verified_prefix(
       so the verified portion can be inserted while the break and everything
       after it is rejected.
 
-    Unsealed rows, which verify_chain skips and replication does not insert,
-    are left out, and identical copies of a row on a node (a re-delivery,
-    spec §4) appear once.
+    Unsealed rows, which replication does not insert, are left out, and
+    identical copies of a row on a node (a re-delivery, spec §4) appear once.
+    The batch is verified as partial, since it may hold only rows below a
+    node's first sealed row.
 
     A row core cannot read at all (a field of the wrong type, a negative seq)
     is a break at its seq like any other, so one bad row from a peer does not
@@ -195,7 +208,7 @@ def _verify_readable(rows: list[AuditRow]) -> ChainVerifyResult:
     """verify_chain over rows sorted by seq, with the first row core cannot
     read reported as the break unless the rows below it break first."""
     try:
-        return verify_chain(rows)
+        return verify_chain(rows, partial=True)
     except ChainInputError as e:
         refused = e
     for i, row in enumerate(rows):
@@ -209,66 +222,6 @@ def _verify_readable(rows: list[AuditRow]) -> ChainVerifyResult:
                 ok=False, total_rows=len(rows), first_break_at=row.monotonic_seq,
                 reason=f"row {row.id}: {e}", first_break_node=row.source_node_id)
     raise refused  # no single row is to blame
-
-
-def skipped_unsealed(
-    rows: list[AuditRow], rejected_from_seq: int | None,
-) -> list[AuditRow]:
-    """The unsealed rows verified_prefix left out without a break: those below
-    the batch's first break, if any."""
-    return [r for r in rows if not r.hash
-            and (rejected_from_seq is None or r.monotonic_seq < rejected_from_seq)]
-
-
-def stored_conflict(
-    prefix: list[AuditRow],
-    by_id: Callable[[str], "str | None"],
-    at_seq: Callable[[str, int], "tuple[str, str, str] | None"],
-    unsealed: "list[AuditRow] | None" = None,
-    sealed_below: "Callable[[str, int], bool] | None" = None,
-) -> tuple[int, str] | None:
-    """The first row of a verified prefix that disagrees with what the store
-    already holds (spec §4), as ``(monotonic_seq, reason)``; None if none does.
-
-    ``by_id(id)`` returns the stored row's hash, ``at_seq(node, seq)`` the
-    stored ``(id, hash, prev_hash)`` at that position; each None if absent.
-    A row already stored with the same hash is a re-delivery, not a conflict.
-    An ``unsealed`` row is a break when ``sealed_below(node, seq)`` says the
-    store holds a sealed row for its node at a lower seq, as verify_chain
-    would report it.
-    """
-    # The stored neighbours are checked even when the batch holds one too: the
-    # batch neighbour may be cut by a later break, and if both are kept they
-    # must agree anyway.
-    seen: dict[str, tuple[str, int]] = {}
-    rows = prefix + (unsealed or [])
-    for row in sorted(rows, key=lambda r: (r.monotonic_seq, r.source_node_id)):
-        node, seq = row.source_node_id, row.monotonic_seq
-        if not row.hash:
-            if sealed_below is not None and sealed_below(node, seq):
-                return seq, f"row {row.id}: no hash after the node's chain started"
-            continue
-        # id is unique, so the store could keep only one row with it.
-        if row.id in seen:
-            n, s = seen[row.id]
-            return seq, f"row {row.id}: also in this batch at seq {s} on node {n!r}"
-        seen[row.id] = (node, seq)
-        held = by_id(row.id)
-        if held is not None:
-            if held != row.hash:
-                return seq, f"row {row.id}: differs from the stored row with that id"
-            continue
-        other = at_seq(node, seq)
-        if other is not None:
-            return seq, f"row {row.id}: seq {seq} on node {node!r} is stored as row {other[0]}"
-        before = at_seq(node, seq - 1)
-        # After an unsealed row the store links to "genesis" (spec §2).
-        if before is not None and row.prev_hash != (before[1] or "genesis"):
-            return seq, f"row {row.id}: prev_hash does not match stored row {before[0]}"
-        after = at_seq(node, seq + 1)
-        if after is not None and after[2] != row.hash:
-            return seq, f"row {row.id}: stored row {after[0]} does not link to it"
-    return None
 
 
 def ingest_without_local_node(
@@ -296,79 +249,7 @@ def ingest_without_local_node(
     )
 
 
-def chain_tips_sql(table: str) -> str:
-    """SQL for each node's highest sealed seq, as (node, seq) rows. It walks
-    the (source_node_id, monotonic_seq) index: the next node id after the
-    last, then that node's sealed row with the highest seq. Same in SQLite
-    and Postgres."""
-    return (
-        "WITH RECURSIVE nodes(node) AS ("
-        f"SELECT MIN(source_node_id) FROM {table} UNION ALL "
-        f"SELECT (SELECT MIN(source_node_id) FROM {table} WHERE source_node_id > node) "
-        "FROM nodes WHERE node IS NOT NULL) "
-        f"SELECT node, (SELECT monotonic_seq FROM {table} WHERE source_node_id = node "
-        "AND hash <> '' ORDER BY monotonic_seq DESC LIMIT 1) AS seq "
-        "FROM nodes WHERE node IS NOT NULL"
-    )
-
-
-def purge_sql(table: str, param: str, respect_unshipped: bool, postgres: bool = False) -> str:
-    """SQL for an age purge (spec §2.3). Per node it deletes only the rows
-    below the lowest seq it keeps, a row at or after the cutoff or, with
-    respect_unshipped, an unshipped row, so what is left is a seq suffix.
-    Rows at seq 0 are not chained and go by age alone. ``param`` is the
-    cutoff's placeholder; bind the cutoff once per occurrence.
-
-    Each node's lowest kept seq is one walk up the (source_node_id,
-    monotonic_seq) index, and the LIMIT keeps the planner from repeating it
-    per row. Postgres deletes with USING; SQLite has no USING, so it
-    matches ids."""
-    keep = f"timestamp >= {param}" + (" OR shipped_at IS NULL" if respect_unshipped else "")
-    shipped = " AND d.shipped_at IS NOT NULL" if respect_unshipped else ""
-    bound = (
-        "WITH RECURSIVE nodes(node) AS ("
-        f"SELECT MIN(source_node_id) FROM {table} UNION ALL "
-        f"SELECT (SELECT MIN(source_node_id) FROM {table} WHERE source_node_id > node) "
-        "FROM nodes WHERE node IS NOT NULL), "
-        "bound AS (SELECT node, COALESCE("
-        f"(SELECT monotonic_seq FROM {table} WHERE source_node_id = node "
-        f"AND monotonic_seq > 0 AND ({keep}) ORDER BY monotonic_seq LIMIT 1), "
-        f"{_MAX_SEQ}) AS keep_from FROM nodes WHERE node IS NOT NULL LIMIT {_MAX_SEQ}) "
-    )
-    match = (
-        "d.source_node_id = bound.node AND d.monotonic_seq < bound.keep_from "
-        f"AND d.timestamp < {param}{shipped}"
-    )
-    if postgres:
-        return f"{bound}DELETE FROM {table} AS d USING bound WHERE {match}"
-    return (f"DELETE FROM {table} WHERE id IN "
-            f"({bound}SELECT d.id FROM bound, {table} AS d WHERE {match})")
-
-
 _MAX_SEQ = 9223372036854775807
-
-
-class StoredMeanwhile(Exception):
-    """Another writer stored a row with this id after the stored-row checks
-    ran, so the insert was skipped. The caller rolls back and checks again."""
-
-
-def check_inserted(count: int, row: AuditRow, by_id: Callable[[str], "str | None"]) -> None:
-    """Raise StoredMeanwhile if the insert of ``row`` was skipped for a row
-    other than the same one already stored (a re-delivery)."""
-    if count == 0 and by_id(row.id) != row.hash:
-        raise StoredMeanwhile(row.id)
-
-
-def cut_at_conflict(
-    prefix: list[AuditRow], rejected_from_seq: int | None, reason: str,
-    conflict: tuple[int, str] | None,
-) -> tuple[list[AuditRow], int | None, str]:
-    """Shorten a verified prefix to the rows before a stored conflict."""
-    if conflict is None:
-        return prefix, rejected_from_seq, reason
-    seq, why = conflict
-    return [r for r in prefix if r.monotonic_seq < seq], seq, why
 
 
 def _insert_one_replicated(store: "AuditRepository", row: AuditRow) -> None:

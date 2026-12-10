@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
 Generate the enum constants in each SDK, and the redact patterns in the
-Python, Go and Rust SDKs, from spec/row-schema.json, between the FASTEN
-GENERATED markers.
+Go and Rust SDKs, from spec/row-schema.json, between the FASTEN GENERATED
+markers.
 
 Usage:
     python spec/codegen.py --write   update adapter files in place
@@ -10,20 +10,22 @@ Usage:
 
 Covers the Python, Go, JS, Rust, C++ and Java SDKs.
 
+fasten-core's audit and stream tables are generated from
+spec/store-schema.json into fasten-core/src/store/schema.rs.
+
 Python's C ABI error codes are generated from FastenErrorCode in
 fasten-core/src/error.rs, which is their source. --check compares the copies
-written by hand (the C header, and the codes the JS, C++ and Swift binding
-copies name) with that enum.
+written by hand (the C header, and the codes the JS catalog and C++ copies
+name) with that enum.
 
 The output matches what the formatters leave (gofmt for Go, Biome for JS), so
 a formatted file passes --check.
 
 --check also compares the redaction key lists that are written by hand with
-the spec: fasten-core's reference list (used by Python, Go and C++ over the
-C ABI, and by Rust as a crate), and the lists in the JS and Swift redactors,
-which run on their own. Those keep comments and regex syntax of their own,
-so they are read and compared, not generated. --write checks them too and
-exits 1 when one differs, since it can't change them.
+the spec: fasten-core's reference list (used by Python, Go, JS, C++ and Swift
+over the C ABI, and by Rust as a crate). It keeps comments of its own, so it
+is read and compared, not generated. --write checks it too and
+exits 1 when it differs, since it can't change it.
 """
 from __future__ import annotations
 
@@ -38,6 +40,7 @@ from typing import Callable
 
 ROOT   = pathlib.Path(__file__).parent.parent
 SCHEMA = ROOT / "spec" / "row-schema.json"
+STORE_SCHEMA = ROOT / "spec" / "store-schema.json"
 ERROR_RS = ROOT / "fasten-core" / "src" / "error.rs"
 
 MARK_B = "── FASTEN GENERATED"
@@ -107,12 +110,7 @@ def gen_python(spec: dict) -> str:
         L.append("    def __str__(self) -> str: return self.value")
         L.append("")
 
-    r = redact(spec)
-    L.append(f'_REDACT_REPLACEMENT = {r["replacement"]!r}')
-    L.append("_REDACT_PATTERNS = (")
-    for p in r["patterns"]:
-        L.append(f'    {p!r},')
-    L.append(")")
+    L.append(f'_REDACT_REPLACEMENT = {redact(spec)["replacement"]!r}')
     return "\n".join(L)
 
 
@@ -223,6 +221,70 @@ def gen_rust(spec: dict) -> str:
     L.append("pub const REDACT_PATTERNS: &[&str] = &[")
     for p in r["patterns"]:
         L.append(f'    {dquote(p)},')
+    L.append("];")
+    return "\n".join(L)
+
+
+# A store column kind as each backend declares it: (SQLite, Postgres).
+_STORE_TYPES = {
+    "text": ("TEXT", "TEXT"),
+    "bigint": ("INTEGER", "BIGINT"),
+    "smallint": ("INTEGER", "SMALLINT"),
+    "integer": ("INTEGER", "INTEGER"),
+    "serial": ("INTEGER PRIMARY KEY AUTOINCREMENT", "BIGSERIAL PRIMARY KEY"),
+}
+
+
+def _store_column(c: dict) -> str:
+    """One column as a `Column` literal: its declaration on each backend."""
+    sqlite, postgres = _STORE_TYPES[c["type"]]
+    tail = ""
+    if c["type"] != "serial":
+        if not c["null"]:
+            tail += " NOT NULL"
+        if "default" in c:
+            tail += f" DEFAULT {c['default']}"
+    return (f"Column {{ name: {dquote(c['name'])}, sqlite: {dquote(sqlite + tail)}, "
+            f"postgres: {dquote(postgres + tail)}, added: {'true' if c.get('added') else 'false'} }},")
+
+
+def _store_index(i: dict) -> str:
+    where = f"Some({dquote(i['where'])})" if "where" in i else "None"
+    return (f"Index {{ suffix: {dquote(i['suffix'])}, columns: {dquote(', '.join(i['columns']))}, "
+            f"filter: {where} }},")
+
+
+def gen_store_schema(_spec: dict) -> str:
+    """fasten-core's audit and stream tables, from spec/store-schema.json."""
+    store = json.loads(STORE_SCHEMA.read_text())
+    audit, stream = store["audit"], store["stream"]
+    L: list[str] = []
+    L.append("/// The audit table's columns, in table order.")
+    L.append(f"pub(crate) const AUDIT_COLUMNS: [Column; {len(audit['columns'])}] = [")
+    L += [f"    {_store_column(c)}" for c in audit["columns"]]
+    L.append("];")
+    L.append("")
+    L.append("/// Every audit column, as the stores read them back.")
+    L.append(f"pub(crate) const SELECT_COLUMNS: &str = {dquote(','.join(c['name'] for c in audit['columns']))};")
+    L.append("")
+    L.append(f"pub(crate) const AUDIT_PRIMARY_KEY: &str = {dquote(', '.join(audit['primary_key']))};")
+    L.append("")
+    L.append("/// The constraint that keeps one row per node and seq: the suffix of its")
+    L.append("/// name, then its columns.")
+    L.append(f"pub(crate) const AUDIT_UNIQUE: (&str, &str) = ({dquote(audit['unique']['suffix'])}, "
+             f"{dquote(', '.join(audit['unique']['columns']))});")
+    L.append("")
+    L.append(f"pub(crate) const AUDIT_INDEXES: [Index; {len(audit['indexes'])}] = [")
+    L += [f"    {_store_index(i)}" for i in audit["indexes"]]
+    L.append("];")
+    L.append("")
+    L.append("/// The api and sys stream tables' columns, in table order.")
+    L.append(f"pub(crate) const STREAM_COLUMNS: [Column; {len(stream['columns'])}] = [")
+    L += [f"    {_store_column(c)}" for c in stream["columns"]]
+    L.append("];")
+    L.append("")
+    L.append(f"pub(crate) const STREAM_INDEXES: [Index; {len(stream['indexes'])}] = [")
+    L += [f"    {_store_index(i)}" for i in stream["indexes"]]
     L.append("];")
     return "\n".join(L)
 
@@ -402,6 +464,8 @@ ADAPTERS = [
             "//", gen_java),
     Adapter("python errors", ROOT / "python" / "fasten" / "core_ffi.py",
             "#", gen_python_errors, source="fasten-core/src/error.rs"),
+    Adapter("fasten-core store schema", ROOT / "fasten-core" / "src" / "store" / "schema.rs",
+            "//", gen_store_schema, source="spec/store-schema.json"),
 ]
 
 
@@ -464,56 +528,32 @@ def process(adapter: Adapter, spec: dict, check: bool) -> bool:
 # a match into the spec's form. A form the language must not use raises
 # ValueError.
 _RUST_STR  = re.compile(r'r"((?:[^"\\]|\\.)*)"')
-_JS_REGEX  = re.compile(r'/((?:[^/\\\n]|\\.)+)/([A-Za-z]*)')
-_SWIFT_STR = re.compile(r'"((?:[^"\\]|\\.)*)"')
 
 
 def _plain(m: re.Match[str]) -> str:
     return m.group(1)
 
 
-def _js_pattern(m: re.Match[str]) -> str:
-    # Exactly the i flag: with g, .test() keeps its position between keys
-    # and misses every other match; m changes what $ means.
-    if m.group(2) != "i":
-        raise ValueError(f"/{m.group(1)}/{m.group(2)} must have exactly the i flag")
-    return m.group(1)
-
-
-def _swift_pattern(m: re.Match[str]) -> str:
-    # The string literal escapes its backslash, and Swift writes \z where the
-    # spec has $: ICU's $ also matches before a final newline.
-    p = m.group(1).replace("\\\\", "\\")
-    if "$" in p:
-        raise ValueError(f"{p!r} uses $; write \\z, since ICU's $ also matches "
-                         "before a final newline")
-    return re.sub(r"\\z$", "$", p)
 
 
 PATTERN_LISTS = [
     ("fasten-core", ROOT / "fasten-core" / "src" / "redact.rs",
      "static REDACT_PATTERNS: &[&str] = &[", "];", _RUST_STR, _plain),
-    ("js",          ROOT / "js" / "src" / "core.js",
-     "const _DEFAULT_PATTERNS = [", "];", _JS_REGEX, _js_pattern),
-    ("swift",       ROOT / "swift" / "Sources" / "Fasten" / "Redactor.swift",
-     "let specs = [", "]", _SWIFT_STR, _swift_pattern),
 ]
 
 # The hand-written replacement tokens: fasten-core's, which the Rust SDK
-# re-exports and Python, Go and C++ redact with, and the JS and Swift
-# redactors' own. Each pattern must match exactly once in its file.
+# re-exports and Python, Go, JS and C++ redact with, JS's exported
+# REDACT_REPLACEMENT, and the defaults the Swift SDK passes to fasten-core. Each pattern must match exactly once in its file.
 _SWIFT_SRC = ROOT / "swift" / "Sources" / "Fasten"
 REPLACEMENTS: list[tuple[str, pathlib.Path, re.Pattern[str]]] = [
     ("fasten-core", ROOT / "fasten-core" / "src" / "redact.rs",
      re.compile(r'pub const DEFAULT_REPLACEMENT: &str = "([^"]*)";')),
-    ("js", ROOT / "js" / "src" / "core.js",
-     re.compile(r'const REDACT_REPLACEMENT = "([^"]*)";')),
+    ("js", ROOT / "js" / "src" / "index.js",
+     re.compile(r'export const REDACT_REPLACEMENT = "([^"]*)";')),
     ("swift Redactor", _SWIFT_SRC / "Redactor.swift",
      re.compile(r'\breplacement:\s+String\s+= "([^"]*)"')),
     ("swift Engine", _SWIFT_SRC / "Engine.swift",
      re.compile(r'\bredactReplacement:\s+String\s+= "([^"]*)"')),
-    ("swift env default", _SWIFT_SRC / "Fasten.swift",
-     re.compile(r's\.isEmpty \? "([^"]*)" : s')),
 ]
 
 
@@ -638,16 +678,10 @@ def _cpp_name(n: str) -> str:
 
 
 _HEADER = ROOT / "fasten-core" / "include" / "fasten_core.h"
-_SWIFT_BINDING_H = (ROOT / "fasten-core" / "bindings" / "swift" / "Sources" /
-                    "CFastenStoreCore" / "fasten_store_core.h")
 # The loose pattern for a whole-file copy; in a delimited block every
 # non-blank line must be an entry.
 ERROR_CODE_COPIES = [
     ("C header", _HEADER, None, None, (_C_ENUM, _C_DEFINE), _C_LOOSE, _c_name, True),
-    ("Swift binding header", _SWIFT_BINDING_H, None, None, (_C_ENUM, _C_DEFINE), _C_LOOSE,
-     _c_name, False),
-    ("js core", ROOT / "js" / "src" / "core.js", "const ERR = {", "};", (_JS_KEY,), None,
-     _js_name, False),
     ("js index", ROOT / "js" / "src" / "index.js",
      "export const CATALOG_ERR = Object.freeze({", "});", (_JS_KEY,), None, _js_name, False),
     ("cpp", ROOT / "cpp" / "include" / "fasten.hpp", None, None, (_CPP_KERR, _CPP_KERR_BRACE),

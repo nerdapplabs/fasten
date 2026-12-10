@@ -1,8 +1,8 @@
 // The api and sys streams: in-memory rings, the store write-through, and
 // what the stream stores share (spec persistent-streams.md).
-import { randomUUID } from "node:crypto";
 import { errorType } from "./audit_queue.js";
 import { bigintReplacer, bigintReviver } from "./chain.js";
+import { mintSentinelId } from "./core.js";
 
 export const SENTINEL_KINDS = Object.freeze([
 	"boot",
@@ -14,7 +14,7 @@ export const SENTINEL_KINDS = Object.freeze([
 
 /**
  * A sentinel request_id such as "orphan-svc-ab12cd34ef56" (spec §7), for
- * rows written outside a request.
+ * rows written outside a request, minted by fasten-core.
  */
 export function mintSentinel(kind, serviceId = "") {
 	if (!SENTINEL_KINDS.includes(kind)) {
@@ -22,8 +22,7 @@ export function mintSentinel(kind, serviceId = "") {
 			`unknown sentinel kind ${JSON.stringify(kind)}; expected one of ${SENTINEL_KINDS.join(", ")}`,
 		);
 	}
-	const id = randomUUID().replace(/-/g, "").slice(0, 12);
-	return `${kind}-${serviceId || "svc"}-${id}`;
+	return mintSentinelId(kind, serviceId);
 }
 
 /** True when requestId starts with a sentinel prefix such as "boot-". */
@@ -38,18 +37,6 @@ export function isSentinel(requestId) {
 export const SAFE_STREAM_TABLE =
 	/^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$/;
 
-// The lifted columns, schema form "1" (spec §2.1), in table order.
-export const INDEXED_FIELDS = Object.freeze([
-	"request_id",
-	"timestamp",
-	"level",
-	"service_id",
-	"event",
-	"method",
-	"path",
-	"status",
-]);
-
 // The equality filters a read takes, by option name, and their column.
 export const FILTER_COLUMNS = Object.freeze({
 	level: "level",
@@ -60,22 +47,6 @@ export const FILTER_COLUMNS = Object.freeze({
 	path: "path",
 });
 
-// The status column is INTEGER: an integer, or a string of digits, is
-// stored; anything else is left NULL.
-function _status(v) {
-	const n = typeof v === "string" && /^-?\d+$/.test(v.trim()) ? Number(v) : v;
-	return Number.isInteger(n) && Math.abs(n) <= 2147483647 ? n : null;
-}
-
-/** The lifted column values of `row`, in INDEXED_FIELDS order. */
-export function liftedValues(row) {
-	return INDEXED_FIELDS.map((f) => {
-		const v = row[f];
-		if (f === "status") return _status(v);
-		return typeof v === "string" ? v : null;
-	});
-}
-
 /** `row` as payload text: JSON, with a BigInt as its digits. */
 export function payloadText(row) {
 	return JSON.stringify(row, bigintReplacer);
@@ -84,11 +55,6 @@ export function payloadText(row) {
 /** A stored payload as a row; an integer past 2^53 is a BigInt. */
 export function parsePayload(text) {
 	return JSON.parse(String(text), bigintReviver);
-}
-
-/** `q` with %, _ and \ escaped for LIKE / ILIKE with a backslash escape. */
-export function likeEscape(q) {
-	return q.replace(/[\\%_]/g, (c) => `\\${c}`);
 }
 
 /** A status filter as an integer, or null for none. */
@@ -107,6 +73,13 @@ function _ts(row) {
 }
 
 // A ring row's status against a status filter, compared as integers.
+// The status column is INTEGER: an integer, or a string of digits, is
+// stored; anything else is left NULL.
+function _status(v) {
+	const n = typeof v === "string" && /^-?\d+$/.test(v.trim()) ? Number(v) : v;
+	return Number.isInteger(n) && Math.abs(n) <= 2147483647 ? n : null;
+}
+
 function _statusEquals(v, want) {
 	return _status(v) === want;
 }

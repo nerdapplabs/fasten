@@ -2,7 +2,6 @@ package fasten
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -21,11 +20,7 @@ func status(t *testing.T, h http.Handler, url string) int {
 // structured-query endpoints, not coerced to the default.
 func TestLimitRejectedWith422(t *testing.T) {
 	registerTestCodes(t)
-	db, _ := sql.Open("sqlite", ":memory:")
-	store, err := NewSQLiteStore(db, "audit_lim422")
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := memSQLiteStore(t, "audit_lim422")
 	if err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: store, AuditStoreFailureStrategy: "raise"}); err != nil {
 		t.Fatal(err)
 	}
@@ -53,11 +48,7 @@ func TestLimitRejectedWith422(t *testing.T) {
 // would re-serve page one forever; a bad ?since= would read all history.
 func TestAuditStrictParamRejects(t *testing.T) {
 	registerTestCodes(t)
-	db, _ := sql.Open("sqlite", ":memory:")
-	store, err := NewSQLiteStore(db, "audit_strict")
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := memSQLiteStore(t, "audit_strict")
 	if err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: store,
 		AuditStoreFailureStrategy: "raise"}); err != nil {
 		t.Fatal(err)
@@ -91,11 +82,7 @@ func TestAuditStrictParamRejects(t *testing.T) {
 
 func TestSearchLimitStrict(t *testing.T) {
 	registerTestCodes(t)
-	db, _ := sql.Open("sqlite", ":memory:")
-	ss, err := NewStreamStore(db, "syslog_strict")
-	if err != nil {
-		t.Fatal(err)
-	}
+	ss := newStreamStore(t, "syslog_strict")
 	if err := Init(Config{ServiceID: "svc", NodeID: "node", SearchEnabled: true, SyslogStore: ss}); err != nil {
 		t.Fatal(err)
 	}
@@ -152,41 +139,6 @@ func TestRingCapacityZeroDrops(t *testing.T) {
 	}
 }
 
-// OpenStreamStore sets synchronous=NORMAL on every pooled connection (not
-// just the migrate connection).
-func TestOpenStreamStorePragmaAllConns(t *testing.T) {
-	s, err := OpenStreamStore(t.TempDir()+"/streams.db", "sys_log")
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.db.SetMaxOpenConns(4)
-	ctx := context.Background()
-	var held []*sql.Conn
-	for i := 0; i < 4; i++ {
-		c, err := s.db.Conn(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		held = append(held, c)
-	}
-	for i, c := range held {
-		var syncv int
-		var jm string
-		if err := c.QueryRowContext(ctx, "PRAGMA synchronous").Scan(&syncv); err != nil {
-			t.Fatal(err)
-		}
-		if err := c.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&jm); err != nil {
-			t.Fatal(err)
-		}
-		if syncv != 1 || jm != "wal" {
-			t.Fatalf("conn %d synchronous=%d journal_mode=%q, want 1/wal", i, syncv, jm)
-		}
-	}
-	for _, c := range held {
-		c.Close()
-	}
-}
-
 // A non-string request_id is treated as missing and gets a sentinel, not
 // stored as-is.
 func TestStampRequestIDNonString(t *testing.T) {
@@ -209,11 +161,7 @@ func TestStampRequestIDNonString(t *testing.T) {
 // and cursor (next_after, forward = older rows).
 func TestAuditDualPaginationRegression(t *testing.T) {
 	registerTestCodes(t)
-	db, _ := sql.Open("sqlite", ":memory:")
-	store, err := NewSQLiteStore(db, "audit_pag_reg")
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := memSQLiteStore(t, "audit_pag_reg")
 	if err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: store, AuditStoreFailureStrategy: "raise"}); err != nil {
 		t.Fatal(err)
 	}

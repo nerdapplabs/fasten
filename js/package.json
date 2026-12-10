@@ -8,6 +8,7 @@
   "types": "src/index.d.ts",
   "files": [
     "src",
+    "prebuilds",
     "NOTICE"
   ],
   "exports": {
@@ -41,7 +42,8 @@
   },
   "scripts": {
     "test": "node --test 'test/**/*.test.mjs'",
-    "lint": "biome check src/"
+    "lint": "biome check src/",
+    "build:native": "node scripts/build-native.mjs"
   },
   "dependencies": {},
   "devDependencies": {
@@ -50,12 +52,8 @@
     "js-yaml": "^5.5.0",
     "pg": "^8"
   },
-  "peerDependencies": {
-    "pg": "^8"
-  },
   "peerDependenciesMeta": {
-    "js-yaml": { "optional": true },
-    "pg": { "optional": true }
+    "js-yaml": { "optional": true }
   },
   "keywords": [
     "audit",

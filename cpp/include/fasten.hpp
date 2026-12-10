@@ -37,7 +37,6 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
-#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -49,57 +48,67 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
-#ifdef _WIN32
-#include <process.h>
-#else
-#include <unistd.h>
-#endif
 
 // libfasten_core C ABI, declared here so no extra header is needed.
 extern "C" {
     // Functions returning int32_t return 0 on success.
     int32_t fasten_redact(
         const char* in_json, char** out_json, char** out_err);
-    int32_t fasten_redact_full(
-        const char* in_json,
-        const char* extra_keys_json,
-        const char* replacement,
-        const char* extra_value_patterns_json,
-        char** out_json, char** out_err);
     int32_t fasten_redact_opts(
         const char* in_json, const char* options_json,
         char** out_json, char** out_err);
-    int32_t fasten_register_codes(
-        const char* domain, const char* codes_json, char** out_err);
+    int32_t fasten_redact_config(
+        const char* overrides_json, char** out_options_json, char** out_err);
+    int32_t fasten_redact_marker(
+        const char* kind, char** out_json, char** out_err);
+    int32_t fasten_register_codes_ex(
+        const char* domain, const char* codes_json, const char* source,
+        char** out_result_json, char** out_err);
+    int32_t fasten_catalog_load_doc(
+        const char* source_path, const char* doc_json,
+        char** out_result_json, char** out_err);
+    int32_t fasten_catalog_reload(
+        const char* docs_json, char** out_result_json, char** out_err);
+    int32_t fasten_registry_pii_codes(char** out_json, char** out_err);
+    int32_t fasten_registry_dump(char** out_csv, char** out_err);
+    int32_t fasten_mint_id(
+        const char* kind, const char* service_id, char** out_id, char** out_err);
+    int32_t fasten_row_build(
+        const char* input_json, char** out_row_json, char** out_err);
     int32_t fasten_meta_of(
         const char* code, char** out_json, char** out_err);
     void fasten_registry_clear(void);
     void fasten_store_free_str(char* s);
 
-    // Opaque store and queue drainer handle.
-    typedef int32_t (*FastenInsertCallbackFn)(const char* row_json, void* userdata);
+    // Opaque store handle, and queues addressed by id.
     struct FastenStore;
-    struct FastenStore* fasten_store_from_callback(
-        FastenInsertCallbackFn fn, void* userdata, char** out_err);
     void fasten_store_close(struct FastenStore* store);
-    int32_t fasten_drainer_install(
-        struct FastenStore* store, uint64_t capacity,
-        uint64_t retry_initial_ms, uint64_t retry_max_ms,
-        int retry_jitter, uint32_t max_attempts, char** out_err);
-    typedef void (*FastenSysLogFn)(const char* event_json, void* userdata);
-    int32_t fasten_drainer_install_with_sys_log(
-        struct FastenStore* store, uint64_t capacity,
-        uint64_t retry_initial_ms, uint64_t retry_max_ms,
-        int retry_jitter, uint32_t max_attempts,
-        FastenSysLogFn sys_log, void* userdata, char** out_err);
-    int32_t fasten_drainer_enqueue(
-        struct FastenStore* store, const char* row_json, char** out_err);
-    int32_t fasten_drainer_flush(
-        struct FastenStore* store, uint64_t timeout_ms,
-        int* out_fully_drained, char** out_err);
-    int32_t fasten_drainer_stats_json(
-        struct FastenStore* store, char** out_json, char** out_err);
-    void fasten_drainer_close(struct FastenStore* store);
+    int32_t fasten_queue_open(
+        struct FastenStore* store, const char* config_json, uint64_t replaces_id,
+        uint64_t* out_id, char** out_err);
+    int32_t fasten_queue_open_pull(
+        const char* config_json, uint64_t replaces_id, uint64_t* out_id, char** out_err);
+    int32_t fasten_queue_submit(
+        uint64_t id, const char* row_json, char** out_result_json, char** out_err);
+    int32_t fasten_queue_next(
+        uint64_t id, uint64_t timeout_ms, char** out_item_json, char** out_err);
+    int32_t fasten_queue_settle(
+        uint64_t id, uint64_t token, const char* result_json, char** out_err);
+    int32_t fasten_queue_flush(
+        uint64_t id, uint64_t timeout_ms, int* out_fully_drained, char** out_err);
+    int32_t fasten_queue_stats_json(uint64_t id, char** out_json, char** out_err);
+    int32_t fasten_queue_close(
+        uint64_t id, uint64_t timeout_ms, char** out_report_json, char** out_err);
+    int32_t fasten_store_connect(
+        const char* backend, const char* connstr, const char* table,
+        const char* options_json, struct FastenStore** out_store, char** out_err);
+    int32_t fasten_store_insert_returning(
+        struct FastenStore* store, const char* row_json, char** out_row_json, char** out_err);
+    int32_t fasten_store_list_redaction_candidates(
+        struct FastenStore* store, const char* before_iso8601, const char* codes_json,
+        char** out_json, uint64_t* out_skipped, char** out_err);
+    int32_t fasten_store_redact_rows(
+        struct FastenStore* store, const char* ids_json, char** out_ids_json, char** out_err);
 }
 
 namespace fasten {
@@ -153,6 +162,10 @@ constexpr const char* kRedactReplacement = "***";
 // ── END FASTEN GENERATED ──────────────────────────────────────────────────
 
 constexpr const char* kAuditRowRedacted = "AUDIT_ROW_REDACTED";
+
+// fasten-core's default size cap on a detail or log line. At 64 KiB, 2000
+// ring slots stay under 128 MiB.
+constexpr uint64_t kMaxDetailBytesDefault = 64 * 1024;
 
 using Fields = std::unordered_map<std::string, std::string>;
 
@@ -213,8 +226,11 @@ struct InitError : std::runtime_error {
 
 // FastenErrorCode values from fasten-core/src/error.rs that this header
 // tests; spec/codegen.py checks them against that enum.
+static constexpr int32_t kErrBadTable = 2;
 static constexpr int32_t kErrBadJson = 3;
 static constexpr int32_t kErrNullArg = 4;
+static constexpr int32_t kErrDrainerStopped = 10;
+static constexpr int32_t kErrRowRejected = 11;
 static constexpr int32_t kErrUnknown = 99;
 
 namespace detail_ {
@@ -290,35 +306,62 @@ inline std::string json_str(const std::string& s) {
 }
 
 // Fields as a JSON object with sorted keys. Fields holds only strings, but
-// two keys other SDKs write as JSON scalars are written the same way:
-// `_pii_in_detail` (a boolean) and, in the detail of an AUDIT_ROW_REDACTED
-// row (`code`), `redacted_seq` (a number, spec §7.2) when it is a canonical
-// JSON integer (no leading zero, fits int64). Anything else stays a string,
-// so the line is always valid JSON, and the redactor's value-shape checks,
-// which only look at strings, see every other value.
-inline bool is_redacted_seq_number_(const std::string& key, const std::string& val,
-                                    const std::string& code) {
-    return key == "redacted_seq" && code == kAuditRowRedacted &&
-        !val.empty() && val.size() <= 18 &&
+// keys other SDKs write as JSON scalars are written the same way:
+// `_pii_in_detail` (a boolean); in the detail of an AUDIT_ROW_REDACTED row
+// (`code`), `redacted_seq` (a number, spec §7.2) when it is a canonical JSON
+// integer (no leading zero, fits int64); and the booleans and byte counts of
+// fasten-core's truncation and unredactable markers, in a detail that is one.
+// Anything else stays a string, so the line is always valid JSON, and the
+// redactor's value-shape checks, which only look at strings, see every other
+// value.
+inline bool is_canonical_uint_(const std::string& val) {
+    return !val.empty() && val.size() <= 18 &&
         (val == "0" || val[0] != '0') &&
         std::all_of(val.begin(), val.end(), [](char c) { return c >= '0' && c <= '9'; });
 }
 
+inline bool is_redacted_seq_number_(const std::string& key, const std::string& val,
+                                    const std::string& code) {
+    return key == "redacted_seq" && code == kAuditRowRedacted && is_canonical_uint_(val);
+}
+
+// Whether `f` holds fasten-core's truncation or unredactable marker.
+inline bool is_core_marker_(const Fields& f) {
+    const auto has = [&f](const char* k, const char* v) {
+        auto it = f.find(k);
+        return it != f.end() && (!v || it->second == v);
+    };
+    const auto uint = [&f](const char* k) {
+        auto it = f.find(k);
+        return it != f.end() && is_canonical_uint_(it->second);
+    };
+    if (!has("_summary", nullptr)) return false;
+    return (has("_truncated", "true") && uint("_truncated_bytes") && uint("_max_detail_bytes")) ||
+           has("_redact_failed", "true");
+}
+
 inline std::string field_json_value_(const std::string& key, const std::string& val,
-                                     const std::string& code = "") {
+                                     const std::string& code = "", bool marker = false) {
     if (key == "_pii_in_detail") return val == "true" ? "true" : "false";
     if (is_redacted_seq_number_(key, val, code)) return val;
+    if (marker) {
+        if ((key == "_truncated" || key == "_redact_failed") && val == "true") return val;
+        if ((key == "_truncated_bytes" || key == "_max_detail_bytes") && is_canonical_uint_(val)) {
+            return val;
+        }
+    }
     return json_str(val);
 }
 
 inline std::string fields_to_json(const Fields& f, const std::string& code = "") {
     std::vector<std::pair<std::string, std::string>> pairs(f.begin(), f.end());
     std::sort(pairs.begin(), pairs.end());
+    const bool marker = is_core_marker_(f);
     std::string out = "{";
     bool first = true;
     for (auto& kv : pairs) {
         if (!first) out += ',';
-        out += json_str(kv.first) + ':' + field_json_value_(kv.first, kv.second, code);
+        out += json_str(kv.first) + ':' + field_json_value_(kv.first, kv.second, code, marker);
         first = false;
     }
     out += '}';
@@ -349,56 +392,62 @@ inline std::string iso8601(std::chrono::system_clock::time_point tp) {
 
 inline std::string now_iso8601() { return iso8601(std::chrono::system_clock::now()); }
 
-inline long process_id_() {
-#ifdef _WIN32
-    return static_cast<long>(_getpid());
-#else
-    return static_cast<long>(getpid());
-#endif
+// The string a libfasten_core call returned, freed.
+inline std::string take_core_str_(char* s) {
+    if (!s) return "";
+    std::string out(s);
+    fasten_store_free_str(s);
+    return out;
 }
 
-// A generator seeded with 256 bits from random_device, the clock and the
-// process id: one 32-bit random_device value let two processes draw the
-// same ids.
-inline std::mt19937_64 seeded_rng_() {
-    std::random_device rd;
-    const auto now = static_cast<uint64_t>(
-        std::chrono::high_resolution_clock::now().time_since_epoch().count());
-    std::seed_seq seed{rd(), rd(), rd(), rd(), rd(), rd(), rd(), rd(),
-                       static_cast<unsigned>(now), static_cast<unsigned>(now >> 32),
-                       static_cast<unsigned>(process_id_())};
-    return std::mt19937_64(seed);
-}
-
-// `bytes` random bytes as lowercase hex. The generator is reseeded in a
-// forked child: a prefork server that calls init() and then forks would
-// otherwise give every child the same ids.
-inline std::string mint_id_bytes(size_t bytes) {
-    static std::mutex mu;
-    static std::mt19937_64 rng = seeded_rng_();
-    static long rng_pid = process_id_();
-    static const char hex[] = "0123456789abcdef";
-    std::lock_guard<std::mutex> lk(mu);
-    if (process_id_() != rng_pid) {
-        rng = seeded_rng_();
-        rng_pid = process_id_();
-    }
-    std::string out;
-    out.reserve(bytes * 2);
-    for (size_t i = 0; i < bytes; ++i) {
-        auto b = static_cast<uint8_t>(rng());
-        out += hex[b >> 4];
-        out += hex[b & 0x0F];
+// An id from fasten_mint_id: kind "event" gives "evt-" and 20 hex digits,
+// a sentinel kind ("boot", "sched", "bg", "lib", "orphan") gives
+// "<kind>-<svc>-<12 hex>". Throws when the random source fails, so a caller
+// never goes on without its id.
+inline std::string mint_core_id_(const char* kind, const std::string& svc = "") {
+    char* id = nullptr;
+    char* err = nullptr;
+    const int32_t rc = fasten_mint_id(kind, svc.c_str(), &id, &err);
+    const std::string out = take_core_str_(id);
+    const std::string msg = take_core_str_(err);
+    if (rc != 0 || out.empty()) {
+        throw std::runtime_error("fasten: mint_id: " + (msg.empty() ? "failed" : msg));
     }
     return out;
 }
 
-// Redaction settings from init(). The redaction itself runs in libfasten_core.
-struct RedactConfig {
-    std::vector<std::string> extra_keys;
-    std::string              replacement { fasten::kRedactReplacement };
-    bool                     check_numbers = false;
-};
+inline std::string json_string_array_(const std::vector<std::string>& items) {
+    std::string out = "[";
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (i) out += ',';
+        out += json_str(items[i]);
+    }
+    return out + "]";
+}
+
+// The fasten_redact_opts options fasten_redact_config resolves for
+// `overrides_json`. Throws std::invalid_argument with core's message when it
+// refuses them.
+inline std::string core_redact_config_(const std::string& overrides_json) {
+    char* out = nullptr;
+    char* err = nullptr;
+    const int32_t rc = fasten_redact_config(overrides_json.c_str(), &out, &err);
+    const std::string opts = take_core_str_(out);
+    const std::string msg = take_core_str_(err);
+    if (rc != 0 || opts.empty()) {
+        throw std::invalid_argument(msg.empty() ? "redaction settings refused" : msg);
+    }
+    return opts;
+}
+
+// fasten_redact_marker's JSON for `kind`, or "" if core gives none.
+inline std::string core_redact_marker_(const char* kind) {
+    char* out = nullptr;
+    char* err = nullptr;
+    fasten_redact_marker(kind, &out, &err);
+    take_core_str_(err);
+    return take_core_str_(out);
+}
 
 // Minimal JSON readers for the flat objects libfasten_core returns. They
 // look keys up by text search and are not general JSON parsers.
@@ -468,14 +517,6 @@ inline std::string read_json_str(const std::string& j, size_t& i) {
         ++i;
     }
     return val;
-}
-
-inline std::string json_extract_str_(const std::string& j, const std::string& k) {
-    std::string needle = "\"" + k + "\":\"";
-    auto pos = j.find(needle);
-    if (pos == std::string::npos) return "";
-    pos += needle.size();
-    return read_json_str(j, pos);
 }
 
 // Parse a flat JSON object with string or boolean values into Fields,
@@ -580,17 +621,10 @@ inline std::string json_value_text_(const std::string& v) {
     return read_json_str(v, i);
 }
 
-// Serialize a Meta to JSON for fasten_register_codes.
-inline std::string meta_to_codes_json_entry(
-    const std::string& key, const Meta& m)
+// A Meta as the JSON fasten_register_codes_ex takes. An empty id is left
+// out, so core takes the key.
+inline std::string meta_to_codes_json_entry(const Meta& m)
 {
-    const std::string id  = m.id.empty() ? key : m.id;
-    std::string ret;
-    switch (m.retention_class) {
-        case Retention::Short:  ret = "short";  break;
-        case Retention::Medium: ret = "medium"; break;
-        case Retention::Long:   ret = "long";   break;
-    }
     std::string out = "{";
     out += "\"domain\":"            + json_str(m.domain);
     out += ",\"category\":"         + json_str(m.category);
@@ -598,8 +632,8 @@ inline std::string meta_to_codes_json_entry(
     out += ",\"severity\":"         + json_str(sev_str(m.severity));
     out += ",\"description\":"      + json_str(m.description);
     out += ",\"emitter\":"          + json_str(m.emitter);
-    out += ",\"id\":"               + json_str(id);
-    out += ",\"retention_class\":"  + json_str(ret);
+    if (!m.id.empty()) out += ",\"id\":" + json_str(m.id);
+    out += ",\"retention_class\":"  + json_str(fasten::to_string(m.retention_class));
     out += ",\"high_volume\":";     out += (m.high_volume   ? "true" : "false");
     out += ",\"pii_in_detail\":";   out += (m.pii_in_detail ? "true" : "false");
     out += ",\"detail_passthrough_keys\":[";
@@ -612,43 +646,43 @@ inline std::string meta_to_codes_json_entry(
     return out;
 }
 
-// Parse a Meta JSON object returned by fasten_meta_of.
+inline Sev sev_from_str_(const std::string& s) {
+    if (s == "debug")    return Sev::Debug;
+    if (s == "warn")     return Sev::Warn;
+    if (s == "error")    return Sev::Error;
+    if (s == "critical") return Sev::Critical;
+    return Sev::Info;
+}
+
+inline Retention retention_from_str_(const std::string& s) {
+    if (s == "short") return Retention::Short;
+    if (s == "long")  return Retention::Long;
+    return Retention::Medium;
+}
+
+// Parse a Meta JSON object as fasten_meta_of and the catalog calls
+// return it.
 inline Meta parse_meta_json(const std::string& json) {
     Meta m;
-    auto extract_str = [&](const std::string& k) { return json_extract_str_(json, k); };
-    auto extract_bool = [&](const std::string& k) -> bool {
-        return json.find("\"" + k + "\":true") != std::string::npos;
-    };
-    m.id          = extract_str("id");
-    m.domain      = extract_str("domain");
-    m.category    = extract_str("category");
-    m.action      = extract_str("action");
-    m.description = extract_str("description");
-    m.emitter     = extract_str("emitter");
-    const auto sev = extract_str("severity");
-    if      (sev == "debug")    m.severity = Sev::Debug;
-    else if (sev == "info")     m.severity = Sev::Info;
-    else if (sev == "warn")     m.severity = Sev::Warn;
-    else if (sev == "error")    m.severity = Sev::Error;
-    else if (sev == "critical") m.severity = Sev::Critical;
-    const auto ret = extract_str("retention_class");
-    if      (ret == "short")    m.retention_class = Retention::Short;
-    else if (ret == "long")     m.retention_class = Retention::Long;
-    else                        m.retention_class = Retention::Medium;
-    m.high_volume   = extract_bool("high_volume");
-    m.pii_in_detail = extract_bool("pii_in_detail");
-    const std::string ak = "\"detail_passthrough_keys\":[";
-    auto pos = json.find(ak);
-    if (pos != std::string::npos) {
-        pos += ak.size();
-        while (pos < json.size() && json[pos] != ']') {
-            if (json[pos] == '"') {
-                ++pos;
-                std::string k;
-                while (pos < json.size() && json[pos] != '"') k += json[pos++];
-                if (!k.empty()) m.detail_passthrough_keys.push_back(k);
-                if (pos < json.size()) ++pos;
-            } else { ++pos; }
+    for (const auto& kv : split_json_object_(json)) {
+        const std::string& k = kv.first;
+        const std::string v = json_value_text_(kv.second);
+        if      (k == "id")              m.id = v;
+        else if (k == "domain")          m.domain = v;
+        else if (k == "category")        m.category = v;
+        else if (k == "action")          m.action = v;
+        else if (k == "description")     m.description = v;
+        else if (k == "emitter")         m.emitter = v;
+        else if (k == "severity")        m.severity = sev_from_str_(v);
+        else if (k == "retention_class") m.retention_class = retention_from_str_(v);
+        else if (k == "high_volume")     m.high_volume = v == "true";
+        else if (k == "pii_in_detail")   m.pii_in_detail = v == "true";
+        else if (k == "detail_passthrough_keys") {
+            for (size_t i = 0; i < kv.second.size(); ++i) {
+                if (kv.second[i] != '"') continue;
+                ++i;
+                m.detail_passthrough_keys.push_back(read_json_str(kv.second, i));
+            }
         }
     }
     return m;
@@ -730,6 +764,7 @@ struct InsertRejected : std::runtime_error {
     explicit InsertRejected(const std::string& msg) : std::runtime_error(msg) {}
 };
 
+
 namespace detail_ {
 
 // Postgres refuses NUL in text, so its store rejects a row with one rather
@@ -766,51 +801,12 @@ struct QueueStats {
     std::size_t dead_lettered_total  = 0;
     std::size_t dead_letter_depth    = 0;
     std::string capacity_semantics   = "block";
+    std::size_t lost_total           = 0;  // rows reported lost at stop
+    std::size_t unstored_total       = 0;  // dead-lettered plus lost
+    std::size_t events_dropped       = 0;  // sys events the queue dropped
 };
 
 namespace detail_ {
-
-using SysLog = std::function<void(const std::string&,
-                                  const std::string&,
-                                  const std::vector<std::pair<std::string, std::string>>&)>;
-
-inline int64_t json_extract_int_(const std::string& j, const std::string& k) {
-    std::string needle = "\"" + k + "\":";
-    auto pos = j.find(needle);
-    if (pos == std::string::npos) return 0;
-    pos += needle.size();
-    while (pos < j.size() && j[pos] == ' ') ++pos;
-    if (pos >= j.size() || j[pos] == '"') return 0;
-    std::string num;
-    if (j[pos] == '-') { num += '-'; ++pos; }
-    while (pos < j.size() && j[pos] >= '0' && j[pos] <= '9') num += j[pos++];
-    if (num.empty() || num == "-") return 0;
-    return std::stoll(num);
-}
-
-inline double json_extract_double_(const std::string& j, const std::string& k) {
-    std::string needle = "\"" + k + "\":";
-    auto pos = j.find(needle);
-    if (pos == std::string::npos) return 0.0;
-    pos += needle.size();
-    while (pos < j.size() && j[pos] == ' ') ++pos;
-    if (pos >= j.size()) return 0.0;
-    std::string num;
-    if (j[pos] == '-') { num += '-'; ++pos; }
-    while (pos < j.size() && ((j[pos] >= '0' && j[pos] <= '9') || j[pos] == '.'))
-        num += j[pos++];
-    if (num.empty()) return 0.0;
-    try { return std::stod(num); } catch (...) { return 0.0; }
-}
-
-inline bool json_extract_bool_(const std::string& j, const std::string& k) {
-    std::string needle = "\"" + k + "\":";
-    auto pos = j.find(needle);
-    if (pos == std::string::npos) return false;
-    pos += needle.size();
-    while (pos < j.size() && j[pos] == ' ') ++pos;
-    return pos + 4 <= j.size() && j.substr(pos, 4) == "true";
-}
 
 // The members of a JSON object, each value as its raw text. Strings and
 // nested values are skipped whole, so a key inside "detail" is never read as
@@ -903,14 +899,6 @@ inline Row row_from_json_(const std::string& j) {
     return r;
 }
 
-// Keeps the audit sink alive while the drainer thread can call it.
-struct SinkRef {
-    std::function<void(const Row&)> sink;
-};
-
-inline void drainer_sys_log(const std::string& level,
-                            const std::string& event,
-                            const std::vector<std::pair<std::string, std::string>>& fields);
 // The keys the SDK always sets on a sys line. A field with one of these
 // names is left out, so each key appears once and holds the SDK's value.
 // request_id and tenant_id are written once too, but a field can supply
@@ -920,250 +908,464 @@ inline bool sys_envelope_key_(const std::string& key) {
            key == "service_id" || key == "timestamp";
 }
 
-// The text before the first newline.
-inline std::string first_line_(const std::string& s) {
-    return s.substr(0, s.find('\n'));
+// The JSON text of member `key` of a JSON object, or "" when absent.
+inline std::string json_member_(const std::string& j, const char* key) {
+    for (auto& kv : split_json_object_(j)) {
+        if (kv.first == key) return kv.second;
+    }
+    return "";
 }
 
-// A sys line field: its key, its value as JSON, and its value as text for
-// the sys ring.
-struct SysField {
-    std::string key;
-    std::string json;
-    std::string text;
-};
-inline void drainer_sys_log_fields(const std::string& level,
-                                   const std::string& event,
-                                   const std::vector<SysField>& fields);
-inline Fields redact(const Fields& f, const std::string& code = "");
-inline std::vector<SysField> redact_json_fields_(
-    const std::vector<std::pair<std::string, std::string>>& fields);
+inline void write_redacted_sys_(std::ostream& out,
+                                const std::string& level,
+                                const std::string& event,
+                                const std::vector<std::pair<std::string, std::string>>& json_fields);
+inline void write_stdout_line_(const std::string& line);
+// Count a sink call that shutdown() waits for. A queue's sink call starts
+// only while the queue is not abandoned, and shutdown() abandons every
+// queue before it waits, so a call counted after the wait never starts.
+inline void sink_call_begin_();
+inline std::vector<std::string> json_array_strings_(const std::string& json);
+inline void sink_call_end_();
+// False once the engine is destroyed at exit, for a detached pump that
+// outlives it.
+inline std::atomic<bool>& engine_alive_();
 
-// Queue mode: rows go to the libfasten_core drainer, whose background
-// thread calls the sink with retry and backoff.
-//
-// Every call that uses store_ is counted in busy_ (see Use). shutdown() first
-// closes the core drainer, which wakes a put() blocked on a full queue and
-// drains with one attempt per row, then waits for busy_ to reach 0 before it
-// frees store_. A put() that starts after stopped_ is set, including one made
-// by the sink while the drain finishes, never touches store_.
-class CFastenDrainer {
-  public:
-    CFastenDrainer(std::function<void(const Row&)> sink,
-                   std::size_t               capacity,
-                   std::chrono::milliseconds retry_initial,
-                   std::chrono::milliseconds retry_max,
-                   bool                      retry_jitter,
-                   std::size_t               max_attempts = 50) {
-        auto* ref = new SinkRef{std::move(sink)};
-        char* err = nullptr;
-        store_ = fasten_store_from_callback(&CFastenDrainer::bridge_, ref, &err);
-        if (!store_) {
-            delete ref;
-            std::string msg = err ? err : "fasten_store_from_callback failed";
-            if (err) fasten_store_free_str(err);
-            throw std::runtime_error(msg);
-        }
-        sink_ref_ = ref;
-        int jitter = retry_jitter ? 1 : 0;
-        int32_t rc = fasten_drainer_install_with_sys_log(
-            store_,
-            static_cast<uint64_t>(capacity),
-            static_cast<uint64_t>(retry_initial.count()),
-            static_cast<uint64_t>(retry_max.count()),
-            jitter,
-            static_cast<uint32_t>(max_attempts),
-            &CFastenDrainer::sys_log_,
-            this,
-            &err
-        );
-        if (rc != 0) {
-            std::string msg = err ? err : "fasten_drainer_install failed";
-            if (err) fasten_store_free_str(err);
-            fasten_store_close(store_);
-            delete sink_ref_;
-            store_ = nullptr; sink_ref_ = nullptr;
-            throw std::runtime_error(msg);
+// How many items an audit_queue_events_dropped line says were stored rows
+// or said their row was stored: its stored_row_ids and
+// stored_row_ids_omitted. 0 for any other line.
+inline std::size_t stored_items_dropped_(const std::string& line) {
+    std::size_t n = 0;
+    bool dropped_event = false;
+    for (const auto& kv : split_json_object_(line)) {
+        if (kv.first == "event") {
+            dropped_event = json_value_text_(kv.second) == "audit_queue_events_dropped";
+        } else if (kv.first == "stored_row_ids") {
+            n += json_array_strings_(kv.second).size();
+        } else if (kv.first == "stored_row_ids_omitted") {
+            try { n += static_cast<std::size_t>(std::stoull(kv.second)); } catch (...) {}
         }
     }
+    return dropped_event ? n : 0;
+}
 
-    ~CFastenDrainer() { shutdown(std::chrono::seconds(2)); }
+// How long uninstall_drainer(), shutdown() and a queue's destructor give a
+// queue to make its last attempts and its pump to finish.
+constexpr std::chrono::milliseconds kQueueStopTimeout{2000};
 
-    CFastenDrainer(const CFastenDrainer&)            = delete;
-    CFastenDrainer& operator=(const CFastenDrainer&) = delete;
+// How long a pump waits after a failed fasten_queue_next before it takes
+// again, and how often it reports a run of such failures.
+constexpr std::chrono::milliseconds kPumpRetryWait{100};
+constexpr std::chrono::milliseconds kPumpReportEvery{10000};
 
-    // Returns false if the row was not queued, so the caller can store it
-    // itself (spec §10). Each refusal is reported once: the core reports the
-    // rows it refuses at stop, and this reports the rest.
-    bool put(const Row& row) {
-        Use use(*this);
-        if (!use.ok) {
-            drainer_sys_log("error", "audit_drain_abandoned",
-                {{"reason", "drainer_stopped"}, {"row_id", row.id}});
-            return false;
-        }
-        std::string json = row.to_json();
+// fasten_queue_next, fasten_queue_flush and fasten_queue_settle as a Queue
+// calls them; tests swap them to make a call fail.
+using QueueNextFn   = int32_t (*)(uint64_t, uint64_t, char**, char**);
+using QueueFlushFn  = int32_t (*)(uint64_t, uint64_t, int*, char**);
+using QueueSettleFn = int32_t (*)(uint64_t, uint64_t, const char*, char**);
+inline int32_t core_queue_next_(uint64_t id, uint64_t timeout_ms, char** out, char** err) {
+    return fasten_queue_next(id, timeout_ms, out, err);
+}
+inline int32_t core_queue_flush_(uint64_t id, uint64_t timeout_ms, int* drained, char** err) {
+    return fasten_queue_flush(id, timeout_ms, drained, err);
+}
+inline std::atomic<QueueNextFn>& queue_next_fn_() {
+    static std::atomic<QueueNextFn> fn{&core_queue_next_};
+    return fn;
+}
+inline std::atomic<QueueFlushFn>& queue_flush_fn_() {
+    static std::atomic<QueueFlushFn> fn{&core_queue_flush_};
+    return fn;
+}
+inline int32_t core_queue_settle_(uint64_t id, uint64_t token, const char* result, char** err) {
+    return fasten_queue_settle(id, token, result, err);
+}
+inline std::atomic<QueueSettleFn>& queue_settle_fn_() {
+    static std::atomic<QueueSettleFn> fn{&core_queue_settle_};
+    return fn;
+}
+
+inline void warn_sink_failure_(const std::string& row_id, const std::string& what);
+
+// A fasten-core queue (spec/drainer-conformance.md §11) and the pump thread
+// that takes its items. Over a fasten-core store core writes each row, and
+// the pump writes the sealed row as a second audit line (spec
+// chain-replication §8); in pull mode the pump hands each insert to the sink
+// and settles it. Sys events go to stderr and the sys ring.
+class Queue {
+  public:
+    // A null `store` opens a pull-mode queue whose rows go to `sink`.
+    Queue(std::function<void(const Row&)> sink, struct FastenStore* store,
+          const std::string& config_json, uint64_t replaces_id)
+        : st_(std::make_shared<State>()) {
+        st_->sink = std::move(sink);
+        st_->sealed = store && config_json.find("\"notify_stored\":true") != std::string::npos;
         char* err = nullptr;
-        int32_t rc = fasten_drainer_enqueue(store_, json.c_str(), &err);
-        if (rc != 0 && rc != kErrDrainerStopped) {
-            drainer_sys_log("error", "audit_drain_abandoned",
-                {{"reason", err ? err : "enqueue failed"}, {"row_id", row.id}});
+        const int32_t rc = store
+            ? fasten_queue_open(store, config_json.c_str(), replaces_id, &st_->id, &err)
+            : fasten_queue_open_pull(config_json.c_str(), replaces_id, &st_->id, &err);
+        const std::string msg = take_core_str_(err);
+        if (rc != 0) throw std::runtime_error("fasten: queue: " + (msg.empty() ? "open failed" : msg));
+        const std::shared_ptr<State> st = st_;
+        try {
+            pump_ = std::thread([st] { pump(st); });
+        } catch (...) {
+            fasten_queue_close(st_->id, 0, nullptr, nullptr);
+            throw;
         }
-        if (err) fasten_store_free_str(err);
-        return rc == 0;
+        pump_id_ = pump_.get_id();
+    }
+
+    ~Queue() { close(kQueueStopTimeout); }
+
+    Queue(const Queue&)            = delete;
+    Queue& operator=(const Queue&) = delete;
+
+    uint64_t id() const { return st_->id; }
+
+    // False when the queue has closed without taking the row: the caller
+    // stores it itself. A row a closing queue refuses in pull mode is stored
+    // here through the sink, and core reports the outcome.
+    bool put(const Row& row) {
+        char* out = nullptr;
+        char* err = nullptr;
+        const int32_t rc = fasten_queue_submit(st_->id, row.to_json().c_str(), &out, &err);
+        take_core_str_(err);
+        const std::string result = take_core_str_(out);
+        if (rc != 0) return false;
+        const std::string token = json_member_(result, "insert_token");
+        if (!token.empty()) {
+            std::string outcome;
+            {
+                sink_call_begin_();
+                struct End { ~End() { sink_call_end_(); } } end;
+                outcome = call_sink(*st_, row);
+            }
+            settle(*st_, token, outcome);
+            return true;
+        }
+        const std::string stored = json_member_(result, "row");
+        if (!stored.empty()) write_sealed_(stored);
+        return true;
     }
 
     QueueStats stats() const {
-        Use use(*this);
         QueueStats s;
-        if (!use.ok) return s;
-        char* out_json = nullptr;
-        char* err      = nullptr;
-        fasten_drainer_stats_json(store_, &out_json, &err);
-        if (err) fasten_store_free_str(err);
-        if (out_json) {
-            std::string j(out_json);
-            fasten_store_free_str(out_json);
-            s.depth               = static_cast<std::size_t>(json_extract_int_(j, "depth"));
-            s.capacity            = static_cast<std::size_t>(json_extract_int_(j, "capacity"));
-            s.high_water          = static_cast<std::size_t>(json_extract_int_(j, "high_water"));
-            s.drained_total       = static_cast<std::size_t>(json_extract_int_(j, "drained_total"));
-            s.retry_count_active  = static_cast<std::size_t>(json_extract_int_(j, "retry_count_active"));
-            s.in_backoff_seconds  = json_extract_double_(j, "in_backoff_seconds");
-            s.last_error          = json_extract_str_(j, "last_error");
-            s.dead_lettered_total = static_cast<std::size_t>(json_extract_int_(j, "dead_lettered_total"));
-            s.dead_letter_depth   = static_cast<std::size_t>(json_extract_int_(j, "dead_letter_depth"));
-            s.capacity_semantics  = json_extract_str_(j, "capacity_semantics");
+        char* out = nullptr;
+        char* err = nullptr;
+        fasten_queue_stats_json(st_->id, &out, &err);
+        take_core_str_(err);
+        const auto count = [](const std::string& v) -> std::size_t {
+            try { return static_cast<std::size_t>(std::stoull(v)); } catch (...) { return 0; }
+        };
+        for (const auto& kv : split_json_object_(take_core_str_(out))) {
+            const std::string& k = kv.first;
+            const std::string& v = kv.second;
+            if      (k == "depth")               s.depth = count(v);
+            else if (k == "capacity")            s.capacity = count(v);
+            else if (k == "high_water")          s.high_water = count(v);
+            else if (k == "drained_total")       s.drained_total = count(v);
+            else if (k == "retry_count_active")  s.retry_count_active = count(v);
+            else if (k == "dead_lettered_total") s.dead_lettered_total = count(v);
+            else if (k == "dead_letter_depth")   s.dead_letter_depth = count(v);
+            else if (k == "lost_total")          s.lost_total = count(v);
+            else if (k == "unstored_total")      s.unstored_total = count(v);
+            else if (k == "events_dropped")      s.events_dropped = count(v);
+            else if (k == "capacity_semantics")  s.capacity_semantics = json_value_text_(v);
+            else if (k == "last_error" && v != "null") s.last_error = json_value_text_(v);
+            else if (k == "in_backoff_seconds") {
+                try { s.in_backoff_seconds = std::stod(v); } catch (...) {}
+            }
         }
         return s;
     }
 
-    // The core reads a timeout of 0 as none, so at least 1 ms is passed.
-    // Once shutdown() has started, waits for it to finish closing.
+    // Core reads a timeout of 0 as none, so at least 1 ms is passed. A queue
+    // whose pump has finished has nothing left to flush. Over a fasten-core
+    // store core's flush returns once the rows are stored, so this then
+    // waits, within the same timeout, for the pump to write their sealed
+    // lines, and is false if it has not; on the pump thread it cannot wait,
+    // and returns without them. A stored item the outbox drops is never
+    // taken, so its sealed line is never written: a flush that sees the
+    // outbox drop one is false.
     bool flush(std::chrono::milliseconds timeout) {
-        if (timeout.count() < 1) timeout = std::chrono::milliseconds(1);
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        std::size_t dropped_before;
         {
-            Use use(*this);
-            if (use.ok) {
-                int drained = 0;
-                fasten_drainer_flush(store_,
-                    static_cast<uint64_t>(timeout.count()), &drained, nullptr);
-                return drained != 0;
+            std::lock_guard<std::mutex> lk(st_->mu);
+            dropped_before = st_->stored_dropped;
+        }
+        int drained = 0;
+        const int32_t rc = queue_flush_fn_().load()(st_->id, ms_(timeout, 1), &drained, nullptr);
+        // Closed: every row is stored or reported lost.
+        if (rc == kErrDrainerStopped) return true;
+        if (rc != 0) {
+            std::cerr << "fasten: audit queue flush failed: fasten-core error " << rc << std::endl;
+            return false;
+        }
+        if (drained == 0) return false;
+        if (!st_->sealed || std::this_thread::get_id() == pump_id_) return true;
+        const std::size_t want = stats().drained_total;
+        std::unique_lock<std::mutex> lk(st_->mu);
+        const bool settled = st_->cv.wait_until(lk, deadline, [&] {
+            return st_->done || st_->stored_seen + st_->stored_dropped >= want;
+        });
+        return settled && st_->stored_dropped == dropped_before;
+    }
+
+    // Closes the queue within `timeout`, then waits, within the same
+    // deadline, for the pump to finish. A sink call still running at the
+    // deadline is left to finish on the pump thread, and no other begins:
+    // once this returns nothing calls the sink. A later close does not wait
+    // for that call again. True when no row was lost.
+    // The audit_drain_dead_letter events its pump has taken.
+    std::size_t dead_lettered() const { return st_->dead_lettered; }
+
+    bool close(std::chrono::milliseconds timeout) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        char* out = nullptr;
+        char* err = nullptr;
+        const int32_t rc = fasten_queue_close(st_->id, ms_(timeout, 0), &out, &err);
+        take_core_str_(err);
+        const std::string report = take_core_str_(out);
+        const bool self = std::this_thread::get_id() == pump_id_;
+        bool done;
+        {
+            std::unique_lock<std::mutex> lk(st_->mu);
+            if (rc == 0) {
+                st_->clean = json_member_(report, "stopped") == "true" &&
+                             json_member_(report, "lost_row_ids") == "[]";
             }
+            if (!self && !st_->abandoned) {
+                st_->cv.wait_until(lk, deadline, [this] { return st_->done; });
+            }
+            done = st_->done;
         }
-        std::unique_lock<std::mutex> lk(mu_);
-        return closed_cv_.wait_for(lk, timeout, [this] { return closed_; });
-    }
-
-    void shutdown(std::chrono::milliseconds /*timeout*/) {
-        if (stopped_.exchange(true)) return;
-        fasten_drainer_close(store_);
+        // A pump held in a sink call cannot pass on the events this close
+        // sent, such as the rows it reported lost, so they are taken here.
+        if (!done && !self) take_items_(*st_);
+        bool clean;
         {
-            std::unique_lock<std::mutex> lk(mu_);
-            idle_.wait(lk, [this] { return busy_.load() == 0; });
+            std::lock_guard<std::mutex> lk(st_->mu);
+            st_->abandoned = true;
+            done = st_->done;
+            clean = st_->clean;
         }
-        delete sink_ref_; sink_ref_ = nullptr;
-        fasten_store_close(store_); store_ = nullptr;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            closed_ = true;
+        std::lock_guard<std::mutex> tl(thread_mu_);
+        if (pump_.joinable()) {
+            if (done && !self) pump_.join();
+            else pump_.detach();
         }
-        closed_cv_.notify_all();
+        return clean;
     }
 
-    // Wait until a shutdown() started on any thread has finished.
-    void wait_closed() {
-        std::unique_lock<std::mutex> lk(mu_);
-        closed_cv_.wait(lk, [this] { return closed_; });
+    // True once the pump has been handed "closed".
+    bool done() const {
+        std::lock_guard<std::mutex> lk(st_->mu);
+        return st_->done;
     }
-
-    // Rows dead-lettered or lost at stop so far.
-    std::size_t unstored() const { return unstored_.load(); }
-
-    // True once shutdown() has started.
-    bool stopping() const { return stopped_.load(); }
 
   private:
-    // fasten_drainer_enqueue's FASTEN_ERR_DRAINER_STOPPED: the drainer is
-    // stopping, the row was not queued, and the core has reported it.
-    static constexpr int32_t kErrDrainerStopped = 10;
-
-    // The core's drainer events join the SDK's sys stream (stderr and the
-    // sys ring), redacted like other sys lines and keeping their JSON types.
-    // Runs on the drain thread or a thread in the constructor (install),
-    // put() or shutdown(), with no drainer lock held.
-    static void sys_log_(const char* event_json, void* userdata) {
-        if (!event_json) return;
-        try {
-            std::string level, event;
-            std::vector<std::pair<std::string, std::string>> kv;
-            for (auto& e : split_json_object_(event_json)) {
-                if (e.first == "level") level = json_value_text_(e.second);
-                else if (e.first == "event") event = json_value_text_(e.second);
-                else if (!sys_envelope_key_(e.first) && e.first != "request_id" &&
-                         e.first != "tenant_id") kv.push_back(std::move(e));
-            }
-            if (event == "audit_drain_dead_letter" || event == "audit_drain_lost_at_stop") {
-                ++static_cast<CFastenDrainer*>(userdata)->unstored_;
-            }
-            drainer_sys_log_fields(level, event, redact_json_fields_(kv));
-        } catch (...) {}
-    }
-
-    static int32_t bridge_(const char* row_json, void* userdata) {
-        auto* ref = static_cast<SinkRef*>(userdata);
-        if (!ref || !row_json) return 1;
-        try {
-            ref->sink(row_from_json_(std::string(row_json)));
-            return 0;
-        } catch (const InsertRejected&) {
-            return -1;  // FASTEN_INSERT_REJECTED: dead-letter, no retry
-        } catch (...) { return 1; }
-    }
-
-    struct FastenStore*  store_    = nullptr;
-    SinkRef*             sink_ref_ = nullptr;
-    std::atomic<bool>    stopped_{false};
-    std::atomic<std::size_t> unstored_{0};
-
-    // Counts a call in busy_ for its lifetime; ok is false once stopped_ is
-    // set. Incrementing before reading stopped_ (both seq_cst) means
-    // shutdown() either sees this call in busy_ or this call sees stopped_.
-    struct Use {
-        const CFastenDrainer& d;
-        bool ok;
-        explicit Use(const CFastenDrainer& owner) : d(owner) {
-            ++d.busy_;
-            ok = !d.stopped_.load();
-        }
-        ~Use() {
-            std::lock_guard<std::mutex> lk(d.mu_);
-            if (--d.busy_ == 0) d.idle_.notify_all();
-        }
+    // Shared with the pump thread, which close() may leave running.
+    struct State {
+        uint64_t id = 0;
+        std::function<void(const Row&)> sink;
+        std::mutex mu;
+        std::condition_variable cv;
+        bool abandoned = false;  // set by close(): no sink call starts after
+        bool done      = false;  // the pump has exited
+        bool clean     = true;   // close() reported no row lost
+        bool sealed    = false;  // over a core store, with stored items
+        std::size_t stored_seen = 0;     // stored items taken
+        std::size_t stored_dropped = 0;  // stored items the outbox dropped
+        bool reported_pump_failure = false;
+        std::chrono::steady_clock::time_point last_pump_report;
+        std::atomic<std::size_t> dead_lettered{0};  // audit_drain_dead_letter items taken
     };
-    mutable std::atomic<int>        busy_{0};
-    mutable std::mutex              mu_;
-    mutable std::condition_variable idle_;
-    // Set under mu_ when shutdown() has finished.
-    bool                            closed_ = false;
-    std::condition_variable         closed_cv_;
+
+    static uint64_t ms_(std::chrono::milliseconds t, int64_t floor) {
+        return static_cast<uint64_t>(std::max<int64_t>(t.count(), floor));
+    }
+
+    static bool abandoned_(State& st) {
+        std::lock_guard<std::mutex> lk(st.mu);
+        return st.abandoned;
+    }
+
+    // The fasten_queue_settle result for storing `row` through the sink.
+    static std::string call_sink(State& st, const Row& row) {
+        std::function<void(const Row&)> sink;
+        {
+            std::lock_guard<std::mutex> lk(st.mu);
+            if (st.abandoned || !st.sink) return "{\"ok\":false}";
+            sink = st.sink;
+        }
+        try {
+            sink(row);
+            return "{\"ok\":true}";
+        } catch (const InsertRejected& e) {
+            warn_sink_failure_(row.id, e.what());
+            return "{\"ok\":false,\"rejected\":true}";
+        } catch (const std::exception& e) {
+            warn_sink_failure_(row.id, e.what());
+            return "{\"ok\":false}";
+        } catch (...) {
+            warn_sink_failure_(row.id, "unknown exception");
+            return "{\"ok\":false}";
+        }
+    }
+
+    static void settle(State& st, const std::string& token, const std::string& result) {
+        uint64_t t = 0;
+        try { t = std::stoull(token); } catch (...) { return; }
+        char* err = nullptr;
+        const int32_t rc = queue_settle_fn_().load()(st.id, t, result.c_str(), &err);
+        take_core_str_(err);
+        if (rc != 0) std::cerr << "fasten: audit queue settle failed: fasten-core error " << rc << std::endl;
+    }
+
+    static void write_sealed_(const std::string& row_json) {
+        if (row_json.size() > 2) write_stdout_line_("{\"shape\":\"audit\"," + row_json.substr(1));
+    }
+
+    // The core's drainer events join the SDK's sys stream, redacted like
+    // other sys lines and keeping their JSON types.
+    static void relay_sys_(const std::string& line) {
+        std::string level, event;
+        std::vector<std::pair<std::string, std::string>> kv;
+        for (auto& e : split_json_object_(line)) {
+            if (e.first == "level") level = json_value_text_(e.second);
+            else if (e.first == "event") event = json_value_text_(e.second);
+            else if (e.first != "request_id" && e.first != "tenant_id") kv.push_back(std::move(e));
+        }
+        write_redacted_sys_(std::cerr, level, event, kv);
+    }
+
+    // Takes the next item, waiting up to `timeout_ms`, and handles it: an
+    // insert is stored through the sink and settled, a sys event logged and
+    // a stored row written. Once close() has returned no sink call starts
+    // and no stored row is written, but sys events, such as a late row's
+    // audit_drain_recovered_at_stop, are still logged and items are taken so
+    // the queue can finish. Returns
+    // false once there is no item to wait for: "closed", a timeout, a
+    // failed take, or another thread taking items.
+    static bool handle_next_(State& st, uint64_t timeout_ms) {
+        char* out = nullptr;
+        char* err = nullptr;
+        const int32_t rc = queue_next_fn_().load()(st.id, timeout_ms, &out, &err);
+        take_core_str_(err);
+        const std::string item = take_core_str_(out);
+        if (rc == kErrNullArg) {
+            if (timeout_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            return false;
+        }
+        if (rc == kErrDrainerStopped) {
+            mark_done_(st);
+            return false;
+        }
+        if (rc != 0) {
+            // The queue is still open: its rows wait until a take succeeds.
+            report_pump_failure_(st, rc);
+            if (timeout_ms > 0) std::this_thread::sleep_for(kPumpRetryWait);
+            return false;
+        }
+        std::string kind, token, row, line;
+        for (auto& kv : split_json_object_(item)) {
+            if      (kv.first == "kind")  kind = json_value_text_(kv.second);
+            else if (kv.first == "token") token = kv.second;
+            else if (kv.first == "row")   row = kv.second;
+            else if (kv.first == "line")  line = kv.second;
+        }
+        if (kind == "closed") {
+            mark_done_(st);
+            return false;
+        }
+        if (kind == "timeout") return false;
+        try {
+            if (kind == "insert") {
+                settle(st, token, call_sink(st, row_from_json_(row)));
+            } else if (kind == "sys") {
+                if (json_value_text_(json_member_(line, "event")) == "audit_drain_dead_letter") {
+                    ++st.dead_lettered;
+                }
+                if (engine_alive_()) relay_sys_(line);
+            } else if (kind == "stored" && !abandoned_(st)) {
+                write_sealed_(row);
+            }
+        } catch (...) {
+            if (kind == "insert") settle(st, token, "{\"ok\":false}");
+        }
+        const std::size_t dropped = kind == "sys" ? stored_items_dropped_(line) : 0;
+        if (kind == "stored" || dropped > 0) {
+            {
+                std::lock_guard<std::mutex> lk(st.mu);
+                if (kind == "stored") ++st.stored_seen;
+                st.stored_dropped += dropped;
+            }
+            st.cv.notify_all();
+        }
+        return true;
+    }
+
+    // The message is not logged: it may quote a row.
+    static void report_pump_failure_(State& st, int32_t rc) {
+        const auto now = std::chrono::steady_clock::now();
+        {
+            std::lock_guard<std::mutex> lk(st.mu);
+            if (st.reported_pump_failure && now - st.last_pump_report < kPumpReportEvery) return;
+            st.reported_pump_failure = true;
+            st.last_pump_report = now;
+        }
+        std::cerr << "fasten: audit queue pump failed: fasten-core error " << rc << std::endl;
+    }
+
+    static void mark_done_(State& st) {
+        {
+            std::lock_guard<std::mutex> lk(st.mu);
+            st.done = true;
+        }
+        st.cv.notify_all();
+    }
+
+    // The items waiting now, taken without waiting.
+    static void take_items_(State& st) {
+        while (handle_next_(st, 0)) {}
+    }
+
+    // Another thread can briefly take items too (see close()), so a pump
+    // refused for that waits and tries again.
+    static void pump(std::shared_ptr<State> st) {
+        for (;;) {
+            handle_next_(*st, 1000);
+            {
+                std::lock_guard<std::mutex> lk(st->mu);
+                if (st->done) return;
+            }
+        }
+    }
+
+    std::shared_ptr<State> st_;
+    std::thread            pump_;
+    std::thread::id        pump_id_;
+    std::mutex             thread_mu_;
 };
+
 
 // All mutable state. globals() returns one instance per process, however
 // many translation units include this header.
 struct Globals {
-    std::mutex                            reg_mu;
-    std::unordered_map<std::string, Meta> registry;
-
     // init() replaces the strings guarded by cfg_mu while other threads may
     // be emitting or logging, so readers copy them under it (identity(),
-    // strategy(), redaction()) and a re-init can't free one mid-copy.
+    // strategy(), redact_options()) and a re-init can't free one mid-copy.
     mutable std::mutex cfg_mu;
     std::string service_id;
     std::string node_id;
     std::string tenant_id;
-    // Declared before drainer: a drainer stopping at exit logs through it.
-    RedactConfig redact_cfg;
+    // fasten_redact_config's options from init(), for an audit row's detail
+    // and for a sys row (the "sys" envelope). Empty until init().
+    // Declared before drainer: a queue stopping at exit logs through them.
+    std::string redact_detail_opts;
+    std::string redact_sys_opts;
 
     RingBuffer syslog_ring;
     RingBuffer api_ring;
@@ -1185,10 +1387,11 @@ struct Globals {
     std::condition_variable         sink_idle;
 
     std::string                     failure_strategy{"queue"};  // "queue" or "raise"
-    std::shared_ptr<CFastenDrainer> drainer;  // null in raise mode or with no sink
-    // Drainers a re-init replaced and is still flushing, so flush() waits
-    // for their rows too. Guarded by drainer_mu.
-    std::vector<std::shared_ptr<CFastenDrainer>> retiring_drainers;
+    std::shared_ptr<Queue>          drainer;  // null in raise mode or with no sink
+    // Queues a re-init replaced, which core retires while their pumps run,
+    // and queues being stopped, so shutdown() waits for them too. Guarded by
+    // drainer_mu.
+    std::vector<std::shared_ptr<Queue>> retiring_drainers;
     std::mutex                      drainer_mu;
 
     struct Identity {
@@ -1207,9 +1410,14 @@ struct Globals {
         return failure_strategy;
     }
 
-    RedactConfig redaction() const {
-        std::lock_guard<std::mutex> lk(cfg_mu);
-        return redact_cfg;
+    // Before init() these are the settings the environment gives.
+    std::string redact_options(bool sys) const {
+        {
+            std::lock_guard<std::mutex> lk(cfg_mu);
+            const std::string& o = sys ? redact_sys_opts : redact_detail_opts;
+            if (!o.empty()) return o;
+        }
+        return core_redact_config_(sys ? "{\"envelope\":\"sys\"}" : "{\"detail\":true}");
     }
 
     std::function<void(const std::string&)> output_fn() const {
@@ -1217,24 +1425,58 @@ struct Globals {
         return output;
     }
 
-    // Reset runtime state between tests: stops the drainer and clears config,
-    // seq, the audit sink and the log rings. The code registry is kept.
-    void reset_for_tests() {
-        // Shut down outside drainer_mu, as uninstall_drainer() does: a sink
-        // that emits during the final drain needs it.
-        std::shared_ptr<CFastenDrainer> old;
+    // Stops the current queue, then every queue still stopping, all within
+    // `timeout` (spec drainer-conformance §10). Newest first: closing a
+    // queue closes the ones it is retiring too. False if a row was lost.
+    // The installed queue and those it is retiring.
+    std::vector<std::shared_ptr<Queue>> queues() {
+        std::lock_guard<std::mutex> lk(drainer_mu);
+        auto qs = retiring_drainers;
+        if (drainer) qs.push_back(drainer);
+        return qs;
+    }
+
+    bool stop_queues(std::chrono::milliseconds timeout) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        std::vector<std::shared_ptr<Queue>> qs;
         {
             std::lock_guard<std::mutex> lk(drainer_mu);
-            old.swap(drainer);
+            if (drainer) retiring_drainers.push_back(std::move(drainer));
+            drainer.reset();
+            qs = retiring_drainers;
         }
-        if (old) old->shutdown(std::chrono::seconds(2));
+        bool clean = true;
+        for (auto it = qs.rbegin(); it != qs.rend(); ++it) {
+            auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now());
+            if (left.count() < 0) left = std::chrono::milliseconds(0);
+            if (!(*it)->close(left)) clean = false;
+        }
+        std::lock_guard<std::mutex> lk(drainer_mu);
+        auto& r = retiring_drainers;
+        for (const auto& q : qs) r.erase(std::remove(r.begin(), r.end(), q), r.end());
+        return clean;
+    }
+
+    // Queues are stopped while the rest of the engine is still here; a pump
+    // left in a sink call then logs nothing more.
+    ~Globals() {
+        stop_queues(kQueueStopTimeout);
+        engine_alive_() = false;
+    }
+
+    // Reset runtime state between tests: stops the queue and clears config,
+    // the audit sink and the log rings. The code registry is kept.
+    void reset_for_tests() {
+        stop_queues(kQueueStopTimeout);
         {
             std::lock_guard<std::mutex> lk(cfg_mu);
             service_id.clear();
             node_id.clear();
             tenant_id.clear();
             failure_strategy = "queue";
-            redact_cfg = RedactConfig{};
+            redact_detail_opts.clear();
+            redact_sys_opts.clear();
             boot_request_id.clear();
             output = nullptr;
         }
@@ -1248,6 +1490,24 @@ struct Globals {
 inline Globals& globals() {
     static Globals g;
     return g;
+}
+
+inline std::atomic<bool>& engine_alive_() {
+    // Never destroyed, so a detached pump may read it after the engine is.
+    static std::atomic<bool>* alive = new std::atomic<bool>(true);
+    return *alive;
+}
+
+inline void sink_call_begin_() {
+    auto& g = globals();
+    std::lock_guard<std::mutex> lk(g.sink_mu);
+    ++g.sink_calls;
+}
+
+inline void sink_call_end_() {
+    auto& g = globals();
+    std::lock_guard<std::mutex> lk(g.sink_mu);
+    if (--g.sink_calls == 0) g.sink_idle.notify_all();
 }
 
 // Function-local so every translation unit shares the same thread_local.
@@ -1265,7 +1525,7 @@ inline bool is_sentinel(const std::string& rid) {
 }
 
 inline std::string mint_sentinel(const std::string& kind, const std::string& svc) {
-    return kind + "-" + (svc.empty() ? "svc" : svc) + "-" + mint_id_bytes(6);
+    return mint_core_id_(kind.c_str(), svc);
 }
 
 // The request_id for a sys row: the one in scope, else the boot sentinel until
@@ -1335,117 +1595,91 @@ inline void log_redact_failed_(int32_t rc) {
         std::vector<std::pair<std::string, std::string>>{{"error_type", error_type}});
 }
 
-inline std::string redact_replacement_(const RedactConfig& cfg) {
-    return cfg.replacement.empty() ? std::string(fasten::kRedactReplacement)
-                                   : cfg.replacement;
+// A sys line field: its key, its value as JSON, and its value as text for
+// the sys ring.
+struct SysField {
+    std::string key;
+    std::string json;
+    std::string text;
+};
+
+// Redacts the JSON object `in_json` with fasten_redact_opts options `opts`.
+// init() has had core check the options, so core fails here only on an
+// internal fault; the object is then the unredactable marker, so nothing
+// passes through unredacted.
+inline std::string redact_object_(const std::string& in_json, const std::string& opts) {
+    char* out = nullptr;
+    char* err = nullptr;
+    const int32_t rc = fasten_redact_opts(in_json.c_str(), opts.c_str(), &out, &err);
+    take_core_str_(err);
+    const std::string result = take_core_str_(out);
+    if (rc == 0 && !result.empty()) return result;
+    log_redact_failed_(rc == 0 ? kErrUnknown : rc);
+    const std::string marker = core_redact_marker_("unredactable");
+    return marker.empty() ? "{}" : marker;
 }
 
-// Used when the core returns an error: every value becomes the replacement
-// and the keys are kept, so nothing passes through unredacted. The
-// redacted_seq of an AUDIT_ROW_REDACTED row (`code`) is a number and kept.
-inline Fields redact_all_values_(const Fields& f, const std::string& replacement,
-                                 int32_t rc, const std::string& code = "") {
-    Fields out;
-    for (const auto& kv : f) {
-        out[kv.first] = is_redacted_seq_number_(kv.first, kv.second, code)
-            ? kv.second : replacement;
-    }
-    log_redact_failed_(rc);
-    return out;
-}
-
-// Runs a JSON object through libfasten_core's redactor. Returns the core's
-// error code; `out` is set only on success.
-inline int32_t core_redact_json_(const std::string& in_json, const RedactConfig& cfg,
-                                 std::string& out) {
-    char* out_json = nullptr;
-    char* out_err  = nullptr;
-    int32_t rc;
-    if (cfg.check_numbers) {
-        std::string opts = "{\"check_numbers\":true,\"replacement\":" + json_str(cfg.replacement)
-            + ",\"extra_keys\":[";
-        bool first = true;
-        for (const auto& k : cfg.extra_keys) {
-            if (!first) opts += ',';
-            opts += json_str(k); first = false;
-        }
-        opts += "]}";
-        rc = fasten_redact_opts(in_json.c_str(), opts.c_str(), &out_json, &out_err);
-    } else if (cfg.extra_keys.empty() &&
-        (cfg.replacement.empty() || cfg.replacement == fasten::kRedactReplacement)) {
-        rc = fasten_redact(in_json.c_str(), &out_json, &out_err);
-    } else {
-        std::string ek = "[";
-        bool first = true;
-        for (const auto& k : cfg.extra_keys) {
-            if (!first) ek += ',';
-            ek += json_str(k); first = false;
-        }
-        ek += ']';
-        const char* repl = cfg.replacement.empty()
-            ? nullptr : cfg.replacement.c_str();
-        rc = fasten_redact_full(in_json.c_str(),
-                                cfg.extra_keys.empty() ? nullptr : ek.c_str(),
-                                repl, nullptr,
-                                &out_json, &out_err);
-    }
-    if (out_err) { fasten_store_free_str(out_err); }
-    if (rc == 0 && !out_json) rc = kErrUnknown;
-    if (rc != 0) {
-        if (out_json) fasten_store_free_str(out_json);
-        return rc;
-    }
-    out = out_json;
-    fasten_store_free_str(out_json);
-    return 0;
-}
-
-// Redact detail fields through libfasten_core. `code` is the row's code.
-inline Fields redact(const Fields& f, const std::string& code) {
-    if (f.empty()) return f;
-    const RedactConfig cfg = globals().redaction();
-    std::string result;
-    const int32_t rc = core_redact_json_(fields_to_json(f, code), cfg, result);
-    if (rc != 0) return redact_all_values_(f, redact_replacement_(cfg), rc, code);
-    return parse_flat_json_fields(result);
-}
-
-// Redacts fields whose values are JSON text, keeping each value's type. If
-// the core returns an error, strings, numbers, arrays and objects become the
-// replacement; booleans and null are kept.
-inline std::vector<SysField> redact_json_fields_(
-    const std::vector<std::pair<std::string, std::string>>& fields) {
-    std::vector<SysField> out;
-    if (fields.empty()) return out;
+// A sys row, given as keys and JSON values, redacted whole with the "sys"
+// envelope (spec persistent-streams §1.3): over the size cap its envelope
+// fields stay beside the truncation marker.
+inline std::vector<SysField> redact_sys_row_(
+    const std::vector<std::pair<std::string, std::string>>& json_fields) {
     std::string in = "{";
-    for (const auto& kv : fields) {
+    for (const auto& kv : json_fields) {
         if (in.size() > 1) in += ',';
         in += json_str(kv.first) + ':' + kv.second;
     }
     in += '}';
-    const RedactConfig cfg = globals().redaction();
-    std::string result;
-    const int32_t rc = core_redact_json_(in, cfg, result);
-    if (rc != 0) {
-        const std::string repl = redact_replacement_(cfg);
-        for (const auto& kv : fields) {
-            // Numbers are kept unless the option checks them; literals always are.
-            const std::string& v = kv.second;
-            const char c = v.empty() ? '"' : v[0];
-            const bool literal = v == "true" || v == "false" || v == "null";
-            if (c == '"' || c == '[' || c == '{' || (cfg.check_numbers && !literal)) {
-                out.push_back({kv.first, json_str(repl), repl});
-            } else {
-                out.push_back({kv.first, v, v});
-            }
-        }
-        log_redact_failed_(rc);
-        return out;
+    std::string opts;
+    try {
+        opts = globals().redact_options(true);
+    } catch (const std::exception&) {}
+    std::string out;
+    if (opts.empty()) {
+        log_redact_failed_(kErrBadJson);
+        out = core_redact_marker_("unredactable");
+    } else {
+        out = redact_object_(in, opts);
     }
-    for (auto& kv : split_json_object_(result)) {
-        out.push_back({kv.first, kv.second, json_value_text_(kv.second)});
+    std::vector<SysField> fields;
+    for (auto& kv : split_json_object_(out)) {
+        fields.push_back({kv.first, kv.second, json_value_text_(kv.second)});
     }
-    return out;
+    return fields;
+}
+
+// The event of a redacted sys row. The marker core gives when it cannot
+// take the options has none, and then its summary stands in.
+inline std::string redacted_event_(const std::vector<SysField>& fields) {
+    std::string summary;
+    for (const auto& f : fields) {
+        if (f.key == "event") return f.text;
+        if (f.key == "_summary") summary = f.text;
+    }
+    return summary;
+}
+
+// A sink's failure on stderr, redacted: its events name only RowRejected
+// or Store, and this says what went wrong.
+inline void warn_sink_failure_(const std::string& row_id, const std::string& what) {
+    std::string msg;
+    for (const auto& f : redact_sys_row_({{"error", json_str(what)}})) {
+        if (f.key == "error") msg = f.text;
+    }
+    std::cerr << "fasten: audit row " << row_id << " not stored: "
+              << (msg.empty() ? "<unredactable>" : msg) << std::endl;
+}
+
+// A log shim's sys ring row: its message, level and logger, redacted whole.
+inline Fields redacted_log_row_(const std::string& level, const std::string& event,
+                                const std::string& logger) {
+    const auto fields = redact_sys_row_(
+        {{"level", json_str(level)}, {"event", json_str(event)}, {"logger", json_str(logger)}});
+    Fields row;
+    for (const auto& f : fields) row[f.key] = f.text;
+    row["event"] = redacted_event_(fields);
+    row["level"] = level;
+    return row;
 }
 
 } // namespace detail_
@@ -1485,10 +1719,11 @@ inline std::string Row::to_cloud_event_json() const {
     // method, request_id and pii_in_detail.
     std::string data = "{";
     bool first = true;
+    const bool marker = detail_::is_core_marker_(detail);
     for (auto& kv : detail) {
         if (!first) data += ',';
         data += detail_::json_str(kv.first) + ':' +
-                detail_::field_json_value_(kv.first, kv.second, code);
+                detail_::field_json_value_(kv.first, kv.second, code, marker);
         first = false;
     }
     if (!first) data += ',';
@@ -1515,55 +1750,85 @@ inline std::string Row::to_cloud_event_json() const {
 
 namespace detail_ {
 
-// Validate and register in libfasten_core, then cache the stored Meta here.
+// The JSON text of each object in a JSON array of objects, strings inside
+// them skipped whole.
+inline std::vector<std::string> json_array_objects_(const std::string& json) {
+    std::vector<std::string> out;
+    int depth = 0;
+    size_t start = 0;
+    for (size_t i = 0; i < json.size(); ++i) {
+        const char c = json[i];
+        if (c == '"') {
+            for (++i; i < json.size() && json[i] != '"'; ++i) {
+                if (json[i] == '\\') ++i;
+            }
+        } else if (c == '{') {
+            if (depth++ == 0) start = i;
+        } else if (c == '}' && --depth == 0) {
+            out.push_back(json.substr(start, i - start + 1));
+        }
+    }
+    return out;
+}
+
+// The strings of a JSON array of strings.
+inline std::vector<std::string> json_array_strings_(const std::string& json) {
+    std::vector<std::string> out;
+    for (size_t i = 0; i < json.size(); ++i) {
+        if (json[i] != '"') continue;
+        ++i;
+        out.push_back(read_json_str(json, i));
+    }
+    return out;
+}
+
+// Writes the pii_in_detail warnings in a catalog result from fasten-core
+// to stderr.
+inline void log_catalog_warnings_(const std::string& result_json) {
+    for (const auto& w : json_array_objects_(json_member_(result_json, "warnings"))) {
+        const std::string msg = json_value_text_(json_member_(w, "message"));
+        if (!msg.empty()) std::cerr << msg << "\n";
+    }
+}
+
+// The result of a fasten-core catalog call that returns
+// {"codes","warnings","removed"}, its warnings logged. Throws
+// AuditCatalogError with core's message when core refuses the call.
+inline std::string catalog_call_(int32_t rc, char* out, char* err, const std::string& prefix = "") {
+    const std::string result = take_core_str_(out);
+    std::string msg = take_core_str_(err);
+    if (rc != 0) throw AuditCatalogError(prefix + (msg.empty() ? "catalog call failed" : msg));
+    log_catalog_warnings_(result);
+    return result;
+}
+
 template<typename CodesRange>
 inline void register_codes_impl(
     const Domain& domain, const CodesRange& codes)
 {
-    for (const auto& kv : codes) {
-        if (kv.second.pii_in_detail &&
-            kv.second.retention_class != Retention::Short) {
-            std::cerr << "fasten: code " << kv.first
-                      << " has pii_in_detail=true; retention_class forced to short (was "
-                      << fasten::to_string(kv.second.retention_class) << ").\n";
-        }
-    }
-
     std::string codes_json = "{";
-    bool first = true;
     for (const auto& kv : codes) {
-        if (!first) codes_json += ',';
-        codes_json += json_str(kv.first) + ':' +
-                      meta_to_codes_json_entry(kv.first, kv.second);
-        first = false;
+        if (codes_json.size() > 1) codes_json += ',';
+        codes_json += json_str(kv.first) + ':' + meta_to_codes_json_entry(kv.second);
     }
     codes_json += '}';
+    char* out = nullptr;
+    char* err = nullptr;
+    const int32_t rc = fasten_register_codes_ex(
+        domain.c_str(), codes_json.c_str(), nullptr, &out, &err);
+    catalog_call_(rc, out, err);
+}
 
-    char* out_err = nullptr;
-    const int32_t rc = fasten_register_codes(
-        domain.c_str(), codes_json.c_str(), &out_err);
-    std::string err_msg;
-    if (out_err) {
-        err_msg = out_err;
-        fasten_store_free_str(out_err);
-    }
-    if (rc != 0) throw AuditCatalogError(err_msg.empty() ? "register_codes failed" : err_msg);
-
-    // Read back what the core stored (id filled in, retention forced to
-    // short for pii_in_detail codes).
-    auto& g = globals();
-    std::lock_guard<std::mutex> lk(g.reg_mu);
-    for (const auto& kv : codes) {
-        char* meta_json = nullptr;
-        char* meta_err  = nullptr;
-        if (fasten_meta_of(kv.first.c_str(), &meta_json, &meta_err) == 0 &&
-            meta_json) {
-            const std::string mj(meta_json);
-            fasten_store_free_str(meta_json);
-            if (mj != "{}") g.registry[kv.first] = parse_meta_json(mj);
-        }
-        if (meta_err) fasten_store_free_str(meta_err);
-    }
+// A code's Meta from fasten-core's registry, or false if it is not there.
+inline bool meta_of_(const std::string& code, Meta& m) {
+    char* out = nullptr;
+    char* err = nullptr;
+    const int32_t rc = fasten_meta_of(code.c_str(), &out, &err);
+    take_core_str_(err);
+    const std::string json = take_core_str_(out);
+    if (rc != 0 || json.empty() || json == "{}") return false;
+    m = parse_meta_json(json);
+    return true;
 }
 
 }  // namespace detail_
@@ -1583,28 +1848,27 @@ inline void register_codes(
     detail_::register_codes_impl(domain, codes);
 }
 
-// Return a snapshot of the current catalog.
-inline std::unordered_map<std::string, Meta> registry() {
-    auto& g = detail_::globals();
-    std::lock_guard<std::mutex> lk(g.reg_mu);
-    return g.registry;
-}
-
 // The catalog as sorted "id,domain,severity" lines, for comparing catalogs.
 inline std::string dump() {
-    auto reg = registry();
-    std::vector<std::tuple<std::string, std::string, std::string>> rows;
-    rows.reserve(reg.size());
-    for (auto& kv : reg) {
-        rows.emplace_back(kv.first, kv.second.domain,
-                          detail_::sev_str(kv.second.severity));
+    char* out = nullptr;
+    char* err = nullptr;
+    fasten_registry_dump(&out, &err);
+    detail_::take_core_str_(err);
+    std::string csv = detail_::take_core_str_(out);
+    while (!csv.empty() && csv.back() == '\n') csv.pop_back();
+    return csv;
+}
+
+// Return a snapshot of the current catalog.
+inline std::unordered_map<std::string, Meta> registry() {
+    std::unordered_map<std::string, Meta> out;
+    std::stringstream lines(dump());
+    std::string line;
+    while (std::getline(lines, line)) {
+        const std::string code = line.substr(0, line.find(','));
+        Meta m;
+        if (!code.empty() && detail_::meta_of_(code, m)) out.emplace(code, std::move(m));
     }
-    std::sort(rows.begin(), rows.end());
-    std::string out;
-    for (auto& t : rows) {
-        out += std::get<0>(t) + ',' + std::get<1>(t) + ',' + std::get<2>(t) + '\n';
-    }
-    if (!out.empty()) out.pop_back(); // strip trailing newline
     return out;
 }
 
@@ -1659,34 +1923,24 @@ inline void init(Config cfg = {}) {
         throw InitError("init: FASTEN_SERVICE_ID and FASTEN_NODE_ID are required");
     }
 
-    detail_::RedactConfig redact_cfg = g.redaction();
+    // Explicit settings win over the redaction environment, which
+    // fasten-core reads.
+    std::string overrides;
     if (!cfg.extra_redact_keys.empty()) {
-        redact_cfg.extra_keys = cfg.extra_redact_keys;
-    } else {
-        // Comma-separated, whitespace trimmed.
-        std::string env_keys = env_or("FASTEN_REDACT_KEYS", "");
-        if (!env_keys.empty()) {
-            std::stringstream ss(env_keys);
-            std::string tok;
-            while (std::getline(ss, tok, ',')) {
-                size_t a = tok.find_first_not_of(" \t");
-                size_t b = tok.find_last_not_of(" \t");
-                if (a != std::string::npos) redact_cfg.extra_keys.push_back(tok.substr(a, b - a + 1));
-            }
-        }
+        overrides += ",\"extra_keys\":" + detail_::json_string_array_(cfg.extra_redact_keys);
     }
-    redact_cfg.replacement = cfg.redact_replacement.empty()
-        ? env_or("FASTEN_REDACT_REPLACEMENT", redact_cfg.replacement.c_str())
-        : cfg.redact_replacement;
+    if (!cfg.redact_replacement.empty()) {
+        overrides += ",\"replacement\":" + detail_::json_str(cfg.redact_replacement);
+    }
     if (cfg.redact_numbers >= 0) {
-        redact_cfg.check_numbers = cfg.redact_numbers != 0;
-    } else {
-        std::string v = env_or("FASTEN_REDACT_NUMBERS", "");
-        const size_t a = v.find_first_not_of(" \t\r\n");
-        const size_t b = v.find_last_not_of(" \t\r\n");
-        v = a == std::string::npos ? "" : v.substr(a, b - a + 1);
-        for (auto& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        redact_cfg.check_numbers = v == "1" || v == "true" || v == "yes" || v == "on";
+        overrides += std::string(",\"check_numbers\":") + (cfg.redact_numbers ? "true" : "false");
+    }
+    std::string detail_opts, sys_opts;
+    try {
+        detail_opts = detail_::core_redact_config_("{\"detail\":true" + overrides + "}");
+        sys_opts    = detail_::core_redact_config_("{\"envelope\":\"sys\"" + overrides + "}");
+    } catch (const std::invalid_argument& e) {
+        throw InitError(std::string("init: redaction settings: ") + e.what());
     }
 
     std::string strategy = cfg.audit_store_failure_strategy;
@@ -1695,13 +1949,21 @@ inline void init(Config cfg = {}) {
         throw InitError("init: audit_store_failure_strategy must be \"queue\" or \"raise\"");
     }
 
-    std::string boot_id = detail_::mint_sentinel("boot", service_id);
+    std::string boot_id;
+    try {
+        boot_id = detail_::mint_sentinel("boot", service_id);
+    } catch (const std::exception& e) {
+        std::string why = e.what();
+        if (why.compare(0, 8, "fasten: ") == 0) why.erase(0, 8);
+        throw InitError("init: " + why);
+    }
     {
         std::lock_guard<std::mutex> lk(g.cfg_mu);
         g.service_id       = std::move(service_id);
         g.node_id          = std::move(node_id);
         g.tenant_id        = std::move(tenant_id);
-        g.redact_cfg       = std::move(redact_cfg);
+        g.redact_detail_opts = std::move(detail_opts);
+        g.redact_sys_opts  = std::move(sys_opts);
         g.failure_strategy = std::move(strategy);
         g.boot_request_id  = std::move(boot_id);
         g.output           = cfg.output;
@@ -1726,6 +1988,127 @@ inline void init(std::string service_id,
 // ran; if none was, emit() calls the current sink directly and
 // reports its failures as sys events instead of throwing.
 using AuditSink = std::function<void(const Row&)>;
+
+namespace detail_ {
+
+// An audit store held by fasten-core: SqliteStore and PostgresStore open
+// one, and every call goes through the C ABI. A row with monotonic_seq 0
+// gets the node's next seq and is sealed into the node's hash chain in the
+// insert's transaction (spec §2.1); a row with a seq of its own is stored
+// as given.
+class CoreAuditStore {
+public:
+    CoreAuditStore(const char* kind, const char* backend, const std::string& connstr,
+                   const std::string& table, const char* options_json)
+        : kind_(kind)
+    {
+        char* err = nullptr;
+        const int32_t rc = fasten_store_connect(backend, connstr.c_str(), table.c_str(),
+                                             options_json, &store_, &err);
+        if (rc != 0) {
+            const std::string msg = std::string("fasten ") + kind_ + ": " + take_(err);
+            if (rc == kErrBadTable) throw std::invalid_argument(msg);
+            throw std::runtime_error(msg);
+        }
+    }
+
+    ~CoreAuditStore() { fasten_store_close(store_); }
+
+    CoreAuditStore(const CoreAuditStore&)            = delete;
+    CoreAuditStore& operator=(const CoreAuditStore&) = delete;
+
+    /// Insert one audit row. Thread-safe. The same row again is fine.
+    /// Throws InsertRejected for a row that can never be stored (a different
+    /// row under its id, data the database refuses), so the drainer
+    /// dead-letters it; std::runtime_error else.
+    void insert(const Row& row) {
+        char* stored = nullptr;
+        char* err = nullptr;
+        const int32_t rc = fasten_store_insert_returning(store_, row.to_json().c_str(), &stored, &err);
+        take_(stored);
+        if (rc == 0) return;
+        const std::string msg = take_(err);
+        if (rc == kErrRowRejected) throw InsertRejected(std::string("fasten ") + kind_ + " insert: " + msg);
+        throw std::runtime_error(std::string("fasten ") + kind_ + " insert: " + msg);
+    }
+
+    /// An AuditSink that calls insert(). The store must outlive it. Set as
+    /// the audit sink, the queue hands rows to the store inside fasten-core
+    /// and writes each sealed row as a second audit line.
+    AuditSink sink() {
+        return CoreSink{this};
+    }
+
+    struct CoreSink {
+        CoreAuditStore* store;
+        void operator()(const Row& row) const { store->insert(row); }
+    };
+
+    struct FastenStore* handle() const { return store_; }
+
+    /// (id, monotonic_seq) of rows with a code in `codes`, older than
+    /// `before`, that redact_rows() would redact (spec §7.1), by seq. A
+    /// sealed row under form "1" is never one: its detail is in the hash.
+    /// Their number goes to `skipped`.
+    std::vector<std::pair<std::string, int64_t>> list_redaction_candidates(
+        std::chrono::system_clock::time_point before,
+        const std::vector<std::string>& codes,
+        int64_t* skipped = nullptr)
+    {
+        std::vector<std::pair<std::string, int64_t>> out;
+        if (skipped) *skipped = 0;
+        if (codes.empty()) return out;
+        char* json = nullptr;
+        char* err = nullptr;
+        uint64_t n = 0;
+        const int32_t rc = fasten_store_list_redaction_candidates(
+            store_, iso8601(before).c_str(), json_string_array_(codes).c_str(), &json, &n, &err);
+        if (rc != 0)
+            throw std::runtime_error(std::string("fasten ") + kind_ + " list_redaction_candidates: " + take_(err));
+        const std::string text = take_(json);
+        for (const auto& obj : json_array_objects_(text)) {
+            std::string id;
+            int64_t seq = 0;
+            for (const auto& kv : split_json_object_(obj)) {
+                if (kv.first == "id" && !kv.second.empty()) {
+                    size_t i = 1;
+                    id = read_json_str(kv.second, i);
+                } else if (kv.first == "monotonic_seq") {
+                    seq = std::stoll(kv.second);
+                }
+            }
+            out.emplace_back(id, seq);
+        }
+        if (skipped) *skipped = static_cast<int64_t>(n);
+        return out;
+    }
+
+    /// Sets detail to the JSON literal null and clears detail_salt on these
+    /// ids (spec §7.1). Hash, prev_hash and seq are kept. A sealed form-"1"
+    /// row is left alone. Safe to repeat; returns `ids`.
+    std::vector<std::string> redact_rows(const std::vector<std::string>& ids) {
+        if (ids.empty()) return ids;
+        char* json = nullptr;
+        char* err = nullptr;
+        const int32_t rc = fasten_store_redact_rows(store_, json_string_array_(ids).c_str(), &json, &err);
+        if (rc != 0)
+            throw std::runtime_error(std::string("fasten ") + kind_ + " redact_rows: " + take_(err));
+        return json_array_strings_(take_(json));
+    }
+
+private:
+    static std::string take_(char* s) {
+        if (!s) return "";
+        std::string out(s);
+        fasten_store_free_str(s);
+        return out;
+    }
+
+    const char*         kind_;
+    struct FastenStore* store_ = nullptr;
+};
+
+}  // namespace detail_
 
 inline void set_audit_sink(AuditSink sink) {
     auto& g = detail_::globals();
@@ -1793,6 +2176,25 @@ inline void write_sys_line(std::ostream& out,
     write_sys_fields_(out, level, event, sf);
 }
 
+// Writes a sys line redacted whole, with the "sys" envelope.
+// `json_fields` are keys and JSON values.
+inline void write_redacted_sys_(std::ostream& out,
+                                const std::string& level,
+                                const std::string& event,
+                                const std::vector<std::pair<std::string, std::string>>& json_fields) {
+    std::vector<std::pair<std::string, std::string>> row{
+        {"level", json_str(level)}, {"event", json_str(event)}};
+    for (const auto& f : json_fields) {
+        if (!sys_envelope_key_(f.first)) row.push_back(f);
+    }
+    std::vector<SysField> fields = redact_sys_row_(row);
+    const std::string redacted = redacted_event_(fields);
+    fields.erase(std::remove_if(fields.begin(), fields.end(), [](const SysField& f) {
+        return f.key == "level" || f.key == "event";
+    }), fields.end());
+    write_sys_fields_(out, level, redacted, fields);
+}
+
 // SDK self-reports go to stderr so a slow stdout reader can't stall them.
 // Redacted like other sys lines: a store error message can quote row values.
 inline void drainer_sys_log(const std::string& level,
@@ -1800,24 +2202,36 @@ inline void drainer_sys_log(const std::string& level,
                             const std::vector<std::pair<std::string, std::string>>& fields) {
     std::vector<std::pair<std::string, std::string>> kv;
     for (const auto& f : fields) kv.push_back({f.first, json_str(f.second)});
-    write_sys_fields_(std::cerr, level, event, redact_json_fields_(kv));
+    write_redacted_sys_(std::cerr, level, event, kv);
 }
 
-inline void drainer_sys_log_fields(const std::string& level,
-                                   const std::string& event,
-                                   const std::vector<SysField>& fields) {
-    write_sys_fields_(std::cerr, level, event, fields);
+// The fasten_queue_open config for `cfg`. A setting of 0 is left out, so
+// core's default applies.
+inline std::string queue_config_json_(const Config& cfg, bool notify_stored) {
+    std::string config = std::string("{\"retry_jitter\":") + (cfg.disable_queue_jitter ? "false" : "true");
+    const std::pair<const char*, long long> settings[] = {
+        {"capacity", static_cast<long long>(cfg.queue_capacity)},
+        {"retry_initial_ms", cfg.queue_retry_initial_ms},
+        {"retry_max_ms", cfg.queue_retry_max_ms},
+        {"max_attempts", static_cast<long long>(cfg.queue_drain_max_attempts)},
+    };
+    for (const auto& kv : settings) {
+        if (kv.second != 0) config += std::string(",\"") + kv.first + "\":" + std::to_string(kv.second);
+    }
+    if (notify_stored) config += ",\"notify_stored\":true";
+    return config + "}";
 }
 
 }  // namespace detail_
 
+// Opens the queue for the sink set now. A queue a re-init replaces with a
+// new one is retired by fasten-core: flushed for up to 5 s, then closed,
+// while its pump still runs here. One left with no replacement (raise mode,
+// or no sink) is flushed and closed here before init() returns. A sink from SqliteStore or PostgresStore::sink() gets a
+// queue over that store, so rows never leave fasten-core.
 inline void install_drainer_(const Config& cfg) {
     auto& g = detail_::globals();
-    // Swap in the new drainer under the lock, then flush and stop the old
-    // one outside it so emit() isn't blocked for up to 7 s. A put() that
-    // reaches the old drainer after shutdown is refused (an
-    // audit_drain_abandoned sys event) and the row is stored synchronously.
-    std::shared_ptr<detail_::CFastenDrainer> next;
+    std::shared_ptr<detail_::Queue> next;
     if (g.strategy() == "queue") {
         std::function<void(const Row&)> sink_copy;
         {
@@ -1825,37 +2239,33 @@ inline void install_drainer_(const Config& cfg) {
             sink_copy = g.audit_sink;
         }
         if (sink_copy) {
-            next = std::make_shared<detail_::CFastenDrainer>(
-                std::move(sink_copy),
-                cfg.queue_capacity,
-                std::chrono::milliseconds(cfg.queue_retry_initial_ms),
-                std::chrono::milliseconds(cfg.queue_retry_max_ms),
-                !cfg.disable_queue_jitter,
-                cfg.queue_drain_max_attempts);
+            struct FastenStore* store = nullptr;
+            if (auto* cs = sink_copy.target<detail_::CoreAuditStore::CoreSink>()) store = cs->store->handle();
+            uint64_t replaces = 0;
+            {
+                std::lock_guard<std::mutex> lk(g.drainer_mu);
+                if (g.drainer) replaces = g.drainer->id();
+            }
+            next = std::make_shared<detail_::Queue>(
+                std::move(sink_copy), store, detail_::queue_config_json_(cfg, store != nullptr), replaces);
         }
     }
-    std::shared_ptr<detail_::CFastenDrainer> old;
+    std::shared_ptr<detail_::Queue> old;
     {
         std::lock_guard<std::mutex> lk(g.drainer_mu);
+        auto& r = g.retiring_drainers;
+        r.erase(std::remove_if(r.begin(), r.end(),
+            [](const std::shared_ptr<detail_::Queue>& q) { return q->done(); }), r.end());
         old = g.drainer;
         g.drainer = next;
-        if (old) g.retiring_drainers.push_back(old);
+        if (old) r.push_back(old);
     }
-    if (old) {
-        const std::size_t unstored_before = old->unstored();
-        const bool flushed = old->flush(std::chrono::seconds(5));
-        old->shutdown(std::chrono::seconds(2));
-        const std::size_t unstored = old->unstored() - unstored_before;
-        {
-            std::lock_guard<std::mutex> lk(g.drainer_mu);
-            auto& r = g.retiring_drainers;
-            r.erase(std::remove(r.begin(), r.end(), old), r.end());
-        }
-        if (!flushed || unstored > 0) {
-            detail_::drainer_sys_log_fields("warn", "audit_drain_install_incomplete", {
-                {"flushed", flushed ? "true" : "false", flushed ? "true" : "false"},
-                {"unstored", std::to_string(unstored), std::to_string(unstored)}});
-        }
+    if (old && !next) {
+        old->flush(std::chrono::seconds(5));
+        old->close(detail_::kQueueStopTimeout);
+        std::lock_guard<std::mutex> lk(g.drainer_mu);
+        auto& r = g.retiring_drainers;
+        r.erase(std::remove(r.begin(), r.end(), old), r.end());
     }
 }
 
@@ -1871,10 +2281,11 @@ inline std::unique_ptr<QueueStats> queue_stats() {
 // Wait until queued audit rows are written or the timeout passes. Returns
 // true if everything drained, and true at once when no drainer is running.
 // A drainer a re-init is replacing is waited for as well. Each drainer gets
-// at least 1 ms, so flush(0) is true when nothing is queued.
+// at least 1 ms, so flush(0) is true when nothing is queued. With a store's
+// sink() it also waits, within the timeout, for the rows' sealed lines.
 inline bool flush(std::chrono::milliseconds timeout = std::chrono::milliseconds(5000)) {
     auto& g = detail_::globals();
-    std::vector<std::shared_ptr<detail_::CFastenDrainer>> ds;
+    std::vector<std::shared_ptr<detail_::Queue>> ds;
     {
         std::lock_guard<std::mutex> lk(g.drainer_mu);
         ds = g.retiring_drainers;
@@ -1893,53 +2304,40 @@ inline bool flush(std::chrono::milliseconds timeout = std::chrono::milliseconds(
     return drained;
 }
 
-// Stop the drainer; rows still queued get one last attempt without retries.
-// Afterwards emit() calls the sink directly. The drainer is in
-// retiring_drainers while it stops, so a shutdown() on another thread waits
-// for it too.
+// Stop the drainer within 2 s: rows still queued get one last attempt
+// without retries, and rows not stored by then are reported lost. A sink
+// call still running then is left to finish, and no other begins.
+// Afterwards emit() calls the sink directly. A shutdown() on another thread
+// waits for this drainer too.
 inline void uninstall_drainer() {
-    auto& g = detail_::globals();
-    std::shared_ptr<detail_::CFastenDrainer> old;
-    {
-        std::lock_guard<std::mutex> lk(g.drainer_mu);
-        old = g.drainer;
-        g.drainer.reset();
-        if (old) g.retiring_drainers.push_back(old);
-    }
-    if (old) {
-        old->shutdown(std::chrono::seconds(2));
-        old->wait_closed();
-        std::lock_guard<std::mutex> lk(g.drainer_mu);
-        auto& r = g.retiring_drainers;
-        r.erase(std::remove(r.begin(), r.end(), old), r.end());
-    }
+    detail_::globals().stop_queues(detail_::kQueueStopTimeout);
 }
 
 // Write queued rows, stop the drainer and drop the audit sink. When it
 // returns, nothing calls the sink: it waits for emit() calls already running
-// the sink on other threads, and for a drainer an init() is replacing. The
+// the sink on other threads, and stops the drainer as uninstall_drainer()
+// does, with a drainer an init() is replacing. A drainer sink call still
+// running 2 s after the flush is left to finish, and no other begins. The
 // engine is a static, destroyed after main()'s locals, so call this (or hold
 // a ShutdownGuard) before anything the sink writes to is destroyed. Don't
 // call it from the sink, or while another thread runs init().
-// Returns false if rows were still queued when the timeout passed; they get
-// one last attempt before the drainer stops.
+// Returns false if rows were still queued when the timeout passed, were
+// dead-lettered while it ran, or were lost when the drainer stopped.
 inline bool shutdown(std::chrono::milliseconds timeout = std::chrono::milliseconds(5000)) {
     auto& g = detail_::globals();
+    const auto qs = g.queues();
+    const auto dead = [&qs] {
+        std::size_t n = 0;
+        for (const auto& q : qs) n += q->dead_lettered();
+        return n;
+    };
+    const std::size_t dead_before = dead();
     const bool drained = flush(timeout);
-    uninstall_drainer();
-    std::vector<std::shared_ptr<detail_::CFastenDrainer>> retiring;
-    {
-        std::lock_guard<std::mutex> lk(g.drainer_mu);
-        retiring = g.retiring_drainers;
-    }
-    for (const auto& d : retiring) {
-        d->shutdown(std::chrono::seconds(2));
-        d->wait_closed();
-    }
+    const bool stopped = g.stop_queues(detail_::kQueueStopTimeout) && dead() == dead_before;
     std::unique_lock<std::mutex> lk(g.sink_mu);
     g.audit_sink = nullptr;
     g.sink_idle.wait(lk, [&g] { return g.sink_calls == 0; });
-    return drained;
+    return drained && stopped;
 }
 
 // Calls shutdown() when it goes out of scope. Declare it after the store
@@ -1965,9 +2363,10 @@ public:
     }
 };
 
-// New 12-char hex request id.
+// New 12-char hex request id: the first 12 random hex digits of a
+// fasten-core event id.
 inline std::string mint_id() {
-    return detail_::mint_id_bytes(6);
+    return detail_::mint_core_id_("event").substr(4, 12);
 }
 
 // Set the request id for the current thread. RequestScope also restores
@@ -2032,7 +2431,9 @@ inline std::function<void(EmitOpts&)> method(const std::string& m) {
 
 namespace detail_ {
 
-// Builds the row for `code` and writes its NDJSON line to stdout.
+// Builds the row for `code` with fasten_row_build and writes its NDJSON
+// line to stdout. Core sets the ids, the timestamp, the PII markers and the
+// redacted, size-capped detail.
 inline Row make_row_(const std::string& code, const EmitOpts& o) {
     auto& g = globals();
     const auto id = g.identity();
@@ -2040,60 +2441,44 @@ inline Row make_row_(const std::string& code, const EmitOpts& o) {
         throw InitError("emit: fasten::init() must be called first");
     }
 
-    Meta meta;
-    {
-        std::lock_guard<std::mutex> lk(g.reg_mu);
-        auto it = g.registry.find(code);
-        if (it == g.registry.end()) {
+    const std::string& rid = detail_::tl_request_id();
+    if (!rid.empty() && !detail_::is_sentinel(rid)) g.boot_over = true;
+
+    // An empty request_id is minted by core; an empty method is left out so
+    // core's "sdk" applies.
+    std::string head = "{\"code\":" + json_str(code);
+    head += ",\"target\":" + json_str(o.target);
+    head += ",\"actor\":" + json_str(o.actor);
+    head += ",\"actor_kind\":" + json_str(o.actor_kind);
+    if (!o.method_val.empty()) head += ",\"method\":" + json_str(o.method_val);
+    if (!rid.empty()) head += ",\"request_id\":" + json_str(rid);
+    head += ",\"service_id\":" + json_str(id.service_id);
+    head += ",\"source_node_id\":" + json_str(id.node_id);
+    if (!id.tenant_id.empty()) head += ",\"tenant_id\":" + json_str(id.tenant_id);
+
+    // No "meta": core reads the code's Meta from its registry.
+    head += ",\"redact\":" + g.redact_options(false);
+    head += ",\"detail\":" + fields_to_json(o.fields, code) + "}";
+    char* out = nullptr;
+    char* err = nullptr;
+    int32_t rc = fasten_row_build(head.c_str(), &out, &err);
+    const std::string row_json = take_core_str_(out);
+    std::string msg = take_core_str_(err);
+    if (rc == 0 && row_json.empty()) rc = kErrUnknown;
+    if (rc != 0) {
+        Meta m;
+        if (rc == kErrBadJson && !meta_of_(code, m)) {
             throw std::invalid_argument("fasten: unknown audit code: " + code);
         }
-        meta = it->second;
-    }
-
-    std::string rid = detail_::tl_request_id();
-    if (rid.empty()) rid = mint_id();
-    else if (!detail_::is_sentinel(rid)) g.boot_over = true;
-
-    Row row;
-    row.id             = "evt-" + detail_::mint_id_bytes(10);
-    row.origin_id      = row.id;
-    // Spec §2.1 / §8: the store allocates seq; emit() never makes one up.
-    row.monotonic_seq  = 0;
-    row.timestamp      = detail_::now_iso8601();
-    row.code           = code;
-    row.action         = meta.action;
-    row.severity       = detail_::sev_str(meta.severity);
-    row.service_id     = id.service_id;
-    row.source_node_id = id.node_id;
-    row.tenant_id      = id.tenant_id;
-    row.actor          = o.actor;
-    row.actor_kind     = o.actor_kind;
-    row.target         = o.target;
-    row.category       = meta.category;
-    row.domain         = meta.domain;
-    row.method         = o.method_val;
-    row.request_id     = rid;
-    row.pii_in_detail  = meta.pii_in_detail;
-
-    // For pii_in_detail codes only detail_passthrough_keys are kept, and
-    // those still go through the redactor.
-    if (meta.pii_in_detail) {
-        Fields kept;
-        for (const auto& k : meta.detail_passthrough_keys) {
-            auto it = o.fields.find(k);
-            if (it != o.fields.end()) kept[k] = it->second;
-        }
-        row.detail = detail_::redact(kept, code);
-        row.detail["_redacted"]      = kRedactReplacement;
-        row.detail["_pii_in_detail"] = "true";
-    } else {
-        row.detail = detail_::redact(o.fields, code);
+        if (msg.empty()) msg = "fasten_row_build failed";
+        if (rc == kErrBadJson) throw std::invalid_argument("fasten: emit: " + msg);
+        throw std::runtime_error("fasten: emit: " + msg);
     }
 
     // NDJSON audit line on stdout, or Config::output: the row's JSON with
     // "shape" first.
-    write_stdout_line_("{\"shape\":\"audit\"," + row.to_json().substr(1));
-    return row;
+    write_stdout_line_("{\"shape\":\"audit\"," + row_json.substr(1));
+    return row_from_json_(row_json);
 }
 
 }  // namespace detail_
@@ -2108,65 +2493,62 @@ inline Row emit(const std::string& code, Opts&&... opts) {
     Row row = detail_::make_row_(code, o);
     const std::string strategy = g.strategy();
 
-    {
-        std::shared_ptr<detail_::CFastenDrainer> drainer_copy;
+    // A queue that has closed takes no row (a re-init or shutdown stopped
+    // it): the current queue is tried, else the row is stored below.
+    bool queued = false;
+    if (strategy == "queue") {
+        std::shared_ptr<detail_::Queue> q;
         {
             std::lock_guard<std::mutex> lk(g.drainer_mu);
-            drainer_copy = g.drainer;
+            q = g.drainer;
         }
-        // A row the drainer refuses (a re-init stopped it) is stored below.
-        const bool offered = drainer_copy && strategy == "queue";
-        const bool queued  = offered && drainer_copy->put(row);
-        if (!queued) {
-            std::function<void(const Row&)> sink_copy;
-            {
+        while (q && !queued) {
+            queued = q->put(row);
+            if (queued) break;
+            std::lock_guard<std::mutex> lk(g.drainer_mu);
+            q = g.drainer == q ? nullptr : g.drainer;
+        }
+    }
+    if (!queued) {
+        std::function<void(const Row&)> sink_copy;
+        {
+            std::lock_guard<std::mutex> lk(g.sink_mu);
+            sink_copy = g.audit_sink;
+            if (sink_copy) ++g.sink_calls;
+        }
+        // Ends the counted call however the sink returns.
+        struct SinkCall {
+            detail_::Globals& g;
+            bool active;
+            ~SinkCall() {
+                if (!active) return;
                 std::lock_guard<std::mutex> lk(g.sink_mu);
-                sink_copy = g.audit_sink;
-                if (sink_copy) ++g.sink_calls;
+                if (--g.sink_calls == 0) g.sink_idle.notify_all();
             }
-            // Ends the counted call however the sink returns.
-            struct SinkCall {
-                detail_::Globals& g;
-                bool active;
-                ~SinkCall() {
-                    if (!active) return;
-                    std::lock_guard<std::mutex> lk(g.sink_mu);
-                    if (--g.sink_calls == 0) g.sink_idle.notify_all();
+        } call{g, static_cast<bool>(sink_copy)};
+        if (sink_copy) {
+            if (strategy == "raise") {
+                try {
+                    sink_copy(row);
+                } catch (const std::exception& e) {
+                    throw AuditStoreError(e.what());
+                } catch (...) {
+                    throw AuditStoreError("unknown exception");
                 }
-            } call{g, static_cast<bool>(sink_copy)};
-            if (sink_copy) {
-                if (strategy == "raise") {
-                    try {
-                        sink_copy(row);
-                    } catch (const std::exception& e) {
-                        throw AuditStoreError(e.what());
-                    } catch (...) {
-                        throw AuditStoreError("unknown exception");
-                    }
-                } else {
-                    // Queue mode with no drainer (sink registered after
-                    // init()), or the drainer refused the row: call the
-                    // sink here and report failures as sys events.
-                    try {
-                        sink_copy(row);
-                        if (offered) {
-                            // Follows the abandoned event.
-                            detail_::drainer_sys_log("info",
-                                "audit_drain_stored_inline",
-                                {{"row_id", row.id}});
-                        }
-                    } catch (const std::exception& e) {
-                        // The first line of the store's error is logged.
-                        detail_::drainer_sys_log("error",
-                            "audit_sync_fallback_failed",
-                            {{"error", detail_::first_line_(e.what())},
-                             {"row_id", row.id}});
-                    } catch (...) {
-                        detail_::drainer_sys_log("error",
-                            "audit_sync_fallback_failed",
-                            {{"error", "unknown exception"},
-                             {"row_id", row.id}});
-                    }
+            } else {
+                // Queue mode with no queue (no sink at init(), or the
+                // queue stopped): there is no queue to report a failure,
+                // so it is reported here (spec drainer-conformance V-9),
+                // with the error types the queue's events name: a store's
+                // message can quote row values.
+                try {
+                    sink_copy(row);
+                } catch (const InsertRejected&) {
+                    detail_::drainer_sys_log("error", "audit_sync_fallback_failed",
+                        {{"error_type", "RowRejected"}, {"row_id", row.id}});
+                } catch (...) {
+                    detail_::drainer_sys_log("error", "audit_sync_fallback_failed",
+                        {{"error_type", "Store"}, {"row_id", row.id}});
                 }
             }
         }
@@ -2178,13 +2560,11 @@ inline Row emit(const std::string& code, Opts&&... opts) {
 // Codes whose rows may carry personal data in detail (spec §7):
 // pii_in_detail, or retention class short. Sorted.
 inline std::vector<std::string> pii_codes() {
-    std::vector<std::string> out;
-    for (const auto& kv : registry()) {
-        if (kv.second.pii_in_detail || kv.second.retention_class == Retention::Short)
-            out.push_back(kv.first);
-    }
-    std::sort(out.begin(), out.end());
-    return out;
+    char* out = nullptr;
+    char* err = nullptr;
+    fasten_registry_pii_codes(&out, &err);
+    detail_::take_core_str_(err);
+    return detail_::json_array_strings_(detail_::take_core_str_(out));
 }
 
 namespace detail_ {
@@ -2192,12 +2572,8 @@ namespace detail_ {
 inline void ensure_redaction_code_() {
     static std::mutex mu;
     std::lock_guard<std::mutex> lk(mu);
-    {
-        auto& g = globals();
-        std::lock_guard<std::mutex> rk(g.reg_mu);
-        if (g.registry.count(kAuditRowRedacted)) return;
-    }
     Meta m;
+    if (meta_of_(kAuditRowRedacted, m)) return;
     m.domain          = "fasten";
     m.category        = "retention";
     m.action          = "redact";
@@ -2278,10 +2654,15 @@ inline std::vector<Fields> query_api(
 // for query_syslog().
 namespace log {
 
+// The message, level and fields go to the redactor as one sys row, so the
+// size cap counts them together and, over it, the row keeps its envelope
+// (spec persistent-streams §1.3) and the marker its JSON types.
 inline void _write(const std::string& level, const std::string& event,
                    const Fields& fields)
 {
-    detail_::write_sys_line(std::cout, level, event, detail_::redact(fields));
+    std::vector<std::pair<std::string, std::string>> kv;
+    for (const auto& f : fields) kv.push_back({f.first, detail_::json_str(f.second)});
+    detail_::write_redacted_sys_(std::cout, level, event, kv);
 }
 
 inline void debug(const std::string& event, const Fields& f = {}) { _write("debug",    event, f); }
@@ -2294,13 +2675,13 @@ inline void error(const std::string& event, const Fields& f = {}) { _write("erro
 namespace scheduler {
 
 // Scope for one scheduled job run, with request id run_id or a new
-// "sched-<hex>" id (spec §7).
+// "sched-<service_id>-<12 hex>" sentinel (spec persistent-streams §7).
 //
 //   auto scope = fasten::scheduler::job_run();
 //   fasten::emit("JOB_STARTED", ...);
 inline RequestScope job_run(const std::string& run_id = "") {
     std::string rid = run_id.empty()
-        ? "sched-" + detail_::mint_id_bytes(6)
+        ? detail_::mint_sentinel("sched", detail_::globals().identity().service_id)
         : run_id;
     return RequestScope(std::move(rid));
 }

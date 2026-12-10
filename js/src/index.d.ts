@@ -39,6 +39,12 @@ export interface Meta {
 	declaredUnused?: boolean;
 }
 
+/**
+ * Codes are checked by fasten-core: UPPER_SNAKE_CASE keys, `id` and
+ * `domain` matching, `severity` and `retentionClass` in the spec's sets,
+ * fields of the right type, no duplicate. Throws AuditCatalogError with the
+ * FastenErrorCode as `code`; a batch with any code refused registers none.
+ */
 export function register(domain: Domain, codes: Record<string, Meta>): void;
 export function metaOf(code: string): Meta | undefined;
 /** Codes that declare piiInDetail or are classified SHORT, sorted. */
@@ -55,7 +61,7 @@ export interface Row {
 	id: string; // evt-<20 hex chars>
 	origin_id: string; // dedup key for replication
 	monotonic_seq: number;
-	timestamp: string; // ISO-8601 UTC
+	timestamp: string; // ISO-8601 UTC, microseconds
 	code: string;
 	action: string;
 	severity: Severity;
@@ -77,8 +83,9 @@ export interface Row {
 	detail: Record<string, unknown> | null;
 	pii_in_detail?: boolean;
 	shipped_at?: string | null;
-	// Set when a store sealed the row (spec §1.4): "2", the previous row's
-	// hash or "genesis", the row hash, and the detail salt and commitment.
+	// emit() returns empty prev_hash and hash. Set when a store sealed the
+	// row (spec §1.4): "2", the previous row's hash or "genesis", the row
+	// hash, and the detail salt and commitment.
 	canonical_form_id?: string;
 	prev_hash?: string;
 	hash?: string;
@@ -133,6 +140,10 @@ export interface InitOptions {
 	 * without a syslog store.
 	 */
 	retentionSyslog?: string;
+	/**
+	 * Keys redacted beside the defaults. When unset or empty, read from
+	 * FASTEN_REDACT_KEYS (comma-separated).
+	 */
 	extraRedactKeys?: string[];
 	/** Replaces redacted values. Also read from FASTEN_REDACT_REPLACEMENT. */
 	redactReplacement?: string | null;
@@ -174,12 +185,18 @@ export interface EmitInput {
 	target: string;
 	actor?: string;
 	actorKind?: ActorKind;
-	detail?: Record<string, unknown>;
+	/** null or absent is {}. */
+	detail?: Record<string, unknown> | null;
 	severity?: Severity;
+	/** Empty or absent is "sdk". */
 	method?: Method;
 }
 
 /**
+ * fasten-core builds the row: a new id, the time now, the detail redacted
+ * with its keys sorted, over the size cap the truncation marker, and for a
+ * piiInDetail code only its passthrough keys.
+ *
  * Returns the row. In raise mode it returns what the store's insert()
  * returned when that is a row with the same id (the sealed row, when the
  * store seals), else the row as built; with a store whose `insert` returns a
@@ -187,8 +204,10 @@ export interface EmitInput {
  * it returns the unsealed row at once.
  *
  * Throws ChainError, in both modes and before anything is written, for a
- * `target` that is not a string, or a row field that is not a string or
- * holds an unpaired surrogate.
+ * `target` that is not a string, a row field that is not a string or holds
+ * an unpaired surrogate, a severity outside the spec's set, or a detail that
+ * is not an object. A detail JSON cannot write (a cycle) is stored as the
+ * unredactable marker.
  */
 export function emit(input: EmitInput): Row | Promise<Row>;
 
@@ -333,8 +352,18 @@ export class AuditRowRejectedError extends Error {
 }
 
 /**
- * A row could not be sealed for a reason other than its content (the random
- * source, a malformed stored prev hash). The drainer retries it.
+ * An error fasten-core returned, with its FastenErrorCode as `code`: the
+ * bundled stores throw it where no other error class fits, and verifyChain
+ * for a failure in fasten-core.
+ */
+export class CoreError extends Error {
+	readonly code: number;
+}
+
+/**
+ * For a store of your own: a row could not be sealed for a reason other than
+ * its content (the random source, a malformed stored prev hash). The bundled
+ * stores do not throw it. The drainer retries it.
  */
 export class AuditSealError extends Error {
 	constructor(cause: unknown);
@@ -342,9 +371,10 @@ export class AuditSealError extends Error {
 }
 
 /**
- * The store's COMMIT failed and the row could not be read back, so whether
- * it is stored is unknown. Storing it again under the same id is safe; a
- * new emit() could store it twice. The drainer retries it.
+ * For a store of your own: its COMMIT failed and the row could not be read
+ * back, so whether it is stored is unknown. Storing it again under the same
+ * id is safe; a new emit() could store it twice. The bundled stores do not
+ * throw it. The drainer retries it.
  */
 export class AuditOutcomeUnknownError extends Error {
 	constructor(id: string, cause: unknown);
@@ -364,6 +394,12 @@ export interface QueueStats {
 	dead_letter_depth: number;
 	// emit() never blocks; capacity only sets the warning thresholds.
 	capacity_semantics: "warn_only";
+	/** Rows reported with audit_drain_lost_at_stop. */
+	lost_total: number;
+	/** Rows dead-lettered or lost at stop. */
+	unstored_total: number;
+	/** Sys events the queue dropped while none were taken. */
+	events_dropped: number;
 }
 
 // Returns null in raise mode (no drainer running).
@@ -434,6 +470,15 @@ export interface Filter {
 	afterSeq?: number;
 }
 
+/**
+ * Seals the row the engine handed to insert(), in fasten-core: that row at
+ * `monotonicSeq`, sealed after `prevHash` (the hash of the node's last sealed
+ * row, or "genesis"), with canonical_form_id, prev_hash, a detail salt and
+ * commitment, and hash set. It seals only that row. Throws ChainError for a
+ * row fasten-core cannot seal.
+ */
+export type RowSealer = (prevHash: string, monotonicSeq: number) => Row;
+
 export interface AuditRepository {
 	/**
 	 * Store the row, synchronously or with a promise. The engine uses the
@@ -441,9 +486,13 @@ export interface AuditRepository {
 	 * in raise mode returns it, and when it has a non-empty `hash` the
 	 * engine writes it to stdout a second time (spec §8). Anything else
 	 * (undefined, another id) is ignored and the row given is used.
+	 *
+	 * The engine passes `seal`, bound to `row`: a store that seals calls it
+	 * with the node's last sealed hash and the seq it allocated, inside its
+	 * insert transaction, and stores the row fasten-core sealed.
 	 */
 	// biome-ignore lint/suspicious/noConfusingVoidType: insert() may return nothing
-	insert(row: Row): Row | void | Promise<Row | void>;
+	insert(row: Row, seal: RowSealer): Row | void | Promise<Row | void>;
 	/**
 	 * True when insert() seals rows into the chain (spec §2.1). Such a store
 	 * returns the sealed row; if it does not, the engine logs
@@ -587,7 +636,7 @@ export interface ReplicationStore {
 
 // --- Hash chain (spec/chain-replication.md) ------------------------------
 
-/** Form stamped by seal(), "2" in this release. */
+/** Form fasten-core stamps on a sealed row, "2" in this release. */
 export const CURRENT_CANONICAL_FORM_ID: string;
 /** prev_hash of a node's first sealed row. */
 export const GENESIS: "genesis";
@@ -596,7 +645,7 @@ export const GENESIS: "genesis";
  * Input the chain functions cannot read: text that is not JSON (or nested
  * deeper than 128), a row that is not an object, a row field that is not a
  * string or holds an unpaired surrogate, a missing or bad monotonic_seq, a
- * circular value or one JSON cannot hold, a bad prevHash given to seal(), a
+ * circular value or one JSON cannot hold, a row fasten-core cannot seal, a
  * stored row a store cannot read back, and a row emit() cannot build.
  */
 export class ChainError extends Error {
@@ -662,7 +711,8 @@ export type ChainRowInput = Partial<ChainRow> | Row | string;
 export interface ChainVerifyResult {
 	/**
 	 * No break found in what was checked: sealedRows rows and
-	 * checkpointsChecked checkpoints. Also true when nothing was checked.
+	 * checkpointsChecked checkpoints. A node with rows but no sealed row is
+	 * a break unless `partial` is set. Also true for no rows.
 	 */
 	ok: boolean;
 	/** Rows passed in, repeats and unsealed rows included. */
@@ -685,27 +735,6 @@ export interface VerifyOptions {
 
 /** Python's json.loads: numbers keep their token, NaN and Infinity parse. */
 export function parseJson(text: string): JsonValue;
-/** CPython's json.dumps(v, sort_keys=True, separators=(",", ":")). */
-export function canonicalJSON(value: unknown): string;
-/** sha256(salt + canonical JSON of detail) as hex (spec §1.4). */
-export function detailCommitment(salt: string, detail: unknown): string;
-/**
- * A copy of row sealed after prevHash ("genesis" or 64 lowercase hex), at
- * the monotonic_seq it carries. The copy carries every hashed field as it
- * was hashed. Throws ChainError for a bad prevHash or a row toChainRow
- * cannot read.
- */
-export function seal<T extends { monotonic_seq: number | bigint }>(
-	prevHash: string,
-	row: T,
-): T & {
-	wire_version: string;
-	canonical_form_id: string;
-	prev_hash: string;
-	hash: string;
-	detail_salt: string;
-	detail_commitment: string;
-};
 /** Read a wire-format row or JSON line. Throws ChainError. */
 export function toChainRow(input: ChainRowInput): ChainRow;
 /**
@@ -715,7 +744,10 @@ export function toChainRow(input: ChainRowInput): ChainRow;
  * node's chain, the start of a chain deleted (it looks like a purge), or a
  * whole chain sealed again from genesis.
  *
- * Throws ChainError for a row toChainRow cannot read, naming its index.
+ * Verification runs in fasten-core, through the native addon, which it
+ * loads on first use. Throws ChainError for a row toChainRow cannot read,
+ * naming its index, or a checkpoint fasten-core cannot read, CoreError for
+ * another failure in fasten-core, and an Error when the addon is missing.
  */
 export function verifyChain(
 	rows: Iterable<ChainRowInput>,
@@ -835,13 +867,11 @@ declare const _default: {
 	AuditRowRejectedError: typeof AuditRowRejectedError;
 	AuditSealError: typeof AuditSealError;
 	ChainError: typeof ChainError;
+	CoreError: typeof CoreError;
 	CURRENT_CANONICAL_FORM_ID: typeof CURRENT_CANONICAL_FORM_ID;
 	GENESIS: typeof GENESIS;
 	JsonNumber: typeof JsonNumber;
-	canonicalJSON: typeof canonicalJSON;
-	detailCommitment: typeof detailCommitment;
 	parseJson: typeof parseJson;
-	seal: typeof seal;
 	toChainRow: typeof toChainRow;
 	verifyChain: typeof verifyChain;
 	Checkpoint: typeof Checkpoint;

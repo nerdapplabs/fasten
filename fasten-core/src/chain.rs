@@ -41,6 +41,10 @@ pub const GENESIS: &str = "genesis";
 /// Nesting allowed in parsed JSON, the same as `serde_json`'s limit.
 const MAX_DEPTH: usize = 128;
 
+/// Nesting allowed in a sealed row read back: its detail as deep as
+/// [`MAX_DEPTH`] allows on its own.
+const ROW_DEPTH: usize = MAX_DEPTH + 1;
+
 #[derive(Debug, Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ChainError {
@@ -94,6 +98,16 @@ impl JsonString {
             }
             Some(code)
         })
+    }
+
+    /// The first `n` code points, an unpaired surrogate counted as one.
+    #[must_use]
+    pub fn prefix(&self, n: usize) -> JsonString {
+        let mut out = JsonString::default();
+        for code in self.code_points().take(n) {
+            out.push_code(code);
+        }
+        out
     }
 
     fn push_str(&mut self, s: &str) {
@@ -175,7 +189,7 @@ impl Json {
     /// keeps its last value, an unpaired `\u` surrogate escape is kept, and
     /// `NaN`, `Infinity` and `-Infinity` are numbers.
     pub fn parse(text: &str) -> Result<Json, ChainError> {
-        let mut p = Parser { src: text, pos: 0 };
+        let mut p = Parser::new(text, MAX_DEPTH);
         let value = p.value(0)?;
         p.skip_ws();
         if p.pos != text.len() {
@@ -184,11 +198,36 @@ impl Json {
         Ok(value)
     }
 
-    /// Parse a JSON array of values, such as a batch of rows, as [`Json::parse`]
-    /// does, with each item nested no deeper than it may be on its own: a row
-    /// that seals on its own then verifies in a batch.
+    /// Parse a row's detail as it is parsed inside its row, one level
+    /// down: a detail this takes keeps its row within the nesting limit.
+    pub fn parse_detail(text: &str) -> Result<Json, ChainError> {
+        let mut p = Parser::new(text, MAX_DEPTH);
+        let value = p.value(1)?;
+        p.skip_ws();
+        if p.pos != text.len() {
+            return Err(p.err("trailing characters"));
+        }
+        Ok(value)
+    }
+
+    /// Parse a sealed row as [`Json::parse`] does, with its detail nested as
+    /// deep as [`Json::parse`] takes on its own: one level more than a row
+    /// [`ChainRow::from_json`] takes, so a stored or shipped row whose detail
+    /// [`ChainRow::from_row`] reads also verifies and ingests.
+    pub fn parse_row(text: &str) -> Result<Json, ChainError> {
+        let mut p = Parser::new(text, ROW_DEPTH);
+        let value = p.value(0)?;
+        p.skip_ws();
+        if p.pos != text.len() {
+            return Err(p.err("trailing characters"));
+        }
+        Ok(value)
+    }
+
+    /// Parse a JSON array of rows, each as [`Json::parse_row`] parses one on
+    /// its own: a row that reads on its own also verifies in a batch.
     pub fn parse_list(text: &str) -> Result<Vec<Json>, ChainError> {
-        let mut p = Parser { src: text, pos: 0 };
+        let mut p = Parser::new(text, ROW_DEPTH);
         p.skip_ws();
         if p.peek() != Some(b'[') {
             return Err(p.err("expected a JSON array"));
@@ -199,6 +238,61 @@ impl Json {
             return Err(p.err("trailing characters"));
         }
         Ok(items)
+    }
+
+    /// The members of the JSON object `text`, each as its text in `text`:
+    /// the whole `"key": value` member, and the value alone. Parsed as
+    /// [`Json::parse`] parses, except that a repeated key is an error, as
+    /// `serde` refuses one in a row, and a value is checked to be well formed
+    /// at any depth, so one nested past [`Json::parse`]'s limit is left for
+    /// its reader to refuse or not. Text that is not an object is an error.
+    pub fn object_members(text: &str) -> Result<BTreeMap<JsonString, (&str, &str)>, ChainError> {
+        let mut p = Parser::new(text, MAX_DEPTH);
+        p.skip_ws();
+        if p.peek() != Some(b'{') {
+            return Err(p.err("expected a JSON object"));
+        }
+        p.pos += 1;
+        let mut members = BTreeMap::new();
+        p.skip_ws();
+        if p.peek() == Some(b'}') {
+            p.pos += 1;
+        } else {
+            loop {
+                p.skip_ws();
+                if p.peek() != Some(b'"') {
+                    return Err(p.err("expected an object key"));
+                }
+                let start = p.pos;
+                let key = p.string()?;
+                p.skip_ws();
+                if p.peek() != Some(b':') {
+                    return Err(p.err("expected ':'"));
+                }
+                p.pos += 1;
+                p.skip_ws();
+                let value = p.pos;
+                p.skip()?;
+                if members.insert(key, (&text[start..p.pos], &text[value..p.pos])).is_some() {
+                    p.pos = start;
+                    return Err(p.err("duplicate object key"));
+                }
+                p.skip_ws();
+                match p.peek() {
+                    Some(b',') => p.pos += 1,
+                    Some(b'}') => {
+                        p.pos += 1;
+                        break;
+                    }
+                    _ => return Err(p.err("expected ',' or '}'")),
+                }
+            }
+        }
+        p.skip_ws();
+        if p.pos != text.len() {
+            return Err(p.err("trailing characters"));
+        }
+        Ok(members)
     }
 
     /// The value for `key` when this is an object that has it.
@@ -224,6 +318,17 @@ impl Json {
             _ => None,
         }
     }
+
+    /// Whether every number in the value is one `serde` reads: not `NaN`,
+    /// `Infinity` or past the f64 range.
+    pub fn is_finite(&self) -> bool {
+        match self {
+            Json::Number(tok) => tok.parse::<f64>().is_ok_and(f64::is_finite),
+            Json::Array(items) => items.iter().all(Json::is_finite),
+            Json::Object(map) => map.values().all(Json::is_finite),
+            Json::Null | Json::Bool(_) | Json::String(_) => true,
+        }
+    }
 }
 
 /// Numbers take the text `serde_json` writes for them, which is also what the
@@ -246,9 +351,14 @@ impl From<&serde_json::Value> for Json {
 struct Parser<'a> {
     src: &'a str,
     pos: usize,
+    max_depth: usize,
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
+    fn new(src: &'a str, max_depth: usize) -> Self {
+        Self { src, pos: 0, max_depth }
+    }
+
     fn err(&self, what: &'static str) -> ChainError {
         ChainError::Json { at: self.pos, what }
     }
@@ -264,7 +374,7 @@ impl Parser<'_> {
     }
 
     fn value(&mut self, depth: usize) -> Result<Json, ChainError> {
-        if depth > MAX_DEPTH {
+        if depth > self.max_depth {
             return Err(self.err("nested too deeply"));
         }
         self.skip_ws();
@@ -284,6 +394,69 @@ impl Parser<'_> {
             Some(_) => Err(self.err("unexpected character")),
             None => Err(self.err("unexpected end")),
         }
+    }
+
+    /// Step over one value, checking it is well formed, without building it
+    /// and without a depth limit: the open containers are kept on a heap
+    /// stack, not the call stack.
+    fn skip(&mut self) -> Result<(), ChainError> {
+        let mut open: Vec<u8> = Vec::new();
+        loop {
+            self.skip_ws();
+            match self.peek() {
+                Some(c @ (b'{' | b'[')) => {
+                    let close = if c == b'{' { b'}' } else { b']' };
+                    self.pos += 1;
+                    self.skip_ws();
+                    if self.peek() == Some(close) {
+                        self.pos += 1;
+                    } else {
+                        open.push(close);
+                        if close == b'}' {
+                            self.key()?;
+                        }
+                        continue;
+                    }
+                }
+                _ => {
+                    self.value(0)?;
+                }
+            }
+            loop {
+                let Some(&close) = open.last() else { return Ok(()) };
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => {
+                        self.pos += 1;
+                        if close == b'}' {
+                            self.key()?;
+                        }
+                        break;
+                    }
+                    Some(c) if c == close => {
+                        self.pos += 1;
+                        open.pop();
+                    }
+                    _ if close == b'}' => return Err(self.err("expected ',' or '}'")),
+                    _ => return Err(self.err("expected ',' or ']'")),
+                }
+            }
+        }
+    }
+
+    /// An object key and its `:`.
+    fn key(&mut self) -> Result<(), ChainError> {
+        self.skip_ws();
+        if self.peek() != Some(b'"') {
+            return Err(self.err("expected an object key"));
+        }
+        self.string()?;
+        self.skip_ws();
+        if self.peek() != Some(b':') {
+            return Err(self.err("expected ':'"));
+        }
+        self.pos += 1;
+        Ok(())
     }
 
     fn literal(&mut self, word: &str, value: Json) -> Result<Json, ChainError> {
@@ -470,15 +643,22 @@ struct Canon {
     py_numbers: bool,
     /// Write DEL (0x7f) as `\u007f`.
     escape_del: bool,
+    /// Write every character outside ' '..'~' as an escape.
+    ascii: bool,
 }
 
-const PY: Canon = Canon { py_numbers: true, escape_del: true };
+const PY: Canon = Canon { py_numbers: true, escape_del: true, ascii: true };
 // Numbers as stored, as Go hashed them before it matched CPython's rendering.
-const GO_NUMBERS: Canon = Canon { py_numbers: false, escape_del: true };
+const GO_NUMBERS: Canon = Canon { py_numbers: false, escape_del: true, ascii: true };
+// Numbers as stored and text as it is: what a store writes to `detail`.
+const STORED: Canon = Canon { py_numbers: false, escape_del: true, ascii: false };
 // DEL written raw, as Go hashed it before it escaped it, with numbers as stored.
-const GO_RAW_DEL: Canon = Canon { py_numbers: false, escape_del: false };
+const GO_RAW_DEL: Canon = Canon { py_numbers: false, escape_del: false, ascii: true };
 // DEL written raw with CPython's numbers, which Python's verifier accepts.
-const PY_RAW_DEL: Canon = Canon { py_numbers: true, escape_del: false };
+const PY_RAW_DEL: Canon = Canon { py_numbers: true, escape_del: false, ascii: true };
+// Numbers as stored and text as it is with DEL raw: what serde_json writes
+// for a string, so redacted text reads as it did through serde_json.
+const PLAIN: Canon = Canon { py_numbers: false, escape_del: false, ascii: false };
 
 impl Canon {
     fn render(self, v: &Json) -> String {
@@ -520,9 +700,10 @@ impl Canon {
         }
     }
 
-    // A string as CPython writes it with ensure_ascii: short escapes where it
-    // has them, and \uXXXX (UTF-16 units) for everything outside ' '..'~'.
-    // An unpaired surrogate is written as its own \uXXXX.
+    // A string as CPython writes it: short escapes where it has them, and
+    // \uXXXX (UTF-16 units) for the rest outside ' '..'~', which with `ascii`
+    // (ensure_ascii) is all of it and without it only control characters,
+    // DEL when escaped, and an unpaired surrogate, always its own \uXXXX.
     fn write_str(self, s: &JsonString, out: &mut String) {
         out.push('"');
         for code in s.code_points() {
@@ -537,6 +718,10 @@ impl Canon {
                 0x7f if !self.escape_del => out.push('\u{7f}'),
                 // Writing to a String cannot fail.
                 0x20..=0x7e => out.push(char::from_u32(code).unwrap_or(' ')),
+                // A surrogate here is unpaired and has no char: it stays escaped.
+                0x80.. if !self.ascii && !(0xd800..=0xdfff).contains(&code) => {
+                    out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                }
                 0x10000.. => {
                     let v = code - 0x10000;
                     let _ = write!(out, "\\u{:04x}\\u{:04x}", 0xd800 + (v >> 10), 0xdc00 + (v & 0x3ff));
@@ -548,6 +733,22 @@ impl Canon {
         }
         out.push('"');
     }
+}
+
+/// `v` as a store writes it to the `detail` column: sorted keys, no
+/// whitespace, each number token as it is held and non-ASCII text as it is,
+/// so a search matches it. Control characters, DEL and an unpaired surrogate
+/// are escaped. Parsing the text gives `v` back.
+pub fn stored_json(v: &Json) -> String {
+    STORED.render(v)
+}
+
+/// `v` as redaction writes it: sorted keys, no whitespace, each number
+/// token as it is held and text as it is. Only `"`, `\`, control
+/// characters and an unpaired surrogate are escaped, as `serde_json` escapes
+/// a string. Parsing the text gives `v` back.
+pub fn plain_json(v: &Json) -> String {
+    PLAIN.render(v)
 }
 
 /// Canonical JSON of `v`: sorted keys, no whitespace, non-ASCII and DEL
@@ -803,9 +1004,11 @@ impl ChainRow {
 
     /// Build from a row as a store read it and the text of its `detail`
     /// column. Every field but `detail` comes from `row`; `detail` is parsed
-    /// from `detail_text`, so its number tokens and strings are the ones
-    /// that were hashed. This is how the stores build the rows `chain_rows`
-    /// returns.
+    /// from `detail_text` as [`Json::parse`] parses it, so its number tokens
+    /// and strings are the ones that were hashed. A stored detail one level
+    /// deeper than an insert writes reads back, so a row stored that way,
+    /// sealed elsewhere or by an older writer, ships and verifies. This is
+    /// how the stores build the rows `chain_rows` returns.
     pub fn from_row(row: &Row, detail_text: &str) -> Result<Self, ChainError> {
         let mut out = Self::from(row);
         out.detail = Json::parse(detail_text)?;
@@ -1112,8 +1315,9 @@ pub fn seal_row(prev_hash: &str, row: &Row) -> Result<Row, ChainError> {
 /// Result of [`verify_chain`].
 ///
 /// `ok` says no break was found among the rows given. It is also true for
-/// no rows, and for rows that were never sealed, so read `sealed_rows` with
-/// it: `ok` with `sealed_rows == 0` means nothing was checked.
+/// no rows. A node with rows but no sealed row is a break, unless the
+/// verify is partial: `ok` with `sealed_rows == 0` then means nothing was
+/// checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ChainVerifyResult {
@@ -1219,10 +1423,20 @@ fn row_break(row: &ChainRow) -> Option<String> {
     None
 }
 
+/// Why a node whose rows hold no sealed row does not verify.
+pub(crate) fn no_sealed_row(node: &str) -> String {
+    format!("node '{node}': no sealed row, so the chain covers none of its rows")
+}
+
 // The first break in one node's chain, sorted by monotonic_seq, as
-// (monotonic_seq, reason); None if the chain verifies.
-fn first_break(sorted: &[&ChainRow]) -> Option<(u64, String)> {
+// (monotonic_seq, reason); None if the chain verifies. With `whole`, the
+// rows are the node's whole chain, so holding no sealed row is a break at
+// the lowest seq; a page or a window may sit wholly below the first one.
+fn first_break(sorted: &[&ChainRow], whole: bool) -> Option<(u64, String)> {
     let first_sealed = sorted.iter().filter(|r| !r.hash.is_empty()).map(|r| r.monotonic_seq).min();
+    if first_sealed.is_none() && whole {
+        return sorted.first().map(|r| (r.monotonic_seq, no_sealed_row(&r.source_node_id)));
+    }
     let mut seen: HashMap<u64, &str> = HashMap::new();
     for (i, row) in sorted.iter().enumerate() {
         let seq = row.monotonic_seq;
@@ -1278,11 +1492,13 @@ fn first_break(sorted: &[&ChainRow]) -> Option<(u64, String)> {
 /// - An unsealed row (empty `hash`) is skipped below its node's first sealed
 ///   seq and breaks the chain at or above it. A sealed row right after an
 ///   unsealed one must link to "genesis".
+/// - A node with rows but no sealed row breaks at its lowest seq: the chain
+///   covers none of its rows.
 /// - A row with an unknown `canonical_form_id` breaks the chain.
 /// - With several nodes, `first_break_at` is the lowest seq at which any
 ///   breaks, and `first_break_node` the node it is on.
-/// - `ok` is true when there is nothing to check; `sealed_rows` says how
-///   many rows were.
+/// - `ok` is true for no rows; `sealed_rows` says how many rows were
+///   checked.
 pub fn verify_chain(rows: &[ChainRow]) -> ChainVerifyResult {
     verify_chain_with_checkpoints(rows, &[], CheckpointOptions::default())
 }
@@ -1293,7 +1509,9 @@ pub fn verify_chain(rows: &[ChainRow]) -> ChainVerifyResult {
 /// `opts.partial` is set, `rows` are taken as the whole chain: every
 /// checkpointed node must have rows, and no checkpoint may be below its
 /// node's oldest row or above its newest. Rows after a node's newest
-/// checkpoint are not covered by it. Under retention, pass only the
+/// checkpoint are not covered by it. With `opts.partial`, a node with no
+/// sealed row among `rows` is not a break: they may be a page below its
+/// first sealed row. Under retention, pass only the
 /// checkpoints taken since the latest purge
 /// ([`crate::checkpoint::checkpoints_since`]): an older one below the purged
 /// rows fails. `first_break_at` is the lowest seq of any break; at one seq a
@@ -1334,7 +1552,7 @@ pub fn verify_chain_with_checkpoints(
     for (name, node) in &mut by_node {
         node.sort_by_key(|r| r.monotonic_seq);
         sealed_rows += node.iter().filter(|r| !r.hash.is_empty()).count();
-        let found = first_break(node).map(|(seq, reason)| Break { seq, node: (*name).to_string(), reason });
+        let found = first_break(node, !opts.partial).map(|(seq, reason)| Break { seq, node: (*name).to_string(), reason });
         lower(found, &mut first);
     }
     lower(dup, &mut first);

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub mod engine;
@@ -79,6 +79,10 @@ pub fn close(timeout: std::time::Duration) -> bool { DEFAULT.close(timeout) }
 
 /// Snapshot of the active drainer, or `None` when none is installed.
 pub fn queue_stats() -> Option<QueueStats> { DEFAULT.queue_stats() }
+
+/// Sys events the default engine's queue dropped once 10000 were waiting
+/// for its pump; None without a queue.
+pub fn queue_events_dropped() -> Option<u64> { DEFAULT.queue_events_dropped() }
 
 // ── FASTEN GENERATED ─ source: spec/row-schema.json ─ run: python spec/codegen.py ──
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -414,16 +418,11 @@ impl Error {
     }
 }
 
-/// A copy of `row` at `monotonic_seq`, sealed after `prev_hash`: the hash of
-/// the node's last sealed row, or [`GENESIS`] when it has none. Chain fields
-/// `row` came with are replaced, the salt included.
-///
-/// For a custom [`AuditStore`] that seals: call it inside the insert
-/// transaction, after taking the per-node lock and reading the node's
-/// highest seq and its tip, and store the row it returns. The hash covers
-/// the timestamp at microsecond precision and `detail` as `serde_json`
-/// renders it, so store both that way.
-pub fn seal_row(prev_hash: &str, row: &Row, monotonic_seq: u64) -> Result<Row, Error> {
+/// A copy of `row` at `monotonic_seq`, sealed by fasten-core after
+/// `prev_hash`. Chain fields `row` came with are replaced, the salt
+/// included. Not public: a store gets a [`Sealer`] bound to the row it
+/// stores, so no caller can seal content of its choosing.
+pub(crate) fn seal_row(prev_hash: &str, row: &Row, monotonic_seq: u64) -> Result<Row, Error> {
     let mut core = engine::sdk_row_to_core(row);
     core.monotonic_seq = monotonic_seq;
     core.detail_salt = None;
@@ -439,48 +438,30 @@ pub fn seal_row(prev_hash: &str, row: &Row, monotonic_seq: u64) -> Result<Row, E
     })
 }
 
-pub(crate) fn registry() -> &'static RwLock<HashMap<String, Meta>> {
-    static REG: OnceLock<RwLock<HashMap<String, Meta>>> = OnceLock::new();
-    REG.get_or_init(|| RwLock::new(HashMap::new()))
+fn global_registry() -> std::sync::MutexGuard<'static, fasten_core::CodeRegistry> {
+    fasten_core::GLOBAL_REGISTRY.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Register a batch of codes for a domain.
-///
-/// The codes are validated by a fresh `fasten_core::catalog::CodeRegistry`
-/// so the rules live in one place, then added to this SDK's registry.
-/// Nothing is added if any code fails.
+/// Register a batch of codes for a domain in fasten-core's registry, which
+/// validates them. Nothing is added if any code fails. A warning for a code
+/// whose `pii_in_detail` forced its retention class goes to stderr.
 pub fn register<I>(domain: Domain, codes: I) -> Result<(), Error>
 where
     I: IntoIterator<Item = (String, Meta)>,
 {
-    use fasten_core::catalog::CodeRegistry as CoreReg;
-    let codes: Vec<(String, Meta)> = codes.into_iter().collect();
-
-    // A throw-away registry, so the global one in fasten-core is untouched.
-    let core_map: HashMap<String, fasten_core::catalog::Meta> =
-        codes.iter().map(|(id, m)| (id.clone(), to_core_meta(m))).collect();
-    CoreReg::new().register(&domain, core_map).map_err(map_core_catalog_err)?;
-
-    // Reject codes registered by earlier calls.
-    let mut guard = registry().write().expect("registry poisoned");
-    for (id, _) in &codes {
-        if guard.contains_key(id.as_str()) {
-            return Err(Error::DuplicateCode(id.clone()));
-        }
-    }
-
-    for (id, mut meta) in codes {
-        if meta.id.is_empty() { meta.id = id.clone(); }
-        if meta.pii_in_detail && meta.retention_class != RetentionClass::Short {
-            eprintln!(
-                "fasten: code {} has pii_in_detail=true; retention_class forced to SHORT (was {}).",
-                id, meta.retention_class
-            );
-            meta.retention_class = RetentionClass::Short;
-        }
-        guard.insert(id, meta);
-    }
+    let codes = codes.into_iter().map(|(id, m)| (id, to_core_meta(&m)));
+    let outcome = global_registry()
+        .register_from(&domain, codes, fasten_core::catalog::REGISTER_SOURCE)
+        .map_err(map_core_catalog_err)?;
+    log_catalog_warnings(&outcome.warnings);
     Ok(())
+}
+
+pub(crate) fn log_catalog_warnings(warnings: &[fasten_core::catalog::Warning]) {
+    use std::io::Write as _;
+    for w in warnings {
+        let _ = writeln!(std::io::stderr().lock(), "{}", w.message);
+    }
 }
 
 fn to_core_meta(m: &Meta) -> fasten_core::catalog::Meta {
@@ -500,6 +481,35 @@ fn to_core_meta(m: &Meta) -> fasten_core::catalog::Meta {
     }
 }
 
+fn from_core_meta(m: &fasten_core::catalog::Meta) -> Meta {
+    let severity = match m.severity.as_str() {
+        "debug" => Severity::Debug,
+        "warn" => Severity::Warn,
+        "error" => Severity::Error,
+        "critical" => Severity::Critical,
+        _ => Severity::Info,
+    };
+    let retention_class = match m.retention_class.as_str() {
+        "short" => RetentionClass::Short,
+        "long" => RetentionClass::Long,
+        _ => RetentionClass::Medium,
+    };
+    Meta {
+        id: m.id.clone(),
+        domain: m.domain.clone(),
+        category: m.category.clone(),
+        action: m.action.clone(),
+        severity,
+        description: m.description.clone(),
+        emitter: m.emitter.clone(),
+        retention_class,
+        high_volume: m.high_volume,
+        pii_in_detail: m.pii_in_detail,
+        detail_passthrough_keys: m.detail_passthrough_keys.clone(),
+        declared_unused: m.declared_unused,
+    }
+}
+
 fn map_core_catalog_err(e: fasten_core::error::Error) -> Error {
     use fasten_core::error::Error as CE;
     match e {
@@ -507,43 +517,26 @@ fn map_core_catalog_err(e: fasten_core::error::Error) -> Error {
         CE::IdMismatch { key, id } => Error::IdMismatch { key, got: id },
         CE::DomainMismatch { key, declared, registered } =>
             Error::DomainMismatch { code: key, got: declared, want: registered },
-        CE::DuplicateCode(k) => Error::DuplicateCode(k),
+        CE::DuplicateCode(k) | CE::DuplicateFrom(k, _) => Error::DuplicateCode(k),
         other => Error::YamlInvalid(other.to_string()),
     }
 }
 
 /// Look up Meta by code.
 pub fn meta_of(code: &str) -> Option<Meta> {
-    registry().read().expect("registry poisoned").get(code).cloned()
+    global_registry().meta_of(code).map(from_core_meta)
 }
 
 /// Codes whose rows may carry personal data: `pii_in_detail`, or retention
 /// class Short. Sorted.
 pub fn pii_codes() -> Vec<String> {
-    let guard = registry().read().expect("registry poisoned");
-    let mut out: Vec<String> = guard
-        .iter()
-        .filter(|(_, m)| m.pii_in_detail || m.retention_class == RetentionClass::Short)
-        .map(|(id, _)| id.clone())
-        .collect();
-    out.sort();
-    out
+    global_registry().pii_codes()
 }
 
 /// `id,domain,severity`, sorted, one per line. Used by the cross-language
 /// consistency check.
 pub fn dump() -> String {
-    let guard = registry().read().expect("registry poisoned");
-    // Sort by stringified severity so we don't need Ord on the codegen enum.
-    let mut rows: Vec<(String, Domain, String)> = guard
-        .values()
-        .map(|m| (m.id.clone(), m.domain.clone(), m.severity.to_string()))
-        .collect();
-    rows.sort();
-    rows.into_iter()
-        .map(|(id, dom, sev)| format!("{},{},{}", id, dom, sev))
-        .collect::<Vec<_>>()
-        .join("\n")
+    global_registry().dump()
 }
 
 // The request id lives in a thread-local, set by `with_request_id` for the
@@ -690,37 +683,80 @@ pub mod log {
     }
 }
 
-pub(crate) fn redact_value(
-    v: &serde_json::Value,
-    extra: Option<&[String]>,
-    replacement: Option<&str>,
-    numbers: bool,
-) -> serde_json::Value {
-    use fasten_core::redact::{Redactor, REDACTOR};
-    // An empty replacement means the built-in "***". Build a custom Redactor
-    // only when there are extra keys, a custom replacement or numbers to check.
-    let repl = replacement.unwrap_or("");
-    let has_extra = extra.is_some_and(|k| !k.is_empty());
-    if has_extra || !repl.is_empty() || numbers {
-        let refs: Vec<&str> = extra
-            .map(|k| k.iter().map(String::as_str).collect())
-            .unwrap_or_default();
-        Redactor::new(&refs, repl).with_check_numbers(numbers).redact_value(v)
-    } else {
-        REDACTOR.redact_value(v)
+fn redact_overrides(cfg: Option<&Config>, envelope: Option<&str>) -> String {
+    let mut o = serde_json::Map::new();
+    if let Some(c) = cfg {
+        if let Some(keys) = &c.extra_redact_keys {
+            o.insert("extra_keys".into(), keys.clone().into());
+        }
+        if let Some(r) = &c.redact_replacement {
+            o.insert("replacement".into(), r.clone().into());
+        }
+        if let Some(n) = c.redact_numbers {
+            o.insert("check_numbers".into(), n.into());
+        }
     }
+    if let Some(e) = envelope {
+        o.insert("envelope".into(), e.into());
+    }
+    serde_json::Value::Object(o).to_string()
 }
 
-fn redact_detail(
-    detail: HashMap<String, serde_json::Value>,
-    extra: Option<&[String]>,
-    replacement: Option<&str>,
-    numbers: bool,
-) -> HashMap<String, serde_json::Value> {
-    let v = serde_json::Value::Object(detail.into_iter().collect());
-    match redact_value(&v, extra, replacement, numbers) {
-        serde_json::Value::Object(map) => map.into_iter().collect(),
-        _ => unreachable!("redact_value on Object always returns Object"),
+/// fasten-core's redaction options for `cfg`, and `envelope` for a sys or
+/// api row. A config has the settings [`resolve_redaction`] gave it at
+/// init, so only a line written before init reads the environment.
+pub(crate) fn redact_options(cfg: Option<&Config>, envelope: Option<&str>) -> Result<String, Error> {
+    let overrides = redact_overrides(cfg, envelope);
+    match cfg {
+        Some(_) => fasten_core::redact::redact_config(Some(&overrides), &|_| None),
+        None => fasten_core::redact::redact_config_from_env(Some(&overrides)),
+    }
+    .map_err(|e| Error::InvalidConfig(e.to_string()))
+}
+
+/// Fill the redaction settings `cfg` leaves unset from the environment,
+/// as fasten-core resolves them, once at init.
+pub(crate) fn resolve_redaction(cfg: &mut Config) -> Result<(), Error> {
+    #[derive(serde::Deserialize)]
+    struct Resolved {
+        extra_keys: Vec<String>,
+        replacement: String,
+        check_numbers: bool,
+    }
+    let out = fasten_core::redact::redact_config_from_env(Some(&redact_overrides(Some(cfg), None)))
+        .map_err(|e| Error::InvalidConfig(e.to_string()))?;
+    let r: Resolved = serde_json::from_str(&out)?;
+    cfg.extra_redact_keys = Some(r.extra_keys);
+    cfg.redact_replacement = Some(r.replacement);
+    cfg.redact_numbers = Some(r.check_numbers);
+    Ok(())
+}
+
+/// Seals the row the engine handed to
+/// [`AuditStore::allocate_and_insert_originated`], in fasten-core. It seals
+/// only that row, so a store cannot mint a hash over content of its own.
+///
+/// ```compile_fail
+/// // Sealing is not public: there is no function that seals a row a caller hands it.
+/// let _ = fasten::seal_row;
+/// ```
+pub struct Sealer<'a> {
+    row: &'a Row,
+}
+
+impl<'a> Sealer<'a> {
+    pub(crate) fn new(row: &'a Row) -> Self {
+        Self { row }
+    }
+
+    /// The row at `monotonic_seq`, sealed after `prev_hash`: the hash of the
+    /// node's last sealed row, or [`GENESIS`] when it has none. It carries
+    /// the current `canonical_form_id`, `prev_hash`, a detail salt and
+    /// commitment, and its `hash`. The hash covers the timestamp at
+    /// microsecond precision and `detail` as `serde_json` renders it, so
+    /// store both that way.
+    pub fn seal(&self, prev_hash: &str, monotonic_seq: u64) -> Result<Row, Error> {
+        seal_row(prev_hash, self.row, monotonic_seq)
     }
 }
 
@@ -753,11 +789,13 @@ pub trait AuditStore: Send + Sync {
     /// is sealed.
     ///
     /// A store that seals does this for a row with `monotonic_seq` 0, in one
-    /// transaction (spec §2.1): takes the node's lock, allocates the seq,
-    /// reads the node's chain tip, seals the row (see [`seal_row`]) and
-    /// stores it. It returns the sealed row, which the engine then writes to
-    /// stdout as the row's second line. It must also return `true` from
-    /// `seals`.
+    /// transaction (spec §2.1): takes the node's lock, returns the stored row
+    /// when `row.id` is already stored, reads the node's highest seq
+    /// (counting unsealed rows) and the hash of its last sealed row
+    /// ([`GENESIS`] when there is none), calls `seal.seal(prev_hash, seq)`,
+    /// which fasten-core seals, and stores the row it returns. It returns
+    /// the sealed row, which the engine then writes to stdout as the row's
+    /// second line. It must also return `true` from `seals`.
     ///
     /// A row that arrives with a seq of its own is stored as given: unsealed
     /// unless it already carries a hash. An unsealed row at or above a
@@ -765,7 +803,7 @@ pub trait AuditStore: Send + Sync {
     /// mix the two on one node id.
     ///
     /// The default calls `insert` and returns the row unchanged.
-    fn allocate_and_insert_originated(&self, row: &Row) -> Result<Row, Error> {
+    fn allocate_and_insert_originated(&self, row: &Row, _seal: &Sealer<'_>) -> Result<Row, Error> {
         self.insert(row)?;
         Ok(row.clone())
     }
@@ -959,13 +997,15 @@ pub struct Config {
     pub service_id: String,
     pub node_id: String,
     pub tenant_id: Option<String>,
+    /// Extra key patterns to redact. None or empty takes the environment's
+    /// list at `init`, as fasten-core reads it (see the README).
     pub extra_redact_keys: Option<Vec<String>>,
-    /// Custom redaction replacement token (None means the built-in "***").
-    /// `config_from_env` reads it from FASTEN_REDACT_REPLACEMENT.
+    /// Custom redaction replacement token. None takes the environment's at
+    /// `init`, and without one the built-in "***".
     pub redact_replacement: Option<String>,
     /// Check numbers with no fractional part (integers and whole-number
     /// floats) against the card rule: a match becomes `"***CC***"`. None
-    /// reads `FASTEN_REDACT_NUMBERS` (1, true, yes or on); off by default.
+    /// takes the environment's setting at `init`; off by default.
     pub redact_numbers: Option<bool>,
     /// Receives each NDJSON line instead of stdout: audit rows and the sys
     /// and api lines written through fasten, one JSON object per call
@@ -1033,21 +1073,10 @@ pub fn config_from_env() -> Result<Config, Error> {
     if service_id.is_empty() || node_id.is_empty() {
         return Err(Error::NotInitialised);
     }
-    let extra = std::env::var("FASTEN_REDACT_KEYS").ok().map(|s| {
-        s.split(',')
-            .map(|x| x.trim().to_string())
-            .filter(|x| !x.is_empty())
-            .collect::<Vec<_>>()
-    });
-    let replacement = std::env::var("FASTEN_REDACT_REPLACEMENT")
-        .ok()
-        .filter(|s| !s.is_empty());
     Ok(Config {
         service_id,
         node_id,
         tenant_id: std::env::var("FASTEN_TENANT_ID").ok().filter(|s| !s.is_empty()),
-        extra_redact_keys: extra,
-        redact_replacement: replacement,
         retention_pii: std::env::var("FASTEN_RETENTION_PII").ok().filter(|s| !s.is_empty()),
         ..Default::default()
     })
@@ -1133,10 +1162,10 @@ impl EmitBuilder {
     }
 
     /// Build the row and send it to the configured store. In `queue` mode
-    /// it goes to the drainer; in `raise` mode it is inserted synchronously
-    /// and errors are wrapped in [`AuditStoreError`]. In `queue` mode, a row
-    /// the drainer can't take is inserted synchronously; if that fails,
-    /// `audit_sync_fallback_failed` is emitted and the row is still returned.
+    /// it goes to fasten-core's queue; in `raise` mode it is inserted
+    /// synchronously and errors are wrapped in [`AuditStoreError`]. In
+    /// `queue` mode, a row the queue can't take is inserted synchronously;
+    /// if that fails, a sys event reports it and the row is still returned.
     ///
     /// The row is written to stdout (`{"shape":"audit",...}`) in either
     /// mode before it goes to the store, unsealed. A store that seals rows
@@ -1168,28 +1197,7 @@ impl EmitBuilder {
             .as_deref()
             .unwrap_or("queue");
         if strategy == "queue" {
-            if let Some(d) = engine.active_drainer() {
-                let core_row = crate::engine::sdk_row_to_core(&row);
-                if !d.enqueue(core_row) {
-                    // The drainer is stopping (a re-init or shutdown), so
-                    // store the row here. With no store (a re-init to a
-                    // config without one) stdout has the row, as it does
-                    // on the no-store path.
-                    if let Some(s) = cfg.audit_store.as_ref() {
-                        return Ok(engine.store_inline(&**s, row));
-                    }
-                }
-            } else if let Some(s) = cfg.audit_store.as_ref() {
-                // No drainer installed; insert synchronously rather than
-                // drop the row.
-                return Ok(match crate::engine::store_row(&**s, &row, cfg.output.as_ref()) {
-                    Ok(stored) => stored,
-                    Err(e) => {
-                        engine.fallback_failed(&row, e);
-                        row
-                    }
-                });
-            }
+            return Ok(engine.submit_queued(&cfg, row));
         } else if let Some(s) = cfg.audit_store.as_ref() {
             return crate::engine::store_row(&**s, &row, cfg.output.as_ref())
                 .map_err(|e| AuditStoreError { source: e });
@@ -1198,66 +1206,28 @@ impl EmitBuilder {
     }
 
     pub(crate) fn build_row(self, cfg: &Config) -> Result<Row, Error> {
-        let meta = meta_of(&self.code).ok_or_else(|| Error::UnknownCode(self.code.clone()))?;
-        let hex = uuid::Uuid::new_v4().simple().to_string();
-        let id = format!("evt-{}", &hex[..20]);
-        let request_id = current_request_id().unwrap_or_else(mint_id);
-        let detail = if meta.pii_in_detail {
-            let passthrough: std::collections::HashSet<&str> =
-                meta.detail_passthrough_keys.iter().map(String::as_str).collect();
-            let kept: HashMap<String, serde_json::Value> = self
-                .detail
-                .into_iter()
-                .filter(|(k, _)| passthrough.contains(k.as_str()))
-                .collect();
-            let mut out = redact_detail(
-                kept,
-                cfg.extra_redact_keys.as_deref(),
-                cfg.redact_replacement.as_deref(),
-                cfg.redact_numbers == Some(true),
-            );
-            out.insert("_redacted".into(), serde_json::Value::String(REDACT_REPLACEMENT.into()));
-            out.insert("_pii_in_detail".into(), serde_json::Value::Bool(true));
-            out
-        } else {
-            redact_detail(
-                self.detail,
-                cfg.extra_redact_keys.as_deref(),
-                cfg.redact_replacement.as_deref(),
-                cfg.redact_numbers == Some(true),
-            )
-        };
-        let row = Row {
-            wire_version: "1".into(),
-            id: id.clone(),
-            origin_id: id,
-            // Spec §8: the store allocates the seq.
-            monotonic_seq: 0,
-            // Microseconds, the precision the stores keep (spec §4.3).
-            timestamp: chrono::SubsecRound::trunc_subsecs(Utc::now(), 6),
-            code: self.code,
-            action: meta.action,
-            severity: self.severity.unwrap_or(meta.severity),
-            service_id: cfg.service_id.clone(),
-            source_node_id: cfg.node_id.clone(),
-            tenant_id: cfg.tenant_id.clone(),
-            actor: self.actor,
-            actor_kind: self.actor_kind,
-            target: self.target,
-            category: meta.category,
-            domain: meta.domain,
-            method: self.method,
-            request_id,
-            detail,
-            pii_in_detail: meta.pii_in_detail,
-            prev_hash: String::new(),
-            hash: String::new(),
-            canonical_form_id: String::new(),
-            detail_salt: None,
-            detail_commitment: None,
-            shipped_at: None,
-        };
-        Ok(row)
+        let redact: serde_json::Value = serde_json::from_str(&redact_options(Some(cfg), None)?)?;
+        // fasten-core builds the row as every SDK does: the registered Meta,
+        // ids, timestamp, the PII passthrough and redaction.
+        let input = serde_json::json!({
+            "code": self.code,
+            "target": self.target,
+            "actor": self.actor,
+            "actor_kind": self.actor_kind,
+            "method": self.method,
+            "severity": self.severity.map(|s| s.to_string()),
+            "request_id": current_request_id(),
+            "service_id": cfg.service_id,
+            "source_node_id": cfg.node_id,
+            "tenant_id": cfg.tenant_id,
+            "redact": redact,
+            "detail": self.detail,
+        });
+        let built = fasten_core::row::build(&input.to_string()).map_err(|e| match e {
+            fasten_core::Error::UnknownCode(code) => Error::UnknownCode(code),
+            e => Error::InvalidConfig(format!("emit: {e}")),
+        })?;
+        parse_built_row(&built).map_err(|e| Error::InvalidConfig(format!("emit: {e}")))
     }
 
     /// Write `row` to stdout as an audit line. A row that cannot be
@@ -1302,6 +1272,22 @@ impl EmitBuilder {
 
 }
 
+/// The row fasten-core built, read a detail member at a time: serde's
+/// nesting limit counts from where it starts reading, and a detail as deep
+/// as fasten-core redacts is one level past it inside the row.
+pub(crate) fn parse_built_row(built: &str) -> Result<Row, Box<dyn std::error::Error>> {
+    use fasten_core::chain::Json;
+    let members = Json::object_members(built)?;
+    let mut fields: Vec<&str> = members.iter().filter(|(k, _)| **k != *"detail").map(|(_, (m, _))| *m).collect();
+    fields.push(r#""detail":{}"#);
+    let mut row: Row = serde_json::from_str(&format!("{{{}}}", fields.join(",")))?;
+    let detail = members.get("detail".as_bytes()).map_or("{}", |(_, v)| *v);
+    for (key, (_, value)) in Json::object_members(detail)? {
+        row.detail.insert(key.to_string_lossy(), serde_json::from_str(value)?);
+    }
+    Ok(row)
+}
+
 /// Query filter for reader implementations.
 #[derive(Debug, Default, Clone)]
 pub struct Filter {
@@ -1343,6 +1329,21 @@ mod tests {
             detail_passthrough_keys: Vec::new(),
             declared_unused: false,
         }
+    }
+
+    fn redact_detail(
+        detail: HashMap<String, serde_json::Value>,
+        extra: Option<&[String]>,
+        replacement: Option<&str>,
+        numbers: bool,
+    ) -> serde_json::Map<String, serde_json::Value> {
+        let cfg = Config {
+            extra_redact_keys: extra.map(<[String]>::to_vec),
+            redact_replacement: replacement.map(Into::into),
+            redact_numbers: Some(numbers),
+            ..Default::default()
+        };
+        engine::redact_map(detail.into_iter().collect(), Some(&cfg), "sys")
     }
 
     #[test]
@@ -1673,6 +1674,26 @@ mod tests {
         }
     }
 
+    /// A deeply nested detail never fails an emit: up to the depth
+    /// fasten-core redacts it is emitted as given, past it the detail is
+    /// the unredactable marker.
+    #[test]
+    fn deep_detail_is_emitted() {
+        register("deep".into(), [("DEEP_EVENT".into(), plain_meta("deep"))]).unwrap();
+        let cfg = Config { service_id: "svc-deep".into(), node_id: "n".into(), ..Default::default() };
+        let nested = |n: usize| (0..n).fold(serde_json::json!(1), |v, _| serde_json::json!({ "a": v }));
+        for n in [100, 125, 126] {
+            let detail = HashMap::from([("a".to_string(), nested(n))]);
+            let row = EmitBuilder::new("DEEP_EVENT", "t").detail(detail.clone()).build_row(&cfg).unwrap_or_else(|e| panic!("{n}: {e}"));
+            assert_eq!(row.detail, detail, "{n}");
+        }
+        for n in [127, 128, 200, 1000] {
+            let detail = HashMap::from([("a".to_string(), nested(n))]);
+            let row = EmitBuilder::new("DEEP_EVENT", "t").detail(detail).build_row(&cfg).unwrap_or_else(|e| panic!("{n}: {e}"));
+            assert_eq!(serde_json::to_value(&row.detail).unwrap(), serde_json::json!({"_redact_failed": true, "_summary": "<unredactable>"}), "{n}");
+        }
+    }
+
     fn sys_events(service_id: &str, event: &str) -> usize {
         engine::SYS_CAPTURE
             .lock()
@@ -1722,19 +1743,19 @@ mod tests {
 
     impl AuditStore for SealingStore {
         fn insert(&self, row: &Row) -> Result<(), Error> {
-            self.allocate_and_insert_originated(row).map(|_| ())
+            self.allocate_and_insert_originated(row, &Sealer::new(row)).map(|_| ())
         }
         fn seals(&self) -> bool {
             true
         }
-        fn allocate_and_insert_originated(&self, row: &Row) -> Result<Row, Error> {
+        fn allocate_and_insert_originated(&self, row: &Row, seal: &Sealer<'_>) -> Result<Row, Error> {
             let mut rows = self.rows.lock().unwrap();
             if let Some(stored) = rows.iter().find(|r| r.id == row.id) {
                 return Ok(stored.clone());
             }
-            // What the crate exports is enough to seal.
+            // The sealer the engine hands over is enough to seal.
             let prev = rows.last().map_or(GENESIS.to_string(), |r| r.hash.clone());
-            let sealed = seal_row(&prev, row, rows.len() as u64 + 1)?;
+            let sealed = seal.seal(&prev, rows.len() as u64 + 1)?;
             rows.push(sealed.clone());
             Ok(sealed)
         }
@@ -1829,7 +1850,7 @@ mod tests {
         assert!(verify_chain(&store.chain()).ok);
 
         // A row the stopped drainer refuses is stored inline and returned sealed.
-        e.active_drainer().unwrap().stop(Duration::from_secs(2));
+        e.active_queue().unwrap().close(Duration::from_secs(2));
         let inline = EmitBuilder::new("SEAL_QUEUE", "t").submit_to(&e).expect("submit");
         assert_eq!((inline.monotonic_seq, &inline.prev_hash), (2, &stored.hash));
         assert_eq!(audit_lines(&inline.id).len(), 2);
@@ -1863,17 +1884,17 @@ mod tests {
 
     impl AuditStore for Flaky {
         fn insert(&self, row: &Row) -> Result<(), Error> {
-            self.allocate_and_insert_originated(row).map(|_| ())
+            self.allocate_and_insert_originated(row, &Sealer::new(row)).map(|_| ())
         }
         fn seals(&self) -> bool {
             true
         }
-        fn allocate_and_insert_originated(&self, row: &Row) -> Result<Row, Error> {
+        fn allocate_and_insert_originated(&self, row: &Row, seal: &Sealer<'_>) -> Result<Row, Error> {
             use std::sync::atomic::Ordering::SeqCst;
             if self.fail.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok() {
                 return Err(Error::AuditStoreInsert("down".into()));
             }
-            self.store.allocate_and_insert_originated(row)
+            self.store.allocate_and_insert_originated(row, seal)
         }
     }
 
@@ -2003,7 +2024,8 @@ mod tests {
         e.reset_for_tests();
     }
 
-    // What a custom sealing store and its errors need is exported.
+    // What a custom sealing store and its errors need is exported; sealing
+    // itself is crate-internal, reached through the Sealer.
     #[test]
     fn row_default_and_chain_errors() {
         let row = Row { id: "evt-1".into(), code: "X".into(), ..Default::default() };
@@ -2381,6 +2403,18 @@ mod tests {
             .collect()
     }
 
+    /// `sys_lines`, once there is one, waiting up to 10 s.
+    fn wait_for_sys_lines(service_id: &str, event: &str) -> Vec<serde_json::Value> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let lines = sys_lines(service_id, event);
+            if !lines.is_empty() || std::time::Instant::now() > deadline {
+                return lines;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn queue_config(service_id: &str, store: Arc<dyn AuditStore>) -> Config {
         Config {
             service_id: service_id.into(),
@@ -2390,20 +2424,19 @@ mod tests {
         }
     }
 
-    // A row the stopped drainer refuses is stored inline.
+    // A row a closed queue refuses is stored inline, quietly.
     #[test]
     fn submit_stores_inline_when_drainer_stopped() {
         register("inline".into(), [("INLINE_EVENT".into(), plain_meta("inline"))]).unwrap();
         let store = Arc::new(IdStore::default());
         let e = Engine::new();
         e.init(queue_config("svc-inline", store.clone())).unwrap();
-        e.active_drainer().unwrap().stop(Duration::from_secs(2));
+        e.active_queue().unwrap().close(Duration::from_secs(2));
 
         let row = EmitBuilder::new("INLINE_EVENT", "t").submit_to(&e).expect("submit");
         assert_eq!(*store.ids.lock().unwrap(), vec![row.id.clone()]);
-        let lines = sys_lines("svc-inline", "audit_drain_stored_inline");
-        assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0]["row_id"], serde_json::json!(row.id));
+        assert!(sys_lines("svc-inline", "audit_sync_fallback_failed").is_empty());
+        assert!(!e.audit_degraded());
         e.reset_for_tests();
     }
 
@@ -2415,7 +2448,7 @@ mod tests {
         let store = Arc::new(IdStore { fail: true, ..Default::default() });
         let e = Engine::new();
         e.init(queue_config("svc-inline-fail", store)).unwrap();
-        e.active_drainer().unwrap().stop(Duration::from_secs(2));
+        e.active_queue().unwrap().close(Duration::from_secs(2));
 
         let row = EmitBuilder::new("INLINE_FAIL", "t").submit_to(&e).expect("submit");
         let lines = sys_lines("svc-inline-fail", "audit_sync_fallback_failed");
@@ -2463,6 +2496,70 @@ mod tests {
         e.reset_for_tests();
     }
 
+    // A row dead-lettered while close runs is not stored, so close is false.
+    #[test]
+    fn close_is_false_for_a_row_dead_lettered_while_it_runs() {
+        register("close_dead".into(), [("CLOSE_DEAD".into(), plain_meta("close_dead"))]).unwrap();
+        let store = Arc::new(IdStore { fail: true, ..Default::default() });
+        let e = Engine::new();
+        e.init(Config {
+            // The second, last attempt comes once close has begun.
+            queue_retry_initial: Some(Duration::from_millis(200)),
+            queue_retry_max: Some(Duration::from_millis(200)),
+            queue_drain_max_attempts: Some(2),
+            disable_queue_jitter: true,
+            ..queue_config("svc-close-dead", store)
+        })
+        .unwrap();
+        EmitBuilder::new("CLOSE_DEAD", "t").submit_to(&e).expect("submit");
+        assert!(!e.close(Duration::from_secs(2)));
+        e.reset_for_tests();
+    }
+
+    // A row a retiring queue dead-letters while close runs is not stored
+    // either, so close is false.
+    #[test]
+    fn close_is_false_for_a_row_a_retiring_queue_dead_letters() {
+        // Holds the first insert until opened, then fails it.
+        #[derive(Default)]
+        struct HeldFailure {
+            open: std::sync::Mutex<bool>,
+            open_cv: std::sync::Condvar,
+            started: std::sync::atomic::AtomicBool,
+        }
+        impl AuditStore for HeldFailure {
+            fn insert(&self, _row: &Row) -> Result<(), Error> {
+                self.started.store(true, std::sync::atomic::Ordering::SeqCst);
+                let mut open = self.open.lock().unwrap();
+                while !*open {
+                    open = self.open_cv.wait(open).unwrap();
+                }
+                Err(Error::AuditStoreInsert("down".into()))
+            }
+        }
+        register("retire_dead".into(), [("RETIRE_DEAD".into(), plain_meta("retire_dead"))]).unwrap();
+        let held = Arc::new(HeldFailure::default());
+        let e = Engine::new();
+        e.init(Config { queue_drain_max_attempts: Some(1), ..queue_config("svc-retire-dead", held.clone()) })
+            .unwrap();
+        EmitBuilder::new("RETIRE_DEAD", "t").submit_to(&e).expect("submit");
+        while !held.started.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        e.init(queue_config("svc-retire-dead", Arc::new(IdStore::default()))).unwrap();
+        let opener = {
+            let held = Arc::clone(&held);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                *held.open.lock().unwrap() = true;
+                held.open_cv.notify_all();
+            })
+        };
+        assert!(!e.close(Duration::from_secs(2)));
+        opener.join().unwrap();
+        e.reset_for_tests();
+    }
+
     // Raise mode returns the insert error.
     #[test]
     fn submit_errors_in_raise_mode_when_insert_fails() {
@@ -2498,11 +2595,18 @@ mod tests {
         EmitBuilder::new("REINIT_EVENT", "t").submit_to(&e).expect("submit");
         e.init(cfg).unwrap();
 
-        let lines = sys_lines("svc-reinit", "audit_drain_install_incomplete");
+        // fasten-core retires the old queue in the background.
+        let lines = wait_for_sys_lines("svc-reinit", "audit_drain_install_incomplete");
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0]["level"], "warn");
         assert_eq!(lines[0]["flushed"], true);
         assert_eq!(lines[0]["unstored"], 1);
+        let streams = e.reader_state().streams.unwrap();
+        let filter = crate::streams::StreamFilter {
+            event: Some("audit_drain_install_incomplete".into()),
+            ..Default::default()
+        };
+        assert_eq!(streams.sys.query(&filter, 10).unwrap().len(), 1, "queue events reach the sys stream");
         e.reset_for_tests();
     }
 
@@ -2513,6 +2617,8 @@ mod tests {
         let e = Engine::new();
         e.init(queue_config("svc-reinit-ok", store.clone())).unwrap();
         e.init(queue_config("svc-reinit-ok", store)).unwrap();
+        assert!(e.flush(Duration::from_secs(5)));
+        e.uninstall_drainer();
         assert!(sys_lines("svc-reinit-ok", "audit_drain_install_incomplete").is_empty());
         e.reset_for_tests();
     }
@@ -2548,7 +2654,7 @@ mod tests {
         register("store_gone".into(), [("STORE_GONE".into(), plain_meta("store_gone"))]).unwrap();
         let e = Engine::new();
         e.init(queue_config("svc-store-gone", Arc::new(IdStore::default()))).unwrap();
-        e.active_drainer().unwrap().stop(Duration::from_secs(2));
+        e.active_queue().unwrap().close(Duration::from_secs(2));
         e.config.lock().unwrap().as_mut().unwrap().audit_store = None;
 
         EmitBuilder::new("STORE_GONE", "t").submit_to(&e).expect("submit");
@@ -2624,11 +2730,305 @@ mod tests {
             store.release();
             let row = blocked.expect("blocked submit returned").expect("submit");
             assert!(store.ids.lock().unwrap().contains(&row.id), "row was dropped");
-            let inline = sys_lines("svc-reinit-blocked", "audit_drain_stored_inline");
+            let inline = wait_for_sys_lines("svc-reinit-blocked", "audit_drain_stored_inline");
             assert!(inline.iter().any(|l| l["row_id"] == serde_json::json!(row.id)));
         });
         assert!(store.ids.lock().unwrap().contains(&first.id));
         e.reset_for_tests();
+    }
+
+    // A close whose deadline passes while the store holds a row returns by
+    // its deadline and reports the row lost; the store finishing it later is
+    // reported as recovered, by the pump of the closed queue.
+    #[test]
+    fn close_while_an_insert_hangs_returns_by_its_deadline() {
+        register("close_hang".into(), [("CLOSE_HANG".into(), plain_meta("close_hang"))]).unwrap();
+        let store = Arc::new(GateStore::default());
+        let e = Engine::new();
+        e.init(queue_config("svc-close-hang", store.clone())).unwrap();
+        let row = EmitBuilder::new("CLOSE_HANG", "t").submit_to(&e).expect("submit");
+        while !store.started.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let started = std::time::Instant::now();
+        assert!(!e.close(Duration::from_millis(200)));
+        assert!(started.elapsed() < Duration::from_secs(2), "close overran: {:?}", started.elapsed());
+        assert!(e.audit_degraded());
+        store.release();
+        let recovered = wait_for_sys_lines("svc-close-hang", "audit_drain_recovered_at_stop");
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0]["row_ids"], serde_json::json!([row.id]));
+        assert!(store.ids.lock().unwrap().contains(&row.id));
+    }
+
+    // A store that panics costs the row, which is dead-lettered, and not
+    // the queue: the next row is still stored.
+    #[test]
+    fn a_panicking_store_dead_letters_the_row() {
+        #[derive(Default)]
+        struct PanicOnce {
+            panicked: std::sync::atomic::AtomicBool,
+            ids: std::sync::Mutex<Vec<String>>,
+        }
+        impl AuditStore for PanicOnce {
+            fn insert(&self, row: &Row) -> Result<(), Error> {
+                if !self.panicked.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    panic!("store bug");
+                }
+                self.ids.lock().unwrap().push(row.id.clone());
+                Ok(())
+            }
+        }
+        register("store_panic".into(), [("STORE_PANIC".into(), plain_meta("store_panic"))]).unwrap();
+        let store = Arc::new(PanicOnce::default());
+        let e = Engine::new();
+        e.init(queue_config("svc-store-panic", store.clone())).unwrap();
+        let lost = EmitBuilder::new("STORE_PANIC", "t").submit_to(&e).expect("submit");
+        let kept = EmitBuilder::new("STORE_PANIC", "t").submit_to(&e).expect("submit");
+        assert!(e.flush(Duration::from_secs(5)));
+        assert_eq!(*store.ids.lock().unwrap(), vec![kept.id.clone()]);
+        assert_eq!(e.queue_stats().unwrap().dead_lettered_total, 1);
+        assert!(e.audit_degraded());
+        let dead = wait_for_sys_lines("svc-store-panic", "audit_drain_dead_letter");
+        assert_eq!(dead[0]["row_id"], serde_json::json!(lost.id));
+        e.reset_for_tests();
+    }
+
+    // Dropping an engine with rows queued stores them before it returns.
+    #[test]
+    fn dropping_an_engine_stores_its_queued_rows() {
+        struct Slow(std::sync::Mutex<Vec<String>>);
+        impl AuditStore for Slow {
+            fn insert(&self, row: &Row) -> Result<(), Error> {
+                std::thread::sleep(Duration::from_millis(20));
+                self.0.lock().unwrap().push(row.id.clone());
+                Ok(())
+            }
+        }
+        register("drop_queued".into(), [("DROP_QUEUED".into(), plain_meta("drop_queued"))]).unwrap();
+        let store = Arc::new(Slow(std::sync::Mutex::new(Vec::new())));
+        let e = Engine::new();
+        e.init(queue_config("svc-drop-queued", store.clone())).unwrap();
+        let ids: Vec<String> =
+            (0..5).map(|_| EmitBuilder::new("DROP_QUEUED", "t").submit_to(&e).expect("submit").id).collect();
+        drop(e);
+        assert_eq!(*store.0.lock().unwrap(), ids);
+    }
+
+    // Queue events go out with the engine's redaction settings.
+    #[test]
+    fn queue_events_are_redacted_with_the_config() {
+        register("pump_redact".into(), [("PUMP_REDACT".into(), plain_meta("pump_redact"))]).unwrap();
+        let cfg = Config {
+            extra_redact_keys: Some(vec!["row_id".into()]),
+            queue_drain_max_attempts: Some(1),
+            ..queue_config("svc-pump-redact", Arc::new(IdStore { fail: true, ..Default::default() }))
+        };
+        let e = Engine::new();
+        e.init(cfg).unwrap();
+        EmitBuilder::new("PUMP_REDACT", "t").submit_to(&e).expect("submit");
+        let dead = wait_for_sys_lines("svc-pump-redact", "audit_drain_dead_letter");
+        assert_eq!(dead[0]["row_id"], "***");
+        e.reset_for_tests();
+    }
+
+    // §11 Pump: after a failed take the pump waits 100 ms and takes again,
+    // reporting a run of failures once, so the queue's events still go out.
+    #[test]
+    fn the_pump_keeps_taking_after_a_failed_take() {
+        register("pump_retry".into(), [("PUMP_RETRY".into(), plain_meta("pump_retry"))]).unwrap();
+        let cfg = Config {
+            queue_drain_max_attempts: Some(1),
+            ..queue_config("svc-pump-retry", Arc::new(IdStore { fail: true, ..Default::default() }))
+        };
+        let e = Engine::new();
+        engine::PUMP_NEXT_FAILS.with(|f| f.set(4));
+        e.init(cfg).unwrap();
+        EmitBuilder::new("PUMP_RETRY", "t").submit_to(&e).expect("submit");
+        assert_eq!(wait_for_sys_lines("svc-pump-retry", "audit_drain_dead_letter").len(), 1);
+        e.reset_for_tests();
+        let log: Vec<_> = engine::PUMP_LOG.lock().unwrap().iter()
+            .filter(|(s, _, _)| s == "svc-pump-retry").map(|(_, k, t)| (*k, *t)).collect();
+        let at = |kind| log.iter().find(|(k, _)| *k == kind).map(|(_, t)| *t).unwrap();
+        assert_eq!(log.iter().filter(|(k, _)| *k == "failed").count(), 4, "{log:?}");
+        assert_eq!(log.iter().filter(|(k, _)| *k == "reported").count(), 1, "rate limited: {log:?}");
+        // Four failed takes, each followed by a 100 ms wait.
+        assert!(at("taken") - at("failed") >= Duration::from_millis(400), "{log:?}");
+    }
+
+    // A gap in one store's history says nothing about another: rows the old
+    // queue fails to store after a re-init to a different store leave the
+    // new store's history whole.
+    #[test]
+    fn a_retired_queue_of_another_store_leaves_no_gap() {
+        register("gap_store".into(), [("GAP_STORE".into(), plain_meta("gap_store"))]).unwrap();
+        let failing = Config {
+            queue_retry_initial: Some(Duration::from_millis(20)),
+            queue_drain_max_attempts: Some(3),
+            disable_queue_jitter: true,
+            ..queue_config("svc-gap-store", Arc::new(IdStore { fail: true, ..Default::default() }))
+        };
+        let e = Engine::new();
+        e.init(failing).unwrap();
+        let old = e.active_queue().unwrap().id();
+        EmitBuilder::new("GAP_STORE", "t").submit_to(&e).expect("submit");
+        e.init(queue_config("svc-gap-store", Arc::new(IdStore::default()))).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while fasten_core::queue::lookup(old).is_ok() {
+            assert!(std::time::Instant::now() < deadline, "the old queue was not released");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(wait_for_sys_lines("svc-gap-store", "audit_drain_install_incomplete")[0]["unstored"], 1);
+        assert!(!e.audit_degraded());
+        e.reset_for_tests();
+    }
+
+    // A close that reports a row the retiring queue of another store lost
+    // returns false but leaves the current store's history whole, through
+    // a later init with the same store.
+    #[test]
+    fn close_merging_a_retired_loss_leaves_the_current_store_whole() {
+        register("gap_close".into(), [("GAP_CLOSE".into(), plain_meta("gap_close"))]).unwrap();
+        let down = Config {
+            queue_retry_initial: Some(Duration::from_millis(20)),
+            disable_queue_jitter: true,
+            ..queue_config("svc-gap-close", Arc::new(IdStore { fail: true, ..Default::default() }))
+        };
+        let healthy = queue_config("svc-gap-close", Arc::new(IdStore::default()));
+        let e = Engine::new();
+        e.init(down).unwrap();
+        EmitBuilder::new("GAP_CLOSE", "t").submit_to(&e).expect("submit");
+        e.init(healthy.clone()).unwrap();
+        assert!(!e.close(Duration::from_millis(500)));
+        assert!(!e.audit_degraded());
+        e.init(healthy).unwrap();
+        assert!(!e.audit_degraded());
+        e.reset_for_tests();
+    }
+
+    // Rows a same-store re-init's retirement loses are a gap as soon as
+    // they are reported, while the old pump still waits on a hung insert.
+    #[test]
+    fn a_retirement_loss_is_a_gap_when_reported() {
+        register("gap_hung".into(), [("GAP_HUNG".into(), plain_meta("gap_hung"))]).unwrap();
+        let store = Arc::new(GateStore::default());
+        let cfg = queue_config("svc-gap-hung", store.clone());
+        let e = Engine::new();
+        e.init(cfg.clone()).unwrap();
+        EmitBuilder::new("GAP_HUNG", "t").submit_to(&e).expect("submit");
+        EmitBuilder::new("GAP_HUNG", "t").submit_to(&e).expect("submit");
+        while !store.started.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        e.init(cfg).unwrap();
+        assert!(!wait_for_sys_lines("svc-gap-hung", "audit_drain_lost_at_stop").is_empty());
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !e.audit_degraded() {
+            assert!(std::time::Instant::now() < deadline, "the reported loss left no gap");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        store.release();
+        e.reset_for_tests();
+    }
+
+    // A queue still retiring after a re-init writes its events to the sys
+    // store the re-init configured.
+    #[test]
+    fn a_retiring_queue_writes_to_the_current_sys_store() {
+        #[derive(Default)]
+        struct SysRows(std::sync::Mutex<Vec<crate::streams::StreamRow>>);
+        impl crate::streams::StreamStore for SysRows {
+            fn insert(&self, r: &crate::streams::StreamRow) -> Result<(), Error> {
+                self.0.lock().unwrap().push(r.clone());
+                Ok(())
+            }
+            fn query(&self, _: &crate::streams::StreamFilter, _: u32) -> Result<Vec<crate::streams::StreamRow>, Error> {
+                Ok(Vec::new())
+            }
+            fn count_matching(&self, _: &crate::streams::StreamFilter) -> Result<u64, Error> {
+                Ok(0)
+            }
+            fn search(&self, _: &str, _: &str, _: Option<&str>, _: u32) -> Result<Vec<crate::streams::StreamRow>, Error> {
+                Ok(Vec::new())
+            }
+            fn purge(&self, _: DateTime<Utc>) -> Result<u64, Error> {
+                Ok(0)
+            }
+        }
+        register("retire_sys".into(), [("RETIRE_SYS".into(), plain_meta("retire_sys"))]).unwrap();
+        let sys = Arc::new(SysRows::default());
+        let failing = Config {
+            queue_retry_initial: Some(Duration::from_millis(200)),
+            queue_drain_max_attempts: Some(3),
+            disable_queue_jitter: true,
+            syslog_store: Some(sys.clone()),
+            ..queue_config("svc-retire-sys", Arc::new(IdStore { fail: true, ..Default::default() }))
+        };
+        let e = Engine::new();
+        e.init(failing).unwrap();
+        let row = EmitBuilder::new("RETIRE_SYS", "t").submit_to(&e).expect("submit");
+        e.init(Config { syslog_store: Some(sys.clone()), ..queue_config("svc-retire-sys", Arc::new(IdStore::default())) })
+            .unwrap();
+        assert!(!wait_for_sys_lines("svc-retire-sys", "audit_drain_dead_letter").is_empty());
+        assert!(e.flush(Duration::from_secs(5)));
+        let stored = sys.0.lock().unwrap().iter().any(|r| {
+            r.get("event").and_then(|v| v.as_str()) == Some("audit_drain_dead_letter")
+                && r.get("row_id").and_then(|v| v.as_str()) == Some(row.id.as_str())
+        });
+        assert!(stored, "the retiring queue's dead letter did not reach the sys store");
+        e.reset_for_tests();
+    }
+
+    // A queue a re-init replaced, or a close ended, is gone from fasten-core
+    // once its pump has drained it, and a stale handle is refused.
+    #[test]
+    fn replaced_and_closed_queues_are_released() {
+        let store: Arc<dyn AuditStore> = Arc::new(IdStore::default());
+        let e = Engine::new();
+        let gone = |id: u64| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while fasten_core::queue::lookup(id).is_ok() {
+                assert!(std::time::Instant::now() < deadline, "queue {id} was not released");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        e.init(queue_config("svc-queue-release", store.clone())).unwrap();
+        let first = e.active_queue().unwrap();
+        e.init(queue_config("svc-queue-release", store)).unwrap();
+        let second = e.active_queue().unwrap();
+        assert_ne!(first.id(), second.id());
+        let row = serde_json::to_string(&Row { id: "evt-stale".into(), ..Default::default() }).unwrap();
+        gone(first.id());
+        assert!(matches!(first.submit(&row), Err(fasten_core::Error::DrainerStopped)));
+        assert!(e.close(Duration::from_secs(2)));
+        gone(second.id());
+        assert!(matches!(second.submit(&row), Err(fasten_core::Error::DrainerStopped)));
+        assert!(e.queue_stats().is_none());
+    }
+
+    // Emit and log lines take FASTEN_MAX_DETAIL_BYTES, 64 KiB unset: a detail
+    // over it is the truncation marker, and a log line over it keeps its
+    // envelope beside the marker.
+    #[test]
+    fn oversized_detail_and_log_lines_are_truncated() {
+        register("oversize".into(), [("OVERSIZE".into(), plain_meta("oversize"))]).unwrap();
+        let cfg = Config { service_id: "svc-oversize".into(), node_id: "n".into(), ..Default::default() };
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&redact_options(Some(&cfg), None).unwrap()).unwrap()["max_bytes"], "env");
+        let big = "x".repeat(70 * 1024);
+        let row = EmitBuilder::new("OVERSIZE", "t")
+            .detail(HashMap::from([("blob".to_string(), serde_json::json!(big))]))
+            .build_row(&cfg)
+            .unwrap();
+        assert_eq!(row.detail["_truncated"], true);
+        assert!(!row.detail.contains_key("blob"));
+
+        let e = Engine::new();
+        e.init(cfg).unwrap();
+        e.log_sys("info", "huge_line", serde_json::json!({ "blob": big }));
+        let line = sys_lines("svc-oversize", "huge_line").pop().expect("envelope keeps the event");
+        assert_eq!(line["_truncated"], true);
+        assert_eq!(line["level"], "info");
+        assert!(line.get("blob").is_none());
     }
 
     #[test]
@@ -2651,6 +3051,40 @@ mod tests {
         assert_eq!(line["nested"]["token"], "***");
         assert_eq!(line["nested"]["ok"], "v");
         assert_eq!(line["badge"], "***");
+        e.reset_for_tests();
+    }
+
+    // Redaction settings come from the environment once, at init: a
+    // variable set afterwards changes nothing.
+    #[test]
+    fn redaction_env_is_read_at_init() {
+        register("redact_once".into(), [("REDACT_ONCE".into(), plain_meta("redact_once"))]).unwrap();
+        let e = Engine::new();
+        e.init(Config { service_id: "svc-redact-once".into(), node_id: "n".into(), ..Default::default() }).unwrap();
+        std::env::set_var("FASTEN_REDACT_KEYS", "zz_after_init_key");
+        e.log_sys("info", "after_init", serde_json::json!({ "zz_after_init_key": "v" }));
+        let row = EmitBuilder::new("REDACT_ONCE", "t")
+            .detail(HashMap::from([("zz_after_init_key".to_string(), serde_json::json!("v"))]))
+            .build_row(&e.current_config().unwrap())
+            .unwrap();
+        let later = Engine::new();
+        later.init(Config { service_id: "svc-redact-once-later".into(), node_id: "n".into(), ..Default::default() }).unwrap();
+        std::env::remove_var("FASTEN_REDACT_KEYS");
+        later.log_sys("info", "after_init", serde_json::json!({ "zz_after_init_key": "v" }));
+        assert_eq!(sys_lines("svc-redact-once", "after_init").pop().unwrap()["zz_after_init_key"], "v");
+        assert_eq!(row.detail["zz_after_init_key"], "v");
+        assert_eq!(sys_lines("svc-redact-once-later", "after_init").pop().unwrap()["zz_after_init_key"], "***");
+        e.reset_for_tests();
+        later.reset_for_tests();
+    }
+
+    // The queue's dropped sys events are reported beside its stats.
+    #[test]
+    fn queue_events_dropped_is_reported() {
+        let e = Engine::new();
+        assert_eq!(e.queue_events_dropped(), None);
+        e.init(queue_config("svc-events-dropped", Arc::new(IdStore::default()))).unwrap();
+        assert_eq!(e.queue_events_dropped(), Some(0));
         e.reset_for_tests();
     }
 
@@ -2839,8 +3273,15 @@ mod replication_tests;
 
 #[cfg(all(test, feature = "store-postgres", feature = "store-sqlite"))]
 mod pg_recovery_tests;
+#[cfg(all(test, feature = "store-postgres"))]
+mod pg_test_support;
 #[cfg(feature = "store-sqlite")]
 pub use sqlite_store::SqliteStore;
+
+#[cfg(any(feature = "store-sqlite", feature = "store-postgres"))]
+mod core_stream;
+#[cfg(any(feature = "store-sqlite", feature = "store-postgres"))]
+mod core_audit;
 
 #[cfg(feature = "store-sqlite")]
 pub mod stream_sqlite;

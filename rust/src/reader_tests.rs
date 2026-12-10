@@ -564,15 +564,17 @@ fn doctor_without_sealed_rows_and_with_failures() {
     assert_eq!(d["chain"]["verified"], Value::Null);
     assert_eq!(d["chain"]["breaks"], Value::Null);
     assert_eq!(d["chain"]["sealed_rows"], 0);
-    assert_eq!(d["chain"]["reason"], "no sealed rows in sample");
+    assert_eq!(d["chain"]["reason"], "no rows in sample");
     assert_eq!(d["store"]["reachable"], true);
     assert_eq!(d["store"]["rows"], 0);
-    // Unsealed rows only.
+    // Unsealed rows only: the chain covers none of them, so not verified.
     let mut row = sealed_rows(&env).remove(0);
     row.hash.clear();
     let store: Arc<dyn AuditStore> = Arc::new(Loose { rows: vec![row], tamper: false, fail: None });
     let d = get_ok(&env.builder().audit_store(Some(store)).build().unwrap(), "/audit/doctor");
-    assert_eq!((d["chain"]["verified"].clone(), d["chain"]["sealed_rows"].clone()), (Value::Null, json!(0)));
+    assert_eq!((d["chain"]["verified"].clone(), d["chain"]["breaks"].clone()), (json!(false), json!(1)));
+    assert_eq!(d["chain"]["sealed_rows"], 0);
+    assert!(d["chain"]["reason"].as_str().unwrap().contains("no sealed row"), "{d}");
     // A failing store: fixed text, logged by type, never reachable.
     let failing: Arc<dyn AuditStore> = Arc::new(Loose { rows: vec![], tamper: false, fail: Some("host=db password=hunter2") });
     let r = env.builder().audit_store(Some(failing)).build().unwrap();
@@ -789,4 +791,23 @@ fn a_limit_of_zero_means_no_limit() {
     }
     assert_eq!(ring.query(&StreamFilter::default(), 0).unwrap().len(), 3);
     assert_eq!(ring.query(&StreamFilter::default(), 2).unwrap().len(), 2);
+}
+
+// Search ignores case over all of Unicode on every backend, audit and
+// stream alike.
+#[test]
+fn search_ignores_case_beyond_ascii() {
+    for b in backends() {
+        let env = setup(&b, None);
+        let rid = uniq("r-fold");
+        emit(env.engine, "t", &rid, json!({ "fold_name": "ÉCOLE" }));
+        emit(env.engine, "t", &rid, json!({ "fold_name": "école" }));
+        env.flush();
+        let s = AuditSearch { q: "École".into(), since: "2000-01-01T00:00:00.000000Z".into(), ..Default::default() };
+        assert_eq!(env.store.search(&s).unwrap().len(), 2, "{}", b.label());
+        for text in ["ÜBER", "über"] {
+            env.sys.insert(&serde_json::from_value(json!({ "request_id": rid, "note": text })).unwrap()).unwrap();
+        }
+        assert_eq!(env.sys.search("Über", "", None, 0).unwrap().len(), 2, "{}", b.label());
+    }
 }

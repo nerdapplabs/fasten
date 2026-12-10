@@ -10,13 +10,13 @@ use std::time::Duration;
 use std::sync::Arc;
 
 use crate::{
-    drainer::{Drainer, DrainerConfig, SysLog},
+    drainer::{Drainer, DrainerConfig, DrainerHooks, OnFull, StoredRow, SysLog},
     error::{Error, FastenErrorCode},
     row::Row,
     store::{Filter, RedactionCandidates, Store},
 };
 use super::{FastenStoreHandle, enter, guarded, result_to_rc};
-use super::util::set_error;
+use super::util::{read_opt, set_error};
 
 fn slot(h: &FastenStoreHandle) -> std::sync::MutexGuard<'_, Option<Arc<Drainer>>> {
     h.drainer.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -43,6 +43,41 @@ pub(super) fn swap(h: &FastenStoreHandle, new: Option<Arc<Drainer>>) -> Option<A
     old
 }
 
+/// Drainers a timed-out close left in a store call, less those since
+/// finished.
+fn still_running(h: &FastenStoreHandle) -> bool {
+    let mut left = h.detached.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    left.retain(|d| !d.finished());
+    !left.is_empty()
+}
+
+/// [`swap`] in `new` for start, unless a drainer is still detached. Checked
+/// under the slot lock, under which `close_within` lists the drainer it takes,
+/// so a close racing this start either is seen here or takes `new` off.
+fn install(h: &FastenStoreHandle, new: Arc<Drainer>) -> Result<Option<Arc<Drainer>>, Error> {
+    let mut g = slot(h);
+    if still_running(h) {
+        return Err(Error::DrainerStillRunning);
+    }
+    let old = g.replace(new);
+    if let Some(o) = &old {
+        retiring(h).push(Arc::clone(o));
+    }
+    Ok(old)
+}
+
+/// [`swap`] out the drainer for `close_within`, listing it as detached in the
+/// same critical section; see [`install`].
+fn take_detaching(h: &FastenStoreHandle) -> Option<Arc<Drainer>> {
+    let mut g = slot(h);
+    let old = g.take();
+    if let Some(o) = &old {
+        retiring(h).push(Arc::clone(o));
+        h.detached.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(Arc::clone(o));
+    }
+    old
+}
+
 /// Wait until every drainer taken off the handle has stopped, including
 /// one another thread's install is still retiring.
 pub(super) fn wait_retired(h: &FastenStoreHandle) {
@@ -50,6 +85,20 @@ pub(super) fn wait_retired(h: &FastenStoreHandle) {
     while !r.is_empty() {
         r = h.retired.wait(r).unwrap_or_else(std::sync::PoisonError::into_inner);
     }
+}
+
+/// [`wait_retired`], giving up after `timeout`: whether none is left.
+fn wait_retired_within(h: &FastenStoreHandle, timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut r = retiring(h);
+    while !r.is_empty() {
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        if rem.is_zero() {
+            return false;
+        }
+        r = h.retired.wait_timeout(r, rem).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+    }
+    true
 }
 
 /// Flush (if `flush_for` is set) and stop a drainer `swap` took off the
@@ -80,6 +129,11 @@ struct ArcStoreShim(Arc<dyn Store>);
 
 impl Store for ArcStoreShim {
     fn insert(&self, row: &Row) -> Result<(), Error> { self.0.insert(row) }
+    fn insert_stored(&self, row: &Row) -> Result<Row, Error> { self.0.insert_stored(row) }
+    fn insert_text(&self, row: &Row, detail: &str) -> Result<(), Error> { self.0.insert_text(row, detail) }
+    fn insert_stored_text(&self, row: &Row, detail: &str) -> Result<(Row, String), Error> {
+        self.0.insert_stored_text(row, detail)
+    }
     fn ping(&self) -> Result<(), Error> { self.0.ping() }
     fn query(&self, f: &Filter) -> Result<Vec<Row>, Error> { self.0.query(f) }
     fn insert_sealed(&self, row: &crate::chain::ChainRow, pii_in_detail: bool) -> Result<(), Error> {
@@ -89,6 +143,11 @@ impl Store for ArcStoreShim {
     fn chain_tips(&self) -> Result<Vec<crate::checkpoint::ChainTip>, Error> { self.0.chain_tips() }
     fn chain_nodes(&self) -> Result<Vec<String>, Error> { self.0.chain_nodes() }
     fn count(&self, f: &Filter) -> Result<u64, Error> { self.0.count(f) }
+    fn read_rows(&self, q: &crate::store::AuditQuery) -> Result<Vec<crate::replication::ReplicatedRow>, Error> { self.0.read_rows(q) }
+    fn count_rows(&self, q: &crate::store::AuditQuery) -> Result<u64, Error> { self.0.count_rows(q) }
+    fn search_rows(&self, s: &crate::store::AuditSearch) -> Result<Vec<crate::replication::ReplicatedRow>, Error> { self.0.search_rows(s) }
+    fn sources(&self, since: Option<&str>, until: Option<&str>) -> Result<Vec<crate::store::Source>, Error> { self.0.sources(since, until) }
+    fn chain_tail(&self, node: &str, limit: u32) -> Result<Vec<crate::replication::ReplicatedRow>, Error> { self.0.chain_tail(node, limit) }
     fn list_unshipped(&self, limit: u32) -> Result<Vec<Row>, Error> { self.0.list_unshipped(limit) }
     fn mark_shipped(&self, ids: &[String]) -> Result<(), Error> { self.0.mark_shipped(ids) }
     fn purge(&self, before: &str, respect: bool) -> Result<u64, Error> { self.0.purge(before, respect) }
@@ -99,95 +158,114 @@ impl Store for ArcStoreShim {
     fn redact_rows(&self, ids: &[String]) -> Result<Vec<String>, Error> { self.0.redact_rows(ids) }
 }
 
-/// Add (or replace) a drainer on an existing store handle.
-///
-/// Must be called before any `fasten_drainer_enqueue` call. The drainer
-/// uses the store already associated with `handle` to write rows.
-///
-/// `capacity`:          maximum queued + in-flight slots (default 100 when 0).
-/// `retry_initial_ms`:  first backoff window in ms (default 100 when 0).
-/// `retry_max_ms`:      backoff ceiling in ms (default 60 000 when 0).
-/// `retry_jitter`:      non-zero = apply +/-20% uniform jitter.
-/// `max_attempts`:      dead-letter threshold (default 50 when 0).
-/// `out_err`:           set on error; may be NULL.
-#[no_mangle]
-pub unsafe extern "C" fn fasten_drainer_install(
-    handle: *mut FastenStoreHandle,
-    capacity: u64,
-    retry_initial_ms: u64,
-    retry_max_ms: u64,
-    retry_jitter: c_int,
-    max_attempts: u32,
-    out_err: *mut *mut c_char,
-) -> FastenErrorCode {
-    install(handle, capacity, retry_initial_ms, retry_max_ms, retry_jitter, max_attempts, None, out_err)
+/// The drainer's settings, as JSON. Each is optional and the numbers must be
+/// above 0 when given; `on_full` is `"block"` or `"warn_only"`. An unknown
+/// key is an error.
+#[derive(serde::Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct InstallConfig {
+    capacity: Option<u64>,
+    retry_initial_ms: Option<u64>,
+    retry_max_ms: Option<u64>,
+    retry_jitter: Option<bool>,
+    max_attempts: Option<u32>,
+    on_full: Option<OnFull>,
+}
+
+impl InstallConfig {
+    pub(super) fn parse(json: Option<&str>) -> Result<DrainerConfig, Error> {
+        let c: Self = match json {
+            Some(j) => serde_json::from_str(j)?,
+            None => Self::default(),
+        };
+        let positive = |name: &str, v: Option<u64>| -> Result<Option<u64>, Error> {
+            match v {
+                Some(0) => Err(Error::BadRow(format!("drainer config: {name} must be above 0"))),
+                v => Ok(v),
+            }
+        };
+        let d = DrainerConfig::default();
+        Ok(DrainerConfig {
+            capacity: positive("capacity", c.capacity)?.map_or(d.capacity, |v| usize::try_from(v).unwrap_or(usize::MAX)),
+            retry_initial: positive("retry_initial_ms", c.retry_initial_ms)?.map_or(d.retry_initial, Duration::from_millis),
+            retry_max: positive("retry_max_ms", c.retry_max_ms)?.map_or(d.retry_max, Duration::from_millis),
+            retry_jitter: c.retry_jitter.unwrap_or(d.retry_jitter),
+            max_attempts: positive("max_attempts", c.max_attempts.map(u64::from))?
+                .map_or(d.max_attempts, |v| usize::try_from(v).unwrap_or(usize::MAX)),
+            on_full: c.on_full.unwrap_or_default(),
+        })
+    }
 }
 
 /// Receives each drainer sys event as a NUL-terminated JSON line.
 pub type FastenSysLogFn = extern "C" fn(event_json: *const c_char, userdata: *mut c_void);
 
-struct HostSysLog {
-    f: FastenSysLogFn,
+/// Receives each row the drainer stored, as a NUL-terminated JSON object.
+pub type FastenStoredRowFn = extern "C" fn(row_json: *const c_char, userdata: *mut c_void);
+
+/// A host callback and the userdata it is called with.
+struct Host<F> {
+    f: F,
     userdata: *mut c_void,
 }
 
 // SAFETY: the host guarantees `f` and `userdata` may be used from any thread
 // until fasten_drainer_close (or a replacing install) returns, and retire
-// waits for every call that could still emit before those return.
-unsafe impl Send for HostSysLog {}
-unsafe impl Sync for HostSysLog {}
+// waits for every call that could still reach them before those return.
+unsafe impl<F> Send for Host<F> {}
+unsafe impl<F> Sync for Host<F> {}
 
-/// `fasten_drainer_install`, with sys events sent to `sys_log` instead of
-/// stderr. `sys_log` may be NULL (stderr).
+/// Add (or replace) the drainer on `handle`: rows enqueued with
+/// `fasten_drainer_enqueue` are written to the handle's store in order.
+///
+/// `config_json`:  NULL or [`InstallConfig`] as JSON.
+/// `sys_log`:      receives the drainer's sys events; NULL for stderr.
+/// `on_stored`:    receives each row as stored (the store writes through
+///                 `insert_stored`); NULL for none. A callback store holds
+///                 no rows to return, so it is refused there.
 #[no_mangle]
-pub unsafe extern "C" fn fasten_drainer_install_with_sys_log(
-    handle: *mut FastenStoreHandle,
-    capacity: u64,
-    retry_initial_ms: u64,
-    retry_max_ms: u64,
-    retry_jitter: c_int,
-    max_attempts: u32,
-    sys_log: Option<FastenSysLogFn>,
-    userdata: *mut c_void,
-    out_err: *mut *mut c_char,
-) -> FastenErrorCode {
-    let sink = sys_log.map(|f| {
-        let host = HostSysLog { f, userdata };
-        Arc::new(move |line: &str| {
-            let host = &host; // capture the Send wrapper, not its raw pointer
-            if let Ok(c) = CString::new(line) {
-                (host.f)(c.as_ptr(), host.userdata);
-            }
-        }) as SysLog
-    });
-    install(handle, capacity, retry_initial_ms, retry_max_ms, retry_jitter, max_attempts, sink, out_err)
-}
-
 #[allow(clippy::too_many_arguments)]
-unsafe fn install(
+pub unsafe extern "C" fn fasten_drainer_start(
     handle: *mut FastenStoreHandle,
-    capacity: u64,
-    retry_initial_ms: u64,
-    retry_max_ms: u64,
-    retry_jitter: c_int,
-    max_attempts: u32,
-    sys_log: Option<SysLog>,
+    config_json: *const c_char,
+    sys_log: Option<FastenSysLogFn>,
+    sys_log_userdata: *mut c_void,
+    on_stored: Option<FastenStoredRowFn>,
+    on_stored_userdata: *mut c_void,
     out_err: *mut *mut c_char,
 ) -> FastenErrorCode {
     let r = guarded(|| {
         let h = enter(handle)?;
-        let cfg = DrainerConfig {
-            capacity: if capacity == 0 { 100 } else { usize::try_from(capacity).unwrap_or(usize::MAX) },
-            retry_initial: Duration::from_millis(if retry_initial_ms == 0 { 100 } else { retry_initial_ms }),
-            retry_max: Duration::from_millis(if retry_max_ms == 0 { 60_000 } else { retry_max_ms }),
-            retry_jitter: retry_jitter != 0,
-            max_attempts: if max_attempts == 0 { 50 } else { max_attempts as usize },
-        };
+        let cfg = InstallConfig::parse(read_opt(config_json)?)?;
+        if on_stored.is_some() && h.callback {
+            return Err(Error::Unsupported("on_stored on a callback store"));
+        }
+        if still_running(&h) {
+            return Err(Error::DrainerStillRunning);
+        }
+        let sys_log = sys_log.map(|f| {
+            let host = Host { f, userdata: sys_log_userdata };
+            Arc::new(move |line: &str| {
+                let host = &host; // capture the Send wrapper, not its raw pointer
+                if let Ok(c) = CString::new(line) {
+                    (host.f)(c.as_ptr(), host.userdata);
+                }
+            }) as SysLog
+        });
+        let on_stored = on_stored.map(|f| {
+            let host = Host { f, userdata: on_stored_userdata };
+            Arc::new(move |row: &Row, detail: &str| {
+                let host = &host;
+                if let Ok(Ok(c)) = super::row_with_detail(row, detail).map(CString::new) {
+                    (host.f)(c.as_ptr(), host.userdata);
+                }
+            }) as StoredRow
+        });
         // Spec §10: build the new drainer, swap it in, then flush and stop
         // the old one outside the lock.
         let store_box = Box::new(ArcStoreShim(Arc::clone(&h.store)));
-        let new = Drainer::with_sys_log(store_box, cfg, sys_log);
-        if let Some(old) = swap(&h, Some(new)) {
+        let new = Drainer::with_hooks(store_box, cfg, DrainerHooks { sys_log, on_stored, on_late_stored: None, on_finished: None });
+        if let Some(old) = install(&h, new)? {
             retire(&h, &old, Some(Duration::from_secs(5)));
         }
         Ok(())
@@ -208,8 +286,7 @@ pub unsafe extern "C" fn fasten_drainer_enqueue(
 ) -> FastenErrorCode {
     let r = guarded(|| {
         let h = enter(handle)?;
-        let json = super::util::read_req(row_json)?;
-        let row: crate::row::Row = serde_json::from_str(json)?;
+        let (row, detail) = super::row_and_detail(super::util::read_req(row_json)?)?;
         // Start the call under the drainer lock, so close can wait for it.
         let (d, _call) = {
             let g = slot(&h);
@@ -217,7 +294,7 @@ pub unsafe extern "C" fn fasten_drainer_enqueue(
             let call = d.begin_call();
             (d, call)
         };
-        if d.enqueue(row) { Ok(()) } else { Err(crate::error::Error::DrainerStopped) }
+        if d.enqueue_text(row, detail.to_owned()) { Ok(()) } else { Err(crate::error::Error::DrainerStopped) }
     });
     result_to_rc(r, out_err)
 }
@@ -314,9 +391,74 @@ pub unsafe extern "C" fn fasten_drainer_close(handle: *mut FastenStoreHandle) {
     }));
 }
 
+/// `fasten_drainer_close`, returning within `timeout_ms` even if the store
+/// is stuck in an insert. `out_report_json` (may be NULL) gets
+/// `{"stopped":bool,"lost_row_ids":[...]}`: `stopped` false when the drain
+/// thread, or one another thread's install is retiring, was still running
+/// at the deadline; `lost_row_ids` the rows reported with
+/// `audit_drain_lost_at_stop`. A thread left in a store call finishes that
+/// call on its own, begins no other and calls no hook again.
+#[no_mangle]
+pub unsafe extern "C" fn fasten_drainer_close_within(
+    handle: *mut FastenStoreHandle,
+    timeout_ms: u64,
+    out_report_json: *mut *mut c_char,
+    out_err: *mut *mut c_char,
+) -> FastenErrorCode {
+    let r = guarded(|| {
+        let h = enter(handle)?;
+        let started = std::time::Instant::now();
+        let timeout = Duration::from_millis(timeout_ms);
+        let mut report = crate::drainer::StopReport { stopped: true, lost_row_ids: Vec::new() };
+        // Listed as detached before the wait, so a start on another thread
+        // meanwhile is refused while this thread may yet be left in its
+        // insert.
+        if let Some(d) = take_detaching(&h) {
+            report = d.stop_within(timeout);
+            // Enqueues still running return promptly once stopped.
+            d.wait_calls();
+            if report.stopped {
+                h.detached.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|o| !Arc::ptr_eq(o, &d));
+            }
+            let mut r = retiring(&h);
+            r.retain(|o| !Arc::ptr_eq(o, &d));
+            h.retired.notify_all();
+        }
+        report.stopped &= wait_retired_within(&h, timeout.saturating_sub(started.elapsed()));
+        Ok(serde_json::to_string(&report)?)
+    });
+    match r {
+        Ok(json) => {
+            set_error(out_report_json, &json);
+            FastenErrorCode::Ok
+        }
+        Err((code, msg)) => {
+            set_error(out_err, &msg);
+            code
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `fasten_drainer_start` with these settings, no jitter, and `sys_log`.
+    unsafe fn install(
+        h: *mut FastenStoreHandle,
+        capacity: u64,
+        retry_initial_ms: u64,
+        retry_max_ms: u64,
+        max_attempts: u32,
+        sys_log: Option<FastenSysLogFn>,
+    ) -> FastenErrorCode {
+        let cfg = serde_json::json!({
+            "capacity": capacity, "retry_initial_ms": retry_initial_ms, "retry_max_ms": retry_max_ms,
+            "retry_jitter": false, "max_attempts": max_attempts,
+        });
+        let cfg = CString::new(cfg.to_string()).unwrap();
+        fasten_drainer_start(h, cfg.as_ptr(), sys_log, std::ptr::null_mut(), None, std::ptr::null_mut(), std::ptr::null_mut())
+    }
     use crate::ffi::{fasten_store_close, fasten_store_from_callback};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex;
@@ -339,7 +481,7 @@ mod tests {
     fn close_while_other_threads_enqueue() {
         for _ in 0..20 {
             let h = unsafe { fasten_store_from_callback(Some(slow_ok), std::ptr::null_mut(), std::ptr::null_mut()) };
-            let rc = unsafe { fasten_drainer_install(h, 2, 5, 5, 0, 3, std::ptr::null_mut()) };
+            let rc = unsafe { install(h, 2, 5, 5, 3, None) };
             assert_eq!(rc, FastenErrorCode::Ok);
             let addr = h as usize;
             let workers: Vec<_> = (0..4)
@@ -367,6 +509,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn on_full_setting() {
+        let parse = |j: &str| InstallConfig::parse(Some(j)).map(|c| c.on_full);
+        assert_eq!(InstallConfig::parse(None).unwrap().on_full, OnFull::Block);
+        assert_eq!(parse(r#"{"on_full":"block"}"#).unwrap(), OnFull::Block);
+        assert_eq!(parse(r#"{"on_full":"warn_only"}"#).unwrap(), OnFull::WarnOnly);
+        for bad in [r#"{"on_full":"drop"}"#, r#"{"on_full":true}"#, r#"{"on_full":"WARN_ONLY"}"#] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// Over the C ABI, warn_only takes rows past capacity and the stats say
+    /// so.
+    #[test]
+    fn warn_only_over_the_c_abi() {
+        let h = unsafe { fasten_store_from_callback(Some(slow_ok), std::ptr::null_mut(), std::ptr::null_mut()) };
+        let cfg = CString::new(r#"{"capacity":2,"on_full":"warn_only"}"#).unwrap();
+        let rc = unsafe {
+            fasten_drainer_start(h, cfg.as_ptr(), None, std::ptr::null_mut(), None, std::ptr::null_mut(), std::ptr::null_mut())
+        };
+        assert_eq!(rc, FastenErrorCode::Ok);
+        for _ in 0..50 {
+            let rc = unsafe { fasten_drainer_enqueue(h, ROW.as_ptr().cast::<c_char>(), std::ptr::null_mut()) };
+            assert_eq!(rc, FastenErrorCode::Ok);
+        }
+        let mut out: *mut c_char = std::ptr::null_mut();
+        assert_eq!(unsafe { fasten_drainer_stats_json(h, &mut out, std::ptr::null_mut()) }, FastenErrorCode::Ok);
+        let stats: serde_json::Value =
+            serde_json::from_str(unsafe { std::ffi::CStr::from_ptr(out) }.to_str().unwrap()).unwrap();
+        unsafe { crate::ffi::fasten_store_free_str(out) };
+        assert_eq!(stats["capacity_semantics"], "warn_only");
+        assert!(stats["high_water"].as_u64().unwrap() > 2, "{stats}");
+        unsafe { fasten_drainer_close(h) };
+        unsafe { fasten_store_close(h) };
+    }
+
     static CLOSE_CALLS: AtomicUsize = AtomicUsize::new(0);
 
     extern "C" fn counted_slow(_json: *const c_char, _ud: *mut std::ffi::c_void) -> i32 {
@@ -380,7 +558,7 @@ mod tests {
     #[test]
     fn flush_during_close_waits_for_queued_rows() {
         let h = unsafe { fasten_store_from_callback(Some(counted_slow), std::ptr::null_mut(), std::ptr::null_mut()) };
-        unsafe { fasten_drainer_install(h, 32, 5, 5, 0, 3, std::ptr::null_mut()) };
+        unsafe { install(h, 32, 5, 5, 3, None) };
         for _ in 0..10 {
             unsafe { fasten_drainer_enqueue(h, ROW.as_ptr().cast::<c_char>(), std::ptr::null_mut()) };
         }
@@ -411,13 +589,13 @@ mod tests {
     #[test]
     fn install_flushes_the_old_drainer_before_stopping_it() {
         let h = unsafe { fasten_store_from_callback(Some(fails_twice), std::ptr::null_mut(), std::ptr::null_mut()) };
-        unsafe { fasten_drainer_install(h, 8, 20, 20, 0, 10, std::ptr::null_mut()) };
+        unsafe { install(h, 8, 20, 20, 10, None) };
         unsafe { fasten_drainer_enqueue(h, ROW.as_ptr().cast::<c_char>(), std::ptr::null_mut()) };
         let start = std::time::Instant::now();
         while INSTALL_CALLS.load(Ordering::SeqCst) == 0 && start.elapsed() < Duration::from_secs(5) {
             thread::yield_now();
         }
-        let rc = unsafe { fasten_drainer_install(h, 8, 20, 20, 0, 10, std::ptr::null_mut()) };
+        let rc = unsafe { install(h, 8, 20, 20, 10, None) };
         assert_eq!(rc, FastenErrorCode::Ok);
         assert!(INSTALL_STORED.load(Ordering::SeqCst), "row was not stored before the old drainer stopped");
         unsafe { fasten_store_close(h) };
@@ -444,7 +622,7 @@ mod tests {
     fn concurrent_installs_with_a_callback_into_the_handle() {
         let h = unsafe { fasten_store_from_callback(Some(calls_back), std::ptr::null_mut(), std::ptr::null_mut()) };
         HANDLE.store(h as usize, Ordering::SeqCst);
-        unsafe { fasten_drainer_install(h, 8, 5, 5, 0, 3, std::ptr::null_mut()) };
+        unsafe { install(h, 8, 5, 5, 3, None) };
         for _ in 0..5 {
             unsafe { fasten_drainer_enqueue(h, ROW.as_ptr().cast::<c_char>(), std::ptr::null_mut()) };
         }
@@ -454,7 +632,7 @@ mod tests {
             let tx = tx.clone();
             thread::spawn(move || {
                 let h = addr as *mut FastenStoreHandle;
-                let rc = unsafe { fasten_drainer_install(h, 16, 5, 5, 0, 3, std::ptr::null_mut()) };
+                let rc = unsafe { install(h, 16, 5, 5, 3, None) };
                 for _ in 0..10 {
                     unsafe { fasten_drainer_enqueue(h, ROW.as_ptr().cast::<c_char>(), std::ptr::null_mut()) };
                 }
@@ -482,8 +660,7 @@ mod tests {
     fn sys_events_reach_the_host_callback() {
         let h = unsafe { fasten_store_from_callback(Some(always_fails), std::ptr::null_mut(), std::ptr::null_mut()) };
         let rc = unsafe {
-            fasten_drainer_install_with_sys_log(h, 8, 1, 1, 0, 2, Some(record_sys),
-                                                std::ptr::null_mut(), std::ptr::null_mut())
+            install(h, 8, 1, 1, 2, Some(record_sys))
         };
         assert_eq!(rc, FastenErrorCode::Ok);
         unsafe { fasten_drainer_enqueue(h, ROW.as_ptr().cast::<c_char>(), std::ptr::null_mut()) };
@@ -522,8 +699,7 @@ mod tests {
         // enqueue waits; close wakes it and it emits abandoned (slowly).
         let h = unsafe { fasten_store_from_callback(Some(always_fails), std::ptr::null_mut(), std::ptr::null_mut()) };
         unsafe {
-            fasten_drainer_install_with_sys_log(h, 1, 10_000, 10_000, 0, 3, Some(slow_sink),
-                                                std::ptr::null_mut(), std::ptr::null_mut());
+            install(h, 1, 10_000, 10_000, 3, Some(slow_sink));
             fasten_drainer_enqueue(h, ROW.as_ptr().cast::<c_char>(), std::ptr::null_mut());
         }
         let addr = h as usize;
@@ -562,8 +738,7 @@ mod tests {
     fn rejected_row_is_dead_lettered_without_retry() {
         let h = unsafe { fasten_store_from_callback(Some(rejects_first), std::ptr::null_mut(), std::ptr::null_mut()) };
         unsafe {
-            fasten_drainer_install_with_sys_log(h, 8, 10_000, 10_000, 0, 10, Some(record_reject),
-                                                std::ptr::null_mut(), std::ptr::null_mut());
+            install(h, 8, 10_000, 10_000, 10, Some(record_reject));
             fasten_drainer_enqueue(h, ROW.as_ptr().cast::<c_char>(), std::ptr::null_mut());
             fasten_drainer_enqueue(h, ROW.as_ptr().cast::<c_char>(), std::ptr::null_mut());
         }
@@ -595,13 +770,13 @@ mod tests {
     #[test]
     fn close_waits_for_a_drainer_another_install_is_retiring() {
         let h = unsafe { fasten_store_from_callback(Some(counted_100ms), std::ptr::null_mut(), std::ptr::null_mut()) };
-        unsafe { fasten_drainer_install(h, 8, 5, 5, 0, 3, std::ptr::null_mut()) };
+        unsafe { install(h, 8, 5, 5, 3, None) };
         for _ in 0..3 {
             unsafe { fasten_drainer_enqueue(h, ROW.as_ptr().cast::<c_char>(), std::ptr::null_mut()) };
         }
         let addr = h as usize;
         let installer = thread::spawn(move || unsafe {
-            fasten_drainer_install(addr as *mut FastenStoreHandle, 8, 5, 5, 0, 3, std::ptr::null_mut())
+            install(addr as *mut FastenStoreHandle, 8, 5, 5, 3, None)
         });
         let start = std::time::Instant::now();
         while unsafe { &*h }.retiring.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty()
@@ -622,11 +797,11 @@ mod tests {
     fn store_close_while_another_install_is_retiring() {
         for _ in 0..50 {
             let h = unsafe { fasten_store_from_callback(Some(slow_ok), std::ptr::null_mut(), std::ptr::null_mut()) };
-            unsafe { fasten_drainer_install(h, 8, 5, 5, 0, 3, std::ptr::null_mut()) };
+            unsafe { install(h, 8, 5, 5, 3, None) };
             unsafe { fasten_drainer_enqueue(h, ROW.as_ptr().cast::<c_char>(), std::ptr::null_mut()) };
             let addr = h as usize;
             let installer = thread::spawn(move || unsafe {
-                fasten_drainer_install(addr as *mut FastenStoreHandle, 8, 5, 5, 0, 3, std::ptr::null_mut())
+                install(addr as *mut FastenStoreHandle, 8, 5, 5, 3, None)
             });
             let start = std::time::Instant::now();
             while unsafe { &*h }.retiring.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty()
@@ -654,13 +829,13 @@ mod tests {
         for _ in 0..50 {
             SWAP_STORED.store(0, Ordering::SeqCst);
             let h = unsafe { fasten_store_from_callback(Some(counted_2ms), std::ptr::null_mut(), std::ptr::null_mut()) };
-            unsafe { fasten_drainer_install(h, 8, 5, 5, 0, 3, std::ptr::null_mut()) };
+            unsafe { install(h, 8, 5, 5, 3, None) };
             for _ in 0..4 {
                 unsafe { fasten_drainer_enqueue(h, ROW.as_ptr().cast::<c_char>(), std::ptr::null_mut()) };
             }
             let addr = h as usize;
             let installer = thread::spawn(move || unsafe {
-                fasten_drainer_install(addr as *mut FastenStoreHandle, 8, 5, 5, 0, 3, std::ptr::null_mut())
+                install(addr as *mut FastenStoreHandle, 8, 5, 5, 3, None)
             });
             loop {
                 let mut drained: c_int = 0;
@@ -680,8 +855,94 @@ mod tests {
     #[test]
     fn large_capacity_is_not_allocated_up_front() {
         let h = unsafe { fasten_store_from_callback(Some(slow_ok), std::ptr::null_mut(), std::ptr::null_mut()) };
-        let rc = unsafe { fasten_drainer_install(h, 1 << 40, 5, 5, 0, 3, std::ptr::null_mut()) };
+        let rc = unsafe { install(h, 1 << 40, 5, 5, 3, None) };
         assert_eq!(rc, FastenErrorCode::Ok);
+        unsafe { fasten_store_close(h) };
+    }
+
+    static STORED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    extern "C" fn record_stored(row: *const c_char, _ud: *mut std::ffi::c_void) {
+        let text = unsafe { std::ffi::CStr::from_ptr(row) }.to_string_lossy().into_owned();
+        STORED.lock().unwrap().push(text);
+    }
+
+    /// With `on_stored`, each row comes back as the store sealed it, in
+    /// order, once per row.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn on_stored_hands_back_each_sealed_row() {
+        let cs = |s: &str| CString::new(s).unwrap();
+        let mut h: *mut FastenStoreHandle = std::ptr::null_mut();
+        let rc = unsafe {
+            super::super::fasten_store_connect(
+                cs("sqlite").as_ptr(), cs(":memory:").as_ptr(), cs("audit_log").as_ptr(), std::ptr::null(), &mut h,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, FastenErrorCode::Ok);
+        let rc = unsafe {
+            fasten_drainer_start(h, std::ptr::null(), None, std::ptr::null_mut(), Some(record_stored), std::ptr::null_mut(), std::ptr::null_mut())
+        };
+        assert_eq!(rc, FastenErrorCode::Ok);
+        for id in ["s-1", "s-2"] {
+            let row = serde_json::json!({
+                "wire_version": "1", "id": id, "origin_id": id, "monotonic_seq": 0,
+                "timestamp": "2026-01-01T00:00:00.000000Z", "code": "T", "action": "a", "severity": "info",
+                "service_id": "s", "source_node_id": "n-stored", "actor": "u", "actor_kind": "user",
+                "target": "t", "category": "c", "domain": "d", "method": "sdk", "request_id": "q", "detail": {},
+            });
+            let rc = unsafe { fasten_drainer_enqueue(h, cs(&row.to_string()).as_ptr(), std::ptr::null_mut()) };
+            assert_eq!(rc, FastenErrorCode::Ok);
+        }
+        let mut drained: c_int = 0;
+        let rc = unsafe { fasten_drainer_flush(h, 5_000, &mut drained, std::ptr::null_mut()) };
+        assert_eq!((rc, drained), (FastenErrorCode::Ok, 1));
+        let stored: Vec<serde_json::Value> = STORED
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|t| serde_json::from_str::<serde_json::Value>(t).unwrap())
+            .filter(|v| v["source_node_id"] == "n-stored")
+            .collect();
+        assert_eq!(stored.len(), 2);
+        assert_eq!((stored[0]["id"].clone(), stored[0]["monotonic_seq"].clone()), (serde_json::json!("s-1"), serde_json::json!(1)));
+        assert_eq!(stored[0]["prev_hash"], "genesis");
+        assert_eq!(stored[1]["prev_hash"], stored[0]["hash"]);
+        assert!(!stored[1]["hash"].as_str().unwrap().is_empty());
+        unsafe { fasten_store_close(h) };
+    }
+
+    #[test]
+    fn install_refuses_bad_config_and_on_stored_on_a_callback_store() {
+        let h = unsafe { fasten_store_from_callback(Some(slow_ok), std::ptr::null_mut(), std::ptr::null_mut()) };
+        let try_install = |cfg: Option<&str>, stored: Option<FastenStoredRowFn>| {
+            let cfg = cfg.map(|c| CString::new(c).unwrap());
+            let mut err: *mut c_char = std::ptr::null_mut();
+            let rc = unsafe {
+                fasten_drainer_start(
+                    h, cfg.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()), None, std::ptr::null_mut(), stored,
+                    std::ptr::null_mut(), &mut err,
+                )
+            };
+            let msg = if err.is_null() {
+                String::new()
+            } else {
+                let m = unsafe { std::ffi::CStr::from_ptr(err) }.to_string_lossy().into_owned();
+                unsafe { super::super::fasten_store_free_str(err) };
+                m
+            };
+            (rc, msg)
+        };
+        assert_eq!(try_install(Some(r#"{"capacty": 8}"#), None).0, FastenErrorCode::ErrBadJson);
+        let (rc, msg) = try_install(Some(r#"{"capacity": 0}"#), None);
+        assert_eq!(rc, FastenErrorCode::ErrBadJson);
+        assert!(msg.contains("capacity must be above 0"), "{msg}");
+        assert_eq!(try_install(Some(r#"{"retry_jitter": 1}"#), None).0, FastenErrorCode::ErrBadJson);
+        let (rc, msg) = try_install(None, Some(record_stored));
+        assert_eq!(rc, FastenErrorCode::ErrBackend);
+        assert!(msg.contains("on_stored on a callback store"), "{msg}");
+        assert_eq!(try_install(Some(r#"{"capacity": 4, "retry_jitter": true}"#), None).0, FastenErrorCode::Ok);
         unsafe { fasten_store_close(h) };
     }
 }

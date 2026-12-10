@@ -1,9 +1,11 @@
-"""Queue mode: rows go through the fasten-core drainer and the store seals them.
+"""Queue mode: rows go through a fasten-core queue in pull mode, the pump
+thread stores them, and the store seals them.
 
 Vectors from spec/drainer-conformance.md §7.
 """
 import faulthandler
 import json
+import logging
 import os
 import signal
 import sqlite3
@@ -30,7 +32,7 @@ class FlakyStore:
         self.attempts = 0
         self.lock = threading.Lock()
 
-    def allocate_and_insert_originated(self, row):
+    def allocate_and_insert_originated(self, row, seal=None):
         with self.lock:
             self.attempts += 1
             failing = self.attempts <= self.fail
@@ -38,7 +40,7 @@ class FlakyStore:
             time.sleep(self.delay)
         if failing:
             raise OSError("store down")
-        return self.inner.allocate_and_insert_originated(row)
+        return self.inner.allocate_and_insert_originated(row, seal)
 
     def __getattr__(self, name):
         return getattr(self.inner, name)
@@ -55,29 +57,20 @@ def _rows(store):
     return store.inner.query(limit=100)
 
 
-def _signal_drainer_close(monkeypatch):
-    """Return an event set once fasten-core's drainer_close has returned."""
-    from fasten import core_ffi
-    closed, close = threading.Event(), core_ffi.drainer_close
-
-    def signalling(handle):
-        close(handle)
-        closed.set()
-    monkeypatch.setattr(core_ffi, "drainer_close", signalling)
-    return closed
-
-
 def _hold_first_insert(store):
     """Block the store's first insert until the returned event is set, so
-    the queue fills to a known depth."""
+    the queue fills to a known depth. Its ``entered`` event is set once that
+    insert is waiting."""
     gate, insert = threading.Event(), store.allocate_and_insert_originated
+    gate.entered = threading.Event()
     first = [True]
 
-    def held(row):
+    def held(row, seal=None):
         if first[0]:
             first[0] = False
-            assert gate.wait(5)
-        return insert(row)
+            gate.entered.set()
+            assert gate.wait(30)
+        return insert(row, seal)
     store.allocate_and_insert_originated = held
     return gate
 
@@ -165,7 +158,6 @@ def test_v10_dead_letter_after_max_attempts(tmp_path):
     s = fasten.queue_stats()
     assert s["dead_lettered_total"] == 1 and s["depth"] == 0
     assert store.attempts == 3
-    assert _default._drainer.pending == {}
     assert _default.audit_write_swallowed()
 
 
@@ -220,7 +212,7 @@ def test_stopping_the_drainer_stores_rows_still_waiting(tmp_path):
     _init(store, queue_capacity=1)
     threads = _emit_concurrently(4)
     _wait_for_attempts(store, 1)    # one row draining, the rest blocked
-    _default._uninstall_drainer()
+    _default._uninstall_queue()
     for t in threads:
         t.join(timeout=5)
     assert len(_rows(store)) == 4
@@ -232,16 +224,16 @@ def test_rows_failing_at_shutdown_mark_the_engine_degraded(tmp_path):
     store = FlakyStore(str(tmp_path / "a.db"), fail=1)
     good = store.allocate_and_insert_originated
 
-    def insert(row):
+    def insert(row, seal=None):
         if row.target.startswith("bad"):
             raise OSError("store down")
-        return good(row)
+        return good(row, seal)
     store.allocate_and_insert_originated = insert
     _init(store, queue_retry_initial_ms=10_000, queue_retry_max_ms=10_000)
     for target in ("good", "bad-1", "bad-2"):
         fasten.emit(code="USER_CREATED", target=target)
     _wait_for_attempts(store, 1)    # "good" failed once and is in backoff
-    _default._uninstall_drainer()
+    _default._uninstall_queue()
     assert [r.target for r in _rows(store)] == ["good"]
     assert _default.audit_write_swallowed()
 
@@ -256,11 +248,11 @@ def test_base_exception_from_the_store_is_a_failed_insert(tmp_path):
     store = FlakyStore(str(tmp_path / "a.db"))
     good, calls = store.allocate_and_insert_originated, []
 
-    def insert(row):
+    def insert(row, seal=None):
         calls.append(row.id)
         if len(calls) == 1:
             raise _StoreAborted()
-        return good(row)
+        return good(row, seal)
     store.allocate_and_insert_originated = insert
     _init(store)
     row = fasten.emit(code="USER_CREATED", target="u-1")
@@ -324,15 +316,37 @@ def test_lost_stdout_lines_are_reported_once_per_interval(tmp_path, monkeypatch,
         f"unsealed stdout line failed for {row.id} (3 more audit lines lost since the last report):")
 
 
-def test_v12_emit_after_drainer_stopped_is_stored(tmp_path):
+def test_v12_emit_after_the_queue_closed_is_stored_inline(tmp_path):
+    # Once a queue has closed core reports nothing for a row (section 11):
+    # the row is stored inline, as after close().
     store = FlakyStore(str(tmp_path / "a.db"))
     _init(store)
-    _default._uninstall_drainer()
+    _default._uninstall_queue()
     row = fasten.emit(code="USER_CREATED", target="u-1")
     assert row.hash                 # stored synchronously
     assert len(_rows(store)) == 1
-    events = _sys_events()
-    assert "audit_drain_abandoned" in events and "audit_drain_stored_inline" in events
+    assert "audit_drain_abandoned" not in _sys_events()
+
+
+def test_a_stale_queue_id_is_refused(tmp_path):
+    from fasten import core_ffi
+    store = FlakyStore(str(tmp_path / "a.db"))
+    _init(store)
+    q = _default._queue
+    _default._uninstall_queue()
+    assert q.finished.wait(5)
+    for call in (lambda: core_ffi.queue_submit(q.id, "{}"), lambda: core_ffi.queue_flush(q.id, 10),
+                 lambda: core_ffi.queue_stats(q.id), lambda: core_ffi.queue_close(q.id, 10),
+                 lambda: core_ffi.queue_next(q.id, 0),
+                 lambda: core_ffi.queue_settle(q.id, 1, {"ok": True})):
+        with pytest.raises(RuntimeError) as e:
+            call()
+        assert e.value.rc == core_ffi.ERR_DRAINER_STOPPED
+    # A row an emit still holding the old queue submits is stored inline.
+    row = _default._build_row("USER_CREATED", target="u-1", actor="system", actor_kind="service",
+                              method="sdk", severity=None, detail={})
+    assert _default._submit(q, row).hash
+    assert [r.id for r in _rows(store)] == [row.id]
 
 
 def test_max_attempts_zero_uses_the_default(tmp_path):
@@ -349,7 +363,7 @@ def test_emits_racing_uninstall_are_all_stored(tmp_path):
         store = FlakyStore(str(tmp_path / f"{n}.db"), delay=0.001)
         _init(store, queue_capacity=2)
         threads = _emit_concurrently(16)
-        _default._uninstall_drainer()
+        _default._uninstall_queue()
         for t in threads:
             t.join(timeout=5)
         assert len(_rows(store)) == 16, f"round {n}"
@@ -364,42 +378,8 @@ def test_old_store_losing_rows_does_not_degrade_the_new_one(tmp_path):
     new = FlakyStore(str(tmp_path / "new.db"))
     _init(new)
     assert not _default.audit_write_swallowed()
-    assert _rows(new) == [] and old.attempts >= 3   # the row stayed with the old store
+    assert _rows(new) == [] and old.attempts >= 2   # the row stayed with the old store
 
-
-
-def test_uninstall_waits_for_an_emit_still_using_the_handle(tmp_path, monkeypatch):
-    from fasten import core_ffi
-    store = FlakyStore(str(tmp_path / "a.db"))
-    _init(store)
-    entered, release, closed_early = threading.Event(), threading.Event(), []
-    enqueue, store_close = core_ffi.drainer_enqueue, core_ffi.store_close
-
-    def slow_enqueue(handle, row_json):
-        entered.set()
-        release.wait(5)
-        return enqueue(handle, row_json)
-
-    def recording_close(handle):
-        closed_early.append(not release.is_set())
-        store_close(handle)
-
-    monkeypatch.setattr(core_ffi, "drainer_enqueue", slow_enqueue)
-    monkeypatch.setattr(core_ffi, "store_close", recording_close)
-    emitter = threading.Thread(target=fasten.emit,
-                               kwargs={"code": "USER_CREATED", "target": "u-1"})
-    emitter.start()
-    assert entered.wait(5)
-    closed = _signal_drainer_close(monkeypatch)
-    closer = threading.Thread(target=_default._uninstall_drainer)
-    closer.start()
-    assert closed.wait(5)           # retire now waits for the emit
-    time.sleep(0.05)                # let it reach the wait; store_close must not run yet
-    release.set()
-    emitter.join(timeout=5)
-    closer.join(timeout=5)
-    assert closed_early == [False]
-    assert len(_rows(store)) == 1
 
 
 @pytest.mark.parametrize("name, bad", [
@@ -435,69 +415,59 @@ def test_row_emitted_during_reinit_goes_to_the_new_store(tmp_path, monkeypatch):
     assert _default.audit_write_swallowed()
 
 
-def test_rows_stored_at_stop_are_reported(tmp_path, capsys):
-    store = FlakyStore(str(tmp_path / "a.db"), fail=2)
+def test_a_row_stored_by_its_try_at_stop_is_not_reported_lost(tmp_path, capsys):
+    store = FlakyStore(str(tmp_path / "a.db"), fail=1)
     _init(store, queue_retry_initial_ms=10_000, queue_retry_max_ms=10_000)
     row = fasten.emit(code="USER_CREATED", target="u-1")
     _wait_in_backoff()              # first attempt failed
-    _default._uninstall_drainer()   # one more attempt fails; stored inline
-    assert len(_rows(store)) == 1
+    _default._uninstall_queue()     # the try at stop stores it
+    assert [r.id for r in _rows(store)] == [row.id]
     err = [json.loads(line) for line in capsys.readouterr().err.splitlines()
            if line.startswith("{")]
-    assert [e["row_ids"] for e in err if e.get("event") == "audit_drain_recovered_at_stop"] == [
-        [row.id]]
-    # Stored after all, so not also reported as dead-lettered or lost.
     assert not [e for e in err if e.get("event") in ("audit_drain_dead_letter",
                                                      "audit_drain_lost_at_stop")]
+    assert not _default.audit_write_swallowed()
 
 
-
-def test_refused_enqueue_during_reinit_stays_with_the_old_store(tmp_path, monkeypatch):
+def test_a_row_submitted_to_a_queue_reinit_closed_stays_with_the_old_store(tmp_path, monkeypatch):
     from fasten import core_ffi
     old = FlakyStore(str(tmp_path / "old.db"))
     _init(old)
+    q = _default._queue
     entered, release = threading.Event(), threading.Event()
-    enqueue = core_ffi.drainer_enqueue
+    submit = core_ffi.queue_submit
 
-    def slow_enqueue(handle, row_json):
+    def slow_submit(qid, row_json):
         entered.set()
         release.wait(5)
-        return enqueue(handle, row_json)
+        return submit(qid, row_json)
 
-    monkeypatch.setattr(core_ffi, "drainer_enqueue", slow_enqueue)
+    monkeypatch.setattr(core_ffi, "queue_submit", slow_submit)
     emitter = threading.Thread(target=fasten.emit,
                                kwargs={"code": "USER_CREATED", "target": "u-1"})
     emitter.start()
     assert entered.wait(5)
     new = FlakyStore(str(tmp_path / "new.db"))
-    closed = _signal_drainer_close(monkeypatch)
     reinit = threading.Thread(target=_init, args=(new,))
     reinit.start()
-    assert closed.wait(5)           # old drainer closed; the emit is still in enqueue
+    assert q.finished.wait(5)       # old queue closed; the emit is still in submit
     release.set()
     emitter.join(timeout=5)
     reinit.join(timeout=5)
     assert len(_rows(old)) == 1 and _rows(new) == []
 
 
-def test_callback_for_a_settled_row_does_not_retry(tmp_path):
-    store = FlakyStore(str(tmp_path / "a.db"))
-    _init(store)
-    assert _default._drainer.callback(b'{"id": "evt-not-pending"}', 0) == 0
-    assert "audit_drain_row_not_pending" in _sys_events()
-
-
-def test_refused_enqueue_is_stored_in_the_drainers_store(tmp_path, monkeypatch):
+def test_a_refused_submit_is_stored_in_the_queues_store(tmp_path, monkeypatch):
     from fasten import core_ffi
     a = FlakyStore(str(tmp_path / "a.db"))
     _init(a)
     b = FlakyStore(str(tmp_path / "b.db"))
     monkeypatch.setattr(_default, "_audit_store", b)
 
-    def refused(handle, row_json):
-        raise RuntimeError("fasten_drainer_enqueue: drainer stopped")
+    def refused(qid, row_json):
+        raise RuntimeError("fasten_queue_submit: drainer stopped")
 
-    monkeypatch.setattr(core_ffi, "drainer_enqueue", refused)
+    monkeypatch.setattr(core_ffi, "queue_submit", refused)
     fasten.emit(code="USER_CREATED", target="u-1")
     assert len(_rows(a)) == 1 and _rows(b) == []
 
@@ -507,7 +477,7 @@ def test_row_failing_at_stop_is_reported(tmp_path, capsys):
     _init(store, queue_retry_initial_ms=10_000, queue_retry_max_ms=10_000)
     row = fasten.emit(code="USER_CREATED", target="u-1")
     _wait_for_attempts(store, 1)
-    _default._uninstall_drainer()
+    _default._uninstall_queue()
     err = [json.loads(line) for line in capsys.readouterr().err.splitlines()
            if line.startswith("{")]
     assert [e["row_id"] for e in err if e.get("event") == "audit_drain_lost_at_stop"] == [row.id]
@@ -516,10 +486,10 @@ def test_row_failing_at_stop_is_reported(tmp_path, capsys):
     assert _default.audit_write_swallowed()
 
 
-def test_queue_mode_without_a_store_installs_no_drainer(tmp_path):
+def test_queue_mode_without_a_store_opens_no_queue(tmp_path):
     _init(FlakyStore(str(tmp_path / "a.db")))
     fasten.init(service_id="svc", node_id="node", audit_store_failure_strategy="queue")
-    assert _default._drainer is None
+    assert _default._queue is None
 
 
 def test_reinit_keeps_the_flag_for_the_same_store(tmp_path):
@@ -544,24 +514,35 @@ def test_reinit_onto_the_same_database_keeps_the_flag(tmp_path, monkeypatch):
     assert _default.audit_write_swallowed()
 
 
-def test_refused_enqueue_stored_inline_is_reported(tmp_path, monkeypatch, capsys):
-    from fasten import core_ffi
-    store = FlakyStore(str(tmp_path / "a.db"))
-    _init(store)
-
-    def refused(handle, row_json):
-        raise RuntimeError("fasten_drainer_enqueue: drainer stopped")
-
-    monkeypatch.setattr(core_ffi, "drainer_enqueue", refused)
-    row = fasten.emit(code="USER_CREATED", target="u-1")
-    err = [json.loads(line) for line in capsys.readouterr().err.splitlines()
-           if line.startswith("{")]
-    assert any(e.get("event") == "audit_drain_stored_inline" and e.get("row_id") == row.id
-               for e in err)
-
-
 def _sys_events():
     return [r.get("event") for r in reversed(fasten.transport().query_syslog(limit=1000))]  # oldest first
+
+
+class LeakyStoreError(Exception):
+    pass
+
+
+def test_drain_event_errors_name_the_type_never_the_message(tmp_path):
+    secret = "insert failed: bearer eyJhbGciOiJIUzI1NiJ9.c2VjcmV0"
+    store = FlakyStore(str(tmp_path / "a.db"))
+
+    def fail(row, seal=None):
+        with store.lock:
+            store.attempts += 1
+        raise LeakyStoreError(secret)
+    store.allocate_and_insert_originated = fail
+    _init(store, queue_drain_max_attempts=6)
+    fasten.emit(code="USER_CREATED", target="u-1")
+    assert fasten.flush(timeout=5.0)
+    lines = list(reversed(fasten.transport().query_syslog(limit=1000)))
+    errors = {(e["event"], k): e[k] for e in lines for k in ("error", "last_error") if k in e}
+    assert errors == {
+        ("audit_drain_failed", "error"): "LeakyStoreError",
+        ("audit_drain_degraded", "last_error"): "LeakyStoreError",
+        ("audit_drain_dead_letter", "last_error"): "LeakyStoreError",
+    }
+    assert fasten.queue_stats()["last_error"] == "LeakyStoreError"
+    assert not any("bearer" in json.dumps(e) for e in lines)
 
 
 def test_v8_threshold_events_are_debounced(tmp_path):
@@ -595,37 +576,35 @@ def test_v11_drain_state_events_fire_in_order(tmp_path):
     assert drain == ["audit_drain_failed", "audit_drain_degraded", "audit_drain_recovered"]
 
 
-def test_v12_emit_racing_stop_is_reported(tmp_path, monkeypatch):
+def _block_a_submit(monkeypatch, gate, target):
+    """With the store's first insert held by ``gate`` and the queue's one
+    slot taken by it, start an emit of ``target`` and return its thread
+    once that emit has read the installed queue and is submitting to it.
+    Flushes give up at once, so a closer that starts next closes the queue
+    while the gate is still held, refusing the waiting submit."""
     from fasten import core_ffi
-    store = FlakyStore(str(tmp_path / "a.db"))
-    _init(store)
-    enqueue = core_ffi.drainer_enqueue
-    d = _default._drainer
+    submit, submitting = core_ffi.queue_submit, threading.Event()
 
-    def after_close(handle, row_json):
-        core_ffi.drainer_close(d.handle)   # stop lands between lookup and enqueue
-        return enqueue(handle, row_json)
+    def watched(qid, row_json):
+        if json.loads(row_json)["target"] == target:
+            submitting.set()
+        return submit(qid, row_json)
+    monkeypatch.setattr(core_ffi, "queue_submit", watched)
+    monkeypatch.setattr(core_ffi, "queue_flush", lambda qid, timeout_ms: False)
+    fasten.emit(code="USER_CREATED", target="held")          # takes the only slot
+    assert gate.entered.wait(30)
+    blocked = threading.Thread(target=fasten.emit,
+                               kwargs={"code": "USER_CREATED", "target": target})
+    blocked.start()
+    assert submitting.wait(30)
+    return blocked
 
-    monkeypatch.setattr(core_ffi, "drainer_enqueue", after_close)
-    fasten.emit(code="USER_CREATED", target="u-1")
-    monkeypatch.setattr(core_ffi, "drainer_enqueue", enqueue)
-    assert len(_rows(store)) == 1
-    events = _sys_events()
-    assert "audit_drain_abandoned" in events and "audit_drain_stored_inline" in events
 
-
-def test_enqueue_refused_without_core_event_is_reported(tmp_path, monkeypatch):
-    from fasten import core_ffi
-    store = FlakyStore(str(tmp_path / "a.db"))
-    _init(store)
-
-    def not_installed(handle, row_json):
-        raise core_ffi.EnqueueError(4, "drainer not installed")
-
-    monkeypatch.setattr(core_ffi, "drainer_enqueue", not_installed)
-    fasten.emit(code="USER_CREATED", target="u-1")
-    events = _sys_events()
-    assert "audit_drain_abandoned" in events and "audit_drain_stored_inline" in events
+def _wait_for_event(event):
+    deadline = time.monotonic() + 10
+    while event not in _sys_events() and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert event in _sys_events()
 
 
 def test_doctor_queue_block_reports_the_dead_letter(tmp_path):
@@ -658,21 +637,18 @@ def test_old_drainer_events_keep_the_old_config(tmp_path, capsys):
     assert "audit_drain_lost_at_stop" not in _sys_events()   # not in the new stream
 
 
-def test_emits_while_the_old_drainer_retires_are_queued(tmp_path, monkeypatch):
-    # init swaps in the new drainer before it retires the old one, so a row
+def test_emits_while_the_old_queue_retires_are_queued(tmp_path):
+    # init swaps in the new queue before the old one is retired, so a row
     # emitted while the old one drains is retried, not written once inline.
-    from fasten import core_ffi
-    _init(FlakyStore(str(tmp_path / "old.db")))
+    old = FlakyStore(str(tmp_path / "old.db"))
+    gate = _hold_first_insert(old)
+    _init(old)
+    fasten.emit(code="USER_CREATED", target="u-0")
     new = FlakyStore(str(tmp_path / "new.db"), fail=2)
-    flush, emitted = core_ffi.drainer_flush, []
-
-    def emit_while_retiring(handle, timeout_ms):
-        emitted.append(fasten.emit(code="USER_CREATED", target="during-retire"))
-        return flush(handle, timeout_ms)
-
-    monkeypatch.setattr(core_ffi, "drainer_flush", emit_while_retiring)
-    _init(new)
-    monkeypatch.setattr(core_ffi, "drainer_flush", flush)
+    reinit = _reinit_in_background(new)
+    emitted = [fasten.emit(code="USER_CREATED", target="during-retire")]
+    gate.set()
+    reinit.join(timeout=10)
     assert fasten.flush(timeout=2.0)
     assert [r.id for r in _rows(new)] == [r.id for r in emitted]
     assert not _default.audit_write_swallowed()
@@ -681,17 +657,17 @@ def test_emits_while_the_old_drainer_retires_are_queued(tmp_path, monkeypatch):
 def _reinit_in_background(store):
     """Start re-init onto ``store``; return its thread once the old drainer
     is swapped out and retiring."""
-    old = _default._drainer
+    old = _default._queue
     t = threading.Thread(target=_init, args=(store,))
     t.start()
     deadline = time.monotonic() + 5
-    while _default._drainer is old and time.monotonic() < deadline:
+    while _default._queue is old and time.monotonic() < deadline:
         time.sleep(0.005)
-    assert _default._drainer is not old
+    assert _default._queue is not old
     return t
 
 
-def test_flush_during_reinit_waits_for_the_old_drainer(tmp_path):
+def test_flush_during_reinit_waits_for_the_old_queue(tmp_path):
     old = FlakyStore(str(tmp_path / "old.db"))
     gate = _hold_first_insert(old)
     _init(old)
@@ -722,7 +698,12 @@ def test_reinit_reports_rows_the_old_drainer_did_not_store(tmp_path, monkeypatch
     fasten.emit(code="USER_CREATED", target="u-1")
     _wait_in_backoff()
     _init(FlakyStore(str(tmp_path / "new.db")))
-    assert _install_incomplete(capsys) == [{"flushed": False, "unstored": 1}]
+    # The new queue reports it once core has retired the old one.
+    deadline, seen = time.monotonic() + 5, []
+    while not seen and time.monotonic() < deadline:
+        seen = _install_incomplete(capsys)
+        time.sleep(0.01)
+    assert [e["unstored"] for e in seen] == [1]
 
 
 def test_close_waits_for_a_drainer_reinit_is_retiring(tmp_path):
@@ -746,11 +727,15 @@ def test_close_waits_for_its_drainer_when_reinit_swaps_it_out(tmp_path, monkeypa
 
     def reinit_then_flush(timeout):
         reinits.append(_reinit_in_background(FlakyStore(str(tmp_path / "new.db"))))
-        threading.Timer(1.3, gate.set).start()   # after this flush gives up
-        return flush(timeout)
+        # A short flush that gives up leaves close nearly its whole window to
+        # wait for the old drainer, so a slow runner cannot use it up.
+        drained = flush(0.2)
+        assert not drained
+        gate.set()
+        return drained
 
     monkeypatch.setattr(_default, "flush", reinit_then_flush)
-    assert fasten.close(timeout=2.0)
+    assert fasten.close(timeout=6.0)
     assert [r.id for r in _rows(old)] == [row.id]
     reinits[0].join(timeout=5)
 
@@ -775,45 +760,44 @@ def test_close_reports_rows_a_retiring_drainer_still_holds(tmp_path, capsys):
     assert lost == [row.id]
 
 
-def test_concurrent_inits_retire_every_drainer(tmp_path, monkeypatch):
+def test_concurrent_inits_retire_every_queue(tmp_path, monkeypatch):
     from fasten import core_ffi
-    opened, closed = [], []
-    open_, close = core_ffi.store_from_callback, core_ffi.store_close
-    monkeypatch.setattr(core_ffi, "store_from_callback", lambda cb: opened.append(1) or open_(cb))
-    monkeypatch.setattr(core_ffi, "store_close", lambda h: closed.append(1) or close(h))
+    opened = []
+    open_ = core_ffi.queue_open_pull
+    monkeypatch.setattr(core_ffi, "queue_open_pull",
+                        lambda cfg, replaces=0: opened.append(1) or open_(cfg, replaces))
     store = FlakyStore(str(tmp_path / "a.db"))
     threads = [threading.Thread(target=_init, args=(store,)) for _ in range(4)]
     for t in threads:
         t.start()
     for t in threads:
         t.join(timeout=30)
-    _default._uninstall_drainer()
-    assert len(opened) == len(closed) == 4
+    _default._uninstall_queue()
+    deadline = time.monotonic() + 10
+    while _default._queues and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert len(opened) == 4 and _default._queues == []
 
 
-def test_row_refused_at_stop_gets_one_abandoned_event(tmp_path):
-    # fasten-core reports a row it refuses at stop (rc 10); the engine must
-    # not report it again.
+def test_v12_row_refused_at_stop_is_stored_inline_and_reported_once(tmp_path, monkeypatch):
+    # Core refuses a row while the queue is closing: one
+    # audit_drain_abandoned, and the settle of the emit's inline store
+    # sends audit_drain_stored_inline.
+    monkeypatch.setattr(_default, "_reset_timeout", 30.0, raising=False)
     store = FlakyStore(str(tmp_path / "a.db"))
     gate = _hold_first_insert(store)
     _init(store, queue_capacity=1)
-    fasten.emit(code="USER_CREATED", target="held")          # takes the only slot
-    blocked = threading.Thread(target=fasten.emit,
-                               kwargs={"code": "USER_CREATED", "target": "blocked"})
-    blocked.start()
-    deadline = time.monotonic() + 5
-    while _default._drainer.users == 0 and time.monotonic() < deadline:
-        time.sleep(0.005)
-    closer = threading.Thread(target=_default._uninstall_drainer)
+    blocked = _block_a_submit(monkeypatch, gate, "blocked")
+    closer = threading.Thread(target=_default._uninstall_queue)
     closer.start()
-    while "audit_drain_abandoned" not in _sys_events() and time.monotonic() < deadline:
-        time.sleep(0.005)
+    blocked.join(timeout=10)        # refused once the close begins, and stored inline
+    assert not blocked.is_alive()
     gate.set()
-    blocked.join(timeout=5)
-    closer.join(timeout=5)
+    closer.join(timeout=10)
     abandoned = [e for e in reversed(fasten.transport().query_syslog(limit=1000))
                  if e.get("event") == "audit_drain_abandoned"]
     assert [e["reason"] for e in abandoned] == ["drainer_stopped"]
+    _wait_for_event("audit_drain_stored_inline")
     assert len(_rows(store)) == 2
 
 
@@ -823,11 +807,26 @@ class RejectingStore(FlakyStore):
 
     rejects = 0
 
-    def allocate_and_insert_originated(self, row):
+    def allocate_and_insert_originated(self, row, seal=None):
         if row.target == "bad":
             self.rejects += 1
             raise sqlite3.IntegrityError("constraint failed")
-        return super().allocate_and_insert_originated(row)
+        return super().allocate_and_insert_originated(row, seal)
+
+
+def test_a_settle_core_cannot_read_keeps_rejected(tmp_path, monkeypatch, caplog):
+    # Core settles a token whose result it cannot read, keeping "rejected",
+    # so the row is dead-lettered at once rather than retried.
+    from fasten import engine
+    real = engine._settle_failure
+    monkeypatch.setattr(engine, "_settle_failure", lambda e: {**real(e), "sqlite_code": "x"})
+    store = RejectingStore(str(tmp_path / "a.db"))
+    _init(store, queue_retry_initial_ms=10_000, queue_retry_max_ms=10_000)
+    fasten.emit(code="USER_CREATED", target="bad")
+    assert fasten.flush(timeout=2.0)
+    assert store.rejects == 1
+    assert fasten.queue_stats()["dead_lettered_total"] == 1
+    assert any("audit queue settle failed" in r.getMessage() for r in caplog.records)
 
 
 def test_rejected_row_is_dead_lettered_without_holding_up_the_queue(tmp_path):
@@ -863,7 +862,7 @@ def test_large_queue_capacity_is_accepted(tmp_path):
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
-def test_forked_child_gets_its_own_drainer(tmp_path):
+def test_forked_child_gets_its_own_queue(tmp_path):
     # gunicorn --preload / Celery prefork: the child inherits the drainer but
     # not its thread. Before the child reinstalled, it hung once the queue
     # filled and stored nothing.
@@ -892,6 +891,173 @@ def test_forked_child_gets_its_own_drainer(tmp_path):
         pytest.fail("forked child hung emitting")
     assert os.waitstatus_to_exitcode(status) == 0
     assert sorted(r.target for r in _rows(store)) == [f"child-{i}" for i in range(6)]
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_a_forked_child_opens_only_the_stores_it_uses(tmp_path, monkeypatch):
+    # Every store alive at the fork, used or not, was opened again in the
+    # child's fork hook; one that was slow to open held the child up.
+    from fasten import core_ffi
+    opened: list[int] = []
+    real = core_ffi.open_handle
+
+    def counting(*args, **kwargs):
+        opened.append(os.getpid())
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(core_ffi, "open_handle", counting)
+    used = SQLiteStore(str(tmp_path / "used.db"))
+    idle = SQLiteStore(str(tmp_path / "idle.db"))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)  # fork with threads
+        pid = os.fork()
+    if pid == 0:
+        code = 99
+        try:
+            used.count()
+            code = opened.count(os.getpid())
+        finally:
+            os._exit(code)
+    _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 1
+    assert idle.count() == 0
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_a_forked_child_never_closes_the_parents_handle(tmp_path, monkeypatch):
+    # A child dropping a store it never used must not close the copy of the
+    # parent's handle it inherited: on Postgres that ends the parent's
+    # sessions.
+    import gc
+
+    from fasten import core_ffi
+    closed: list[int] = []
+    real = core_ffi.close_handle
+
+    def counting(*args, **kwargs):
+        closed.append(os.getpid())
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(core_ffi, "close_handle", counting)
+    store = SQLiteStore(str(tmp_path / "a.db"))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)  # fork with threads
+        pid = os.fork()
+    if pid == 0:
+        code = 99
+        try:
+            del store
+            gc.collect()
+            code = closed.count(os.getpid())
+        finally:
+            os._exit(code)
+    _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 0
+    assert store.count() == 0
+
+
+# The child leaves through a normal exit, so atexit hooks and finalizers run
+# as in a gunicorn or Celery worker; pytest's own exit cannot run in a child.
+_FORK_EXIT_SCRIPT = """
+import gc, os, sys, time, warnings
+from fasten import core_ffi
+from fasten.store.postgres import PostgresStore
+from fasten.store.sqlite import SQLiteStore
+
+backend, target, action, log = sys.argv[1:5]
+real = core_ffi.close_handle
+
+def logged(*args):
+    with open(log, "a") as f:
+        f.write(f"{os.getpid()}\\n")
+    return real(*args)
+
+core_ffi.close_handle = logged
+store = SQLiteStore(target) if backend == "sqlite" else PostgresStore.from_dsn(target)
+store.count()
+store._enter()  # a call another thread has inside core at the fork
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore", DeprecationWarning)
+    pid = os.fork()
+if pid == 0:
+    if action == "close":
+        store.close()
+    else:
+        del store
+        gc.collect()
+    sys.exit(0)
+store._leave()
+deadline = time.monotonic() + 15
+while True:
+    done, status = os.waitpid(pid, os.WNOHANG)
+    if done:
+        break
+    if time.monotonic() > deadline:
+        os.kill(pid, 9)
+        os.waitpid(pid, 0)
+        print("child hung")
+        sys.exit(1)
+    time.sleep(0.05)
+closed_in_child = open(log).read().split() if os.path.exists(log) else []
+print(os.waitstatus_to_exitcode(status), store.count(), len(closed_in_child))
+"""
+
+
+def _fork_targets(tmp_path):
+    targets = [("sqlite", str(tmp_path / "a.db"))]
+    if os.environ.get("FASTEN_TEST_POSTGRES_DSN"):
+        targets.append(("postgres", os.environ["FASTEN_TEST_POSTGRES_DSN"]
+                        + f"?table=fork_exit_{os.getpid()}"))
+    return targets
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+@pytest.mark.parametrize("action", ["drop", "close"])
+def test_a_forked_child_that_exits_leaves_the_parents_store_alone(tmp_path, action):
+    # A child that drops or closes a store it never used, with a parent call
+    # in flight at the fork, exits at once, closes nothing, and the parent's
+    # store keeps working. close() in the child waited for that call forever.
+    import subprocess
+    for backend, target in _fork_targets(tmp_path):
+        log = tmp_path / f"{backend}-{action}.log"
+        out = subprocess.run(
+            [sys.executable, "-c", _FORK_EXIT_SCRIPT, backend, target, action, str(log)],
+            capture_output=True, text=True, timeout=60)
+        assert out.returncode == 0, (backend, out.stdout, out.stderr)
+        assert out.stdout.split() == ["0", "0", "0"], (backend, out.stdout, out.stderr)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_a_forked_child_whose_reopen_fails_tries_again(tmp_path, monkeypatch):
+    # A failed reopen fails the call and leaves the child unable to use the
+    # parent's handle: the next call opens one of its own.
+    from fasten import core_ffi
+    store = SQLiteStore(str(tmp_path / "a.db"))
+    real = core_ffi.open_handle
+    failures = [1]
+
+    def failing_once(*args, **kwargs):
+        if failures:
+            failures.pop()
+            raise RuntimeError("fasten: cannot open")
+        return real(*args, **kwargs)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)  # fork with threads
+        pid = os.fork()
+    if pid == 0:
+        code = 99
+        try:
+            monkeypatch.setattr(core_ffi, "open_handle", failing_once)
+            try:
+                store.count()
+                code = 1
+            except RuntimeError:
+                code = 0 if store.count() == 0 else 2
+        finally:
+            os._exit(code)
+    _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 0
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
@@ -960,24 +1126,44 @@ class HangingStore(FlakyStore):
         self.release = threading.Event()
         self.recovers = recovers
 
-    def allocate_and_insert_originated(self, row):
+    def allocate_and_insert_originated(self, row, seal=None):
         with self.lock:
             self.attempts += 1
         deadline = time.monotonic() + 10
         while not self.release.is_set() and time.monotonic() < deadline:
             time.sleep(0.01)
         if self.recovers:
-            return self.inner.allocate_and_insert_originated(row)
+            return self.inner.allocate_and_insert_originated(row, seal)
         raise OSError("store hung")
 
 
 def _release_hung_store(store):
     store.release.set()
-    installed = _default._drainer
+    installed = _default._queue
     for t in threading.enumerate():
-        if t.name == "fasten-retire" or (
-                t.name == "fasten-store" and (installed is None or t is not installed.worker)):
+        if t.name == "fasten-queue" and (installed is None or t is not installed.pump):
             t.join(timeout=5)
+
+
+def test_close_closes_a_queue_a_re_init_installs_during_its_flush(tmp_path, monkeypatch):
+    _init(SQLiteStore(str(tmp_path / "a.db")))
+    second = HangingStore(str(tmp_path / "b.db"))
+    flush = _default.flush
+
+    def flush_then_reinit(timeout=5.0):
+        monkeypatch.setattr(_default, "flush", flush)
+        drained = flush(timeout)
+        _init(second)
+        fasten.emit(code="USER_CREATED", target="u-late")
+        return drained
+
+    monkeypatch.setattr(_default, "flush", flush_then_reinit)
+    try:
+        # The re-init's row is still in its hung insert at the deadline.
+        assert fasten.close(timeout=1.0) is False
+    finally:
+        _release_hung_store(second)
+    assert not [t for t in threading.enumerate() if t.name == "fasten-queue" and t.is_alive()]
 
 
 def test_close_returns_by_its_timeout_when_the_store_hangs(tmp_path):
@@ -1000,7 +1186,6 @@ def test_close_returns_by_its_timeout_when_the_store_hangs(tmp_path):
     events = _sys_events()
     assert events.count("audit_drain_lost_at_stop") == 3
     assert "audit_drain_dead_letter" not in events
-    assert "audit_drain_row_not_pending" not in events
 
 
 def test_row_stored_after_close_gave_up_is_reported_recovered(tmp_path):
@@ -1073,7 +1258,7 @@ def test_close_does_not_wait_on_a_hung_syslog_store_after_a_fast_failure(tmp_pat
     finally:
         syslog.release.set()
         for t in threading.enumerate():
-            if t.name == "fasten-retire":
+            if t.name == "fasten-queue":
                 t.join(timeout=5)
     lost = [e["row_id"] for e in err if e.get("event") == "audit_drain_lost_at_stop"]
     assert sorted(lost) == sorted(r.id for r in rows)
@@ -1083,7 +1268,7 @@ def test_close_does_not_wait_on_a_hung_syslog_store_after_a_fast_failure(tmp_pat
 def test_fork_does_not_wait_on_a_hung_insert(tmp_path):
     store = HangingStore(str(tmp_path / "a.db"))
     _init(store)
-    lock = _default._drainer.insert_lock
+    lock = _default._queue.insert_lock
     try:
         fasten.emit(code="USER_CREATED", target="u-1")
         _wait_for_attempts(store, 1)
@@ -1143,31 +1328,31 @@ def test_forks_from_two_threads_do_not_leak_the_insert_lock(tmp_path):
     other.start()
     other.join(timeout=5)
     _default._insert_lock_after_fork()
-    assert _default._drainer.insert_lock.acquire(timeout=1)
-    _default._drainer.insert_lock.release()
+    assert _default._queue.insert_lock.acquire(timeout=1)
+    _default._queue.insert_lock.release()
 
 
-class SlowRetireStore(FlakyStore):
-    """Fails the drain thread's two tries, then holds the retire thread's
-    try until ``release`` is set and stores the row."""
+class SlowStopStore(FlakyStore):
+    """Fails the first try, then holds the try at stop until ``release`` is
+    set and stores the row."""
 
     def __init__(self, path):
-        super().__init__(path, fail=2)
+        super().__init__(path, fail=1)
         self.release = threading.Event()
 
-    def allocate_and_insert_originated(self, row):
-        if self.attempts >= 2:
+    def allocate_and_insert_originated(self, row, seal=None):
+        if self.attempts >= 1:
             assert self.release.wait(10)
-        return super().allocate_and_insert_originated(row)
+        return super().allocate_and_insert_originated(row, seal)
 
 
-def test_row_retire_stores_after_close_gave_up_is_reported_recovered(tmp_path):
-    store = SlowRetireStore(str(tmp_path / "a.db"))
+def test_row_its_try_at_stop_stores_after_close_gave_up_is_reported_recovered(tmp_path):
+    store = SlowStopStore(str(tmp_path / "a.db"))
     _init(store, queue_retry_initial_ms=10_000, queue_retry_max_ms=10_000)
     row = fasten.emit(code="USER_CREATED", target="u-1")
     _wait_in_backoff()
     try:
-        assert not fasten.close(timeout=0.4)    # retire's try is still running
+        assert not fasten.close(timeout=0.4)    # the try at stop is still running
     finally:
         _release_hung_store(store)
     assert [r.id for r in _rows(store)] == [row.id]
@@ -1176,72 +1361,25 @@ def test_row_retire_stores_after_close_gave_up_is_reported_recovered(tmp_path):
     assert [e["row_ids"] for e in recovered] == [[row.id]]
 
 
-def _core_event(d, event, row_id):
-    d.sys_callback(json.dumps({"event": event, "level": "error", "row_id": row_id}).encode(), None)
-
-
-def test_core_event_for_a_row_close_did_not_report_still_goes_out(tmp_path):
-    store = HangingStore(str(tmp_path / "a.db"))
-    _init(store)
-    d = _default._drainer
-    try:
-        fasten.emit(code="USER_CREATED", target="u-1")
-        _wait_for_attempts(store, 1)
-        assert not fasten.close(timeout=0.3)
-        _core_event(d, "audit_drain_dead_letter", "evt-never-reported")
-    finally:
-        _release_hung_store(store)
-    dead = [e for e in fasten.transport().query_syslog(limit=1000)
-            if e.get("event") == "audit_drain_dead_letter"]
-    assert [e["row_id"] for e in dead] == ["evt-never-reported"]
-
-
-def test_core_event_past_the_deadline_skips_the_syslog_store(tmp_path):
+def test_an_event_past_the_deadline_skips_the_syslog_store(tmp_path):
     store = HangingStore(str(tmp_path / "a.db"))
     syslog = BlockingSyslogStore()
     _init(store, syslog_store=syslog)
-    d = _default._drainer
+    q = _default._queue
     try:
         fasten.emit(code="USER_CREATED", target="u-1")
         _wait_for_attempts(store, 1)
         assert not fasten.close(timeout=0.3)
         syslog.armed.set()
-        t = threading.Thread(target=_core_event, args=(d, "audit_drain_failed", "evt-x"))
+        event = {"event": "audit_drain_failed", "level": "warn", "error": "OSError"}
+        t = threading.Thread(target=_default._pump_sys, args=(q, event, False))
         t.start()
         t.join(timeout=2)
         assert not t.is_alive()
-    finally:
-        syslog.release.set()
-        _release_hung_store(store)
-
-
-def test_core_stop_event_does_not_wait_on_a_hung_syslog_store(tmp_path, monkeypatch, capsys):
-    # fasten-core emits audit_drain_stop_slow from inside drainer_close, on
-    # the retire thread; stuck in the syslog store there, it would still be
-    # in Python above fasten-core's frames at interpreter exit.
-    from fasten import core_ffi
-    syslog = BlockingSyslogStore()
-    _init(FlakyStore(str(tmp_path / "a.db")), syslog_store=syslog)
-    d, close = _default._drainer, core_ffi.drainer_close
-
-    def slow_stop(handle):
-        close(handle)
-        _core_event(d, "audit_drain_stop_slow", None)
-
-    monkeypatch.setattr(core_ffi, "drainer_close", slow_stop)
-    syslog.armed.set()
-    try:
-        start = time.monotonic()
-        assert fasten.close(timeout=2.0)
-        assert time.monotonic() - start < 1
-        err = [json.loads(line) for line in capsys.readouterr().err.splitlines()
-               if line.startswith("{")]
-        assert [e["event"] for e in err if e.get("event") == "audit_drain_stop_slow"] == [
-            "audit_drain_stop_slow"]
         assert fasten.transport().stream_degraded("sys")
     finally:
         syslog.release.set()
-
+        _release_hung_store(store)
 
 
 def test_close_waits_for_a_lost_report_still_being_written(tmp_path, monkeypatch, capsys):
@@ -1255,7 +1393,7 @@ def test_close_waits_for_a_lost_report_still_being_written(tmp_path, monkeypatch
     log = _default._drainer_sys_log
 
     def slow_on_retire(level, event, fields, **kw):
-        if event == "audit_drain_lost_at_stop" and threading.current_thread().name == "fasten-retire":
+        if event == "audit_drain_lost_at_stop" and threading.current_thread().name == "fasten-queue":
             time.sleep(0.5)
         return log(level, event, fields, **kw)
 
@@ -1267,55 +1405,30 @@ def test_close_waits_for_a_lost_report_still_being_written(tmp_path, monkeypatch
     lost = [e["row_id"] for e in err if e.get("event") == "audit_drain_lost_at_stop"]
     assert sorted(lost) == sorted(r.id for r in rows)
 
-def test_row_reported_lost_then_stored_inline_is_reported_recovered(tmp_path, monkeypatch):
-    # close gives up on the drainer while an emit is between queueing the
-    # row and fasten-core refusing it.
-    from fasten import core_ffi
-    store = FlakyStore(str(tmp_path / "a.db"))
-    _init(store)
-    d = _default._drainer
-
-    def refused(handle, row_json):
-        _default._report_unstored(d)
-        raise core_ffi.EnqueueError(core_ffi.ERR_DRAINER_STOPPED, "drainer stopped")
-
-    monkeypatch.setattr(core_ffi, "drainer_enqueue", refused)
-    row = fasten.emit(code="USER_CREATED", target="u-1")
-    assert row.hash
-    recovered = [e for e in fasten.transport().query_syslog(limit=1000)
-                 if e.get("event") == "audit_drain_recovered_at_stop"]
-    assert [e["row_ids"] for e in recovered] == [[row.id]]
-
-
 def test_close_returns_false_when_a_racing_emit_fails_inline(tmp_path, monkeypatch):
-    # The drainer refuses the row because close is stopping it, and the
+    # The queue refuses the row because close is stopping it, and the
     # inline store fails too.
-    from fasten import core_ffi
     store = FlakyStore(str(tmp_path / "a.db"))
-    good = store.allocate_and_insert_originated
+    gate = _hold_first_insert(store)
+    held = store.allocate_and_insert_originated
 
-    def insert(row):
+    def insert(row, seal=None):
         if row.target == "racing":
             raise OSError("store down")
-        return good(row)
+        return held(row, seal)
     store.allocate_and_insert_originated = insert
-    _init(store)
-    closed = _signal_drainer_close(monkeypatch)
-
-    def refused(handle, row_json):
-        assert closed.wait(5)
-        raise core_ffi.EnqueueError(core_ffi.ERR_DRAINER_STOPPED, "drainer stopped")
-
-    monkeypatch.setattr(core_ffi, "drainer_enqueue", refused)
-    emitter = threading.Thread(target=fasten.emit,
-                               kwargs={"code": "USER_CREATED", "target": "racing"})
-    emitter.start()
-    deadline = time.monotonic() + 5
-    while _default._drainer.users == 0 and time.monotonic() < deadline:
-        time.sleep(0.005)
-    assert not fasten.close(timeout=2.0)
-    emitter.join(timeout=5)
-    assert _rows(store) == []
+    _init(store, queue_capacity=1)
+    blocked = _block_a_submit(monkeypatch, gate, "racing")
+    result = []
+    closer = threading.Thread(target=lambda: result.append(fasten.close(timeout=30.0)))
+    closer.start()
+    blocked.join(timeout=10)        # refused once the close begins; its inline store fails
+    assert not blocked.is_alive()
+    gate.set()
+    closer.join(timeout=10)
+    assert result == [False]
+    assert [r.target for r in _rows(store)] == ["held"]
+    _wait_for_event("audit_sync_fallback_failed")
     assert _default.audit_write_swallowed()
 
 
@@ -1365,28 +1478,27 @@ def test_a_failed_lost_event_does_not_stop_retire(tmp_path, monkeypatch):
     rows = [fasten.emit(code="USER_CREATED", target=f"u-{i}") for i in range(3)]
     _wait_in_backoff()
     reported = _fail_first_lost_event(monkeypatch)
-    _default._uninstall_drainer()
+    _default._uninstall_queue()
     assert sorted(reported) == sorted(r.id for r in rows)
 
 
-def test_drainer_flush_raises_on_an_ffi_error():
-    from fasten import core_ffi
-    with pytest.raises(RuntimeError, match="fasten_drainer_flush"):
-        core_ffi.drainer_flush(None, 10)
-
-
-def test_flush_failure_is_reported_not_a_timeout(tmp_path, monkeypatch):
+def test_flush_failure_is_logged_not_a_timeout(tmp_path, monkeypatch, caplog):
     from fasten import core_ffi
     _init(FlakyStore(str(tmp_path / "a.db")))
 
-    def broken(handle, timeout_ms):
-        raise RuntimeError("fasten_drainer_flush: null argument")
+    def broken(qid, timeout_ms):
+        raise RuntimeError("fasten_queue_flush: null argument")
 
-    monkeypatch.setattr(core_ffi, "drainer_flush", broken)
+    monkeypatch.setattr(core_ffi, "queue_flush", broken)
     assert not fasten.flush(timeout=1.0)
-    failed = [e for e in fasten.transport().query_syslog(limit=1000)
-              if e.get("event") == "audit_drain_flush_failed"]
-    assert [e["error"] for e in failed] == ["fasten_drainer_flush: null argument"]
+    assert "audit queue flush failed: RuntimeError: fasten_queue_flush: null argument" in caplog.text
+
+
+def test_flush_of_a_closed_queue_is_drained(tmp_path):
+    _init(FlakyStore(str(tmp_path / "a.db")))
+    q = _default._queue
+    _default._uninstall_queue()
+    assert _default._flush_queue(q, 0.1)
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
@@ -1396,7 +1508,7 @@ def test_failed_reinstall_after_fork_is_reported(tmp_path, monkeypatch):
     def broken(**kwargs):
         raise OSError("no threads")
 
-    monkeypatch.setattr(_default, "_install_drainer", broken)
+    monkeypatch.setattr(_default, "_open_queue", broken)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)  # fork with threads
         pid = os.fork()
@@ -1429,24 +1541,18 @@ def test_reinit_does_not_wait_forever_on_a_hanging_store(tmp_path, monkeypatch, 
 
 
 def test_rows_emitted_while_a_hung_store_retires_reach_the_new_store(tmp_path, monkeypatch):
-    # The old store's stuck call must not hold up the new drainer's inserts.
-    from fasten import core_ffi
+    # The old store's stuck call must not hold up the new queue's inserts.
     monkeypatch.setattr(_default, "_reinit_timeout", 0.6, raising=False)
     old = HangingStore(str(tmp_path / "old.db"))
     _init(old)
+    q = _default._queue
     try:
         fasten.emit(code="USER_CREATED", target="u-1")
         _wait_for_attempts(old, 1)
-        flush, emitted = core_ffi.drainer_flush, []
-
-        def emit_while_retiring(handle, timeout_ms):
-            emitted.append(fasten.emit(code="USER_CREATED", target="during-reinit"))
-            return flush(handle, timeout_ms)
-
-        monkeypatch.setattr(core_ffi, "drainer_flush", emit_while_retiring)
         new = FlakyStore(str(tmp_path / "new.db"))
         _init(new)
-        monkeypatch.setattr(core_ffi, "drainer_flush", flush)
+        assert q.pump.is_alive()    # still in the old store's call
+        emitted = [fasten.emit(code="USER_CREATED", target="after-reinit")]
         assert fasten.flush(timeout=2.0)
         assert [r.id for r in _rows(new)] == [r.id for r in emitted]
     finally:
@@ -1511,11 +1617,11 @@ from fasten.store.sqlite import SQLiteStore
 atexit.register(print, "earlier hook ran")
 
 class Store(SQLiteStore):
-    def allocate_and_insert_originated(self, row):
+    def allocate_and_insert_originated(self, row, seal=None):
         until = time.monotonic() + {hang}
         while time.monotonic() < until:
             time.sleep(0.01)
-        return super().allocate_and_insert_originated(row)
+        return super().allocate_and_insert_originated(row, seal)
 
 register("t", {{"USER_CREATED": Meta(domain="t", category="auth", action="create",
     severity=Severity.INFO, description="x", emitter="t",
@@ -1625,3 +1731,234 @@ def test_exit_with_a_working_store_finalizes_as_usual(tmp_path, ending, status):
     assert proc.returncode == status, proc.stderr
     assert _printed(proc) == ["buffered output", "earlier hook ran"]
     assert _assert_each_row_once(tmp_path, proc) == []
+
+
+def test_flush_and_close_return_once_drained(tmp_path):
+    store = FlakyStore(str(tmp_path / "a.db"))
+    _init(store)
+    for i in range(5):
+        fasten.emit(code="USER_CREATED", target=f"u-{i}")
+        started = time.monotonic()
+        assert fasten.flush(timeout=5.0)
+        assert time.monotonic() - started < 1.0
+    started = time.monotonic()
+    assert fasten.flush(timeout=5.0)        # idle
+    assert time.monotonic() - started < 1.0
+    started = time.monotonic()
+    assert fasten.close(timeout=5.0)
+    assert time.monotonic() - started < 1.0
+    assert len(_rows(store)) == 5
+
+
+def test_flush_returns_after_the_events_of_its_rows(tmp_path, monkeypatch):
+    store = FlakyStore(str(tmp_path / "a.db"), fail=1)
+    _init(store)
+    log = _default._drainer_sys_log
+
+    def slow_recovered(level, event, fields, **kw):
+        if event == "audit_drain_recovered":
+            time.sleep(0.3)
+        return log(level, event, fields, **kw)
+
+    monkeypatch.setattr(_default, "_drainer_sys_log", slow_recovered)
+    fasten.emit(code="USER_CREATED", target="u-1")
+    assert fasten.flush(timeout=5.0)
+    assert "audit_drain_recovered" in _sys_events()
+
+
+def test_emit_from_a_sealed_line_with_the_queue_full_is_stored(tmp_path):
+    store = FlakyStore(str(tmp_path / "a.db"))
+    nested = threading.Event()
+
+    def output(line):
+        obj = json.loads(line)
+        if obj.get("target") == "r0" and obj.get("hash") and not nested.is_set():
+            # r0 holds the one slot until it is settled.
+            fasten.emit(code="USER_CREATED", target="nested")
+            nested.set()
+
+    _init(store, queue_capacity=1, output=output)
+    fasten.emit(code="USER_CREATED", target="r0")
+    assert nested.wait(5)
+    assert fasten.flush(timeout=5.0)
+    assert sorted(r.target for r in _rows(store)) == ["nested", "r0"]
+
+
+def test_emit_from_a_sealed_line_after_another_thread_took_an_item_is_stored(tmp_path):
+    # Core refuses a full queue's row only on the thread it counts as the
+    # pump, the last one in fasten_queue_next, as a flush or close taking
+    # items beside the pump becomes.
+    store = FlakyStore(str(tmp_path / "a.db"))
+    nested = threading.Event()
+
+    def take():
+        item = _default._take(_default._queue, 0)
+        if item is not None and item["kind"] == "sys":
+            _default._handle(_default._queue, item, background=False)
+
+    def output(line):
+        obj = json.loads(line)
+        if obj.get("target") != "r0" or not obj.get("hash") or nested.is_set():
+            return
+        taker = threading.Thread(target=take)
+        taker.start()
+        taker.join()
+        fasten.emit(code="USER_CREATED", target="nested")
+        nested.set()
+
+    _init(store, queue_capacity=1, output=output)
+    fasten.emit(code="USER_CREATED", target="r0")
+    assert nested.wait(5)
+    assert fasten.flush(timeout=5.0)
+    assert sorted(r.target for r in _rows(store)) == ["nested", "r0"]
+
+
+def _record_settles_and_lines(monkeypatch):
+    """Record, in order, each settle and each sealed line, as ("settle", ok)
+    and ("line", target)."""
+    seen = []
+    settle = _default._settle
+
+    def recorded(q, token, result):
+        seen.append(("settle", result.get("ok")))
+        settle(q, token, result)
+    monkeypatch.setattr(_default, "_settle", recorded)
+
+    def output(line):
+        obj = json.loads(line)
+        if obj.get("shape") == "audit" and obj.get("hash"):
+            seen.append(("line", obj["target"]))
+    return seen, output
+
+
+def test_a_pumped_row_is_settled_before_its_sealed_line(tmp_path, monkeypatch):
+    seen, output = _record_settles_and_lines(monkeypatch)
+    _init(FlakyStore(str(tmp_path / "a.db")), output=output)
+    fasten.emit(code="USER_CREATED", target="r0")
+    assert fasten.flush(timeout=5.0)
+    assert seen == [("settle", True), ("line", "r0")]
+
+
+def test_a_row_refused_at_stop_is_settled_before_its_sealed_line(tmp_path, monkeypatch):
+    seen, output = _record_settles_and_lines(monkeypatch)
+    store = FlakyStore(str(tmp_path / "a.db"))
+    gate = _hold_first_insert(store)
+    _init(store, queue_capacity=1, output=output)
+    blocked = _block_a_submit(monkeypatch, gate, "refused")
+    closer = threading.Thread(target=_default._uninstall_queue)
+    closer.start()
+    blocked.join(timeout=10)
+    assert not blocked.is_alive()
+    gate.set()
+    closer.join(timeout=10)
+    # The held row is not settled until the gate opens, after this one.
+    refused = seen.index(("line", "refused"))
+    assert seen[:refused + 1] == [("settle", True), ("line", "refused")], seen
+
+
+def test_flush_is_false_while_an_output_blocks_on_the_sealed_line(tmp_path):
+    entered, release = threading.Event(), threading.Event()
+
+    def output(line):
+        obj = json.loads(line)
+        if obj.get("shape") == "audit" and obj.get("hash"):
+            entered.set()
+            release.wait(10)
+    _init(FlakyStore(str(tmp_path / "a.db")), output=output)
+    fasten.emit(code="USER_CREATED", target="r0")
+    assert entered.wait(5)
+    assert not fasten.flush(timeout=0.1)
+    release.set()
+    assert fasten.flush(timeout=5.0)
+
+
+class _BadSqlstate(Exception):
+    sqlstate = "\ud800"
+
+
+def test_a_failure_core_cannot_read_is_still_settled(tmp_path):
+    store = FlakyStore(str(tmp_path / "a.db"))
+    insert, failed = store.allocate_and_insert_originated, [False]
+
+    def once(row, seal=None):
+        if not failed[0]:
+            failed[0] = True
+            raise _BadSqlstate("bad")
+        return insert(row, seal)
+    store.allocate_and_insert_originated = once
+    _init(store)
+    fasten.emit(code="USER_CREATED", target="u-1")
+    fasten.emit(code="USER_CREATED", target="u-2")
+    assert fasten.flush(timeout=5.0)
+    assert sorted(r.target for r in _rows(store)) == ["u-1", "u-2"]
+    failed = [r for r in fasten.transport().query_syslog(limit=1000)
+              if r.get("event") == "audit_drain_failed"]
+    assert [r["error"] for r in failed] == ["_BadSqlstate"]
+
+
+def test_flush_writes_its_rows_events_while_the_pump_is_in_a_later_store_call(
+        tmp_path, monkeypatch):
+    store = FlakyStore(str(tmp_path / "a.db"), fail=1)
+    gate, insert = threading.Event(), store.allocate_and_insert_originated
+
+    def held(row, seal=None):
+        if row.target == "r1":
+            assert gate.wait(10)
+        return insert(row, seal)
+    store.allocate_and_insert_originated = held
+    _init(store, queue_retry_initial_ms=300, queue_retry_max_ms=300)
+    settle = _default._settle
+
+    def slow_settle(q, token, result):
+        settle(q, token, result)
+        # The drainer queues r0's recovery and r1's insert meanwhile, and
+        # the insert goes out first.
+        if result.get("ok") and threading.current_thread().name == "fasten-queue":
+            time.sleep(0.2)
+
+    monkeypatch.setattr(_default, "_settle", slow_settle)
+    fasten.emit(code="USER_CREATED", target="r0")
+    _wait_for_attempts(store, 1)
+    result = {}
+    flusher = threading.Thread(target=lambda: result.update(ok=fasten.flush(timeout=3.0)))
+    flusher.start()
+    time.sleep(0.05)                # the flush counts r0 only
+    fasten.emit(code="USER_CREATED", target="r1")
+    try:
+        flusher.join(5)
+        assert result["ok"]
+        assert "audit_drain_recovered" in _sys_events()
+    finally:
+        gate.set()
+
+
+def test_the_pump_keeps_taking_after_a_failed_take(tmp_path, monkeypatch, caplog):
+    from fasten import core_ffi
+    secret = "bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1In0.c2lnbmF0dXJl"
+    orig = core_ffi.queue_next
+    calls, times = [0], {}
+
+    def failing_next(qid, timeout_ms):
+        calls[0] += 1
+        n = calls[0]
+        if n == 1:
+            times["first_failure"] = time.monotonic()
+        if n <= 4:
+            raise RuntimeError(f"next failed: {secret}")
+        if n == 5:
+            times["first_take"] = time.monotonic()
+        return orig(qid, timeout_ms)
+
+    monkeypatch.setattr(core_ffi, "queue_next", failing_next)
+    store = FlakyStore(str(tmp_path / "a.db"))
+    with caplog.at_level(logging.ERROR, logger="fasten"):
+        _init(store)
+        fasten.emit(code="USER_CREATED", target="u-1")
+        assert fasten.flush(timeout=5.0)
+    assert len(_rows(store)) == 1
+    reports = [r.getMessage() for r in caplog.records
+               if r.name == "fasten" and "audit queue pump failed" in r.getMessage()]
+    assert len(reports) == 1, reports
+    assert secret not in reports[0]
+    # Four failed takes, each followed by a 100 ms wait.
+    assert times["first_take"] - times["first_failure"] >= 0.4

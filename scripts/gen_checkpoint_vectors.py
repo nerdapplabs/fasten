@@ -20,7 +20,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "python"))
 
 from fasten.attrs import AuditRow                     # noqa: E402
-from fasten.chain import seal, verify_chain           # noqa: E402
+from fasten.chain import _seal as seal, verify_chain  # noqa: E402
 from fasten.checkpoints import Checkpoint             # noqa: E402
 
 OUT = REPO / "spec" / "checkpoint-vectors.json"

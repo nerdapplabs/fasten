@@ -15,11 +15,16 @@ public struct RedactionCandidate: Sendable, Equatable {
 /// Persistence interface for audit rows. Mirrors AuditRepository in the other SDKs.
 ///
 /// `insert` with `monotonicSeq == 0` must assign the next seq for the row's
-/// `source_node_id` inside the insert transaction (spec 2.1). A non-zero seq
-/// is written as given.
+/// `source_node_id` inside the insert transaction (spec 2.1), and returns the
+/// row as stored. A non-zero seq is written as given. A store that seals
+/// returns the sealed row, which the engine writes to stdout again (spec 8).
 public protocol AuditStore: Sendable {
-    func insert(_ row: AuditRow) throws
+    @discardableResult
+    func insert(_ row: AuditRow) throws -> AuditRow
     func ping() throws
+
+    /// True when `insert` seals rows into the node's hash chain (spec 2.1).
+    var seals: Bool { get }
 
     /// Highest `monotonic_seq` stored for `sourceNodeID`, or across every
     /// node when it is nil; 0 when there is none. Each node has its own seq.
@@ -40,6 +45,8 @@ public protocol AuditStore: Sendable {
 }
 
 extension AuditStore {
+    public var seals: Bool { false }
+
     public func listRedactionCandidates(before: Date, codes: [Code]) throws -> [RedactionCandidate] {
         throw FastenError("\(type(of: self)) does not support redaction (spec 7.1)")
     }
@@ -66,7 +73,8 @@ public final class MemoryStore: AuditStore, @unchecked Sendable {
 
     public init() {}
 
-    public func insert(_ row: AuditRow) throws {
+    @discardableResult
+    public func insert(_ row: AuditRow) throws -> AuditRow {
         lock.withLock {
             var r = row
             if r.monotonicSeq == 0 {
@@ -75,6 +83,7 @@ public final class MemoryStore: AuditStore, @unchecked Sendable {
                 r = row.withMonotonicSeq(max + 1)
             }
             rows.append(r)
+            return r
         }
     }
 

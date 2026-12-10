@@ -21,6 +21,7 @@ import fasten
 from fasten.context import with_request_id
 from fasten.store.sqlite import SQLiteStore
 from fasten.store.stream import StreamStore
+from ._sqlite_tool import sqlite_exec
 
 
 def _client(*, tenant_scope=None, enforce=False):
@@ -38,13 +39,13 @@ def _client(*, tenant_scope=None, enforce=False):
     return TestClient(app)
 
 
-def _init_shared_store():
+def _init_shared_store(path: str = ":memory:"):
     """Init fasten with one shared audit store + stream stores, then emit
     rows for two different tenants A and B by re-initing the Engine per
     tenant (keeping the same store). Mirrors a hosted multi-tenant
     deployment where each tenant's process has its own Engine.tenant_id
     but all write into the shared physical store."""
-    audit = SQLiteStore(":memory:")
+    audit = SQLiteStore(path)
     api_s = StreamStore(":memory:", table="api_shared")
     sys_s = StreamStore(":memory:", table="sys_shared")
     for tid, rid, marker in (("tenant-a", "req-a1", "aliceA@corp"),
@@ -229,12 +230,11 @@ def test_doctor_hides_host_tenant_id_from_a_scoped_caller():
     assert body["chain"]["reason"] is None
 
 
-def test_doctor_hides_the_broken_row_from_a_scoped_caller():
-    audit = _init_shared_store()
-    row_id = audit._mem_conn.execute(
-        "SELECT id FROM audit_log WHERE tenant_id = 'tenant-b'").fetchone()[0]
-    audit._mem_conn.execute("UPDATE audit_log SET hash = 'x' WHERE id = ?", (row_id,))
-    audit._mem_conn.commit()
+def test_doctor_hides_the_broken_row_from_a_scoped_caller(tmp_path):
+    path = str(tmp_path / "audit.db")
+    _init_shared_store(path)
+    [(row_id,)] = sqlite_exec(path, "SELECT id FROM audit_log WHERE tenant_id = 'tenant-b'")
+    sqlite_exec(path, "UPDATE audit_log SET hash = 'x' WHERE id = ?", (row_id,))
 
     chain = _client().get("/api/v1/logs/audit/doctor").json()["chain"]
     assert row_id in chain["reason"]

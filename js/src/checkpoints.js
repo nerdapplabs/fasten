@@ -19,8 +19,8 @@
 import { open, readFile } from "node:fs/promises";
 import { canonicalTS } from "./canonical_ts.js";
 import {
-	canonicalJSON,
 	compareCodePoints,
+	detailText,
 	JsonNumber,
 	parseJson,
 } from "./chain.js";
@@ -115,7 +115,7 @@ export class Checkpoint {
 	 * ": " separators, non-ASCII escaped).
 	 */
 	toLine() {
-		const s = (x) => canonicalJSON(x);
+		const s = (x) => detailText(x);
 		return `{"anchored_at": ${s(this.anchored_at)}, "hash": ${s(this.hash)}, "monotonic_seq": ${this.monotonic_seq}, "source_node_id": ${s(this.source_node_id)}}`;
 	}
 
@@ -318,7 +318,7 @@ export async function takeCheckpoints(store) {
 	const latest = new Map();
 	for (const tip of tips) {
 		if (!tip.hash) continue;
-		// A pg BIGINT can come back as a string.
+		// A custom store can return the seq as a string.
 		const seq = Number(tip.monotonic_seq);
 		const kept = latest.get(tip.source_node_id);
 		if (!kept || seq > kept.seq) {

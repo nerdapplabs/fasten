@@ -7,6 +7,7 @@
   previous silent collapse to breaks: 0 that reads as green on a status
   page (finding #10 in the PR #59 review).
 """
+import dataclasses
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
@@ -14,6 +15,8 @@ import pytest
 
 import fasten
 from fasten.store.sqlite import SQLiteStore
+
+from ._sqlite_tool import sqlite_exec
 
 
 def _client():
@@ -60,20 +63,18 @@ def test_doctor_verifies_chain_oldest_first_clean_chain():
     assert chain["sealed_rows"] == 3
 
 
-def test_doctor_pinpoints_tampered_row_at_correct_seq():
+def test_doctor_pinpoints_tampered_row_at_correct_seq(tmp_path):
     """Tamper row seq=2 (middle) in a 3-row chain. verify_chain must report
     first_break_at=2. With newest-first ordering it would report the wrong
     seq or false-negative entirely."""
-    _init()
+    path = tmp_path / "audit.db"
+    fasten.init(
+        service_id="svc", node_id="node",
+        audit_store=SQLiteStore(str(path)),
+        audit_store_failure_strategy="raise",
+    )
     _emit_n(3)
-
-    # Tamper directly in SQLite so verify_chain sees the change on next read.
-    store = fasten.audit_store()
-    conn = getattr(store, "_mem_conn", None)
-    if conn is None:
-        pytest.skip("cannot reach underlying connection for tamper")
-    conn.execute("UPDATE audit_log SET detail = '{\"i\": 99}' WHERE monotonic_seq = 2")
-    conn.commit()
+    sqlite_exec(path, "UPDATE audit_log SET detail = '{\"i\": 99}' WHERE monotonic_seq = 2")
 
     resp = _client().get("/api/v1/logs/audit/doctor")
     assert resp.status_code == 200
@@ -113,21 +114,23 @@ def test_doctor_reports_breaks_null_when_no_rows_to_verify():
     assert chain["breaks"] is None
 
 
-def test_doctor_reports_null_when_no_sampled_row_is_sealed():
-    """verify_chain is ok over rows with no hash, having checked nothing.
-    That must not read as verified on a store that can chain."""
-    from fasten.chain import ChainVerifyResult
+def test_doctor_reports_a_break_when_no_sampled_row_is_sealed(monkeypatch):
+    """Rows with no hash are not covered by the chain, so a sample of only
+    such rows is a break, never verified."""
     _init()
     _emit_n(2)
-    unchecked = ChainVerifyResult(ok=True, total_rows=2, first_break_at=None,
-                                  reason=None, sealed_rows=0)
-    with patch("fasten.engine.verify_chain", return_value=unchecked):
-        chain = _client().get("/api/v1/logs/audit/doctor").json()["chain"]
+    sampled = SQLiteStore.chain_tail
+
+    def unsealed_tail(self, node, limit):
+        return [dataclasses.replace(r, hash="", prev_hash="") for r in sampled(self, node, limit)]
+
+    monkeypatch.setattr(SQLiteStore, "chain_tail", unsealed_tail)
+    chain = _client().get("/api/v1/logs/audit/doctor").json()["chain"]
     assert chain["chain_unavailable"] is False
-    assert chain["verified"] is None
-    assert chain["breaks"] is None
+    assert chain["verified"] is False
+    assert chain["breaks"] == 1
     assert chain["sealed_rows"] == 0
-    assert chain["reason"] == "no sealed rows in sample"
+    assert "no sealed row" in chain["reason"]
 
 
 # ── clock step back ────────────────────────────────────────────────────────
@@ -207,39 +210,3 @@ def test_doctor_reports_an_unchained_store_before_the_first_emit():
     fasten.init(service_id="svc", node_id="node", audit_store=store,
                 audit_store_failure_strategy="raise")
     assert _client().get("/api/v1/logs/audit/doctor").json()["chain"]["verified"] is False
-
-
-def test_chain_tail_and_seq_allocation_use_the_node_seq_index(tmp_path):
-    import sqlite3
-    path = tmp_path / "audit.db"
-    SQLiteStore(str(path))
-    conn = sqlite3.connect(path)
-    plans = [
-        " ".join(r[3] for r in conn.execute(f"EXPLAIN QUERY PLAN {sql}", ("node",)))
-        for sql in (
-            "SELECT * FROM audit_log WHERE source_node_id = ? "
-            "ORDER BY monotonic_seq DESC LIMIT 50",
-            "SELECT COALESCE(MAX(monotonic_seq), 0) FROM audit_log WHERE source_node_id = ?",
-        )
-    ]
-    conn.close()
-    for plan in plans:
-        assert "idx_audit_log_node_seq" in plan, plan
-
-
-def test_node_filtered_reads_keep_their_own_indexes(tmp_path):
-    store = SQLiteStore(str(tmp_path / "audit.db"))
-    conn = store._connect()
-    traced: list[str] = []
-    conn.set_trace_callback(traced.append)
-    store.list_unshipped(service_id="svc", source_node_id="node")
-    store.query(source_node_id="node")
-    store.chain_tail("node", 50)
-    conn.set_trace_callback(None)
-    unshipped, query, tail = (
-        " ".join(r[3] for r in conn.execute(f"EXPLAIN QUERY PLAN {sql}"))
-        for sql in traced if sql.lstrip().upper().startswith("SELECT")
-    )
-    assert "idx_audit_log_unshipped" in unshipped, unshipped
-    assert "idx_audit_log_node_seq" not in query, query
-    assert "idx_audit_log_node_seq" in tail, tail

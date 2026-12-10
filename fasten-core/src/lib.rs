@@ -6,7 +6,7 @@
 //!  ┌──────────────────────────────────────────────────────────────┐
 //!  │  Language SDK  (Python · Node · Go · C++ · Swift · Java)     │
 //!  │                                                              │
-//!  │  fasten_store_open / fasten_store_insert / fasten_store_ping │
+//!  │  fasten_store_connect / fasten_store_insert / fasten_store_ping │
 //!  └────────────────────────┬─────────────────────────────────────┘
 //!                           │  C ABI  (cdylib / staticlib)
 //!  ┌────────────────────────▼─────────────────────────────────────┐
@@ -61,6 +61,7 @@ pub mod chain_pages;
 pub mod checkpoint;
 pub mod drainer;
 pub mod error;
+pub mod queue;
 pub mod redact;
 pub mod replication;
 pub mod row;

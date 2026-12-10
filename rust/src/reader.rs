@@ -1257,6 +1257,9 @@ fn route_doctor(ctx: &Ctx<'_>, tenant: Option<&str>) -> Value {
     } else {
         let queue = ctx.reader.engine.queue_stats().map_or(Value::Null, |q| {
             let mut v = serde_json::to_value(&q).unwrap_or(Value::Null);
+            if let Some(n) = ctx.reader.engine.queue_events_dropped() {
+                v["events_dropped"] = json!(n);
+            }
             // The type of the drainer's last error, without its message.
             if let Some(Value::String(e)) = v.get("last_error") {
                 let t = e.split(':').next().unwrap_or("").to_string();
@@ -1312,17 +1315,19 @@ fn route_doctor(ctx: &Ctx<'_>, tenant: Option<&str>) -> Value {
             }
             Ok(Ok(recent)) => {
                 reachable = true;
+                // The latest rows of a node that seals hold a sealed row, so
+                // a sample with none is a break.
                 let result = crate::verify_chain(&recent);
-                let sealed = result.sealed_rows;
-                let verified = if chain_unavailable { json!(false) } else if sealed > 0 { json!(result.ok) } else { Value::Null };
-                let breaks = if chain_unavailable || sealed == 0 { Value::Null } else { json!(u8::from(!result.ok)) };
+                let checked = !recent.is_empty();
+                let verified = if chain_unavailable { json!(false) } else if checked { json!(result.ok) } else { Value::Null };
+                let breaks = if chain_unavailable || !checked { Value::Null } else { json!(u8::from(!result.ok)) };
                 chain = json!({
                     "verified": verified,
                     "breaks": breaks,
-                    "sealed_rows": sealed,
+                    "sealed_rows": result.sealed_rows,
                     "first_break_at": result.first_break_at,
-                    "reason": if sealed > 0 { json!(result.reason) } else { json!("no sealed rows in sample") },
-                    "last_verified_at": if sealed > 0 { json!(crate::canonical_ts(&chrono::Utc::now())) } else { Value::Null },
+                    "reason": if checked { json!(result.reason) } else { json!("no rows in sample") },
+                    "last_verified_at": if checked { json!(crate::canonical_ts(&chrono::Utc::now())) } else { Value::Null },
                     "chain_unavailable": chain_unavailable,
                 });
                 // The sample is this node's chain, which can hold other

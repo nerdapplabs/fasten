@@ -1,4 +1,5 @@
 """Exception log lines carry the type and frames, and a redacted message."""
+import json
 import logging
 import threading
 import time
@@ -129,8 +130,24 @@ def test_redacted_json_survives_deep_nesting():
     assert redacted_json("[" * 100_000 + "]" * 100_000) == "<not json>"
 
 
+def test_redacted_json_redacts_a_payload():
+    from fasten.redact import redacted_json
+
+    out = json.loads(redacted_json(json.dumps({"password": "hunter2", "n": 1})))
+    assert out == {"password": "***", "n": 1}
+
+
+def test_the_envelope_fields_are_cores():
+    from fasten.transport.stdout import API_ENVELOPE, SYS_ENVELOPE
+
+    assert SYS_ENVELOPE == ("timestamp", "level", "event", "service_id", "node_id",
+                            "request_id", "logger")
+    assert API_ENVELOPE == ("timestamp", "method", "path", "status", "duration_ms",
+                            "request_id")
+
+
 class _DataError(Exception):
-    """Named like the DB-API error, so the drainer dead-letters at once."""
+    """Named like the DB-API error, so the queue dead-letters it at once."""
 
 
 _DataError.__name__ = "DataError"
@@ -140,7 +157,7 @@ class _FailingStore:
     def insert(self, row):
         _raise(_DataError(f"bad row: bearer {JWT}"))
 
-    def allocate_and_insert_originated(self, row):
+    def allocate_and_insert_originated(self, row, seal=None):
         _raise(_DataError(f"bad row: bearer {JWT}"))
 
     def count(self, **_):
@@ -155,11 +172,11 @@ def test_insert_failure_log_is_redacted(caplog):
                 audit_store_failure_strategy="queue")
     with caplog.at_level(logging.ERROR, logger="fasten"):
         fasten.emit(code="USER_CREATED", target="u-1")
-        _wait_for(lambda: "insert_cb failed" in caplog.text)
+        _wait_for(lambda: "audit insert failed" in caplog.text)
     _assert_redacted(caplog.text, "DataError")
 
 
-def test_drainer_store_call_failure_log_is_redacted(caplog, monkeypatch):
+def test_queue_event_failure_log_is_redacted(caplog, monkeypatch):
     from fasten.emitter import _default
 
     fasten.init(service_id="svc", node_id="n", audit_store=_FailingStore(),
@@ -172,45 +189,38 @@ def test_drainer_store_call_failure_log_is_redacted(caplog, monkeypatch):
     monkeypatch.setattr(_default, "_drainer_sys_log", _fail)
     with caplog.at_level(logging.ERROR, logger="fasten"):
         fasten.emit(code="USER_CREATED", target="u-1")
-        _wait_for(lambda: "drainer store call failed" in caplog.text)
+        _wait_for(lambda: "audit queue sys event failed" in caplog.text)
     assert "acct-12345" not in caplog.text
     assert "RuntimeError: [acct]" in caplog.text
 
 
-def test_drainer_store_thread_survives_a_raising_str(caplog, monkeypatch):
+def test_the_pump_survives_a_raising_str(caplog, monkeypatch):
     from fasten.emitter import _default
 
     fasten.init(service_id="svc", node_id="n", audit_store=_FailingStore(),
                 audit_store_failure_strategy="queue")
-    d = _default._drainer
+    q = _default._queue
     monkeypatch.setattr(_default, "_drainer_sys_log", lambda *a, **k: _raise(_BadStr()))
-    results = []
-
-    def _calls():
-        results.append(d.call_on_worker(lambda: _raise(_BadStr())))
-        results.append(d.call_on_worker(lambda: 0))
-
     with caplog.at_level(logging.ERROR, logger="fasten"):
-        # On a thread: if the store thread died, the calls never return.
-        t = threading.Thread(target=_calls, daemon=True)
-        t.start()
-        t.join(timeout=5.0)
-    assert results == [1, 0]
-    assert "_BadStr: <str failed>" in caplog.text
+        fasten.emit(code="USER_CREATED", target="u-1")
+        _wait_for(lambda: "_BadStr: <str failed>" in caplog.text)
+        fasten.emit(code="USER_CREATED", target="u-2")
+        _wait_for(lambda: fasten.queue_stats()["dead_lettered_total"] == 2)
+    assert q.pump.is_alive()
 
 
-def test_drainer_sys_event_failure_log_is_redacted(caplog, monkeypatch):
+def test_queue_sys_event_failure_log_is_redacted(caplog, monkeypatch):
     from fasten.emitter import _default
 
     fasten.init(service_id="svc", node_id="n", audit_store=_FailingStore(),
                 audit_store_failure_strategy="queue")
-    d = _default._drainer
+    q = _default._queue
     monkeypatch.setattr(_default, "_drainer_sys_log",
                         lambda *a, **k: _raise(RuntimeError(f"sys write failed: bearer {JWT}")))
-    event = f'{{"level": "error", "event": "audit_drain_failed", "error": "bearer {JWT}"}}'
+    event = {"level": "error", "event": "audit_drain_failed", "error": f"bearer {JWT}"}
     with caplog.at_level(logging.ERROR, logger="fasten"):
-        d.sys_callback(event.encode(), None)
-    assert "drainer sys event failed: {" in caplog.text
+        _default._pump_sys(q, event, False)
+    assert "audit queue sys event failed: {" in caplog.text
     assert "audit_drain_failed" in caplog.text
     _assert_redacted(caplog.text, "RuntimeError")
 
@@ -273,21 +283,21 @@ def test_retention_keeps_running_after_a_raising_str(caplog):
     assert "_BadStr: <str failed>" in caplog.text
 
 
-def test_retiring_drainer_logs_with_its_own_redactor(caplog, monkeypatch):
+def test_retiring_queue_logs_with_its_own_redactor(caplog, monkeypatch):
     from fasten.emitter import _default
 
     fasten.init(service_id="svc", node_id="n", audit_store=_FailingStore(),
                 audit_store_failure_strategy="queue",
                 extra_value_redact_patterns=[("acct", r"acct-\d+", "[acct]")])
-    old = _default._drainer
+    old = _default._queue
     fasten.init(service_id="svc", node_id="n", audit_store=_FailingStore(),
                 audit_store_failure_strategy="queue")
-    assert _default._drainer is not old
+    assert _default._queue is not old
     monkeypatch.setattr(_default, "_drainer_sys_log",
                         lambda *a, **k: _raise(RuntimeError("sys write failed: acct-12345")))
-    event = '{"level": "error", "event": "audit_drain_failed", "error": "acct-67890"}'
+    event = {"level": "error", "event": "audit_drain_failed", "error": "acct-67890"}
     with caplog.at_level(logging.ERROR, logger="fasten"):
-        old.sys_callback(event.encode(), None)
-    assert "drainer sys event failed" in caplog.text
+        _default._pump_sys(old, event, False)
+    assert "audit queue sys event failed" in caplog.text
     assert "acct-12345" not in caplog.text
     assert "acct-67890" not in caplog.text

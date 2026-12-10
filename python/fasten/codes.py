@@ -1,7 +1,8 @@
 """Audit code catalog: enums and per-code metadata.
 
-Codes are validated by fasten-core in register(); this module keeps a Python
-copy of the validated metadata for lookups.
+fasten-core validates and holds the codes, for register() and for catalog
+files alike; this module keeps a Python copy of what core returns, for
+lookups.
 """
 from __future__ import annotations
 
@@ -11,7 +12,7 @@ import os
 import threading
 from dataclasses import dataclass
 from enum import Enum
-from typing import Mapping, Optional
+from typing import Any, Mapping, Optional
 
 from . import core_ffi
 
@@ -61,25 +62,6 @@ class Method(str, Enum):
     def __str__(self) -> str: return self.value
 
 _REDACT_REPLACEMENT = '***'
-_REDACT_PATTERNS = (
-    'api[_-]?key',
-    'password',
-    'passwd',
-    'token',
-    'secret',
-    'authorization',
-    'bearer',
-    'm2m[_-]?key',
-    'cert[_-]?private',
-    'private[_-]?key',
-    'access[_-]?key',
-    'session[_-]?id',
-    'cookie',
-    'credential',
-    '[_-]pwd$',
-    'passphrase',
-    'dsn$',
-)
 # ── END FASTEN GENERATED ──────────────────────────────────────────────────
 
 
@@ -105,7 +87,7 @@ class AuditCatalogError(Exception):
     """Raised at registration time for duplicate codes or bad metadata."""
 
 
-# Filled from fasten-core after validation. Every _registry read and write
+# fasten-core's codes as it returned them. Every _registry read and write
 # holds _lock, so an emit never sees the catalog part way through a reload,
 # and a register() during a reload is not lost. codes_yaml takes the same
 # lock. Reentrant, so a signal handler that emits while its thread is inside
@@ -121,26 +103,34 @@ if hasattr(os, "register_at_fork"):
                         after_in_child=_lock.release)
 
 
-def _meta_to_dict(name: str, meta: Meta) -> dict:
-    """Meta as the JSON dict fasten_register_codes expects."""
+def _not_json(_value: Any) -> dict[str, Any]:
+    # A field holding a value JSON has no type for reaches core as an
+    # object, so core refuses it naming the code and the field.
+    return {}
+
+
+def _meta_to_dict(name: str, meta: Meta) -> dict[str, Any]:
+    """Meta as the JSON dict fasten_register_codes expects, its fields as
+    they are, so core checks their types."""
+    keys = meta.detail_passthrough_keys
     return {
         "domain":                 meta.domain,
         "category":               meta.category,
         "action":                 meta.action,
-        "severity":               str(meta.severity),
+        "severity":               meta.severity,
         "description":            meta.description,
         "emitter":                meta.emitter,
         "id":                     meta.id or name,
-        "retention_class":        str(meta.retention_class),
+        "retention_class":        meta.retention_class,
         "high_volume":            meta.high_volume,
         "pii_in_detail":          meta.pii_in_detail,
         "declared_unused":        meta.declared_unused,
-        "detail_passthrough_keys": list(meta.detail_passthrough_keys),
+        "detail_passthrough_keys": list(keys) if isinstance(keys, (list, tuple)) else keys,
     }
 
 
 def _dict_to_meta(d: dict) -> Meta:
-    """Meta from fasten-core's JSON dict."""
+    """Meta from fasten-core's JSON dict, which has every field."""
     return Meta(
         domain=d["domain"],
         category=d["category"],
@@ -148,49 +138,50 @@ def _dict_to_meta(d: dict) -> Meta:
         severity=Severity(d["severity"]),
         description=d["description"],
         emitter=d["emitter"],
-        id=d.get("id", ""),
-        retention_class=RetentionClass(d.get("retention_class", "medium")),
-        high_volume=bool(d.get("high_volume", False)),
-        pii_in_detail=bool(d.get("pii_in_detail", False)),
-        declared_unused=bool(d.get("declared_unused", False)),
-        detail_passthrough_keys=tuple(d.get("detail_passthrough_keys", [])),
+        id=d["id"],
+        retention_class=RetentionClass(d["retention_class"]),
+        high_volume=d["high_volume"],
+        pii_in_detail=d["pii_in_detail"],
+        declared_unused=d["declared_unused"],
+        detail_passthrough_keys=tuple(d["detail_passthrough_keys"]),
     )
+
+
+def _catalog_call(fn: Any, *args: Any) -> dict[str, Any]:
+    """A core catalog call, refusals raised as AuditCatalogError."""
+    try:
+        return dict(fn(*args))
+    except RuntimeError as e:
+        if getattr(e, "rc", None) == core_ffi.ERR_BAD_JSON:
+            raise AuditCatalogError(str(e)) from None
+        raise
+
+
+def _apply(result: dict[str, Any]) -> None:
+    """Mirror a core catalog result and log its warnings. Holds _lock."""
+    for code in result.get("removed", ()):
+        _registry.pop(code, None)
+    _registry.update({name: _dict_to_meta(d) for name, d in result["codes"].items()})
+    for w in result.get("warnings", ()):
+        _logger.warning("%s", w["message"])
 
 
 def register(domain: Domain, codes: Mapping[str, Meta]) -> None:
     """Register codes for a domain.
 
-    Keys must be UPPER_SNAKE_CASE and not already registered. ``Meta.id`` is
-    filled from the key if empty and must match it otherwise; ``Meta.domain``
-    must equal ``domain``. pii_in_detail codes get retention_class SHORT.
+    Keys must be UPPER_SNAKE_CASE and not already registered or loaded from
+    a catalog file. ``Meta.id`` is filled from the key if empty and must
+    match it otherwise; ``Meta.domain`` must equal ``domain``; severity and
+    retention_class must be in the spec's sets. pii_in_detail codes get
+    retention_class SHORT. A batch with any code refused registers none.
 
-    Raises AuditCatalogError on any violation.
+    Raises AuditCatalogError on any violation, naming the code and, for a
+    field of the wrong type, the field.
     """
-    # fasten-core forces SHORT without saying so; warn here.
-    for name, meta in codes.items():
-        if meta.pii_in_detail and meta.retention_class is not RetentionClass.SHORT:
-            _logger.warning(
-                "fasten: code %s has pii_in_detail=True; "
-                "retention_class forced to SHORT (was %s).",
-                name, meta.retention_class.value.upper(),
-            )
-    codes_dict = {name: _meta_to_dict(name, meta) for name, meta in codes.items()}
-    from . import codes_yaml
-    # Under the lock from the check to the mirror, so a load() of the same
-    # code cannot pass its own check in between. Yaml codes are not in
-    # fasten-core, so it would accept one; refuse it here, as load() refuses
-    # a registered code.
+    codes_json = json.dumps({name: _meta_to_dict(name, meta) for name, meta in codes.items()},
+                            default=_not_json)
     with _lock:
-        taken = sorted(name for name in codes if name in codes_yaml._yaml_codes)
-        if taken:
-            raise AuditCatalogError(
-                f"duplicate code {', '.join(taken)} (already loaded from a catalog file)"
-            )
-        core_ffi.register_codes(domain, json.dumps(codes_dict))
-        for name in codes:
-            meta_json = core_ffi.meta_of_json(name)
-            if meta_json and meta_json != "{}":
-                _registry[name] = _dict_to_meta(json.loads(meta_json))
+        _apply(_catalog_call(core_ffi.register_codes, domain, codes_json))
 
 
 def meta_of(code: str) -> Optional[Meta]:
@@ -209,10 +200,7 @@ def pii_codes() -> list[str]:
     """Codes whose rows may carry personal data in ``detail``: those with
     ``pii_in_detail`` or retention_class SHORT. Used by the PII retention
     purger."""
-    return sorted(
-        name for name, meta in registry().items()
-        if meta.pii_in_detail or str(meta.retention_class) == "short"
-    )
+    return core_ffi.registry_pii_codes()
 
 
 def dump() -> str:

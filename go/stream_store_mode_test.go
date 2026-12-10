@@ -26,7 +26,7 @@ func TestOpenStreamStore_NewFileIs0600(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenStreamStore: %v", err)
 	}
-	defer s.db.Close()
+	defer s.Close()
 	if err := s.Insert(map[string]any{"request_id": "r1", "event": "e"}); err != nil {
 		t.Fatalf("Insert: %v", err)
 	}
@@ -52,7 +52,7 @@ func TestOpenStreamStore_ExistingFileKeepsMode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenStreamStore: %v", err)
 	}
-	defer s.db.Close()
+	defer s.Close()
 	if m := fileMode(t, path); m != 0o644 {
 		t.Errorf("store file mode = %o, want 644", m)
 	}
@@ -71,7 +71,7 @@ func TestOpenStreamStore_DanglingSymlinkTargetIs0600(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenStreamStore: %v", err)
 	}
-	defer s.db.Close()
+	defer s.Close()
 	if err := s.Insert(map[string]any{"request_id": "r1", "event": "e"}); err != nil {
 		t.Fatalf("Insert: %v", err)
 	}

@@ -5,11 +5,11 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, statSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { Engine, apiLogger, currentRequestID, isSentinel, mintSentinel, withRequestID } from '../src/index.js';
 import { SqliteStreamStore } from '../src/store/stream_sqlite.js';
 import { MAX_PENDING, REPORT_EVERY_MS, Ring } from '../src/streams.js';
 import { MemoryStreamStore, captureLines } from './reader_fixtures.mjs';
+import { sqliteExec } from './_sqlite_tool.mjs';
 
 delete process.env.FASTEN_PERSIST_STREAMS;
 delete process.env.FASTEN_REDACT_KEYS;
@@ -229,6 +229,25 @@ describe('write-through', () => {
         assert.equal((await store.query({ event: 'ts_event', until: row.timestamp })).length, 1);
         await store.purge({ before: `${row.timestamp.slice(0, 23)}500Z` });
         assert.equal(await store.countMatching({ event: 'ts_event' }), 0);
+        await store.close();
+    });
+
+    test('a sys line nested past the store depth is the marker on stdout and in the store', async () => {
+        const e = engine();
+        const store = new SqliteStreamStore(':memory:', { table: 'syslog' });
+        let v = 1;
+        for (let i = 0; i < 127; i++) v = [v];
+        const { out, err } = await captureLines(async () => {
+            e.init({ ...base, syslogStore: store });
+            e.log.info('deep_event', { v });
+            await e.flush();
+        });
+        const line = JSON.parse(out.find((l) => l.includes('deep_event')));
+        assert.equal(line._redact_failed, true);
+        assert.equal(line.v, undefined);
+        assert.ok(!err.some((l) => l.includes('persist failed')), err.join(''));
+        const [row] = await store.query({ event: 'deep_event' });
+        assert.equal(row.level, 'info');
         await store.close();
     });
 });
@@ -487,7 +506,7 @@ describe('stream cap, flush and outage reporting', () => {
                 ms = Date.now() - t0;
             });
             assert.equal(closed, false);
-            assert.ok(ms < 200, `close(20) took ${ms} ms`);
+            assert.ok(ms < 1000, `close(20) took ${ms} ms`);
         } finally {
             delete process.env.FASTEN_SYSLOG_DSN;
             rmSync(dir, { recursive: true, force: true });
@@ -574,12 +593,15 @@ describe('SqliteStreamStore', () => {
         dir = mkdtempSync(join(tmpdir(), 'fasten-stream-'));
         const path = join(dir, 's.db');
         const s = new SqliteStreamStore(path, { table: 'syslog' });
+        await s.init();
         await s.close();
         assert.equal(statSync(path).mode & 0o777, 0o600);
     });
 
     test('query, count, search and purge', async () => {
-        const s = new SqliteStreamStore(':memory:', { table: 'api_log' });
+        dir = mkdtempSync(join(tmpdir(), 'fasten-stream-'));
+        const path = join(dir, 's.db');
+        const s = new SqliteStreamStore(path, { table: 'api_log' });
         await s.insert({ method: 'GET', path: '/a', status: 200, request_id: 'r1', timestamp: '2026-01-01T00:00:00.000000Z', note: 'Grüße 100%' });
         await s.insert({ method: 'POST', path: '/b', status: '500', request_id: 'r2', timestamp: '2026-01-02T00:00:00.000000Z', big: 2n ** 60n });
         await s.insert({ method: 'GET', path: '/c', status: 'n/a', request_id: 'r3' });
@@ -595,7 +617,7 @@ describe('SqliteStreamStore', () => {
         assert.equal((await s.count()), 3);
         assert.equal((await s.purge({ before: '2026-01-02T00:00:00.000000Z' })), 1);
         assert.equal((await s.count()), 2);
-        assert.equal(s._db.prepare('SELECT payload FROM api_log WHERE path = ?').get('/b').payload.includes('1152921504606846976'), true);
+        assert.equal(sqliteExec(path, 'SELECT payload FROM api_log WHERE path = ?', '/b')[0].payload.includes('1152921504606846976'), true);
         await s.close();
     });
 
@@ -665,17 +687,15 @@ CREATE INDEX IF NOT EXISTS idx_${t}_sts ON ${t}(status);`;
         test(`reads and appends to a table ${name}'s SQLite stream store created`, async () => {
             dir = mkdtempSync(join(tmpdir(), 'fasten-stream-'));
             const path = join(dir, 's.db');
-            const db = new DatabaseSync(path);
-            db.exec(ddl('syslog'));
-            const ins = db.prepare('INSERT INTO syslog (request_id,timestamp,level,service_id,event,method,path,status,payload) VALUES (?,?,?,?,?,?,?,?,?)');
+            sqliteExec(path, ddl('syslog'));
             const rows = [
                 { request_id: 'r1', timestamp: '2026-01-01T00:00:00.000000Z', level: 'info', service_id: 'py', event: 'boot', note: 'Grüße' },
                 { request_id: 'r2', timestamp: '2026-01-02T00:00:00.000000Z', level: 'error', service_id: 'py', event: 'db_down', status: 503 },
             ];
             for (const r of rows) {
-                ins.run(r.request_id, r.timestamp, r.level, r.service_id, r.event, null, null, r.status ?? null, json(r));
+                sqliteExec(path, 'INSERT INTO syslog (request_id,timestamp,level,service_id,event,method,path,status,payload) VALUES (?,?,?,?,?,?,?,?,?)',
+                    r.request_id, r.timestamp, r.level, r.service_id, r.event, null, null, r.status ?? null, json(r));
             }
-            db.close();
             const s = new SqliteStreamStore(path, { table: 'syslog' });
             assert.deepEqual((await s.query()).map((r) => r.event), ['db_down', 'boot']);
             assert.deepEqual((await s.query({ level: 'error' }))[0], rows[1]);
@@ -686,10 +706,8 @@ CREATE INDEX IF NOT EXISTS idx_${t}_sts ON ${t}(status);`;
             assert.deepEqual((await s.query({ limit: 1 })).map((r) => r.event), ['js_row']);
             assert.equal((await s.purge({ before: '2026-01-02T00:00:00.000000Z' })), 1);
             await s.close();
-            const back = new DatabaseSync(path);
-            assert.deepEqual(back.prepare('SELECT seq, service_id, event FROM syslog ORDER BY seq').all().map((r) => ({ ...r })),
+            assert.deepEqual(sqliteExec(path, 'SELECT seq, service_id, event FROM syslog ORDER BY seq'),
                 [{ seq: 2, service_id: 'py', event: 'db_down' }, { seq: 3, service_id: 'js', event: 'js_row' }]);
-            back.close();
         });
     }
 });

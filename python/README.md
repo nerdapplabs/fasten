@@ -10,7 +10,6 @@ v1.0 GA tag.
 ```bash
 pip install ./python                # core
 pip install ./python[fastapi]       # + ASGI router for the /logs/* reader
-pip install ./python[postgres]      # + Postgres store
 pip install ./python[tui]           # + fasten tui, the terminal viewer
 ```
 
@@ -23,7 +22,8 @@ Rust build. Download the one for your platform and install the file:
 pip install ./fasten_sdk-1.0.0b0-py3-none-manylinux_2_34_x86_64.whl
 ```
 
-Redaction, the code catalog and the audit queue run in `libfasten_core`
+The audit and log stores, chain sealing and verification, the audit queue's
+drainer, redaction and the code catalog run in `libfasten_core`
 (the Rust library in [`fasten-core/`](https://github.com/nerdapplabs/fasten/tree/main/fasten-core)), loaded through
 ctypes. Build it first:
 
@@ -71,15 +71,34 @@ Both lines go to stdout as NDJSON with the same `request_id`. The audit row
 is also stored in `./fasten-audit.db`. `FASTEN_AUDIT_DSN` is optional:
 without it (and without `audit_store=`), audit rows go to stdout only.
 
+The stores (`SQLiteStore`, `PostgresStore`, `StreamStore`,
+`PostgresStreamStore`) are fasten-core's, which bundles its own SQLite. Don't
+open a store's SQLite file with the `sqlite3` module in the same process
+while the store is open: two SQLite libraries in one process don't see each
+other's locks, and closing the `sqlite3` connection drops the store's, which
+then fails with "disk I/O error" and can corrupt the file. Read it from
+another process, or through the store.
+
+`PostgresStore` and `PostgresStreamStore` connect through fasten-core, not
+libpq, so the DSN holds everything. Put the user, host, port and database in
+it rather than in `PGUSER`, `PGHOST` or the other `PG*` variables; the
+password, URL-encoded, rather than in `PGPASSWORD` or `~/.pgpass`; and the
+parameters of a `service=` entry, written out. `sslrootcert` is refused:
+add a private CA to the system's trusted roots. `sslmode=require` checks the
+server certificate and host name: for a self-signed server, trust its
+certificate the same way. `sslmode=prefer` skips the check but connects
+unencrypted when the server offers no TLS, so anyone on the path can strip
+it; only `require` or `verify-full`, with the server's certificate
+trusted, guarantees encryption.
+
 To send the lines somewhere else, such as a file or a log shipper, pass a
 function that takes each line: one JSON object, without a newline. It runs
 on the thread that wrote the row, which can be the store's background
 thread, so it must be safe to call from several threads at once. If it
 fails, only that line is lost; the row is still stored. SDK self-reports
 stay on stderr. Keep it fast: a slow one holds up the background writer, and
-once the queue is full, every emit. Don't emit audit
-rows from it: a sealed line is written on the background writer, and once
-the queue is full an emit there waits for that same writer.
+once the queue is full, every emit. An emit from it on the background writer
+while the queue is full is stored inline rather than queued.
 
 ```python
 fasten.init(service_id="api", node_id="node-1", output=shipper.send)
@@ -165,23 +184,35 @@ queue, drained by a background thread with exponential backoff (100 ms to
 `queue_drain_max_attempts`. A failed insert doesn't fail the request, but
 when the queue is full `emit()` blocks until a slot frees, so in a long
 outage it waits on the drainer's retries; size `queue_capacity` and the
-retry settings for that. A row the store rejects outright (a DB-API
-`DataError` or `IntegrityError`, or a Postgres SQLSTATE class 22, 23 or 54
-error such as a value too long for an index) is dead-lettered at once
-rather than retried. `emit()` returns the row before it is stored, so its
+retry settings for that. A row the store rejects outright is dead-lettered
+at once rather than retried: the bundled stores raise `fasten.store.RowRejectedError`
+(a `ValueError`) for a row they can never store, such as a different row
+under a stored id or a value too long for an index; a store of your own
+does so by raising a DB-API `DataError` or `IntegrityError`, or a Postgres
+SQLSTATE class 22, 23 or 54 error. `emit()` returns the row before it is stored, so its
 `monotonic_seq` and `hash` are not set yet; the store seals it. Pass
 `audit_store_failure_strategy="raise"` for synchronous writes that raise
 `AuditStoreError` and return the sealed row. `fasten.queue_stats()` and
 `fasten.flush()` complete the public surface.
+
+A store of your own gets rows that fasten-core seals through
+`allocate_and_insert_originated(row, seal)`. In one transaction per row it
+takes a lock per `source_node_id` that every writer on the node shares,
+returns the stored row when `row.id` is already stored, reads the node's
+highest `monotonic_seq` (counting unsealed rows) and the hash of its last
+sealed row (`"genesis"` when there is none), calls
+`seal(prev_hash, highest + 1)`, stores the row it returns and returns that
+row. `seal` seals only the row the engine handed over. A store without the
+method stores rows unsealed, and `init()` logs `audit_chain_unavailable`.
 `fasten.close(timeout=5.0)` stops the drainer on shutdown (the exit hook
-calls it): it flushes for half of `timeout`, then stores the rows still
-held. It returns within about `timeout`, reports rows not stored by then
+calls it): it flushes for half of `timeout`, then closes the queue, which
+gives each row still queued one more try. It returns within about `timeout`, reports rows not stored by then
 as `audit_drain_lost_at_stop`, and returns False if any row was lost.
 A row reported lost may still be stored by a call left running; that is
 reported as `audit_drain_recovered_at_stop` unless the process has exited
 by then. A
 store call still running at that point is left behind on its thread
-(`fasten-store`), not interrupted, and does not hold up or affect
+(`fasten-queue`), not interrupted, and does not hold up or affect
 interpreter exit: the exit status and other atexit hooks are unchanged.
 Re-running `fasten.init()` waits at most 10 s for the drainer it replaces
 in the same way, and emits `audit_drain_install_incomplete` if that
@@ -194,8 +225,10 @@ retired, `fasten.flush()` and `fasten.close()` wait for its rows too.
 first break: an edited, inserted, deleted or reordered row
 ([spec §3](https://github.com/nerdapplabs/fasten/blob/main/spec/chain-replication.md#3-verification)). Sealing and
 verification run in libfasten_core, so a chain verifies the same in every
-SDK. `ok` is also true when no row was sealed, so read it with
-`sealed_rows`.
+SDK. A node with rows but no sealed row is a break, since the chain covers
+none of its rows; with `partial=True`, for a page that may sit below a
+node's first sealed row, it is not, and `ok` with `sealed_rows == 0` means
+nothing was checked.
 
 ```python
 from fasten import verify_chain
@@ -203,8 +236,6 @@ from fasten import verify_chain
 result = verify_chain(store.query(limit=10_000))
 if not result.ok:
     print(result.first_break_node, result.first_break_at, result.reason)
-elif result.sealed_rows == 0:
-    print("nothing sealed, nothing checked")
 ```
 
 ### Verify a table from the command line
@@ -244,9 +275,9 @@ nothing but the database: no other host, no service of ours.
    ```
 
 4. Check the exit code: `0` every node clean with sealed rows, `1` a break
-   found, `2` the table, or a node in it, could not be verified: no DSN, an
-   unreachable store, a missing table, no rows, a node with rows but none
-   sealed, a node with unsealed rows below its first sealed one (the chain
+   found (a node with rows but none sealed is one), `2` the table, or a node
+   in it, could not be verified: no DSN, an unreachable store, a missing
+   table, no rows, a node with unsealed rows below its first sealed one (the chain
    does not cover them), a node whose chain does not start at genesis
    unless `--purged-at` is given, or, with `--checkpoints`, a node no
    checkpoint covers. An empty option value, such as `--checkpoints ""` from an unset
@@ -339,7 +370,7 @@ The same steps CI runs (see
 ```bash
 (cd fasten-core && cargo build --release --locked --features all)
 cd python
-pip install -e ".[dev,postgres,fastapi,sqlite]" pyyaml structlog
+pip install -e ".[dev,fastapi,sqlite]" pyyaml structlog
 LD_LIBRARY_PATH=$PWD/../fasten-core/target/release python -m pytest tests/ -q
 ```
 

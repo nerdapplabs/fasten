@@ -17,12 +17,10 @@ package fasten
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -137,7 +135,8 @@ type Row struct {
 	// PrevHash is the Hash of the preceding row from the same
 	// source_node_id, or "genesis" for the first row. Hash is the
 	// SHA-256 of the row's canonical form. Rows written before the hash chain
-	// existed have both empty, and VerifyChain skips them.
+	// existed have both empty; VerifyChain skips them below the node's
+	// first sealed row.
 	PrevHash string `json:"prev_hash,omitempty"`
 	Hash     string `json:"hash,omitempty"`
 
@@ -153,7 +152,7 @@ type Row struct {
 //
 // Python writes a whole-number float as "999.0", but a float64 re-encodes as
 // "999", so a Python-sealed row would fail VerifyChain here. With UseNumber
-// each value keeps its original token, which canonicalJSON writes back as is.
+// each value keeps its original token, which fasten-core hashes as written.
 func (r *Row) UnmarshalJSON(data []byte) error {
 	type rowAlias Row // alias drops the method set, preventing infinite recursion
 	aux := struct {
@@ -223,90 +222,38 @@ type Meta struct {
 	DetailPassthroughKeys []string
 }
 
-var (
-	regMu     sync.RWMutex
-	_registry = map[Code]Meta{}
-)
-
-// rustMeta is the JSON shape fasten-core's catalog reads and returns.
-type rustMeta struct {
-	Domain                string   `json:"domain"`
-	Category              string   `json:"category"`
-	Action                string   `json:"action"`
-	Severity              string   `json:"severity"`
-	Description           string   `json:"description"`
-	Emitter               string   `json:"emitter"`
-	ID                    string   `json:"id"`
-	RetentionClass        string   `json:"retention_class"`
-	HighVolume            bool     `json:"high_volume"`
-	PiiInDetail           bool     `json:"pii_in_detail"`
-	DetailPassthroughKeys []string `json:"detail_passthrough_keys"`
+// coreMeta is Meta in the JSON form fasten-core's catalog reads and
+// returns; it converts to and from Meta.
+type coreMeta struct {
+	ID                    Code           `json:"id,omitempty"`
+	Domain                Domain         `json:"domain"`
+	Category              string         `json:"category"`
+	Action                string         `json:"action"`
+	Severity              Severity       `json:"severity"`
+	Description           string         `json:"description"`
+	Emitter               string         `json:"emitter"`
+	RetentionClass        RetentionClass `json:"retention_class,omitempty"`
+	HighVolume            bool           `json:"high_volume"`
+	PiiInDetail           bool           `json:"pii_in_detail"`
+	DetailPassthroughKeys []string       `json:"detail_passthrough_keys,omitempty"`
 }
 
-func marshalCodesForRust(domain string, codes map[Code]Meta) (string, error) {
-	m := make(map[string]rustMeta, len(codes))
-	for k, meta := range codes {
-		rc := string(meta.RetentionClass)
-		if rc == "" {
-			rc = "medium"
-		}
-		passthrough := meta.DetailPassthroughKeys
-		if passthrough == nil {
-			passthrough = []string{}
-		}
-		m[string(k)] = rustMeta{
-			Domain:                string(meta.Domain),
-			Category:              meta.Category,
-			Action:                meta.Action,
-			Severity:              string(meta.Severity),
-			Description:           meta.Description,
-			Emitter:               meta.Emitter,
-			ID:                    string(meta.ID),
-			RetentionClass:        rc,
-			HighVolume:            meta.HighVolume,
-			PiiInDetail:           meta.PiiInDetail,
-			DetailPassthroughKeys: passthrough,
-		}
-	}
-	b, err := json.Marshal(m)
-	return string(b), err
-}
-
-func unmarshalMetaJSON(s string) (Meta, bool) {
-	var rm rustMeta
-	if err := json.Unmarshal([]byte(s), &rm); err != nil {
-		return Meta{}, false
-	}
-	return Meta{
-		ID:                    Code(rm.ID),
-		Domain:                Domain(rm.Domain),
-		Category:              rm.Category,
-		Action:                rm.Action,
-		Severity:              Severity(rm.Severity),
-		Description:           rm.Description,
-		Emitter:               rm.Emitter,
-		RetentionClass:        RetentionClass(rm.RetentionClass),
-		HighVolume:            rm.HighVolume,
-		PiiInDetail:           rm.PiiInDetail,
-		DetailPassthroughKeys: rm.DetailPassthroughKeys,
-	}, true
-}
-
-// clearBothRegistries clears the Go cache and fasten-core's catalog. Tests only.
+// clearBothRegistries clears fasten-core's catalog and the catalog files
+// Reload re-reads. Tests only.
 func clearBothRegistries() {
-	regMu.Lock()
-	for k := range _registry {
-		delete(_registry, k)
-	}
-	regMu.Unlock()
+	yamlMu.Lock()
+	yamlPaths = nil
+	yamlMu.Unlock()
 	coreRegistryClear()
 }
 
 // Register adds a batch of codes for a domain.
 //
-// Validation (UPPER_SNAKE_CASE keys, Meta.ID, domain, duplicates, and
-// pii_in_detail forcing RetShort) is done by fasten-core, shared by all
-// SDKs. On success the Go cache is filled from fasten-core's result.
+// fasten-core checks the batch (UPPER_SNAKE_CASE keys, Meta.ID, domain,
+// duplicates, including codes loaded from a catalog file) and registers it
+// for every SDK in the process; a PiiInDetail code gets RetShort, with a
+// warning on stderr when it declared another class. An empty Severity registers as SevInfo and an
+// empty RetentionClass as RetMedium.
 //
 // Meta.ID can be left out; the map key is used:
 //
@@ -314,41 +261,23 @@ func clearBothRegistries() {
 //	    "USER_CREATED": {Domain: "user", Action: "create", Severity: fasten.SevInfo, ...},
 //	})
 func Register(domain Domain, codes map[Code]Meta) error {
-	codesJSON, err := marshalCodesForRust(string(domain), codes)
+	batch := make(map[Code]coreMeta, len(codes))
+	for k, m := range codes {
+		// Core requires a severity; a Go Meta cannot leave the field out.
+		if m.Severity == "" {
+			m.Severity = SevInfo
+		}
+		batch[k] = coreMeta(m)
+	}
+	codesJSON, err := json.Marshal(batch)
 	if err != nil {
 		return fmt.Errorf("fasten.Register: %w", err)
 	}
-	// A yaml code is not in fasten-core, so core would accept it, and Reload
-	// would later drop what Register added. Refuse it, as Load refuses a
-	// registered code, and as the other SDKs refuse any duplicate. yamlMu is
-	// held from the check to the update, so a Load cannot pass in between;
-	// it is taken before regMu, as Load and Reload take them.
-	yamlMu.Lock()
-	defer yamlMu.Unlock()
-	var taken []string
-	for name := range codes {
-		if yamlCodes[name] {
-			taken = append(taken, string(name))
-		}
+	res, err := coreRegisterCodesEx(string(domain), string(codesJSON))
+	if err != nil {
+		return fmt.Errorf("fasten.Register: %s", strings.TrimPrefix(err.Error(), "fasten: "))
 	}
-	if len(taken) > 0 {
-		sort.Strings(taken)
-		return fmt.Errorf("fasten.Register: duplicate code %s (already loaded from a catalog file)",
-			strings.Join(taken, ", "))
-	}
-	if err := coreRegisterCodes(string(domain), codesJSON); err != nil {
-		return err // already prefixed with "fasten.Register: "
-	}
-	regMu.Lock()
-	defer regMu.Unlock()
-	for name := range codes {
-		metaJSON, _ := coreMetaOfJSON(string(name))
-		if metaJSON != "" && metaJSON != "{}" {
-			if m, ok := unmarshalMetaJSON(metaJSON); ok {
-				_registry[name] = m
-			}
-		}
-	}
+	res.logWarnings()
 	return nil
 }
 
@@ -359,11 +288,41 @@ func MustRegister(domain Domain, codes map[Code]Meta) {
 	}
 }
 
+// metaOf is the code's Meta from fasten-core's catalog.
 func metaOf(c Code) (Meta, bool) {
-	regMu.RLock()
-	defer regMu.RUnlock()
-	m, ok := _registry[c]
+	m, _, ok := metaWithJSON(c)
 	return m, ok
+}
+
+// metaWithJSON is metaOf, and the Meta's JSON as core gave it. Its Meta's
+// slices are shared with later calls and must not be written.
+func metaWithJSON(c Code) (Meta, string, bool) {
+	text, _ := coreMetaOfJSON(string(c))
+	if text == "" || text == "{}" {
+		return Meta{}, "", false
+	}
+	// Decoding the Meta on every emit costs a dozen allocations; it changes
+	// only when core's JSON for the code does.
+	if v, ok := decodedMetas.Load(c); ok {
+		if d := v.(*decodedMeta); d.text == text {
+			return d.meta, text, true
+		}
+	}
+	var m coreMeta
+	if err := json.Unmarshal([]byte(text), &m); err != nil {
+		return Meta{}, "", false
+	}
+	decodedMetas.Store(c, &decodedMeta{text: text, meta: Meta(m)})
+	return Meta(m), text, true
+}
+
+// decodedMetas maps a Code to its last decodedMeta.
+var decodedMetas sync.Map
+
+// decodedMeta is a Meta and the JSON it was decoded from.
+type decodedMeta struct {
+	text string
+	meta Meta
 }
 
 // The request id helpers below call package fastenctx, which has no cgo.
@@ -375,8 +334,19 @@ func MintID() string { return fastenctx.MintID() }
 var SentinelKinds = fastenctx.SentinelKinds
 
 // MintSentinel returns a sentinel request_id such as
-// "orphan-svc-ab12cd34ef56". It panics on an unknown kind.
-func MintSentinel(kind, serviceID string) string { return fastenctx.MintSentinel(kind, serviceID) }
+// "orphan-svc-ab12cd34ef56", minted by fasten-core. It panics on an unknown
+// kind.
+func MintSentinel(kind, serviceID string) string {
+	// Core also mints "event" ids, which are no sentinel kind.
+	if slices.Contains(SentinelKinds, kind) {
+		if id, err := coreMintID(kind, serviceID); err == nil {
+			return id
+		}
+	}
+	// fastenctx panics on an unknown kind; for a known one it mints the same
+	// form, so background work still gets its id if core cannot draw one.
+	return fastenctx.MintSentinel(kind, serviceID)
+}
 
 // RequestIDKind returns the sentinel kind of requestID, or "request".
 func RequestIDKind(requestID string) string { return fastenctx.RequestIDKind(requestID) }
@@ -441,6 +411,12 @@ type QueueStats struct {
 	DeadLetteredTotal int     `json:"dead_lettered_total"`
 	DeadLetterDepth   int     `json:"dead_letter_depth"`
 	CapacitySemantics string  `json:"capacity_semantics"`
+	// LostTotal counts rows reported lost at stop, UnstoredTotal those and
+	// the dead-lettered ones, and EventsDropped the queue events dropped
+	// once too many were waiting.
+	LostTotal     int `json:"lost_total"`
+	UnstoredTotal int `json:"unstored_total"`
+	EventsDropped int `json:"events_dropped"`
 }
 
 // Config for Init. A nil AuditStore, APIStore or SyslogStore is opened from
@@ -467,8 +443,8 @@ type Config struct {
 	AuditStore AuditRepository
 
 	// APIStore and SyslogStore persist the api and sys streams. Use
-	// NewStreamStore (SQLite) or NewPostgresStreamStore; the caller owns
-	// the *sql.DB.
+	// NewStreamStore (SQLite) or NewPostgresStreamStore, and call Close on
+	// a store you opened.
 	APIStore    StreamRepository
 	SyslogStore StreamRepository
 
@@ -494,10 +470,8 @@ type Config struct {
 	// rows and the sys lines written through fasten, one JSON object per
 	// call without a newline. It runs on the goroutine that wrote the row,
 	// so it must be safe for concurrent use, and fast: in queue mode a slow
-	// one holds up the background writer. Don't emit audit rows from it: a
-	// sealed line is written on the background writer, and once the queue
-	// is full an emit there waits for that same writer. A panic costs only
-	// that line.
+	// one holds up the background writer. It may emit audit rows. A panic
+	// costs only that line.
 	// SDK self-reports still go to stderr.
 	Output func(line string)
 
@@ -546,6 +520,9 @@ func Close(timeout time.Duration) bool { return Default.Close(timeout) }
 // GetQueueStats returns the Default engine's drainer snapshot.
 func GetQueueStats() *QueueStats { return Default.GetQueueStats() }
 
+// EmitOption sets a field of an emit. Emit reads Target, Actor, ActorKind,
+// Method, Severity, RequestID, ServiceID, SourceNodeID, TenantID and Detail
+// from the Row it is given; fasten-core fills in every other field.
 type EmitOption func(*Row)
 
 func Target(t string) EmitOption             { return func(r *Row) { r.Target = t } }
@@ -565,12 +542,6 @@ func LogInfo(ctx context.Context, event string, kv ...any)  { Default.LogSys(ctx
 func LogWarn(ctx context.Context, event string, kv ...any)  { Default.LogSys(ctx, "warn", event, kv) }
 func LogError(ctx context.Context, event string, kv ...any) { Default.LogSys(ctx, "error", event, kv) }
 func LogDebug(ctx context.Context, event string, kv ...any) { Default.LogSys(ctx, "debug", event, kv) }
-
-func mintLong() string {
-	b := make([]byte, 10)
-	rand.Read(b)
-	return hex.EncodeToString(b)
-}
 
 func firstNonEmpty(vals ...string) string {
 	for _, v := range vals {
@@ -628,7 +599,26 @@ type SeqSeeder interface {
 	MaxMonotonicSeq(ctx context.Context, serviceID, sourceNodeID string) (int64, error)
 }
 
+// Sealer seals the row the engine handed to AllocateAndInsertOriginated, in
+// fasten-core: it returns that row at monotonicSeq, sealed after prevHash
+// (the Hash of the node's last sealed row, or "genesis" when it has none),
+// with CanonicalFormID, PrevHash, a detail salt and commitment, and Hash
+// set. It seals only that row, so a store cannot mint a hash over content
+// of its own.
+type Sealer func(prevHash string, monotonicSeq int64) (Row, error)
+
 // AuditRepository is the durable store contract.
+//
+// A store of your own seals rows by also implementing
+//
+//	AllocateAndInsertOriginated(ctx context.Context, row Row, seal Sealer) (Row, error)
+//
+// In one transaction per row it takes a lock per SourceNodeID that every
+// writer on the node shares, returns the stored row when row.ID is already
+// stored, reads the node's highest MonotonicSeq (counting unsealed rows) and
+// the Hash of its last sealed row, calls seal(prevHash, highest+1), stores
+// the row seal returns and returns it. A store without that method stores
+// rows unsealed, and Init logs audit_chain_unavailable.
 type AuditRepository interface {
 	Insert(ctx context.Context, row Row) error
 	Query(ctx context.Context, f Filter) ([]Row, error)

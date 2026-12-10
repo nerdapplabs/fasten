@@ -2,7 +2,6 @@ package fasten
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"strings"
 	"testing"
@@ -65,8 +64,7 @@ func agedForm2Row(t *testing.T, store *SQLiteStore, code Code, id string, detail
 		CanonicalFormID: "2",
 		DetailSalt:      salt,
 	}
-	row.DetailCommitment = detailCommitment(salt, detail)
-	sealed, err := store.AllocateAndInsertOriginated(context.Background(), row)
+	sealed, err := store.AllocateAndInsertOriginated(context.Background(), row, nil)
 	if err != nil {
 		t.Fatalf("seal %s: %v", id, err)
 	}
@@ -75,15 +73,7 @@ func agedForm2Row(t *testing.T, store *SQLiteStore, code Code, id string, detail
 
 func TestRetention_ConfiguredHorizonRedactsAndRecords(t *testing.T) {
 	registerPIICodes(t)
-	db, err := sql.Open("sqlite", t.TempDir()+"/audit.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	store, err := NewSQLiteStore(db, "fasten_audit")
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := fileSQLiteStore(t, t.TempDir()+"/audit.db", "fasten_audit")
 	ctx := context.Background()
 
 	pii := agedForm2Row(t, store, piiCode, "evt-gopii-1",
@@ -102,6 +92,7 @@ func TestRetention_ConfiguredHorizonRedactsAndRecords(t *testing.T) {
 
 	// The first tick runs on Init; it is on another goroutine, so await it.
 	var rows []Row
+	var err error
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		rows, err = store.Query(ctx, Filter{Limit: 50})
@@ -154,12 +145,7 @@ func TestRetention_ConfiguredHorizonRedactsAndRecords(t *testing.T) {
 
 func TestRetention_RowsAreRedactedNotDeleted(t *testing.T) {
 	registerPIICodes(t)
-	db, _ := sql.Open("sqlite", t.TempDir()+"/audit.db")
-	defer db.Close()
-	store, err := NewSQLiteStore(db, "fasten_audit")
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := fileSQLiteStore(t, t.TempDir()+"/audit.db", "fasten_audit")
 	ctx := context.Background()
 	pii := agedForm2Row(t, store, piiCode, "evt-gopii-keep",
 		map[string]any{"email": "a@b.c"}, 4000*24*time.Hour)
@@ -224,7 +210,10 @@ type noRedactStore struct{ AuditRepository }
 
 func TestRetention_CodeSetDerivedFromCatalog(t *testing.T) {
 	registerPIICodes(t)
-	got := piiCodes()
+	got, err := piiCodes()
+	if err != nil {
+		t.Fatal(err)
+	}
 	var hasPII, hasOps bool
 	for _, c := range got {
 		if c == piiCode {
@@ -248,11 +237,11 @@ func TestRetention_CodeSetDerivedFromCatalog(t *testing.T) {
 // persisted.
 type rejectsRedactionEvents struct{ *SQLiteStore }
 
-func (s rejectsRedactionEvents) AllocateAndInsertOriginated(ctx context.Context, row Row) (Row, error) {
+func (s rejectsRedactionEvents) AllocateAndInsertOriginated(ctx context.Context, row Row, seal Sealer) (Row, error) {
 	if row.Code == CodeAuditRowRedacted {
 		return Row{}, errTestRejected
 	}
-	return s.SQLiteStore.AllocateAndInsertOriginated(ctx, row)
+	return s.SQLiteStore.AllocateAndInsertOriginated(ctx, row, seal)
 }
 
 var errTestRejected = errorString("store rejected the redaction event")
@@ -263,12 +252,7 @@ func (e errorString) Error() string { return string(e) }
 
 func TestRetention_QueueModeDoesNotDestroyWithoutARecord(t *testing.T) {
 	registerPIICodes(t)
-	db, _ := sql.Open("sqlite", t.TempDir()+"/audit.db")
-	defer db.Close()
-	inner, err := NewSQLiteStore(db, "fasten_audit")
-	if err != nil {
-		t.Fatal(err)
-	}
+	inner := fileSQLiteStore(t, t.TempDir()+"/audit.db", "fasten_audit")
 	pii := agedForm2Row(t, inner, piiCode, "evt-gopii-queue",
 		map[string]any{"email": "a@b.c"}, 40*24*time.Hour)
 
@@ -310,12 +294,7 @@ func TestRetention_QueueModeDoesNotDestroyWithoutARecord(t *testing.T) {
 // form-"2" row. A sealed form-"1" row's detail is inside its hash, so it is
 // left alone and counted.
 func TestRetention_RedactsUnsealedRowsAndSkipsSealedForm1(t *testing.T) {
-	db, _ := sql.Open("sqlite", t.TempDir()+"/audit.db")
-	defer db.Close()
-	store, err := NewSQLiteStore(db, "fasten_audit")
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := fileSQLiteStore(t, t.TempDir()+"/audit.db", "fasten_audit")
 	checkRedactsUnsealedAndSkipsSealedForm1(t, store)
 }
 

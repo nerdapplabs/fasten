@@ -551,10 +551,17 @@ describe('doctor', () => {
     });
 
     test('queue errors show their type only', async () => {
-        const store = new MemoryAuditStore();
+        class PgError extends Error { name = 'PgError'; }
+        const store = { insert() { throw new PgError('duplicate key value (id)=(secret)'); } };
         const e = new Engine();
-        await captureLines(() => e.init({ serviceId: 'svc', nodeId: 'n1', auditStore: store }));
-        e._drainer._lastError = 'PgError: duplicate key value (id)=(secret)';
+        await captureLines(async () => {
+            e.init({ serviceId: 'svc', nodeId: 'n1', auditStore: store, queueRetryInitialMs: 60_000 });
+            e.emit({ code: 'USER_CREATED', target: 'u-1' });
+            const deadline = Date.now() + 5000;
+            while (!e.queueStats().last_error && Date.now() < deadline) {
+                await new Promise((r) => setTimeout(r, 10));
+            }
+        });
         await serve(reader({ auth: 'none', engine: e }), async (get) => {
             const r = await get('/audit/doctor');
             assert.equal(r.body.queue.last_error, 'PgError');
@@ -784,16 +791,16 @@ describe('doctor chain check', () => {
         return e;
     }
 
-    test('only unsealed rows are not verified', async () => {
+    test('only unsealed rows are a break, not verified', async () => {
         const store = new MemoryAuditStore();
         store.rows.push({ ...auditRow(), monotonic_seq: 1, hash: '', prev_hash: '' });
         store.rows.push({ ...auditRow(), monotonic_seq: 2, hash: '', prev_hash: '' });
         await serve(reader({ auth: 'none', engine: await engineOver(store) }), async (get) => {
             const c = (await get('/audit/doctor')).body.chain;
-            assert.equal(c.verified, null);
-            assert.equal(c.breaks, null);
+            assert.equal(c.verified, false);
+            assert.equal(c.breaks, 1);
             assert.equal(c.sealed_rows, 0);
-            assert.equal(c.reason, 'no sealed rows in sample');
+            assert.match(c.reason, /no sealed row/);
         });
     });
 

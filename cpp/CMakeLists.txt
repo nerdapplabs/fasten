@@ -57,6 +57,9 @@ option(FASTEN_BUILD_TESTS "Build smoke tests" OFF)
 if(FASTEN_BUILD_TESTS)
     enable_testing()
 
+    # The smoke tests check with assert(); a Release build's NDEBUG would
+    # compile every check, and any call inside one, away.
+    add_compile_options(-UNDEBUG)
     add_executable(pii_in_detail_smoke tests/pii_in_detail_smoke.cpp)
     target_link_libraries(pii_in_detail_smoke PRIVATE fasten)
     if(UNIX AND NOT APPLE)
@@ -77,6 +80,13 @@ if(FASTEN_BUILD_TESTS)
         target_link_libraries(drainer_conformance_smoke PRIVATE pthread)
     endif()
     add_test(NAME drainer_conformance_smoke COMMAND drainer_conformance_smoke)
+
+    add_executable(queue_pump_smoke tests/queue_pump_smoke.cpp)
+    target_link_libraries(queue_pump_smoke PRIVATE fasten)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(queue_pump_smoke PRIVATE pthread)
+    endif()
+    add_test(NAME queue_pump_smoke COMMAND queue_pump_smoke)
 
     add_executable(row_fields_smoke tests/row_fields_smoke.cpp)
     target_link_libraries(row_fields_smoke PRIVATE fasten)
@@ -137,8 +147,17 @@ if(FASTEN_BUILD_TESTS)
     endif()
     add_test(NAME redact_conformance_smoke COMMAND redact_conformance_smoke)
 
-    # sqlite_store_smoke needs sqlite3 at link time. FindSQLite3 names its
-    # imported target SQLite::SQLite3.
+    add_executable(core_rows_smoke tests/core_rows_smoke.cpp)
+    target_link_libraries(core_rows_smoke PRIVATE fasten)
+    target_compile_definitions(core_rows_smoke PRIVATE
+        FASTEN_SPEC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../spec")
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(core_rows_smoke PRIVATE pthread)
+    endif()
+    add_test(NAME core_rows_smoke COMMAND core_rows_smoke)
+
+    # The store tests read the database files with sqlite3 themselves; the
+    # stores are fasten-core's. FindSQLite3 names its target SQLite::SQLite3.
     find_package(SQLite3 QUIET)
     if(TARGET SQLite::SQLite3)
         add_executable(sqlite_store_smoke tests/sqlite_store_smoke.cpp)
@@ -158,8 +177,8 @@ if(FASTEN_BUILD_TESTS)
         message(STATUS "SQLite::SQLite3 target unavailable, skipping sqlite_store_smoke and pii_redaction_smoke")
     endif()
 
-    # CI sets this so a missing libpq fails the build instead of dropping
-    # postgres_store_smoke from the test list.
+    # postgres_store_smoke reads the tables with libpq itself. CI sets this
+    # so a missing libpq fails the build instead of dropping the test.
     option(FASTEN_REQUIRE_POSTGRES "Fail if libpq is not found" OFF)
     if(FASTEN_REQUIRE_POSTGRES)
         find_package(PostgreSQL REQUIRED)

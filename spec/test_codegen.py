@@ -16,8 +16,6 @@ import codegen  # noqa: E402
 
 RUST = ("fasten-core", "static REDACT_PATTERNS: &[&str] = &[", "];",
         codegen._RUST_STR, codegen._plain)
-JS = ("js", "const _DEFAULT_PATTERNS = [", "];", codegen._JS_REGEX, codegen._js_pattern)
-SWIFT = ("swift", "let specs = [", "]", codegen._SWIFT_STR, codegen._swift_pattern)
 
 
 def read(kind: tuple, body: str) -> list[str]:
@@ -31,30 +29,15 @@ def read(kind: tuple, body: str) -> list[str]:
 class ReadPatternList(unittest.TestCase):
     def test_reads_each_language(self) -> None:
         self.assertEqual(read(RUST, '    r"token",\n    r"[_-]pwd$",'), ["token", "[_-]pwd$"])
-        self.assertEqual(read(JS, "\t/token/i,\n\t/[_-]pwd$/i,"), ["token", "[_-]pwd$"])
-        self.assertEqual(read(SWIFT, '"token", "[_-]pwd\\\\z",'), ["token", "[_-]pwd$"])
 
     def test_two_patterns_on_a_line(self) -> None:
         self.assertEqual(read(RUST, '    r"token", r"cookie",'), ["token", "cookie"])
 
     def test_a_pattern_only_in_a_comment_does_not_count(self) -> None:
         self.assertEqual(read(RUST, '    r"session[_-]?id", // r"cookie",'), ["session[_-]?id"])
-        self.assertEqual(read(JS, "\t/session[_-]?id/i, // was /cookie/i"), ["session[_-]?id"])
-        self.assertEqual(read(SWIFT, '"[_-]pwd\\\\z", // "passphrase",'), ["[_-]pwd$"])
 
     def test_block_comments_do_not_count(self) -> None:
         self.assertEqual(read(RUST, '    /* r"token", */ r"cookie",'), ["cookie"])
-        self.assertEqual(read(JS, "\t/* /token/i, */\n\t/cookie/i,"), ["cookie"])
-        self.assertEqual(read(SWIFT, '/*\n"token",\n*/ "cookie",'), ["cookie"])
-
-    def test_js_needs_exactly_the_i_flag(self) -> None:
-        for bad in ("/token/ig,", "/dsn$/im,", "/token/g,", "/token/,"):
-            with self.subTest(bad=bad), self.assertRaises(ValueError):
-                read(JS, "\t" + bad)
-
-    def test_swift_must_write_z_not_dollar(self) -> None:
-        with self.assertRaises(ValueError):
-            read(SWIFT, '"dsn$",')
 
     def test_opening_line_must_appear_once(self) -> None:
         _, opens, closes, token, convert = RUST
@@ -328,6 +311,29 @@ class RepoErrorCodes(unittest.TestCase):
             with mock.patch.object(codegen, "ROOT", root), \
                     mock.patch.object(codegen, "ERROR_CODE_COPIES", []):
                 self.assertEqual(codegen.check_error_codes(), 1)
+
+
+class StoreSchema(unittest.TestCase):
+    """fasten-core's tables, generated from spec/store-schema.json."""
+
+    def test_declarations_per_backend(self) -> None:
+        out = codegen.gen_store_schema({})
+        self.assertIn('name: "monotonic_seq", sqlite: "INTEGER NOT NULL DEFAULT 0", '
+                      'postgres: "BIGINT NOT NULL DEFAULT 0", added: false', out)
+        self.assertIn('name: "pii_in_detail", sqlite: "INTEGER NOT NULL DEFAULT 0", '
+                      'postgres: "SMALLINT NOT NULL DEFAULT 0", added: true', out)
+        self.assertIn('name: "seq", sqlite: "INTEGER PRIMARY KEY AUTOINCREMENT", '
+                      'postgres: "BIGSERIAL PRIMARY KEY", added: false', out)
+        self.assertIn('suffix: "unshipped", columns: "shipped_at", filter: Some("shipped_at IS NULL")', out)
+
+    def test_select_columns_follow_table_order(self) -> None:
+        out = codegen.gen_store_schema({})
+        self.assertIn('SELECT_COLUMNS: &str = "id,wire_version,origin_id,monotonic_seq,', out)
+        self.assertIn(',prev_hash,hash,canonical_form_id,detail_salt,detail_commitment";', out)
+
+    def test_an_unknown_type_is_refused(self) -> None:
+        with self.assertRaises(KeyError):
+            codegen._store_column({"name": "x", "type": "uuid", "null": True})
 
 
 if __name__ == "__main__":

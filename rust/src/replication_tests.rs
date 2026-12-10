@@ -58,36 +58,7 @@ fn subjects() -> Vec<Subject> {
 pub(crate) mod pg {
     use std::sync::Arc;
 
-    /// The DSN of the test database. Without one the Postgres tests return
-    /// early, unless FASTEN_REQUIRE_POSTGRES=1 says they must run.
-    pub(crate) fn dsn() -> Option<String> {
-        let dsn = std::env::var("FASTEN_TEST_POSTGRES_DSN").ok().filter(|d| !d.is_empty());
-        assert!(
-            dsn.is_some() || std::env::var("FASTEN_REQUIRE_POSTGRES").as_deref() != Ok("1"),
-            "FASTEN_REQUIRE_POSTGRES=1 but FASTEN_TEST_POSTGRES_DSN is not set"
-        );
-        dsn
-    }
-
-    pub(crate) fn client(dsn: &str) -> ::pg::Client {
-        ::pg::Client::connect(dsn, ::pg::NoTls).expect("connect")
-    }
-
-    /// A table name no other test uses.
-    pub(crate) fn table(prefix: &str) -> String {
-        format!("{prefix}_{}", &uuid::Uuid::new_v4().simple().to_string()[..10])
-    }
-
-    /// Drops its table when the test ends.
-    pub(crate) struct DropTable(pub(crate) String, pub(crate) String);
-
-    impl Drop for DropTable {
-        fn drop(&mut self) {
-            if let Ok(mut c) = ::pg::Client::connect(&self.0, ::pg::NoTls) {
-                let _ = c.batch_execute(&format!("DROP TABLE IF EXISTS {}", self.1));
-            }
-        }
-    }
+    pub(crate) use crate::pg_test_support::*;
 
     pub(super) fn subject() -> Option<super::Subject> {
         let dsn = dsn()?;
@@ -100,16 +71,6 @@ pub(crate) mod pg {
             rows: Box::new(move || reader.all_chain_rows().unwrap()),
             _table: Some(DropTable(dsn, table)),
         })
-    }
-
-    /// The detail column text of every row, by id.
-    pub(crate) fn raw_details(dsn: &str, table: &str) -> std::collections::HashMap<String, String> {
-        client(dsn)
-            .query(&format!("SELECT id, detail FROM {table}") as &str, &[])
-            .unwrap()
-            .iter()
-            .map(|r| (r.get(0), r.get(1)))
-            .collect()
     }
 }
 
@@ -340,7 +301,7 @@ fn a_row_after_a_stored_unsealed_row_links_to_genesis() {
         // An unsealed row at seq 1, stored as another writer stores it.
         let mut plain = crate::row_from_replicated(&unsealed(1)).unwrap();
         plain.hash = String::new();
-        s.store.allocate_and_insert_originated(&plain).unwrap();
+        s.store.allocate_and_insert_originated(&plain, &crate::Sealer::new(&plain)).unwrap();
         let wrong = chain_with(&[2], "deadbeef", "node-1", "u/1", |n| format!("evt-{n}"));
         assert_eq!(s.ingest(&wrong).rejected_from_seq, Some(2), "{}", s.name);
         assert_eq!(got(&s.ingest(&chain(&[2]))), result(1, None), "{}", s.name);
@@ -532,7 +493,7 @@ fn ingest_and_allocate_concurrently(name: &str, stores: [Arc<dyn AuditStore>; 2]
                     r.monotonic_seq = 0;
                     r.hash = String::new();
                     r.prev_hash = String::new();
-                    let stored = store.allocate_and_insert_originated(&r).unwrap();
+                    let stored = store.allocate_and_insert_originated(&r, &crate::Sealer::new(&r)).unwrap();
                     assert!(!stored.hash.is_empty());
                 }
             }));
@@ -656,7 +617,8 @@ fn rows_every_sdk_sealed_are_ingested_as_they_were_sealed() {
     }
 }
 
-// On Postgres the detail column holds the sender's detail text.
+// On Postgres the detail column holds the sender's detail: its number
+// tokens as sent and its text unescaped.
 #[cfg(feature = "store-postgres")]
 #[test]
 fn postgres_stores_the_detail_text_as_sent() {
@@ -669,7 +631,7 @@ fn postgres_stores_the_detail_text_as_sent() {
         assert_eq!(store.ingest_replicated(&rows, None).unwrap().inserted, rows.len());
         let raw = pg::raw_details(&dsn, &table);
         for r in &rows {
-            assert_eq!(raw[&r.row.id], r.row.detail.to_string(), "{file} {}", r.row.id);
+            assert_eq!(raw[&r.row.id], fasten_core::chain::stored_json(&r.row.detail), "{file} {}", r.row.id);
         }
     }
 }
@@ -786,13 +748,15 @@ fn a_purged_chain_still_verifies() {
             r
         };
         for day in 1..=2 {
-            s.store.allocate_and_insert_originated(&at(day)).unwrap();
+            let r = at(day);
+            s.store.allocate_and_insert_originated(&r, &crate::Sealer::new(&r)).unwrap();
         }
         let sink = FileCheckpointSink::new(dir.join(format!("cp-{i}.jsonl")));
         let tips = TipsOf(&s.rows);
         publish_checkpoints(&tips, &sink).unwrap();
         for day in 3..=5 {
-            s.store.allocate_and_insert_originated(&at(day)).unwrap();
+            let r = at(day);
+            s.store.allocate_and_insert_originated(&r, &crate::Sealer::new(&r)).unwrap();
         }
 
         // Unshipped rows are kept with respect_unshipped.
@@ -816,7 +780,8 @@ fn a_purged_chain_still_verifies() {
         assert!(verify_chain_with_checkpoints(&left, &since, whole).ok, "{}", s.name);
 
         // A new row still extends the chain after the purge.
-        s.store.allocate_and_insert_originated(&at(6)).unwrap();
+        let r = at(6);
+        s.store.allocate_and_insert_originated(&r, &crate::Sealer::new(&r)).unwrap();
         assert!(verify_chain(&(s.rows)()).ok, "{}", s.name);
     }
     let _ = std::fs::remove_dir_all(dir);

@@ -108,6 +108,7 @@ final class RedactConformanceTests: FastenTestCase {
     func testConformance() throws {
         let cases = try loadCases()
 
+        XCTAssertFalse(cases.isEmpty)
         for c in cases {
             let redactor = Redactor(checkNumbers: c.check_numbers ?? false)
             guard let input = c.input.value as? [String: Any] else {
@@ -179,5 +180,28 @@ final class RedactConformanceTests: FastenTestCase {
         }
         let ints = Redactor().redact(["n": Array(repeating: 7, count: 9_000), "t": Date()])
         XCTAssertNil(ints["_truncated"], "9000 small ints are about 18 KB as JSON")
+    }
+
+    // A pattern fasten-core refuses must not leave its values unredacted.
+    func testRefusedExtraValuePatternFailsClosed() throws {
+        fflush(stderr)
+        let pipe = Pipe()
+        let saved = dup(STDERR_FILENO)
+        dup2(pipe.fileHandleForWriting.fileDescriptor, STDERR_FILENO)
+        let r = Redactor(extraValuePatterns: [("ref", #"(?<=ref=)[A-Z0-9]{8}"#, "***REF***"),
+                                              ("ord", #"ORD-[0-9]{4}"#, "***ORD***")])
+        fflush(stderr)
+        dup2(saved, STDERR_FILENO)
+        close(saved)
+        pipe.fileHandleForWriting.closeFile()
+        let err = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+
+        XCTAssertTrue(err.contains("\"ref\""), err)
+        XCTAssertTrue(err.contains("look-around"), err)
+        XCTAssertFalse(err.contains("\"ord\""), err)
+        let got = r.redact(["note": "ref=ABCD1234", "n": 5, "nested": ["s": "x"]])
+        XCTAssertEqual(got["note"] as? String, "***REF***")
+        XCTAssertEqual(got["n"] as? Int, 5)
+        XCTAssertEqual((got["nested"] as? [String: Any])?["s"] as? String, "***REF***")
     }
 }

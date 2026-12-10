@@ -4,9 +4,10 @@ import dataclasses
 import pytest
 
 import fasten
-from fasten.chain import seal
+from fasten.chain import _seal as seal
 from fasten.store import IngestResult
 from fasten.store.sqlite import SQLiteStore
+from ._sqlite_tool import sqlite_exec
 
 
 def _seal_chain(rows):
@@ -82,23 +83,16 @@ def test_ingest_replicated_atomic_clean_batch_commits(initialized):
     assert dest.count() == 4
 
 
-def test_ingest_replicated_atomicity_rollback_on_insert_error(initialized):
+def test_ingest_replicated_atomicity_rollback_on_insert_error(initialized, tmp_path):
     """An insert failing mid-batch rolls back the whole batch."""
     rows = _emit_rows(4)
-    dest = SQLiteStore(":memory:")
-    real_core = dest._insert_row_core
-    calls = {"n": 0}
-
-    def boom(conn, row):
-        calls["n"] += 1
-        if calls["n"] == 3:  # fail on the 3rd insert, mid-transaction
-            raise RuntimeError("injected insert failure")
-        return real_core(conn, row)
-
-    dest._insert_row_core = boom  # type: ignore[method-assign]
-    with pytest.raises(RuntimeError, match="injected insert failure"):
+    path = str(tmp_path / "dest.db")
+    dest = SQLiteStore(path)
+    sqlite_exec(path, "CREATE TRIGGER fail_third BEFORE INSERT ON audit_log "
+                      f"WHEN NEW.id = '{rows[2].id}' "
+                      "BEGIN SELECT RAISE(ABORT, 'injected insert failure'); END")
+    with pytest.raises(Exception, match="injected insert failure"):
         dest.ingest_replicated(rows)
-    dest._insert_row_core = real_core  # type: ignore[method-assign]
     # Rolled back: the first two inserts that ran before the failure are gone.
     assert dest.count() == 0
 

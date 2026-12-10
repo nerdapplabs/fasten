@@ -23,42 +23,26 @@ Example:
     fasten.codes.load("fleet.codes.yaml")
     fasten.codes.reload()   # re-read every loaded file
 
-reload() parses and validates everything before replacing the catalog; on
-error the old catalog stays and the error is raised. Codes removed from a file
+Each file is parsed here and handed to fasten-core as JSON; core applies the
+file format, its defaults and the one-source-per-code rule. reload() parses
+every file, then core replaces the catalog in one step; on error the old
+catalog stays and the error is raised. Codes removed from a file
 become unknown to emit(). Stored rows with that code are still readable.
 """
 from __future__ import annotations
 
 import contextlib
-import logging
+import json
 import os
-import re
 import threading
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
-from .codes import (
-    AuditCatalogError,
-    Meta,
-    RetentionClass,
-    Severity,
-    _lock,
-    _registry,
-)
-
-_logger = logging.getLogger(__name__)
-
-# Same as CODE_KEY_RE in fasten-core/src/catalog.rs.
-_CODE_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
-
+from . import core_ffi
+from .codes import AuditCatalogError, _apply, _catalog_call, _lock
 
 # Paths passed to load(); reload() re-reads all of them.
 _loaded_paths: list[Path] = []
-# Codes that came from yaml, so reload() can drop removed ones and keep codes
-# added with register().
-_yaml_codes: set[str] = set()
-# Code id to the file it came from, to catch one id in two files.
-_yaml_code_origins: dict[str, Path] = {}
 
 # One load() or reload() at a time, from reading the paths to the swap, so a
 # reload cannot drop a file loaded while it parsed, nor commit an older parse
@@ -105,119 +89,55 @@ def _yaml_loader() -> Any:
     return yaml
 
 
-def _parse_meta(
-    file_path: str,
-    file_domain: str,
-    file_emitter: str,
-    code: str,
-    raw: dict[str, Any],
-) -> Meta:
-    """Parse one yaml entry into a Meta. Errors name the file and key."""
-    if not _CODE_KEY_RE.match(code):
-        raise AuditCatalogError(
-            f"{file_path}: code key {code!r} must be UPPER_SNAKE_CASE"
-        )
-    if not isinstance(raw, dict):
-        raise AuditCatalogError(
-            f"{file_path}:{code}: entry must be a mapping, got {type(raw).__name__}"
-        )
-
-    sev_raw = raw.get("severity", "info")
-    try:
-        severity = Severity(sev_raw)
-    except ValueError as e:
-        valid = ", ".join(s.value for s in Severity)
-        raise AuditCatalogError(
-            f"{file_path}:{code}: severity={sev_raw!r} is not one of {{{valid}}}"
-        ) from e
-
-    rc_raw = raw.get("retention_class", "medium")
-    try:
-        retention = RetentionClass(rc_raw)
-    except ValueError as e:
-        valid = ", ".join(r.value for r in RetentionClass)
-        raise AuditCatalogError(
-            f"{file_path}:{code}: retention_class={rc_raw!r} is not one of {{{valid}}}"
-        ) from e
-
-    code_domain = raw.get("domain", file_domain)
-    if code_domain != file_domain:
-        raise AuditCatalogError(
-            f"{file_path}:{code}: domain={code_domain!r} disagrees with "
-            f"file-level domain={file_domain!r}"
-        )
-
-    pii = bool(raw.get("pii_in_detail", False))
-    # As in register(): a pii_in_detail code is always short retention.
-    if pii and retention is not RetentionClass.SHORT:
-        _logger.warning(
-            "fasten: code %s has pii_in_detail=True; "
-            "retention_class forced to SHORT (was %s).",
-            code, retention.value.upper(),
-        )
-        retention = RetentionClass.SHORT
-    passthrough = raw.get("detail_passthrough_keys", [])
-    if not isinstance(passthrough, list) or not all(isinstance(k, str) for k in passthrough):
-        raise AuditCatalogError(
-            f"{file_path}:{code}: detail_passthrough_keys must be a list of strings"
-        )
-
-    return Meta(
-        domain=file_domain,
-        category=str(raw.get("category", "")),
-        action=str(raw.get("action", "")),
-        severity=severity,
-        description=str(raw.get("description", "")),
-        emitter=str(raw.get("emitter", file_emitter)),
-        id=code,
-        retention_class=retention,
-        high_volume=bool(raw.get("high_volume", False)),
-        pii_in_detail=pii,
-        detail_passthrough_keys=tuple(passthrough),
-        declared_unused=bool(raw.get("declared_unused", False)),
-    )
+class _Pairs(list):
+    """A yaml mapping as its (key, value) pairs in file order, a key given
+    twice included, so fasten-core refuses the repeat instead of a dict
+    keeping only its last value. A merge key stays "<<" for core to
+    expand."""
 
 
-def _build_registry_from_paths(
-    paths: list[Path],
-) -> tuple[dict[str, Meta], dict[str, Path]]:
-    """Read and validate every file. Returns (codes, origins), where origins
-    maps each code to its file. Raises AuditCatalogError and changes nothing
-    on error."""
+def _yaml_pairs_loader(yaml: Any) -> Any:
+    class Loader(yaml.SafeLoader):
+        pass
+
+    def mapping(loader: Any, node: Any) -> Any:
+        out = _Pairs()
+        yield out
+        for k, v in node.value:
+            merge = k.tag == "tag:yaml.org,2002:merge"
+            key = "<<" if merge else loader.construct_object(k, deep=True)
+            out.append((key, loader.construct_object(v, deep=True)))
+
+    Loader.add_constructor("tag:yaml.org,2002:map", mapping)
+    return Loader
+
+
+def _json(value: Any) -> str:
+    """A parsed yaml value as JSON text: keys as text, and a value JSON has
+    no type for (a date, bytes) as an object, so core refuses it naming the
+    file, code and field."""
+    if isinstance(value, _Pairs):
+        return "{" + ",".join(f"{json.dumps(str(k))}:{_json(v)}" for k, v in value) + "}"
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(_json(v) for v in value) + "]"
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return json.dumps(value, allow_nan=False)
+    return "{}"
+
+
+def _parse(path: Path) -> str:
+    """One catalog file as the JSON document fasten-core loads. Raises
+    AuditCatalogError for a file that is not yaml."""
     yaml = _yaml_loader()
-    fresh: dict[str, Meta] = {}
-    origins: dict[str, Path] = {}
-
-    for path in paths:
-        text = path.read_text()
-        try:
-            doc = yaml.safe_load(text) or {}
-        except yaml.YAMLError as e:
-            raise AuditCatalogError(f"{path}: yaml parse error: {e}") from e
-
-        if not isinstance(doc, dict):
-            raise AuditCatalogError(f"{path}: top-level must be a mapping")
-
-        file_domain = doc.get("domain")
-        if not file_domain or not isinstance(file_domain, str):
-            raise AuditCatalogError(f"{path}: top-level 'domain' is required (string)")
-
-        file_emitter = str(doc.get("emitter", ""))
-
-        codes_block = doc.get("codes", {})
-        if not isinstance(codes_block, dict):
-            raise AuditCatalogError(f"{path}: 'codes' must be a mapping")
-
-        for code, raw in codes_block.items():
-            if code in fresh:
-                raise AuditCatalogError(
-                    f"{path}:{code}: duplicate code "
-                    f"(already declared in {origins[code]})"
-                )
-            fresh[code] = _parse_meta(str(path), file_domain, file_emitter, str(code), raw)
-            origins[code] = path
-
-    return fresh, origins
+    text = path.read_text()
+    try:
+        doc = yaml.load(text, Loader=_yaml_pairs_loader(yaml))  # noqa: S506  # a SafeLoader
+    except yaml.YAMLError as e:
+        raise AuditCatalogError(f"{path}: yaml parse error: {e}") from e
+    try:
+        return _json(doc)
+    except ValueError as e:
+        raise AuditCatalogError(f"{path}: {e}") from None
 
 
 def load(path: str | Path) -> None:
@@ -234,26 +154,9 @@ def load(path: str | Path) -> None:
 
 
 def _load(p: Path) -> None:
-    fresh_yaml, _fresh_origins = _build_registry_from_paths([p])
-
+    doc = _parse(p)
     with _lock:
-        # _build_registry_from_paths only sees this one file, so check
-        # against earlier files and against codes added with register().
-        for code in fresh_yaml:
-            existing_path = _yaml_code_origins.get(code)
-            if existing_path is not None and existing_path != p:
-                raise AuditCatalogError(
-                    f"{p}:{code}: duplicate code "
-                    f"(already loaded from {existing_path})"
-                )
-            if code in _registry and code not in _yaml_codes:
-                raise AuditCatalogError(
-                    f"{p}:{code}: duplicate code (already registered programmatically)"
-                )
-        _registry.update(fresh_yaml)
-        _yaml_codes.update(fresh_yaml.keys())
-        for code in fresh_yaml:
-            _yaml_code_origins[code] = p
+        _apply(_catalog_call(core_ffi.catalog_load_doc, str(p), doc))
         if p not in _loaded_paths:
             _loaded_paths.append(p)
 
@@ -278,19 +181,7 @@ def reload() -> None:
 def _reload() -> None:
     if not _loaded_paths:
         return
-
-    fresh_yaml, fresh_origins = _build_registry_from_paths(list(_loaded_paths))
-
+    docs = ",".join(f'{{"source":{json.dumps(str(p))},"doc":{_parse(p)}}}' for p in _loaded_paths)
     # The registry's lock, so meta_of() and register() wait for the swap.
     with _lock:
-        programmatic = {
-            k: v for k, v in _registry.items() if k not in _yaml_codes
-        }
-        new_registry = {**programmatic, **fresh_yaml}
-
-        _registry.clear()
-        _registry.update(new_registry)
-        _yaml_codes.clear()
-        _yaml_codes.update(fresh_yaml.keys())
-        _yaml_code_origins.clear()
-        _yaml_code_origins.update(fresh_origins)
+        _apply(_catalog_call(core_ffi.catalog_reload, f"[{docs}]"))

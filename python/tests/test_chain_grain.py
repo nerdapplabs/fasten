@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 import pytest
 
 from fasten.attrs import AuditRow
-from fasten.chain import seal, verify_chain
+from fasten.chain import _seal as seal, verify_chain
 
 
 def _row(service_id: str, seq: int, *, node: str = "node-1") -> AuditRow:
@@ -111,7 +111,7 @@ def test_unsealed_rows_skipped_not_duplicated():
     at seq 0 must not trip the duplicate check."""
     a, b = _row("svc-a", 0), _row("svc-b", 0)
     assert a.hash == "" and b.hash == ""
-    assert verify_chain([a, b]).ok
+    assert verify_chain([a, b, *_chain(("svc-a", 1))]).ok
 
 
 def test_empty_and_single():
@@ -165,7 +165,7 @@ def test_empty_tenant_id_filters_to_nothing_not_everything():
     store = SQLiteStore(path=os.path.join(tempfile.mkdtemp(), "audit.db"),
                         table="fasten_audit")
     for tid in ("tenant-a", "tenant-b"):
-        r = _row("svc", 1)
+        r = _row("svc", 1, node=f"node-{tid}")
         store.insert_replicated(seal("genesis", dataclasses.replace(
             r, id=f"evt-{tid}", origin_id=f"evt-{tid}", tenant_id=tid)))
 

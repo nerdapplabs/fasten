@@ -1,4 +1,4 @@
-"""ctypes bindings to libfasten_core (redaction, code catalog, audit queue).
+"""ctypes bindings to libfasten_core (redaction, code catalog, audit queues).
 
 The library is looked up in this order: FASTEN_CORE_LIB, next to this file
 (wheel), ctypes.util.find_library("fasten_core"), then
@@ -12,7 +12,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, cast
 
 
 def _find_lib() -> str:
@@ -50,53 +50,23 @@ def _find_lib() -> str:
     )
 
 
-# Declared here so _configure() can reference it at library-load time.
-InsertCallbackFn = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_char_p, ctypes.c_void_p)
-# Insert callback result: the store rejected the row; dead-letter it, no retry.
-INSERT_REJECTED = -1
-
-
-class EnqueueError(RuntimeError):
-    """fasten_drainer_enqueue refused the row; ``rc`` is the error code."""
-
-    def __init__(self, rc: int, msg: str) -> None:
-        super().__init__(f"fasten_drainer_enqueue: {msg}")
-        self.rc = rc
-
-
-# Receives one drainer sys event as a JSON line.
-SysLogCallbackFn = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_void_p)
-
-
 def _configure(lib: ctypes.CDLL) -> None:
     c_char_p = ctypes.c_char_p
     c_int    = ctypes.c_int
     vp       = ctypes.c_void_p
 
-    lib.fasten_redact.restype  = c_int
-    lib.fasten_redact.argtypes = [c_char_p, ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p)]
-
-    lib.fasten_redact_full.restype  = c_int
-    lib.fasten_redact_full.argtypes = [
-        c_char_p, c_char_p, c_char_p, c_char_p,
-        ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p),
+    lib.fasten_redact_opts.restype  = c_int
+    lib.fasten_redact_opts.argtypes = [
+        c_char_p, c_char_p, ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p),
     ]
 
-    # Missing from a libfasten_core built before it; only check_numbers uses it.
-    if hasattr(lib, "fasten_redact_opts"):
-        lib.fasten_redact_opts.restype  = c_int
-        lib.fasten_redact_opts.argtypes = [
-            c_char_p, c_char_p, ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p),
-        ]
+    lib.fasten_mint_id.restype  = c_int
+    lib.fasten_mint_id.argtypes = [
+        c_char_p, c_char_p, ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p),
+    ]
 
-    lib.fasten_register_codes.restype  = c_int
-    lib.fasten_register_codes.argtypes = [c_char_p, c_char_p, ctypes.POINTER(c_char_p)]
-
-    lib.fasten_meta_of.restype  = c_int
-    lib.fasten_meta_of.argtypes = [c_char_p, ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p)]
-
-    lib.fasten_registry_dump.restype  = c_int
-    lib.fasten_registry_dump.argtypes = [ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p)]
+    lib.fasten_row_build.restype  = c_int
+    lib.fasten_row_build.argtypes = [c_char_p, ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p)]
 
     lib.fasten_registry_clear.restype  = None
     lib.fasten_registry_clear.argtypes = []
@@ -104,38 +74,10 @@ def _configure(lib: ctypes.CDLL) -> None:
     lib.fasten_store_free_str.restype  = None
     lib.fasten_store_free_str.argtypes = [c_char_p]
 
-    lib.fasten_store_from_callback.restype  = vp
-    lib.fasten_store_from_callback.argtypes = [InsertCallbackFn, vp, ctypes.POINTER(c_char_p)]
-
-    lib.fasten_drainer_install_with_sys_log.restype  = c_int
-    lib.fasten_drainer_install_with_sys_log.argtypes = [
-        vp, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
-        c_int, ctypes.c_uint32, SysLogCallbackFn, vp, ctypes.POINTER(c_char_p),
-    ]
-
-    lib.fasten_drainer_install.restype  = c_int
-    lib.fasten_drainer_install.argtypes = [
-        vp, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
-        c_int, ctypes.c_uint32, ctypes.POINTER(c_char_p),
-    ]
-
-    lib.fasten_drainer_enqueue.restype  = c_int
-    lib.fasten_drainer_enqueue.argtypes = [vp, c_char_p, ctypes.POINTER(c_char_p)]
-
-    lib.fasten_drainer_flush.restype  = c_int
-    lib.fasten_drainer_flush.argtypes = [
-        vp, ctypes.c_uint64, ctypes.POINTER(c_int), ctypes.POINTER(c_char_p),
-    ]
-
-    lib.fasten_drainer_stats_json.restype  = c_int
-    lib.fasten_drainer_stats_json.argtypes = [
-        vp, ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p)]
-
-    lib.fasten_drainer_close.restype  = None
-    lib.fasten_drainer_close.argtypes = [vp]
-
     lib.fasten_store_close.restype  = None
     lib.fasten_store_close.argtypes = [vp]
+    lib.fasten_stream_close.restype  = None
+    lib.fasten_stream_close.argtypes = [vp]
 
     lib.fasten_chain_seal.restype  = c_int
     lib.fasten_chain_seal.argtypes = [
@@ -145,9 +87,59 @@ def _configure(lib: ctypes.CDLL) -> None:
     lib.fasten_chain_verify.argtypes = [
         c_char_p, c_char_p, c_int, ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p)]
 
-    lib.fasten_store_open_readonly.restype  = vp
-    lib.fasten_store_open_readonly.argtypes = [
-        c_char_p, c_char_p, c_char_p, ctypes.POINTER(c_char_p)]
+    u32, u64 = ctypes.c_uint32, ctypes.c_uint64
+    out, err = ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p)
+    for name, args in (
+        ("fasten_redact_config", [c_char_p, out, err]),
+        ("fasten_redact_opts_marked",
+         [c_char_p, c_char_p, out, ctypes.POINTER(ctypes.c_int32), err]),
+        ("fasten_redact_marker", [c_char_p, out, err]),
+        ("fasten_register_codes_ex", [c_char_p, c_char_p, c_char_p, out, err]),
+        ("fasten_catalog_load_doc", [c_char_p, c_char_p, out, err]),
+        ("fasten_catalog_reload", [c_char_p, out, err]),
+        ("fasten_registry_pii_codes", [out, err]),
+        ("fasten_queue_open_pull", [c_char_p, u64, ctypes.POINTER(u64), err]),
+        ("fasten_queue_submit", [u64, c_char_p, out, err]),
+        ("fasten_queue_next", [u64, u64, out, err]),
+        ("fasten_queue_settle", [u64, u64, c_char_p, err]),
+        ("fasten_queue_flush", [u64, u64, ctypes.POINTER(c_int), err]),
+        ("fasten_queue_stats_json", [u64, out, err]),
+        ("fasten_queue_close", [u64, u64, out, err]),
+        ("fasten_store_connect", [c_char_p, c_char_p, c_char_p, c_char_p, ctypes.POINTER(vp), err]),
+        ("fasten_store_insert_returning", [vp, c_char_p, out, err]),
+        ("fasten_store_insert_replicated", [vp, c_char_p, err]),
+        ("fasten_store_ingest_replicated", [vp, c_char_p, c_char_p, out, err]),
+        ("fasten_store_list_unshipped", [vp, u32, out, err]),
+        ("fasten_store_list_unshipped_sealed", [vp, u32, c_char_p, c_char_p, out, err]),
+        ("fasten_store_mark_shipped", [vp, c_char_p, err]),
+        ("fasten_store_purge", [vp, c_char_p, c_int, ctypes.POINTER(u64), err]),
+        ("fasten_store_max_monotonic_seq", [vp, ctypes.POINTER(u64), err]),
+        ("fasten_store_list_redaction_candidates",
+         [vp, c_char_p, c_char_p, out, ctypes.POINTER(u64), err]),
+        ("fasten_store_redact_rows", [vp, c_char_p, out, err]),
+        ("fasten_store_read", [vp, c_char_p, out, err]),
+        ("fasten_store_read_count", [vp, c_char_p, ctypes.POINTER(u64), err]),
+        ("fasten_store_search", [vp, c_char_p, out, err]),
+        ("fasten_store_sources", [vp, c_char_p, c_char_p, out, err]),
+        ("fasten_store_chain_tail", [vp, c_char_p, u32, out, err]),
+        ("fasten_store_chain_tips", [vp, out, err]),
+        ("fasten_stream_open", [c_char_p, c_char_p, c_char_p, c_char_p, ctypes.POINTER(vp), err]),
+        ("fasten_stream_insert", [vp, c_char_p, err]),
+        ("fasten_stream_query", [vp, c_char_p, u32, out, err]),
+        ("fasten_stream_count", [vp, c_char_p, ctypes.POINTER(u64), err]),
+        ("fasten_stream_search", [vp, c_char_p, c_char_p, c_char_p, u32, out, err]),
+        ("fasten_stream_purge", [vp, c_char_p, ctypes.POINTER(u64), err]),
+    ):
+        fn = getattr(lib, name)
+        fn.restype, fn.argtypes = c_int, args
+
+    lib.fasten_store_connect_readonly.restype  = c_int
+    lib.fasten_store_connect_readonly.argtypes = [
+        c_char_p, c_char_p, c_char_p, ctypes.POINTER(vp), ctypes.POINTER(c_char_p)]
+
+    lib.fasten_stream_open_readonly.restype  = c_int
+    lib.fasten_stream_open_readonly.argtypes = [
+        c_char_p, c_char_p, c_char_p, ctypes.POINTER(vp), ctypes.POINTER(c_char_p)]
 
     lib.fasten_store_chain_rows.restype  = c_int
     lib.fasten_store_chain_rows.argtypes = [
@@ -249,67 +241,93 @@ _CATALOG_CODES = frozenset({
 # ── END FASTEN GENERATED ──────────────────────────────────────────────────
 
 
+class RowRejectedError(ValueError):
+    """The store refused the row itself (ERR_ROW_REJECTED): sending it again
+    cannot succeed."""
+
+
 def _rc_to_error(rc: int, msg: str) -> Exception:
     """The exception for a nonzero return code, with the code as ``rc`` so a
     caller can tell the causes apart."""
     from .codes import AuditCatalogError
-    err: Exception = AuditCatalogError(msg) if rc in _CATALOG_CODES else RuntimeError(msg)
-    err.rc = rc  # type: ignore[attr-defined]
+    err: Exception
+    if rc in _CATALOG_CODES:
+        err = AuditCatalogError(msg)
+    elif rc == ERR_ROW_REJECTED:
+        err = RowRejectedError(msg)
+    else:
+        err = RuntimeError(msg)
+    cast(Any, err).rc = rc
     return err
 
 
-def redact_json(in_json: str) -> str:
-    """Redact a JSON string using global default patterns."""
-    lib = get_lib()
-    return _call_out_str(lib.fasten_redact, in_json.encode())
+def redact_opts(in_json: str, options: str) -> tuple[str, int]:
+    """Redact JSON text with ``fasten_redact_opts`` options (JSON text);
+    returns the output and which marker, if any, it is (REDACT_MARKER_*)."""
+    lib, out, err = get_lib(), ctypes.c_char_p(None), ctypes.c_char_p(None)
+    marker = ctypes.c_int32(0)
+    rc = lib.fasten_redact_opts_marked(in_json.encode(), options.encode(), ctypes.byref(out),
+                                       ctypes.byref(marker), ctypes.byref(err))
+    if rc != OK:
+        msg = (err.value.decode("utf-8", errors="replace") if err.value
+               else f"fasten error code {rc}")
+        if err.value:
+            lib.fasten_store_free_str(err)
+        raise _rc_to_error(rc, msg)
+    text = out.value.decode("utf-8") if out.value else ""
+    if out.value:
+        lib.fasten_store_free_str(out)
+    return text, marker.value
 
 
-def redact_json_full(
-    in_json: str,
-    extra_keys: Optional[list[str]] = None,
-    replacement: Optional[str] = None,
-    extra_value_patterns: Optional[list[tuple[str, str]]] = None,
-    check_numbers: bool = False,
-) -> str:
-    """Redact with custom key patterns, replacement, and value-shape patterns.
-    ``check_numbers`` checks numbers with no fractional part against the
-    card rule."""
-    lib    = get_lib()
-    if check_numbers:
-        opts = {
-            "extra_keys": extra_keys or [],
-            "replacement": replacement or "",
-            "extra_value_patterns": [
-                {"pattern": p, "replacement": r} for (p, r) in (extra_value_patterns or [])
-            ],
-            "check_numbers": True,
-        }
-        return _call_out_str(lib.fasten_redact_opts, in_json.encode(), json.dumps(opts).encode())
-    ek_j   = json.dumps(extra_keys).encode() if extra_keys else None
-    repl_b = replacement.encode() if replacement else None
-    evp_j  = (
-        json.dumps([{"pattern": p, "replacement": r} for (p, r) in extra_value_patterns]).encode()
-        if extra_value_patterns else None
-    )
-    return _call_out_str(lib.fasten_redact_full, in_json.encode(), ek_j, repl_b, evp_j)
+REDACT_MARKER_NONE = 0
 
 
-def register_codes(domain: str, codes_json: str) -> None:
-    """Validate and register a JSON dict of codes in fasten-core's registry."""
-    lib = get_lib()
-    _call_no_out(lib.fasten_register_codes, domain.encode(), codes_json.encode())
+def redact_config(overrides: dict[str, Any]) -> str:
+    """The ``fasten_redact_opts`` options for these settings, the rest read
+    from the environment by core."""
+    return _call_out_str(get_lib().fasten_redact_config, json.dumps(overrides).encode())
 
 
-def meta_of_json(code: str) -> str:
-    """Return the Meta JSON for `code`, or `"{}"` if not registered."""
-    lib = get_lib()
-    return _call_out_str(lib.fasten_meta_of, code.encode())
+def redact_marker(kind: str) -> str:
+    """The JSON of core's ``kind`` marker ("unredactable" or "truncated")."""
+    return _call_out_str(get_lib().fasten_redact_marker, kind.encode())
 
 
-def registry_dump() -> str:
-    """Return sorted `id,domain,severity` CSV (one line per code)."""
-    lib = get_lib()
-    return _call_out_str(lib.fasten_registry_dump)
+def mint_id(kind: str, service_id: Optional[str] = "") -> str:
+    """An event id (``kind`` "event") or a sentinel request id."""
+    return _call_out_str(get_lib().fasten_mint_id, kind.encode(), (service_id or "").encode())
+
+
+def row_build(input_json: str) -> str:
+    """The unsealed audit row for an emit, as JSON (``fasten_row_build``)."""
+    return _call_out_str(get_lib().fasten_row_build, input_json.encode())
+
+
+def register_codes(domain: str, codes_json: str, source: Optional[str] = None) -> dict[str, Any]:
+    """Register a JSON dict of codes in fasten-core's registry; returns
+    ``{"codes", "warnings", "removed"}``."""
+    return cast(dict[str, Any], json.loads(_call_out_str(
+        get_lib().fasten_register_codes_ex, domain.encode(), codes_json.encode(),
+        source.encode() if source is not None else None)))
+
+
+def catalog_load_doc(source: str, doc_json: str) -> dict[str, Any]:
+    """Load one parsed catalog document; returns ``{"codes", "warnings",
+    "removed"}``."""
+    return cast(dict[str, Any], json.loads(_call_out_str(
+        get_lib().fasten_catalog_load_doc, source.encode(), doc_json.encode())))
+
+
+def catalog_reload(docs_json: str) -> dict[str, Any]:
+    """Replace every document code at once; returns ``{"codes", "warnings",
+    "removed"}``."""
+    return cast(dict[str, Any], json.loads(_call_out_str(
+        get_lib().fasten_catalog_reload, docs_json.encode())))
+
+
+def registry_pii_codes() -> list[str]:
+    return cast(list[str], json.loads(_call_out_str(get_lib().fasten_registry_pii_codes)))
 
 
 def registry_clear() -> None:
@@ -317,93 +335,103 @@ def registry_clear() -> None:
     get_lib().fasten_registry_clear()
 
 
-# Audit queue drainer
+# Queues (spec/drainer-conformance.md section 11)
 
-def store_from_callback(cb: "ctypes._FuncPointer") -> ctypes.c_void_p:
-    """Create a FastenStore* backed by a Python insert callback."""
-    lib = get_lib()
-    err = ctypes.c_char_p(None)
-    ptr = lib.fasten_store_from_callback(cb, None, ctypes.byref(err))
-    if ptr is None:
-        msg = err.value.decode("utf-8", errors="replace") if err.value else "unknown"
-        raise RuntimeError(f"fasten_store_from_callback: {msg}")
-    return ptr
+def queue_open_pull(config: dict[str, Any], replaces: int = 0) -> int:
+    qid = ctypes.c_uint64(0)
+    _call_no_out(get_lib().fasten_queue_open_pull, json.dumps(config).encode(), replaces,
+                 ctypes.byref(qid))
+    return qid.value
 
 
-def drainer_install(
-    handle: ctypes.c_void_p,
-    capacity: int,
-    retry_initial_ms: int,
-    retry_max_ms: int,
-    retry_jitter: bool,
-    max_attempts: int,
-    sys_log: Any = None,
-) -> None:
-    """``sys_log``, a SysLogCallbackFn, receives the drainer's sys events
-    instead of stderr. The caller keeps it alive until drainer_close."""
-    lib = get_lib()
-    err = ctypes.c_char_p(None)
-    if sys_log is None:
-        rc = lib.fasten_drainer_install(
-            handle, capacity, retry_initial_ms, retry_max_ms,
-            int(retry_jitter), max_attempts, ctypes.byref(err),
-        )
-    else:
-        rc = lib.fasten_drainer_install_with_sys_log(
-            handle, capacity, retry_initial_ms, retry_max_ms,
-            int(retry_jitter), max_attempts, sys_log, None, ctypes.byref(err),
-        )
-    if rc != 0:
-        msg = err.value.decode("utf-8", errors="replace") if err.value else f"rc={rc}"
-        raise RuntimeError(f"fasten_drainer_install: {msg}")
+def queue_submit(qid: int, row_json: str) -> dict[str, Any]:
+    return cast(dict[str, Any], json.loads(
+        _call_out_str(get_lib().fasten_queue_submit, qid, row_json.encode())))
 
 
-def drainer_enqueue(handle: ctypes.c_void_p, row_json: str) -> None:
-    lib = get_lib()
-    err = ctypes.c_char_p(None)
-    rc  = lib.fasten_drainer_enqueue(handle, row_json.encode("utf-8"), ctypes.byref(err))
-    if rc != 0:
-        msg = err.value.decode("utf-8", errors="replace") if err.value else f"rc={rc}"
-        if err.value:
-            lib.fasten_store_free_str(err)
-        raise EnqueueError(rc, msg)
-    if err.value:
-        lib.fasten_store_free_str(err)
+def queue_next(qid: int, timeout_ms: int) -> dict[str, Any]:
+    return cast(dict[str, Any], json.loads(
+        _call_out_str(get_lib().fasten_queue_next, qid, timeout_ms)))
 
 
-def drainer_flush(handle: ctypes.c_void_p, timeout_ms: int) -> bool:
-    lib = get_lib()
+def queue_settle(qid: int, token: int, result: dict[str, Any]) -> None:
+    _call_no_out(get_lib().fasten_queue_settle, qid, token, json.dumps(result).encode())
+
+
+def queue_flush(qid: int, timeout_ms: int) -> bool:
+    """Whether the queue drained within ``timeout_ms`` (0 waits without limit)."""
     drained = ctypes.c_int(0)
-    err     = ctypes.c_char_p(None)
-    rc = lib.fasten_drainer_flush(handle, timeout_ms, ctypes.byref(drained), ctypes.byref(err))
-    msg = err.value.decode("utf-8", errors="replace") if err.value else f"rc={rc}"
-    if err.value:
-        lib.fasten_store_free_str(err)
-    if rc != 0:
-        raise RuntimeError(f"fasten_drainer_flush: {msg}")
+    _call_no_out(get_lib().fasten_queue_flush, qid, timeout_ms, ctypes.byref(drained))
     return bool(drained.value)
 
 
-def drainer_stats_json(handle: ctypes.c_void_p) -> Optional[str]:
-    lib  = get_lib()
-    out  = ctypes.c_char_p(None)
-    err  = ctypes.c_char_p(None)
-    rc   = lib.fasten_drainer_stats_json(handle, ctypes.byref(out), ctypes.byref(err))
-    if err.value:
-        lib.fasten_store_free_str(err)
-    if rc != 0 or out.value is None:
-        return None
-    result = out.value.decode("utf-8")
-    lib.fasten_store_free_str(out)
-    return result
+def queue_stats(qid: int) -> dict[str, Any]:
+    return cast(dict[str, Any], json.loads(_call_out_str(get_lib().fasten_queue_stats_json, qid)))
 
 
-def drainer_close(handle: ctypes.c_void_p) -> None:
-    get_lib().fasten_drainer_close(handle)
+def queue_close(qid: int, timeout_ms: int) -> dict[str, Any]:
+    """Close within ``timeout_ms``; returns ``{"stopped", "lost_row_ids"}``."""
+    return cast(dict[str, Any], json.loads(
+        _call_out_str(get_lib().fasten_queue_close, qid, timeout_ms)))
 
 
 def store_close(handle: ctypes.c_void_p) -> None:
     get_lib().fasten_store_close(handle)
+
+
+def open_handle(export: str, backend: str, connstr: str, table: str,
+                options: Optional[dict[str, Any]] = None) -> ctypes.c_void_p:
+    """A handle from ``fasten_store_connect`` or ``fasten_stream_open``. The
+    error's ``rc`` tells a refused table name (ERR_BAD_TABLE) from a failed
+    open."""
+    handle = ctypes.c_void_p(None)
+    opts = json.dumps(options).encode() if options else None
+    _call_no_out(getattr(get_lib(), export), backend.encode(), connstr.encode(),
+                 table.encode(), opts, ctypes.byref(handle))
+    return handle
+
+
+def close_handle(export: str, handle: ctypes.c_void_p) -> None:
+    getattr(get_lib(), export)(handle)
+
+
+def call_json(export: str, *args: Any) -> str:
+    """Call an export whose last two arguments are ``*out_json, *out_err``;
+    return the JSON text."""
+    return _call_out_str(getattr(get_lib(), export), *args)
+
+
+def call_count(export: str, *args: Any) -> int:
+    """Call an export whose last two arguments are ``*out_u64, *out_err``;
+    return the number."""
+    n = ctypes.c_uint64(0)
+    _call_no_out(getattr(get_lib(), export), *args, ctypes.byref(n))
+    return n.value
+
+
+def call(export: str, *args: Any) -> None:
+    """Call an export that returns only an error."""
+    _call_no_out(getattr(get_lib(), export), *args)
+
+
+def store_redaction_candidates(handle: ctypes.c_void_p, before: str,
+                               codes: list[str]) -> tuple[str, int]:
+    """The candidates as a JSON array, and how many sealed rows were left out."""
+    lib, out, err = get_lib(), ctypes.c_char_p(None), ctypes.c_char_p(None)
+    skipped = ctypes.c_uint64(0)
+    rc = lib.fasten_store_list_redaction_candidates(
+        handle, before.encode(), json.dumps(codes).encode(), ctypes.byref(out),
+        ctypes.byref(skipped), ctypes.byref(err))
+    if rc != OK:
+        msg = (err.value.decode("utf-8", errors="replace") if err.value
+               else f"fasten error code {rc}")
+        if err.value:
+            lib.fasten_store_free_str(err)
+        raise _rc_to_error(rc, msg)
+    text = out.value.decode("utf-8") if out.value else "[]"
+    if out.value:
+        lib.fasten_store_free_str(out)
+    return text, skipped.value
 
 
 def chain_seal(prev_hash: str, row_json: str) -> str:
@@ -422,17 +450,23 @@ def chain_verify(rows_json: str, checkpoints_json: Optional[str], partial: bool)
 def store_open_readonly(backend: str, connstr: str, table: str) -> ctypes.c_void_p:
     """A read-only handle on an existing audit table; close it with
     store_close. Raises RuntimeError when it cannot be opened."""
-    lib = get_lib()
-    err = ctypes.c_char_p(None)
-    ptr = lib.fasten_store_open_readonly(
-        backend.encode(), connstr.encode(), table.encode(), ctypes.byref(err))
-    if not ptr:
-        msg = (err.value.decode("utf-8", errors="replace") if err.value
-               else "could not open the store")
-        if err.value:
-            lib.fasten_store_free_str(err)
-        raise RuntimeError(msg)
-    return ctypes.c_void_p(ptr)
+    handle = ctypes.c_void_p(None)
+    _call_no_out(get_lib().fasten_store_connect_readonly,
+                 backend.encode(), connstr.encode(), table.encode(), ctypes.byref(handle))
+    return handle
+
+
+def stream_open_readonly(backend: str, connstr: str, table: str) -> ctypes.c_void_p:
+    """A read-only handle on an existing stream table; close it with
+    stream_close. Raises RuntimeError when it cannot be opened."""
+    handle = ctypes.c_void_p(None)
+    _call_no_out(get_lib().fasten_stream_open_readonly,
+                 backend.encode(), connstr.encode(), table.encode(), ctypes.byref(handle))
+    return handle
+
+
+def stream_close(handle: ctypes.c_void_p) -> None:
+    get_lib().fasten_stream_close(handle)
 
 
 def store_chain_rows(handle: ctypes.c_void_p, filter_json: Optional[str]) -> str:

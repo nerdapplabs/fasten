@@ -64,23 +64,20 @@ func TestOversizeAPIRowKeepsItsEnvelope(t *testing.T) {
 }
 
 func TestOnlyScalarEnvelopeValuesArePutBack(t *testing.T) {
-	redact := func(m map[string]any) map[string]any {
-		b, _ := json.Marshal(m)
-		if len(b) > 1000 {
-			return truncatedMarker(len(b), 1000)
-		}
-		return m
-	}
+	t.Setenv("FASTEN_MAX_DETAIL_BYTES", "1000")
 	row := map[string]any{"event": strings.Repeat("e", 300), "service_id": []any{strings.Repeat("s", 2000)},
 		"node_id": map[string]any{"k": "v"}, "blob": strings.Repeat("x", 5000)}
-	got := redactKeepingEnvelope(redact, row, sysEnvelope)
+	got := (&Engine{}).redactLine(row, "sys")
+	if got["_truncated"] != true {
+		t.Fatalf("not the marker: %v", got)
+	}
 	if _, ok := got["service_id"]; ok {
 		t.Errorf("a list was put back: %v", got["service_id"])
 	}
 	if _, ok := got["node_id"]; ok {
 		t.Errorf("a map was put back: %v", got["node_id"])
 	}
-	if e, _ := got["event"].(string); len([]rune(e)) != envelopeTextMax {
-		t.Errorf("event not cut to %d characters: %d", envelopeTextMax, len(e))
+	if e, _ := got["event"].(string); len([]rune(e)) != 256 {
+		t.Errorf("event not cut to %d characters: %d", 256, len(e))
 	}
 }

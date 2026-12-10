@@ -15,7 +15,7 @@ from datetime import datetime, timezone, timedelta
 import pytest
 
 from fasten.attrs import AuditRow
-from fasten.chain import seal, verify_chain
+from fasten.chain import _seal as seal, verify_chain
 from fasten.context import mint_id
 from fasten.store.sqlite import SQLiteStore
 
@@ -31,7 +31,7 @@ def make_row(**overrides):
     defaults = dict(
         id=row_id,
         origin_id=row_id,
-        monotonic_seq=1,
+        monotonic_seq=0,
         timestamp=datetime.now(timezone.utc),
         code="USER_CREATED",
         action="create",

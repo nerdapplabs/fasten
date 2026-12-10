@@ -1,34 +1,20 @@
 /**
- * Row hashing, sealing and chain verification (spec/chain-replication.md).
- *
- * A row hash is the SHA-256 of the row's canonical JSON, the bytes CPython
- * writes for
- *
- *     json.dumps(d, sort_keys=True, separators=(',', ':'), default=str)
- *
- * over the row's hashed fields. Each row records the form it was sealed with
- * in `canonical_form_id`:
- *
- * - Form "1" hashes `detail` directly, with the timestamp in
- *   `datetime.isoformat()` form (`+00:00`).
- * - Form "2" (current) hashes `detail_commitment` instead of `detail`, and
- *   the timestamp as written on the wire.
- *
- * `shipped_at` is hashed as null and `pii_in_detail` is never hashed.
+ * Rows in the shape the chain uses, and the JSON text they cross to
+ * fasten-core as (spec/chain-replication.md). Sealing and verification are
+ * fasten-core's, through the native addon, so every SDK hashes the same
+ * bytes; nothing here loads the addon until a row is sealed or verified.
  *
  * Numbers. Text parsed with `parseJson` keeps each number as its token
  * (`JsonNumber`), so `75.0` stays a float and a long integer keeps every
- * digit, as Python reads them. A JS number is taken as the token JS writes
- * for it (`String(n)`, which is also what JSON.stringify writes) and hashed
- * as CPython renders the value `json.loads` gives for that token (spec 1.3):
- * 75 hashes as `75`, 75.5 as `75.5`, 1e-7 as `1e-07`. A BigInt is an exact
- * integer. The stores write the detail column as the same canonical text,
- * so what is stored is what was hashed, and Python reading it hashes the
- * same bytes.
+ * digit, as Python reads them. A JS number is written as CPython renders
+ * the value `json.loads` gives for the token JS writes for it (spec 1.3):
+ * 75 as `75`, 75.5 as `75.5`, 1e-7 as `1e-07`. A BigInt is an exact
+ * integer. The stores write the detail column as that text, so what is
+ * stored is what was hashed.
  */
-import { createHash, randomBytes } from "node:crypto";
+import { CoreError, native } from "./native.js";
 
-/** Form stamped by `seal`. Form "1" rows still verify. */
+/** Form fasten-core stamps on a sealed row. Form "1" rows still verify. */
 export const CURRENT_CANONICAL_FORM_ID = "2";
 
 /** `prev_hash` of a node's first sealed row. */
@@ -41,8 +27,8 @@ const MAX_DEPTH = 128;
  * What the chain functions throw for input they cannot read: text that is
  * not JSON (or nested deeper than 128), a row that is not an object, a row
  * field that is not a string or holds an unpaired surrogate, a missing or
- * bad `monotonic_seq`, a circular value, a value JSON cannot hold, a bad
- * `prevHash` given to `seal`, and a stored row a store cannot read back.
+ * bad `monotonic_seq`, a circular value, a value JSON cannot hold, a row
+ * fasten-core cannot seal, and a stored row a store cannot read back.
  */
 export class ChainError extends Error {
 	constructor(message) {
@@ -51,7 +37,10 @@ export class ChainError extends Error {
 	}
 }
 
-/** A row could not be sealed. The stores throw it with the cause. */
+/**
+ * A row could not be sealed. The bundled stores do not throw it; a store of
+ * your own can, with the cause, and the drainer retries it.
+ */
 export class AuditSealError extends Error {
 	constructor(cause) {
 		super(`seal failed: ${cause?.message ?? cause}`);
@@ -312,40 +301,23 @@ class _Parser {
 	}
 }
 
-// --- Canonical JSON ------------------------------------------------------
-
-// How canonical JSON is written. PY is the canonical form; the others are
-// older Go encodings verification falls back to and sealing never uses.
-// `py`: number tokens as CPython renders them, rather than as stored.
-// `del`: DEL (0x7f) escaped as \u007f, rather than raw.
-const PY = { py: true, del: true };
-const GO_NUMBERS = { py: false, del: true };
-const GO_RAW_DEL = { py: false, del: false };
-const PY_RAW_DEL = { py: true, del: false };
+// --- JSON text -----------------------------------------------------------
 
 /**
- * Canonical JSON of `value`: keys sorted by code point, no whitespace,
- * non-ASCII and DEL escaped, numbers as CPython renders them (see the module
- * comment). Undefined, functions and symbols are dropped from objects and
- * written as null in arrays, and `toJSON` is called, as JSON.stringify does.
- * A circular value throws ChainError.
- */
-export function canonicalJSON(value) {
-	return _render(value, PY);
-}
-
-/**
- * The text a store writes to the `detail` column for `detail`: canonical
- * JSON, except that a `JsonNumber` keeps its token as written, so a row
- * sealed elsewhere reads back with the tokens it was hashed with.
+ * The text a store writes to the `detail` column for `detail`, and the text
+ * rows cross to fasten-core as: keys sorted by code point, no whitespace,
+ * non-ASCII and DEL escaped, a `JsonNumber` as its token and a JS number as
+ * the module comment says. Undefined, functions and symbols are dropped
+ * from objects and written as null in arrays, and `toJSON` is called, as
+ * JSON.stringify does. A circular value throws ChainError.
  */
 export function detailText(detail) {
-	return _render(detail, GO_NUMBERS);
+	return _render(detail);
 }
 
-function _render(value, canon) {
+function _render(value) {
 	const out = [];
-	_write(value, out, canon, new Set(), "");
+	_write(value, out, new Set(), "");
 	return out.join("");
 }
 
@@ -353,7 +325,7 @@ function _skipped(v) {
 	return v === undefined || typeof v === "function" || typeof v === "symbol";
 }
 
-function _write(v, out, canon, stack, key) {
+function _write(v, out, stack, key) {
 	if (v !== null && typeof v === "object" && typeof v.toJSON === "function") {
 		if (!(v instanceof JsonNumber)) v = v.toJSON(key);
 	}
@@ -366,7 +338,7 @@ function _write(v, out, canon, stack, key) {
 			out.push(v ? "true" : "false");
 			return;
 		case "string":
-			out.push(_str(v, canon));
+			out.push(_str(v));
 			return;
 		case "number":
 			out.push(_jsNumber(v));
@@ -384,7 +356,7 @@ function _write(v, out, canon, stack, key) {
 			throw new ChainError(`cannot write a ${typeof v} as JSON`);
 	}
 	if (v instanceof JsonNumber) {
-		out.push(canon.py ? pyNumberToken(v.token) : v.token);
+		out.push(v.token);
 		return;
 	}
 	if (stack.has(v)) throw new ChainError("circular reference");
@@ -393,7 +365,7 @@ function _write(v, out, canon, stack, key) {
 		out.push("[");
 		for (let i = 0; i < v.length; i++) {
 			if (i > 0) out.push(",");
-			_write(_skipped(v[i]) ? null : v[i], out, canon, stack, String(i));
+			_write(_skipped(v[i]) ? null : v[i], out, stack, String(i));
 		}
 		out.push("]");
 	} else {
@@ -403,8 +375,8 @@ function _write(v, out, canon, stack, key) {
 		out.push("{");
 		keys.forEach((k, i) => {
 			if (i > 0) out.push(",");
-			out.push(_str(k, canon), ":");
-			_write(v[k], out, canon, stack, k);
+			out.push(_str(k), ":");
+			_write(v[k], out, stack, k);
 		});
 		out.push("}");
 	}
@@ -426,14 +398,13 @@ const _SHORT = {
 // A string as CPython writes it with ensure_ascii: its short escapes, and
 // \uXXXX (lowercase, UTF-16 units) for everything outside ' '..'~'. An
 // unpaired surrogate is written as its own \uXXXX.
-function _str(s, canon) {
+function _str(s) {
 	if (_PLAIN.test(s)) return `"${s}"`;
 	let out = '"';
 	for (let i = 0; i < s.length; i++) {
 		const c = s.charCodeAt(i);
 		const short = _SHORT[c];
 		if (short) out += short;
-		else if (c === 0x7f && !canon.del) out += "\x7f";
 		else if (c >= 0x20 && c <= 0x7e) out += s[i];
 		else out += `\\u${c.toString(16).padStart(4, "0")}`;
 	}
@@ -505,26 +476,7 @@ export function pyFloatRepr(f) {
 	return `${sign}${digits[0]}${frac}e${exp < 0 ? "-" : "+"}${abs}`;
 }
 
-// --- Hashing -------------------------------------------------------------
-
-function _sha256(...parts) {
-	const h = createHash("sha256");
-	for (const p of parts) h.update(p, "utf8");
-	return h.digest("hex");
-}
-
-/**
- * `sha256(salt + canonical JSON of detail)` as hex (spec 1.4). Without the
- * salt a short value such as an email address could be recovered by
- * guessing, so redaction clears the salt along with detail.
- */
-export function detailCommitment(salt, detail) {
-	return _commitment(salt, detail, PY);
-}
-
-function _commitment(salt, detail, canon) {
-	return _sha256(salt, _render(detail, canon));
-}
+// --- Timestamps ----------------------------------------------------------
 
 const _TS =
 	/^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?([Zz]|[+-]\d{2}:\d{2})$/;
@@ -578,139 +530,46 @@ export function wireTimestamp(ts) {
 	return `${at.slice(0, 19)}.${frac.slice(0, 6).padEnd(6, "0")}Z`;
 }
 
-/**
- * Throw ChainError unless the row's timestamp, and its shipped_at when
- * set, are RFC 3339 timestamps canonicalTimestamp can put in the wire
- * form. The Python and Go stores cannot read a row stored with anything
- * else.
- * @param {{ timestamp?: unknown, shipped_at?: unknown }} row
- */
-export function checkTimestamps(row) {
-	for (const field of ["timestamp", "shipped_at"]) {
-		const v = row[field];
-		if (field === "shipped_at" && (v === null || v === undefined)) continue;
-		if (wireTimestamp(v) === null) {
-			throw new ChainError(
-				`${field} ${JSON.stringify(v ?? null)} is not an RFC 3339 timestamp`,
-			);
-		}
-	}
-}
-
-// A wire timestamp as form "1" hashes it, which is Python's
-// datetime.isoformat(): "+00:00", with microseconds only when nonzero.
-function _isoTs(wire) {
-	if (typeof wire !== "string" || !wire.endsWith("Z")) return wire;
-	const body = wire.slice(0, -1);
-	return `${body.endsWith(".000000") ? body.slice(0, -7) : body}+00:00`;
-}
-
-// One way a row was hashed. The first shape of a form is the one it seals
-// with; the rest are accepted on verification only.
-// commitsDetail: form "2", detail_commitment in place of detail.
-// isoTs: timestamps as +00:00 isoformat rather than the wire form.
-// shippedAt: the stored shipped_at rather than null.
-const FORM_1 = { commitsDetail: false, isoTs: true, shippedAt: false };
-const FORM_2 = { commitsDetail: true, isoTs: false, shippedAt: false };
-// Form "1" over the wire "Z" timestamp, as Python sealed it at first.
-const FORM_1_WIRE_TS = { ...FORM_1, isoTs: false };
-
-function _shape(formId) {
-	return formId === "1" ? FORM_1 : formId === "2" ? FORM_2 : null;
-}
-
-function _formId(row) {
-	return row.canonical_form_id ? row.canonical_form_id : "1";
-}
-
-// The fields one shape hashes, as an object.
-function _hashedFields(row, shape) {
-	const ts = (wire) => {
-		const c = canonicalTimestamp(wire);
-		return shape.isoTs ? _isoTs(c) : c;
-	};
-	const d = {
-		action: row.action,
-		actor: row.actor,
-		actor_kind: row.actor_kind,
-		canonical_form_id: _formId(row),
-		category: row.category,
-		code: row.code,
-		domain: row.domain,
-		id: row.id,
-		method: row.method,
-		monotonic_seq: row.monotonic_seq,
-		origin_id: row.origin_id,
-		prev_hash: row.prev_hash,
-		request_id: row.request_id,
-		service_id: row.service_id,
-		severity: row.severity,
-		shipped_at:
-			shape.shippedAt && row.shipped_at != null ? ts(row.shipped_at) : null,
-		source_node_id: row.source_node_id,
-		target: row.target,
-		tenant_id: row.tenant_id,
-		timestamp: ts(row.timestamp),
-		wire_version: row.wire_version,
-	};
-	if (shape.commitsDetail) d.detail_commitment = row.detail_commitment;
-	else d.detail = row.detail;
-	return d;
-}
-
-function _hashWith(row, shape, canon) {
-	return _sha256(_render(_hashedFields(row, shape), canon));
-}
+// --- Sealing -------------------------------------------------------------
 
 /**
- * The hash of `row` under its `canonical_form_id`, or null for a form this
- * version does not know. This is the hash a writer computes today, not the
- * test `verifyChain` applies: verification also accepts the encodings older
- * releases hashed with, and for form "2" checks detail against its
- * commitment.
- */
-export function rowHash(row) {
-	const r = toChainRow(row);
-	const shape = _shape(_formId(r));
-	return shape ? _hashWith(r, shape, PY) : null;
-}
-
-const _HEX64 = /^[0-9a-f]{64}$/;
-
-/**
- * A copy of `row` sealed after `prevHash`, which must be "genesis" or a
- * row hash (64 lowercase hex digits). Sets `canonical_form_id` (the current
- * form), `prev_hash`, `detail_commitment` and `hash`. A non-empty
- * `detail_salt` is kept, so a row can be sealed again to the same hash;
- * otherwise a new one is drawn. `monotonic_seq` is hashed as the row carries
- * it: set it first, to one more than the highest seq on the node.
+ * A copy of `row` at its `monotonic_seq`, sealed by fasten-core after
+ * `prevHash` (the hash of the node's last sealed row, or "genesis"). Not
+ * exported from the package: the engine hands a store's `insert()` a seal
+ * bound to the row it stores, so no caller can seal content of its choosing.
  *
  * The copy carries every hashed field as it was hashed, defaults filled in
- * as `toChainRow` fills them (a missing `wire_version` is "1", a missing
- * `detail` {}) and the timestamp in the wire form. `shipped_at`,
- * `pii_in_detail` and fields the hash does not cover are copied as they
- * are. Throws ChainError for a row `toChainRow` cannot read.
+ * as `toChainRow` fills them and the timestamp in the wire form, and the
+ * chain fields fasten-core set: `canonical_form_id`, `prev_hash`, a detail
+ * salt (a non-empty one the row has is kept) and commitment, and `hash`.
+ * Throws ChainError for a row fasten-core cannot seal.
  */
-export function seal(prevHash, row) {
-	if (prevHash !== GENESIS && !_HEX64.test(prevHash)) {
-		throw new ChainError(
-			`prev_hash must be "genesis" or 64 lowercase hex digits (got ${JSON.stringify(prevHash)})`,
-		);
+export function sealRow(prevHash, row) {
+	if (typeof prevHash !== "string") {
+		throw new ChainError(`prev_hash must be a string (got ${typeof prevHash})`);
 	}
-	const salt = row.detail_salt
-		? row.detail_salt
-		: randomBytes(32).toString("hex");
 	const r = toChainRow({
 		...row,
-		canonical_form_id: CURRENT_CANONICAL_FORM_ID,
-		prev_hash: prevHash,
-		detail_salt: salt,
-		detail_commitment: null,
+		timestamp: canonicalTimestamp(row.timestamp),
 	});
-	r.detail_commitment = detailCommitment(salt, r.detail);
-	r.timestamp = canonicalTimestamp(r.timestamp);
+	const [code, text] = native().chainSeal(prevHash, _render(r));
+	if (code !== 0) {
+		throw code === ERR_BAD_JSON
+			? new ChainError(text)
+			: new CoreError(code, text);
+	}
+	const sealed = toChainRow(parseJson(text));
 	const { pii_in_detail: _pii, shipped_at: _shipped, ...hashed } = r;
-	return { ...row, ...hashed, hash: _hashWith(r, FORM_2, PY) };
+	return {
+		...row,
+		...hashed,
+		monotonic_seq: sealed.monotonic_seq,
+		canonical_form_id: sealed.canonical_form_id,
+		prev_hash: sealed.prev_hash,
+		detail_salt: sealed.detail_salt,
+		detail_commitment: sealed.detail_commitment,
+		hash: sealed.hash,
+	};
 }
 
 // --- Rows ----------------------------------------------------------------
@@ -780,17 +639,8 @@ export function toChainRow(input) {
 	};
 }
 
-/**
- * `monotonic_seq` as an unsigned safe integer, read as fasten-core reads
- * it: a JSON token of digits only (so not `3.0`), a bigint or a number.
- * Throws ChainError otherwise.
- * @param {unknown} x
- * @returns {number}
- */
-export function readSeq(x) {
-	return _seq(x);
-}
-
+// `monotonic_seq` as an unsigned safe integer, read as fasten-core reads
+// it: a JSON token of digits only (so not `3.0`), a bigint or a number.
 function _seq(x) {
 	if (x === undefined)
 		throw new ChainError('row field "monotonic_seq": missing');
@@ -827,228 +677,55 @@ export function sameEvent(a, b) {
 	const rb = toChainRow(b);
 	const anyRedacted = ra.detail === null || rb.detail === null;
 	const content = (r) =>
-		_render(
-			_hashedFields(
-				{
-					...r,
-					monotonic_seq: 0,
-					shipped_at: null,
-					canonical_form_id: "",
-					prev_hash: "",
-					detail: anyRedacted ? null : r.detail,
-				},
-				FORM_1,
-			),
-			PY,
-		);
+		_render({
+			action: r.action,
+			actor: r.actor,
+			actor_kind: r.actor_kind,
+			category: r.category,
+			code: r.code,
+			detail: anyRedacted ? null : r.detail,
+			domain: r.domain,
+			id: r.id,
+			method: r.method,
+			origin_id: r.origin_id,
+			request_id: r.request_id,
+			service_id: r.service_id,
+			severity: r.severity,
+			source_node_id: r.source_node_id,
+			target: r.target,
+			tenant_id: r.tenant_id,
+			timestamp: canonicalTimestamp(r.timestamp),
+			wire_version: r.wire_version,
+		});
 	return content(ra) === content(rb);
 }
 
 // --- Verification --------------------------------------------------------
 
-// Whether any string the row holds has DEL in it.
-function _hasDel(row) {
-	for (const [k, v] of Object.entries(row)) {
-		if (k !== "detail" && typeof v === "string" && v.includes("\x7f")) {
-			return true;
-		}
-	}
-	return _render(row.detail, GO_RAW_DEL).includes("\x7f");
-}
+// FastenErrorCode for input fasten-core cannot read.
+const ERR_BAD_JSON = 3;
 
-// Whether row.hash is the row's hash under canon: its form's own, or one of
-// the older shapes.
-function _hashMatches(row, shape, canon) {
-	const is = (s) => _hashWith(row, s, canon) === row.hash;
-	if (is(shape)) return true;
-	const form1 = !shape.commitsDetail;
-	if (form1 && is(FORM_1_WIRE_TS)) return true;
-	// Sealed with shipped_at already set, and hashed over that value.
-	return (
-		row.shipped_at != null &&
-		(is({ ...shape, shippedAt: true }) ||
-			(form1 && is({ ...FORM_1_WIRE_TS, shippedAt: true })))
-	);
-}
-
-// Check a sealed row on its own: its form, its detail commitment and its
-// hash. Returns why it fails, or null if it checks out.
-function _rowBreak(row) {
-	const formId = _formId(row);
-	const shape = _shape(formId);
-	if (!shape) return `row ${row.id}: unknown canonical_form_id "${formId}"`;
-
-	// Each check runs with the canonical encoding first, then with the older
-	// Go encodings. The raw-DEL ones can only differ when the row holds DEL.
-	let del = null;
-	const matches = (check) => {
-		if (check(PY) || check(GO_NUMBERS)) return true;
-		if (del === null) del = _hasDel(row);
-		return del && (check(GO_RAW_DEL) || check(PY_RAW_DEL));
-	};
-
-	// Form "2" hashes detail_commitment, not detail, so while detail is
-	// present the commitment is recomputed and compared. A missing salt is a
-	// break, since redaction clears detail and salt together (spec 7.1).
-	if (shape.commitsDetail && row.detail !== null) {
-		const salt = row.detail_salt;
-		if (!salt) {
-			return `row ${row.id}: detail present but detail_salt is missing — commitment cannot be verified`;
+// How many checkpoints had a row at their seq, among the rows fasten-core
+// keeps: one copy per node and id, a sealed copy over an unsealed one.
+function _checkpointsChecked(list, checkpoints) {
+	if (checkpoints.length === 0) return 0;
+	const byNode = new Map();
+	for (const r of list) {
+		let ids = byNode.get(r.source_node_id);
+		if (!ids) {
+			ids = new Map();
+			byNode.set(r.source_node_id, ids);
 		}
-		const stored = row.detail_commitment ?? "";
-		if (!matches((c) => _commitment(salt, row.detail, c) === stored)) {
-			return `row ${row.id}: detail does not match its commitment`;
-		}
+		const old = ids.get(r.id);
+		if (old === undefined || (!old.hash && r.hash)) ids.set(r.id, r);
 	}
-	if (!matches((c) => _hashMatches(row, shape, c))) {
-		return `row ${row.id}: hash mismatch`;
+	const seqs = new Map();
+	for (const [node, ids] of byNode) {
+		seqs.set(node, new Set([...ids.values()].map((r) => r.monotonic_seq)));
 	}
-	return null;
-}
-
-// The first break in one node's chain, sorted by monotonic_seq, as
-// [monotonic_seq, reason]; null if the chain verifies.
-function _firstBreak(sorted) {
-	let firstSealed = null;
-	for (const r of sorted) {
-		if (r.hash && (firstSealed === null || r.monotonic_seq < firstSealed)) {
-			firstSealed = r.monotonic_seq;
-		}
-	}
-	const seen = new Map();
-	for (let i = 0; i < sorted.length; i++) {
-		const row = sorted[i];
-		const seq = row.monotonic_seq;
-		if (!row.hash) {
-			if (firstSealed !== null && seq >= firstSealed) {
-				return [seq, `row ${row.id}: no hash after the node's chain started`];
-			}
-			continue; // written before chaining, or stdout-only
-		}
-		// monotonic_seq is unique within a node, so two sealed rows sharing
-		// one came from two allocators (spec 2.1).
-		const other = seen.get(seq);
-		seen.set(seq, row.id);
-		if (other !== undefined && other !== row.id) {
-			return [
-				seq,
-				`duplicate monotonic_seq ${seq} on node '${row.source_node_id}': rows ${other} and ${row.id}. Two engines allocated independently (spec §2.1).`,
-			];
-		}
-		const reason = _rowBreak(row);
-		if (reason !== null) return [seq, reason];
-		if (i > 0) {
-			const prev = sorted[i - 1];
-			if (prev.hash && row.prev_hash !== prev.hash) {
-				return [
-					seq,
-					`row ${row.id}: prev_hash does not match preceding row ${prev.id}`,
-				];
-			}
-			// Only a node's first sealed row may skip the check above: it
-			// links to "genesis" when the unsealed row before it is at
-			// seq-1, and a purged head leaves a gap where the rows start.
-			if (
-				!prev.hash &&
-				prev.monotonic_seq + 1 === seq &&
-				row.prev_hash !== GENESIS
-			) {
-				return [
-					seq,
-					`row ${row.id}: first sealed row does not link to genesis`,
-				];
-			}
-		}
-	}
-	return null;
-}
-
-// Check each node's rows against the checkpoints (spec 9.3). Returns the
-// break at the lowest seq, as { seq, node, reason }, or null, and how many
-// checkpoints had a row at their seq to compare with. Checkpoints are taken
-// by node, then seq, so every SDK reports the same break.
-function _checkpointBreak(byNode, checkpoints, partial) {
-	let checked = 0;
-	const newest = new Map();
-	for (const cp of checkpoints) {
-		const n = newest.get(cp.source_node_id);
-		newest.set(
-			cp.source_node_id,
-			n === undefined ? cp.monotonic_seq : Math.max(n, cp.monotonic_seq),
-		);
-	}
-	const index = new Map();
-	for (const node of newest.keys()) {
-		const rows = byNode.get(node);
-		if (!rows) continue;
-		const bySeq = new Map();
-		for (const r of rows) {
-			const at = bySeq.get(r.monotonic_seq);
-			if (at) at.push(r);
-			else bySeq.set(r.monotonic_seq, [r]);
-		}
-		// Rows are sorted by seq.
-		index.set(node, {
-			bySeq,
-			lowest: rows[0].monotonic_seq,
-			highest: rows[rows.length - 1].monotonic_seq,
-		});
-	}
-	const sorted = [...checkpoints].sort(
-		(a, b) =>
-			compareCodePoints(a.source_node_id, b.source_node_id) ||
-			a.monotonic_seq - b.monotonic_seq,
-	);
-	let first = null;
-	for (const cp of sorted) {
-		const node = cp.source_node_id;
-		const seq = cp.monotonic_seq;
-		const ix = index.get(node);
-		let found = null;
-		if (!ix) {
-			// A node with no rows breaks once, at its newest checkpoint.
-			if (!partial && newest.get(node) === seq) {
-				found = [
-					seq,
-					`node '${node}': no rows, but checkpointed at seq ${seq}`,
-				];
-			}
-		} else {
-			const at = ix.bySeq.get(seq);
-			if (at) {
-				checked++;
-				if (!at.some((r) => r.hash === cp.hash)) {
-					const id = at.map((r) => r.id).sort(compareCodePoints)[0];
-					found = [
-						seq,
-						`row ${id}: hash differs from checkpoint at seq ${seq}`,
-					];
-				}
-			} else if (seq > ix.highest) {
-				// In a partial verify the batch ends earlier.
-				if (!partial) {
-					found = [
-						ix.highest + 1,
-						`node '${node}': chain ends at seq ${ix.highest} before checkpoint at seq ${seq}`,
-					];
-				}
-			} else if (seq < ix.lowest) {
-				// In a partial verify the batch starts later.
-				if (!partial) {
-					found = [
-						ix.lowest,
-						`node '${node}': rows start at seq ${ix.lowest}, after the checkpoint at seq ${seq}`,
-					];
-				}
-			} else {
-				found = [seq, `node '${node}': no row at checkpointed seq ${seq}`];
-			}
-		}
-		if (found && (first === null || found[0] < first.seq)) {
-			first = { seq: found[0], node, reason: found[1] };
-		}
-	}
-	return { first, checked };
+	return checkpoints.filter((cp) =>
+		seqs.get(cp.source_node_id)?.has(cp.monotonic_seq),
+	).length;
 }
 
 /**
@@ -1064,12 +741,14 @@ function _checkpointBreak(byNode, checkpoints, partial) {
  * - An unsealed row (empty `hash`) is skipped below its node's first sealed
  *   seq and breaks the chain at or above it. A sealed row right after an
  *   unsealed one must link to "genesis".
+ * - A node with rows but no sealed row breaks at its lowest seq, unless
+ *   `partial` is set: a page may sit below its first sealed row.
  * - A row with an unknown `canonical_form_id` breaks the chain.
  * - `firstBreakAt` is the lowest seq at which any node breaks, and
  *   `firstBreakNode` the node it is on.
  * - `ok` says no break was found in what was checked: `sealedRows` rows,
  *   and `checkpointsChecked` checkpoints that had a row at their seq. It
- *   is also true when nothing was checked.
+ *   is also true for no rows.
  *
  * With `checkpoints` (spec 9.3), each checkpoint within a node's rows must
  * match the row at its seq. Unless `partial` is set, `rows` are taken as the
@@ -1082,7 +761,9 @@ function _checkpointBreak(byNode, checkpoints, partial) {
  * a node's chain, that the start of a chain was deleted (it looks like a
  * purge), or that a whole chain was sealed again from genesis.
  *
- * Throws ChainError for a row `toChainRow` cannot read, naming its index.
+ * Throws ChainError for a row `toChainRow` cannot read, naming its index,
+ * or a checkpoint fasten-core cannot read, and an Error when the native
+ * addon is missing.
  */
 export function verifyChain(rows, { checkpoints = [], partial = false } = {}) {
 	const list = [...rows].map((r, i) => {
@@ -1092,59 +773,36 @@ export function verifyChain(rows, { checkpoints = [], partial = false } = {}) {
 			throw new ChainError(`rows[${i}]: ${err.message}`);
 		}
 	});
-	// One copy per (node, id), in first-seen order.
-	const byNode = new Map();
-	let dup = null;
-	for (const row of list) {
-		let node = byNode.get(row.source_node_id);
-		if (!node) {
-			node = new Map();
-			byNode.set(row.source_node_id, node);
-		}
-		const old = node.get(row.id);
-		if (old === undefined) {
-			node.set(row.id, row);
-		} else if (!old.hash && row.hash) {
-			node.set(row.id, row);
-		} else if (old.hash && row.hash) {
-			const reason =
-				row.hash === old.hash
-					? _rowBreak(row)
-					: `row ${row.id}: two sealed copies with different hashes`;
-			const seq = Math.min(row.monotonic_seq, old.monotonic_seq);
-			if (reason !== null && (dup === null || seq < dup.seq)) {
-				dup = { seq, node: row.source_node_id, reason };
-			}
-		}
+	const cps = [...checkpoints];
+	const rowsText = `[${list.map((r) => _render(r)).join(",")}]`;
+	// fasten-core takes exactly the four fields; anchored_at is not checked
+	// in a verify.
+	const cpsText = cps.length
+		? JSON.stringify(
+				cps.map((cp) => ({
+					source_node_id: cp.source_node_id,
+					monotonic_seq: cp.monotonic_seq,
+					hash: cp.hash,
+					anchored_at: cp.anchored_at ?? "",
+				})),
+				bigintReplacer,
+			)
+		: null;
+	const [code, text] = native().chainVerify(rowsText, cpsText, !!partial);
+	if (code !== 0) {
+		throw code === ERR_BAD_JSON
+			? new ChainError(text)
+			: new CoreError(code, text);
 	}
-
-	let first = null;
-	const lower = (b) => {
-		if (b && (first === null || b.seq < first.seq)) first = b;
-	};
-	let sealedRows = 0;
-	const sortedNodes = new Map();
-	for (const name of [...byNode.keys()].sort(compareCodePoints)) {
-		const sorted = [...byNode.get(name).values()].sort(
-			(a, b) => a.monotonic_seq - b.monotonic_seq,
-		);
-		sortedNodes.set(name, sorted);
-		sealedRows += sorted.filter((r) => r.hash).length;
-		const found = _firstBreak(sorted);
-		if (found) lower({ seq: found[0], node: name, reason: found[1] });
-	}
-	lower(dup);
-	const cps = _checkpointBreak(sortedNodes, [...checkpoints], partial);
-	lower(cps.first);
-
+	const r = JSON.parse(text);
 	return {
-		ok: first === null,
-		totalRows: list.length,
-		sealedRows,
-		checkpointsChecked: cps.checked,
-		firstBreakAt: first ? first.seq : null,
-		firstBreakNode: first ? first.node : null,
-		reason: first ? first.reason : null,
+		ok: r.ok,
+		totalRows: r.total_rows,
+		sealedRows: r.sealed_rows,
+		checkpointsChecked: _checkpointsChecked(list, cps),
+		firstBreakAt: r.first_break_at,
+		firstBreakNode: r.first_break_node,
+		reason: r.reason,
 	};
 }
 

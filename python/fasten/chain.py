@@ -1,5 +1,9 @@
 """Row sealing and chain verification, done by libfasten_core.
 
+Sealing is not public: the engine hands a store's
+``allocate_and_insert_originated`` a ``seal`` callable bound to the row it
+stores, so no caller can mint a hash over content of its choosing.
+
 The hash forms, the older encodings verification accepts and the chain rules
 are in spec/chain-replication.md and ``fasten_core.h``. This module hands
 rows to core and reads back what it returns, so every SDK seals and verifies
@@ -7,8 +11,7 @@ with the same code.
 
 Rows cross as ``json.dumps(row.to_dict(), default=str)``, which renders each
 value as Python always rendered it for hashing; core hashes each number token
-and string as written. ``pii_in_detail`` is not an AuditRow field, so it is
-never hashed.
+and string as written. Core never hashes ``pii_in_detail``.
 """
 from __future__ import annotations
 
@@ -30,7 +33,7 @@ CURRENT_CANONICAL_FORM_ID = "2"
 _CHAIN_FIELDS = ("canonical_form_id", "prev_hash", "hash", "detail_salt", "detail_commitment")
 
 
-def seal(prev_hash: str, row: "AuditRow") -> "AuditRow":
+def _seal(prev_hash: str, row: "AuditRow") -> "AuditRow":
     """Return a copy of ``row`` with the current canonical_form_id,
     ``prev_hash``, a detail salt and commitment, and its ``hash`` set.
 
@@ -86,8 +89,9 @@ def redact(row: "AuditRow") -> "AuditRow":
 class ChainVerifyResult:
     """Result of verify_chain().
 
-    ``ok`` is also true when nothing was sealed, so read it with
-    ``sealed_rows``: ok with ``sealed_rows == 0`` means nothing was checked.
+    A node with rows but no sealed row is a break at its lowest seq, unless
+    the verify is partial: ok with ``sealed_rows == 0`` then means nothing
+    was checked.
     """
     ok: bool
     total_rows: int
@@ -158,8 +162,10 @@ def verify_chain(
     only the checkpoints taken since the latest purge (``checkpoints_since``).
 
     A row with no ``hash`` below its node's first sealed seq is not covered by
-    the chain; one at or above it is a break. A row or checkpoint core cannot
-    read, such as a negative seq, raises ChainInputError.
+    the chain; one at or above it is a break. A node with rows but no sealed
+    row is a break at its lowest seq, unless ``partial`` is set, since a page
+    may sit below the node's first sealed row. A row or checkpoint core
+    cannot read, such as a negative seq, raises ChainInputError.
     """
     # One node at a time, each row rendered as it is reached, so memory holds
     # one node's text rather than the whole list as dicts and JSON. Chains are

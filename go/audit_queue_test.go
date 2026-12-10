@@ -2,13 +2,13 @@ package fasten
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"math"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -26,9 +26,10 @@ type flakyStore struct {
 	gate     chan struct{} // when set, the first insert waits for it to close
 	failWith error         // returned by failing inserts instead of "store down"
 	attempts int
+	storedAt time.Time // when the last insert that stored its row returned
 }
 
-func (s *flakyStore) AllocateAndInsertOriginated(ctx context.Context, row Row) (Row, error) {
+func (s *flakyStore) AllocateAndInsertOriginated(ctx context.Context, row Row, seal Sealer) (Row, error) {
 	s.mu.Lock()
 	s.attempts++
 	failing := s.attempts <= s.fail || (s.failIf != nil && s.failIf(row))
@@ -42,6 +43,9 @@ func (s *flakyStore) AllocateAndInsertOriginated(ctx context.Context, row Row) (
 	s.mu.Unlock()
 	if gate != nil {
 		<-gate
+		// A held insert outlives the close that cancels its context, as a
+		// store call already past its own cancellation checks does.
+		ctx = context.WithoutCancel(ctx)
 	}
 	time.Sleep(delay)
 	if panicking {
@@ -53,7 +57,13 @@ func (s *flakyStore) AllocateAndInsertOriginated(ctx context.Context, row Row) (
 		}
 		return row, errors.New("store down")
 	}
-	return s.SQLiteStore.AllocateAndInsertOriginated(ctx, row)
+	sealed, err := s.SQLiteStore.AllocateAndInsertOriginated(ctx, row, seal)
+	if err == nil {
+		s.mu.Lock()
+		s.storedAt = time.Now()
+		s.mu.Unlock()
+	}
+	return sealed, err
 }
 
 func (s *flakyStore) tries() int {
@@ -64,16 +74,7 @@ func (s *flakyStore) tries() int {
 
 func newFlakyStore(t *testing.T, fail int) *flakyStore {
 	t.Helper()
-	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "audit.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
-	db.SetMaxOpenConns(1) // SQLite allows one writer; extra connections get "database is locked"
-	inner, err := NewSQLiteStore(db, "fasten_audit")
-	if err != nil {
-		t.Fatal(err)
-	}
+	inner := fileSQLiteStore(t, filepath.Join(t.TempDir(), "audit.db"), "fasten_audit")
 	return &flakyStore{SQLiteStore: inner, fail: fail}
 }
 
@@ -272,10 +273,10 @@ func TestQueueEmitsRacingUninstallAreAllStored(t *testing.T) {
 	}
 }
 
-func TestQueueRowsAtStopAreRecoveredOrReportedLost(t *testing.T) {
+func TestQueueRowsAtStopAreStoredOrReportedLost(t *testing.T) {
 	registerTestCodes(t)
 	resetGlobals(t)
-	store := newFlakyStore(t, 2) // "good" fails its first try and its try at stop
+	store := newFlakyStore(t, 1) // "good" fails its first try; its try at stop stores it
 	store.failIf = func(r Row) bool { return r.Target == "bad" }
 	initQueue(t, store, Config{QueueRetryInitial: 10 * time.Second, QueueRetryMax: 10 * time.Second})
 	good, _ := Emit(context.Background(), "USER_CREATED", Target("good"))
@@ -286,7 +287,7 @@ func TestQueueRowsAtStopAreRecoveredOrReportedLost(t *testing.T) {
 	if len(rows) != 1 || rows[0].ID != good.ID {
 		t.Fatalf("stored %+v, want only %s", rows, good.ID)
 	}
-	// Both are reported below, so neither is also reported as dead-lettered.
+	// "bad" is reported lost, so not also as dead-lettered.
 	if ev := sysEvents(t, "audit_drain_dead_letter"); len(ev) != 0 {
 		t.Fatalf("dead_letter events = %v", ev)
 	}
@@ -295,9 +296,6 @@ func TestQueueRowsAtStopAreRecoveredOrReportedLost(t *testing.T) {
 	}
 	if ev := sysEvents(t, "audit_drain_lost_at_stop"); len(ev) != 1 || ev[0]["row_id"] != bad.ID {
 		t.Fatalf("lost events = %v", ev)
-	}
-	if ev := sysEvents(t, "audit_drain_recovered_at_stop"); len(ev) != 1 || len(ev[0]["row_ids"].([]any)) != 1 {
-		t.Fatalf("recovered events = %v", ev)
 	}
 }
 
@@ -357,8 +355,8 @@ type valueStore struct {
 	tags []string
 }
 
-func (s valueStore) AllocateAndInsertOriginated(ctx context.Context, row Row) (Row, error) {
-	return s.flakyStore.AllocateAndInsertOriginated(ctx, row)
+func (s valueStore) AllocateAndInsertOriginated(ctx context.Context, row Row, seal Sealer) (Row, error) {
+	return s.flakyStore.AllocateAndInsertOriginated(ctx, row, seal)
 }
 
 func TestQueueNonComparableStoreUsesTheDrainerAndReportsLoss(t *testing.T) {
@@ -392,45 +390,15 @@ func TestQueuePanickingStoreIsAFailedInsert(t *testing.T) {
 	}
 }
 
-func TestQueueRowsRecoveredAtStopKeepEmitOrder(t *testing.T) {
-	registerTestCodes(t)
-	resetGlobals(t)
-	store := newFlakyStore(t, 0)
-	tried := map[string]int{}
-	// Each row fails its first try, and every try fails until all three
-	// have had one: the drainer gives up on them all at stop.
-	store.failIf = func(r Row) bool {
-		tried[r.ID]++
-		return tried[r.ID] == 1 || store.attempts < 4
-	}
-	initQueue(t, store, Config{QueueRetryInitial: 10 * time.Second, QueueRetryMax: 10 * time.Second})
-	emitted := emitN(t, 3)
-	waitForTries(t, store, 1)
-	Default.uninstallDrainer()
-	rows := store.rows(t)
-	if len(rows) != 3 {
-		t.Fatalf("rows = %d, want 3", len(rows))
-	}
-	bySeq := map[int64]string{}
-	for _, r := range rows {
-		bySeq[r.MonotonicSeq] = r.ID
-	}
-	for i, e := range emitted {
-		if bySeq[int64(i+1)] != e.ID {
-			t.Fatalf("seq %d = %s, want %s", i+1, bySeq[int64(i+1)], e.ID)
-		}
-	}
-}
-
 func TestQueueFlushWaitsForARetiringDrainer(t *testing.T) {
 	registerTestCodes(t)
 	resetGlobals(t)
-	store := newFlakyStore(t, 2) // first try and the try at stop fail
+	store := newFlakyStore(t, 1) // the first try fails
 	initQueue(t, store, Config{QueueRetryInitial: 10 * time.Second, QueueRetryMax: 10 * time.Second})
 	emitN(t, 1)
 	waitForTries(t, store, 1)
 	store.mu.Lock()
-	store.delay = 200 * time.Millisecond // the inline store at stop is slow
+	store.delay = 200 * time.Millisecond // the try at stop is slow
 	store.mu.Unlock()
 	go Default.uninstallDrainer()
 	for Default.activeDrainer() != nil {
@@ -448,15 +416,19 @@ func TestQueueOldStoreLosingRowsDoesNotDegradeTheNewOne(t *testing.T) {
 	registerTestCodes(t)
 	resetGlobals(t)
 	old := newFlakyStore(t, math.MaxInt32)
-	initQueue(t, old, Config{QueueRetryInitial: 10 * time.Second, QueueRetryMax: 10 * time.Second})
+	initQueue(t, old, Config{QueueDrainMaxAttempts: 3})
 	emitN(t, 1)
 	waitForTries(t, old, 1)
 	initQueue(t, newFlakyStore(t, 0), Config{})
+	// The new queue's flush covers the old one it replaced.
+	if !Flush(5 * time.Second) {
+		t.Fatal("Flush timed out")
+	}
+	if old.tries() != 3 {
+		t.Fatalf("old store attempts = %d, want 3", old.tries())
+	}
 	if Default.auditWriteSwallowed.Load() {
 		t.Fatal("rows lost by the old store must not degrade the new one")
-	}
-	if old.tries() < 3 {
-		t.Fatalf("old store attempts = %d, want >= 3", old.tries())
 	}
 }
 
@@ -688,6 +660,38 @@ func TestQueueEmitsWhileTheOldDrainerRetiresAreQueued(t *testing.T) {
 	}
 }
 
+func TestQueueFlushWaitsForEveryQueueARetiredQueueReplaced(t *testing.T) {
+	// Retiring the second queue also retires the first, which it replaced
+	// in fasten-core and which may still be storing its row.
+	registerTestCodes(t)
+	resetGlobals(t)
+	store := newFlakyStore(t, 0)
+	store.gate = make(chan struct{})
+	initQueue(t, store, Config{})
+	first := Default.activeDrainer()
+	emitN(t, 1)
+	deadline := time.Now().Add(5 * time.Second)
+	for store.tries() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	initQueue(t, newFlakyStore(t, 0), Config{})
+	if err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: store,
+		AuditStoreFailureStrategy: "raise"}); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	if Flush(200*time.Millisecond) && !isClosed(first.done) {
+		close(store.gate)
+		t.Fatal("Flush returned true while the first queue was still storing its row")
+	}
+	close(store.gate)
+	if !Flush(5 * time.Second) {
+		t.Fatal("Flush timed out")
+	}
+	if !isClosed(first.done) {
+		t.Fatal("Flush returned before the first queue was done")
+	}
+}
+
 func TestQueueRowRefusedAtStopGetsOneAbandonedEvent(t *testing.T) {
 	// fasten-core reports a row it refuses at stop; the engine must not
 	// report it again.
@@ -697,12 +701,14 @@ func TestQueueRowRefusedAtStopGetsOneAbandonedEvent(t *testing.T) {
 	store.gate = make(chan struct{})
 	initQueue(t, store, Config{QueueCapacity: 1})
 	emitN(t, 1) // the held row takes the only slot
-	blocked := make(chan struct{})
+	blocked, submitting := make(chan struct{}), make(chan struct{})
+	testHookEnqueue = func() { close(submitting) }
+	t.Cleanup(func() { testHookEnqueue = nil })
 	go func() { defer close(blocked); emitN(t, 1) }()
+	<-submitting
+	testHookEnqueue = nil
+	time.Sleep(50 * time.Millisecond) // the emit waits for the slot
 	deadline := time.Now().Add(5 * time.Second)
-	for Default.activeDrainer().pendingLen() < 2 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
 	closed := make(chan struct{})
 	go func() { defer close(closed); Default.uninstallDrainer() }()
 	for len(sysEvents(t, "audit_drain_abandoned")) == 0 && time.Now().Before(deadline) {
@@ -732,28 +738,79 @@ type sqliteErr int
 func (e sqliteErr) Error() string { return "sqlite error" }
 func (e sqliteErr) Code() int     { return int(e) }
 
-func TestRejectsRow(t *testing.T) {
+func TestSettleResultCarriesTheStoreErrorCodes(t *testing.T) {
+	// fasten-core classifies the codes (tests/queue.rs); the pump only
+	// passes them on.
 	for _, c := range []struct {
 		err  error
-		want bool
+		want map[string]any
 	}{
-		{sqlStateErr("22021"), true},  // NUL byte / bad encoding
-		{sqlStateErr("23505"), true},  // unique violation
-		{sqlStateErr("42501"), false}, // insufficient privilege: the deploy, not the row
-		{sqlStateErr("42P01"), false}, // undefined table
-		{sqlStateErr("54000"), true},  // program limit, e.g. index row too long
-		{sqlStateErr("08006"), false}, // connection failure
-		{sqlStateErr("53300"), false}, // too many connections
-		{sqlStateErr("40001"), false}, // serialization failure
-		{fmt.Errorf("insert: %w", sqlStateErr("23502")), true},
-		{sqliteErr(2067), true}, // SQLITE_CONSTRAINT_UNIQUE
-		{sqliteErr(20), true},   // SQLITE_MISMATCH
-		{sqliteErr(5), false},   // SQLITE_BUSY
-		{errors.New("store down"), false},
+		{nil, map[string]any{"ok": true}},
+		{sqlStateErr("22021"), map[string]any{"ok": false, "error_type": "fasten.sqlStateErr", "sqlstate": "22021"}},
+		{fmt.Errorf("insert: %w", sqlStateErr("23502")), map[string]any{"ok": false, "error_type": "*fmt.wrapError", "sqlstate": "23502"}},
+		{sqliteErr(2067), map[string]any{"ok": false, "error_type": "fasten.sqliteErr", "sqlite_code": 2067}},
+		{errTimestampOutOfRange, map[string]any{"ok": false, "error_type": "*errors.errorString", "rejected": true}},
+		{errors.New("store down"), map[string]any{"ok": false, "error_type": "*errors.errorString"}},
 	} {
-		if got := rejectsRow(c.err); got != c.want {
-			t.Errorf("rejectsRow(%v) = %v, want %v", c.err, got, c.want)
+		if got := settleResult(c.err); fmt.Sprint(got) != fmt.Sprint(c.want) {
+			t.Errorf("settleResult(%v) = %v, want %v", c.err, got, c.want)
 		}
+	}
+}
+
+func TestQueueSQLiteMismatchIsDeadLetteredAtOnce(t *testing.T) {
+	registerTestCodes(t)
+	resetGlobals(t)
+	store := newFlakyStore(t, math.MaxInt32)
+	store.failWith = sqliteErr(20) // SQLITE_MISMATCH
+	initQueue(t, store, Config{QueueRetryInitial: 10 * time.Second, QueueRetryMax: 10 * time.Second})
+	emitN(t, 1)
+	if !Flush(2 * time.Second) {
+		t.Fatal("a rejected row was retried")
+	}
+	if s := GetQueueStats(); s.DeadLetteredTotal != 1 || s.UnstoredTotal != 1 || store.tries() != 1 {
+		t.Fatalf("stats = %+v after %d tries, want one dead letter after one try", s, store.tries())
+	}
+}
+
+type leakyStoreErr struct{ msg string }
+
+func (e leakyStoreErr) Error() string { return e.msg }
+
+func TestQueueDrainEventErrorsNameTheTypeNeverTheMessage(t *testing.T) {
+	registerTestCodes(t)
+	resetGlobals(t)
+	const secret = "insert failed: bearer eyJhbGciOiJIUzI1NiJ9.c2VjcmV0"
+	store := newFlakyStore(t, math.MaxInt32)
+	store.failWith = leakyStoreErr{secret}
+	initQueue(t, store, Config{QueueDrainMaxAttempts: 6})
+	emitN(t, 1)
+	if !Flush(5 * time.Second) {
+		t.Fatal("Flush timed out")
+	}
+	// fasten-core records an error_type only when it is an identifier, so
+	// a Go type name such as fasten.leakyStoreErr is recorded as Store.
+	const want = "Store"
+	got := map[string]any{}
+	for _, ev := range []string{"audit_drain_failed", "audit_drain_degraded", "audit_drain_dead_letter"} {
+		for _, r := range sysEvents(t, ev) {
+			for _, k := range []string{"error", "last_error"} {
+				if v, ok := r[k]; ok {
+					got[ev+"."+k] = v
+				}
+			}
+			if strings.Contains(fmt.Sprint(r), "bearer") {
+				t.Fatalf("%s carries the store's message: %v", ev, r)
+			}
+		}
+	}
+	if fmt.Sprint(got) != fmt.Sprint(map[string]any{
+		"audit_drain_failed.error": want, "audit_drain_degraded.last_error": want, "audit_drain_dead_letter.last_error": want,
+	}) {
+		t.Fatalf("event errors = %v, want each %q", got, want)
+	}
+	if s := GetQueueStats(); s.LastError != want {
+		t.Fatalf("stats last_error = %q, want %q", s.LastError, want)
 	}
 }
 
@@ -821,7 +878,7 @@ type hangingStore struct {
 	release chan struct{}
 }
 
-func (s hangingStore) AllocateAndInsertOriginated(ctx context.Context, row Row) (Row, error) {
+func (s hangingStore) AllocateAndInsertOriginated(ctx context.Context, row Row, seal Sealer) (Row, error) {
 	select {
 	case <-ctx.Done():
 		return row, ctx.Err()
@@ -864,7 +921,7 @@ type stuckStore struct {
 	err     error
 }
 
-func (s stuckStore) AllocateAndInsertOriginated(_ context.Context, row Row) (Row, error) {
+func (s stuckStore) AllocateAndInsertOriginated(_ context.Context, row Row, seal Sealer) (Row, error) {
 	<-s.release
 	if s.err != nil {
 		return row, s.err
@@ -977,5 +1034,113 @@ func TestQueueEmitAfterCloseIsStoredWithoutAbandonedEvent(t *testing.T) {
 	}
 	if ev := sysEvents(t, "audit_drain_stored_inline"); len(ev) != 0 {
 		t.Fatalf("stored_inline events after Close = %v", ev)
+	}
+}
+
+func TestQueueDrainEventsOverAGoStoreNameStoreOrRowRejected(t *testing.T) {
+	// The Go type a settle carries, such as *errors.errorString, is not an
+	// identifier, so fasten-core records the error by its kind.
+	registerTestCodes(t)
+	resetGlobals(t)
+	store := newFlakyStore(t, 0)
+	store.failIf = func(r Row) bool { return r.Target == "down" && store.attempts <= 2 }
+	initQueue(t, store, Config{QueueRetryInitial: 500 * time.Millisecond, QueueRetryMax: 500 * time.Millisecond})
+	Emit(context.Background(), "USER_CREATED", Target("down"))
+	waitInBackoff(t)
+	if s := GetQueueStats(); s == nil || s.LastError != "Store" {
+		t.Fatalf("last_error = %+v, want Store", s)
+	}
+	if !Flush(5 * time.Second) {
+		t.Fatal("Flush timed out")
+	}
+	failed := sysEvents(t, "audit_drain_failed")
+	if len(failed) == 0 {
+		t.Fatal("no audit_drain_failed event")
+	}
+	for _, ev := range failed {
+		if ev["error"] != "Store" {
+			t.Fatalf("audit_drain_failed error = %v, want Store", ev["error"])
+		}
+	}
+
+	store.mu.Lock()
+	store.failIf = func(r Row) bool { return r.Target == "bad" }
+	store.failWith = sqlStateErr("22021")
+	store.mu.Unlock()
+	Emit(context.Background(), "USER_CREATED", Target("bad"))
+	if !Flush(2 * time.Second) {
+		t.Fatal("Flush timed out")
+	}
+	dead := sysEvents(t, "audit_drain_dead_letter")
+	if len(dead) != 1 || dead[0]["last_error"] != "RowRejected" {
+		t.Fatalf("audit_drain_dead_letter = %v, want one with last_error RowRejected", dead)
+	}
+}
+
+func TestQueueFlushIsFalseWhenCoreFlushFails(t *testing.T) {
+	registerTestCodes(t)
+	orig := coreQueueFlush
+	t.Cleanup(func() { coreQueueFlush = orig })
+	resetGlobals(t)
+	store := newFlakyStore(t, 0)
+	var flushed bool
+	stderr := captureStderr(t, func() {
+		initQueue(t, store, Config{})
+		emitN(t, 1)
+		coreQueueFlush = func(id, ms uint64) (bool, error) {
+			return false, errors.New("flush failed")
+		}
+		flushed = Flush(2 * time.Second)
+		coreQueueFlush = orig
+		Default.ResetForTests()
+	})
+	if flushed {
+		t.Fatal("Flush reported drained when fasten-core's flush failed")
+	}
+	if !strings.Contains(stderr, "fasten: audit queue flush failed: *errors.errorString") {
+		t.Fatalf("stderr does not report the failed flush:\n%s", stderr)
+	}
+}
+
+func TestQueuePumpKeepsTakingAfterANextError(t *testing.T) {
+	registerTestCodes(t)
+	orig := coreQueueNext
+	t.Cleanup(func() { coreQueueNext = orig })
+	var calls atomic.Int64
+	var firstFailure, firstTake atomic.Int64
+	coreQueueNext = func(id, waitMs uint64) (string, error) {
+		switch calls.Add(1) {
+		case 1:
+			firstFailure.Store(time.Now().UnixNano())
+			return "", errors.New("next failed")
+		case 2, 3:
+			return "", errors.New("next failed")
+		case 4:
+			return "not json", nil
+		case 5:
+			firstTake.Store(time.Now().UnixNano())
+		}
+		return orig(id, waitMs)
+	}
+	resetGlobals(t)
+	store := newFlakyStore(t, 0)
+	stderr := captureStderr(t, func() {
+		initQueue(t, store, Config{})
+		emitN(t, 1)
+		if !Flush(5 * time.Second) {
+			// Before the reset, which waits on the pump.
+			t.Error("Flush timed out: the pump stopped taking after a failed take")
+		}
+		Default.ResetForTests()
+	})
+	if got := len(store.rows(t)); got != 1 {
+		t.Fatalf("rows = %d, want 1", got)
+	}
+	if n := strings.Count(stderr, "fasten: audit queue pump failed: *errors.errorString"); n != 1 {
+		t.Fatalf("pump failure reported %d times, want once (rate limited):\n%s", n, stderr)
+	}
+	// Four failed takes, each followed by a 100 ms wait.
+	if d := time.Duration(firstTake.Load() - firstFailure.Load()); d < 400*time.Millisecond {
+		t.Fatalf("the pump took again %v after its first failure, want at least 400ms", d)
 	}
 }

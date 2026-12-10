@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import {
     init, emit, register, metaOf,
     REDACT_REPLACEMENT, RetentionClass,
-    registry, _clearCoreRegistry,
+    _clearCatalog,
 } from '../src/index.js';
 
 // Outer redaction settings would change what these tests expect.
@@ -13,8 +13,7 @@ delete process.env.FASTEN_REDACT_KEYS;
 delete process.env.FASTEN_REDACT_REPLACEMENT;
 
 function clear() {
-    _clearCoreRegistry();
-    registry().clear();
+    _clearCatalog();
 }
 
 // Capture console.warn calls.

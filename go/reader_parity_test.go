@@ -2,7 +2,6 @@ package fasten
 
 import (
 	"context"
-	"database/sql"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -19,15 +18,7 @@ func initAuditReader(t *testing.T) {
 	t.Helper()
 	resetGlobals(t)
 	registerTestCodes(t)
-	db, err := sql.Open("sqlite", ":memory:")
-	if err != nil {
-		t.Fatalf("sql.Open: %v", err)
-	}
-	t.Cleanup(func() { db.Close() })
-	store, err := NewSQLiteStore(db, "audit_parity")
-	if err != nil {
-		t.Fatalf("NewSQLiteStore: %v", err)
-	}
+	store := memSQLiteStore(t, "audit_parity")
 	if err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: store, AuditStoreFailureStrategy: "raise"}); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
@@ -146,6 +137,35 @@ func TestAuditDoctor_NoStoreReportsBreaksNull(t *testing.T) {
 		t.Errorf("stdout-only engine must report chain nulls; got %v", chain)
 	}
 }
+
+// Rows with no sealed row among them are not covered by the chain, so the
+// doctor reports them as a break rather than as verified.
+func TestAuditDoctor_UnsealedRowsAreNotVerified(t *testing.T) {
+	resetGlobals(t)
+	registerTestCodes(t)
+	chain := makeRemoteChain(2, "svc", "node")
+	store := &fixedRowsStore{rows: []Row{unsealed(chain[1]), unsealed(chain[0])}}
+	if err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: store,
+		AuditStoreFailureStrategy: "raise"}); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	body, _ := getJSON(t, NewReader(WithoutAuth()), "/audit/doctor")
+	got, _ := body["chain"].(map[string]any)
+	if got["verified"] != false || got["breaks"] != float64(1) {
+		t.Fatalf("want verified false with one break, got %v", got)
+	}
+	if reason, _ := got["reason"].(string); !strings.Contains(reason, "no sealed row") {
+		t.Fatalf("want the no sealed row reason, got %v", got)
+	}
+}
+
+// fixedRowsStore answers every Query with rows.
+type fixedRowsStore struct {
+	brokenQueryStore
+	rows []Row
+}
+
+func (s *fixedRowsStore) Query(context.Context, Filter) ([]Row, error) { return s.rows, nil }
 
 // PR #59 finding 10: a query error must surface an `error` field, not
 // silently collapse to breaks:0.
@@ -328,8 +348,7 @@ func TestAuditDoctor_CountOnlyStoreDownReadsAsDownWhenScoped(t *testing.T) {
 func TestAuditDoctor_SamplesBySeqAfterAClockStepBack(t *testing.T) {
 	resetGlobals(t)
 	registerTestCodes(t)
-	store, closeFn := newMemStore(t, "clock_step")
-	defer closeFn()
+	store := memSQLiteStore(t, "clock_step")
 	t0 := time.Date(2026, 10, 30, 12, 0, 0, 0, time.UTC)
 	for i := 1; i <= 52; i++ {
 		ts := t0.Add(time.Duration(i) * time.Second)
@@ -338,7 +357,7 @@ func TestAuditDoctor_SamplesBySeqAfterAClockStepBack(t *testing.T) {
 		}
 		row := orderRow(int64(i), ts, "svc", "node")
 		row.MonotonicSeq = 0
-		if _, err := store.AllocateAndInsertOriginated(context.Background(), row); err != nil {
+		if _, err := store.AllocateAndInsertOriginated(context.Background(), row, nil); err != nil {
 			t.Fatalf("insert %d: %v", i, err)
 		}
 	}

@@ -15,6 +15,20 @@ npm install fasten-sdk
 
 Requires Node 24 or later (uses `AsyncLocalStorage`, `node:test`, ESM).
 
+Rows, redaction and its settings, the code catalog, the audit queue and the
+stores are fasten-core's (the Rust library in
+[`fasten-core/`](https://github.com/nerdapplabs/fasten/tree/main/fasten-core)),
+through a native addon, so `register`, `codes.load`, `emit`, `mintSentinel`,
+the log lines and the api and sys rows need it as much as a store does. The npm package carries a prebuilt addon for Linux
+x64 and arm64 (glibc 2.34 or later, and musl) and macOS x64 and arm64. From
+a source checkout, build it first (needs Rust):
+
+```bash
+cd js && npm run build:native
+```
+
+`FASTEN_NATIVE_ADDON` names another addon file to load.
+
 ## Quickstart
 
 Verified to run as-is on Node 24+:
@@ -33,8 +47,9 @@ register('user', {
 });
 
 // Optional: a sync audit-store sink. Without one, rows print to stdout only.
-// A store of your own writes rows unsealed unless it seals them (see
-// "A store of your own" below); SqliteStore and PostgresStore seal them.
+// A store of your own writes rows unsealed unless it stores the rows
+// fasten-core seals (see "A store of your own" below); SqliteStore and
+// PostgresStore seal them.
 const auditStore = {
     insert(row) { /* persist row to your DB / queue / file */ },
 };
@@ -84,8 +99,9 @@ curl http://localhost:8080/users/u-42
 
 ## Audit-store failure handling
 
-`fasten.emit()` defaults to **queue mode**: rows go onto an in-memory queue,
-and a drainer writes them to the sink with exponential
+`fasten.emit()` defaults to **queue mode**: rows go onto a fasten-core
+in-memory queue, whose pump thread hands each one to the store's `insert()`
+on the JS thread; fasten-core retries a failed insert with exponential
 backoff (100 ms to 60 s, plus or minus 20 % jitter). Sink failures stay off
 the request path. Set `auditStoreFailureStrategy: 'raise'` for synchronous
 writes that throw `AuditStoreError`. With an async store such as
@@ -98,8 +114,8 @@ reported as `audit_drain_lost_at_stop`, and `close()` resolves false.
 Re-`init()` flushes the old drainer for up to 5 s, then stops it the same
 way, also when the new config is raise mode or has no store. `flush()` and
 `close()` wait for it, rows it could not store are reported with
-`audit_drain_install_incomplete`, and the next `close()` resolves false if
-it lost rows. `close()` also waits, within its timeout, for api and sys
+`audit_drain_install_incomplete`, and a `close()` while it is still stopping
+resolves false if it lost rows. `close()` also waits, within its timeout, for api and sys
 rows still being written to their stores (those of streams a re-init
 replaced included), resolves false if they did not finish, and then closes
 the stores it opened from `FASTEN_*_DSN` (a later `init()` opens them
@@ -108,31 +124,29 @@ it waits. An idle drainer does not
 keep the process alive. `queueStats().last_error` and the drainer's sys
 events (`audit_drain_failed`, `audit_drain_degraded`,
 `audit_drain_dead_letter`, `audit_sync_fallback_failed`'s `error_type`)
-record the error type, such as `DatabaseError`, as the other SDKs do.
+record the error type, such as `CoreError`, as the other SDKs do.
 
 **Dropped connections.** `PostgresStore` and `PostgresStreamStore` recover
 when the database drops their connections (a restart, a failover,
-`pg_terminate_backend`): a call that meets a dead connection runs again on
-a new one, as the Python stores reconnect and retry, and the pool drops
-dead idle connections without ending the process. A write that still fails
-is retried by the drainer in queue mode; in raise mode that `emit()`
-rejects with `AuditStoreError` and the next one works. A COMMIT whose
-answer was lost is not run again: the row is read back, as before. The
-chain stays whole either way, since a retried row takes no new seq. A
+`pg_terminate_backend`): a call that meets a dead connection reconnects
+once and runs again, as the other SDKs' stores do. A write that still
+fails is retried by the drainer in queue mode; in raise mode that `emit()`
+rejects with `AuditStoreError` and the next one works. After a COMMIT
+whose answer was lost, the second run returns the row the first may have
+stored rather than storing it again, so a retried row takes no new seq. A
 stream store's INSERT is not run again after a lost connection, since it
 may have committed: the write fails and is counted as a failed write
-(below), so a lost connection cannot store a stream row twice. Reads, and
-the DELETE of a purge, are run again. A dead idle connection the pool drops
-is logged at debug level as `pg_idle_connection_lost`, by error type.
+(below), so a lost connection cannot store a stream row twice. Nor is a
+purge's DELETE, whose count a second run would change. Reads are run
+again.
 
 **Chain.** `emit()` returns the row with `monotonic_seq: 0`.
 `PostgresStore` and `SqliteStore` seal it into its node's hash chain in
-the insert transaction, under the same per-node lock as the Python, Go and
-Rust stores (SQLite: `BEGIN IMMEDIATE`): the node's next seq, `prev_hash` from the node's latest sealed row,
+the insert transaction, under the same per-node lock as every SDK's
+store: the node's next seq, `prev_hash` from the node's latest sealed row,
 a detail salt and commitment, and the hash (canonical form "2",
-[spec §1.4](../spec/chain-replication.md)). Python, Go, Rust and JS writers
-can share a node in one table: `PostgresStore` and `SqliteStore` write into a
-table the Python or Go store created, and add the columns it lacks.
+[spec §1.4](../spec/chain-replication.md)). Writers of every SDK can share
+a node in one table, since every SDK's store is fasten-core's.
 
 What `insert()` returns decides the rest. When it returns (or resolves to)
 a row with the same `id` as the row given, raise-mode `emit()` returns that
@@ -143,8 +157,12 @@ row at once. A retry of a row whose id is already stored returns the
 stored row.
 
 `emit()` throws `ChainError` at once, in both modes, for a `target` that is
-not a string or a row field that is not a string or holds an unpaired
-surrogate: no store could seal such a row. A store that refuses a row
+not a string, a row field that is not a string or holds an unpaired
+surrogate, a `severity` outside `debug`, `info`, `warn`, `error`,
+`critical`, or a `detail` that is not an object: no store could take such a
+row. A `detail` JSON cannot write (a cycle) is stored as the unredactable
+marker, as is one nested deeper than 127 levels. In a log line or an api or
+sys row, a field JSON cannot write is that marker and the rest is kept. A store that refuses a row
 throws `AuditRowRejectedError`, and the drainer dead-letters it without
 retrying.
 
@@ -155,20 +173,23 @@ breaks `verifyChain` for that node, so do not write rows with their own
 seqs on a node id that a sealing store writes for. Use `insertSealed` for a
 row sealed elsewhere.
 
-**A store of your own.** A store seals only if it does so itself and has a
+**A store of your own.** The engine calls `insert(row, seal)`, where
+`seal(prevHash, monotonicSeq)` returns `row` sealed by fasten-core. It seals
+only the row the engine handed over. A store that stores sealed rows has a
 `seals()` method that returns true; otherwise `init()` logs
-`audit_chain_unavailable` and rows are stored unsealed. To seal, do what
-`PostgresStore.insert` does, in one transaction per row:
+`audit_chain_unavailable` and rows are stored unsealed. In one transaction
+per row it does what `PostgresStore.insert` does:
 
 1. Take a lock per `source_node_id` that every writer on the node shares.
 2. If the row's `id` is stored, return the stored row.
-3. Set `monotonic_seq` to the node's highest seq plus one, counting
-   unsealed rows.
-4. `seal(prev, row)`, with `prev` the hash of the node's latest sealed
-   row, or `GENESIS`.
-5. Store `detail` as the text `canonicalJSON(detail)`, and read it back
-   with `parseJson`, so the numbers stay the ones that were hashed.
-6. Return the sealed row from `insert()`.
+3. Read the node's highest seq, counting unsealed rows, and the hash of
+   its latest sealed row, or `GENESIS`.
+4. `const sealed = seal(prev, highest + 1)`.
+5. Store `sealed`, its `detail` as JSON text with each number as written
+   (`JSON.stringify(sealed.detail, (_, v) => typeof v === 'bigint' ?
+   JSON.rawJSON(String(v)) : v)`), and read it back with `parseJson`, so
+   the numbers stay the ones that were hashed.
+6. Return `sealed` from `insert()`.
 
 A store whose `seals()` returns true but whose `insert()` returns no row
 with a hash gets one `audit_chain_row_unsealed` error on stderr.
@@ -217,14 +238,13 @@ cap. 0 means the default, 100, as in the other SDKs.
 
 ## SQLite store
 
-`SqliteStore` keeps the audit rows in a SQLite file, on Node's built-in
-`node:sqlite`, with no dependency to install:
+`SqliteStore` keeps the audit rows in a SQLite file:
 
 ```js
 import fasten from 'fasten-sdk';
 import { SqliteStore } from 'fasten-sdk/store/sqlite';
 
-const auditStore = new SqliteStore('./audit.db');   // or { table, wal, busyTimeoutMs }
+const auditStore = new SqliteStore('./audit.db');   // or { table, wal }
 fasten.init({ serviceId: 'auth-service', nodeId: 'host-01', auditStore });
 ```
 
@@ -234,35 +254,28 @@ different row under a stored id or at a taken seq, and has `insertSealed`,
 `chainRows`, `allChainRows`, `chainTips`, `query` (with `afterSeq`),
 `count`, `search`, `sources`, `chainTail`, `listUnshipped`, `markShipped`,
 `purge`, the redaction methods and replication (below), so the reader
-serves it as it serves `PostgresStore`. `search` lowercases `q` and
-matches it against SQLite's `lower(detail)`, which folds only ASCII
-letters, as the Python and Go SQLite stores do; Postgres's `ILIKE` folds
-all letters. A
-seq is taken in a `BEGIN IMMEDIATE` transaction, so several processes and
-threads can write one file and still get one chain per node. A new file is
-created owner-only (0600), and so are its WAL and shared-memory files. It
-uses WAL mode with SQLite's default `synchronous` (FULL, a commit is
-fsynced; `SqliteStreamStore` uses `synchronous=NORMAL`), and a writer waits
-up to 5 s (`busyTimeoutMs`) for another's write lock. A relative path is
-resolved when the store is constructed, so a later `process.chdir` does not
-move it.
+serves it as it serves `PostgresStore`. `search` ignores case for every
+letter, on SQLite as on PostgreSQL: `école` finds `ÉCOLE`. Several processes and threads can write one file and still
+get one chain per node: a writer waits up to 5 s for another's write lock.
+A new file is created owner-only (0600), and so are its WAL and
+shared-memory files. A relative path is resolved when the store is
+constructed, so a later `process.chdir` does not move it.
 
-The table works with the Python, Go and Rust SQLite stores, so they can
-share one file. `SqliteStore` adds the columns a table another SDK created
-lacks. On a table it creates, the `(source_node_id, monotonic_seq)` index is
-unique, as in the Go and Rust stores; on an existing table without such an
-index it adds a plain one, since older rows may repeat a seq.
+The table is fasten-core's, which every SDK's SQLite store uses, so they
+can share one file.
 
-`node:sqlite` is synchronous. Each call runs to the end before it returns
-and blocks the event loop meanwhile, including while it waits for another
-connection's write lock. That includes the long ones: `allChainRows`
-reads the whole table, `purge` and the stream stores' retention delete in
-one statement, and `ingestReplicated` verifies and stores a whole batch.
-The methods return promises only so the stores have the Postgres stores'
-interface. Where such a wait would hold up requests, use the Postgres
-stores. `node:sqlite` is a release candidate (stability 1.2) from Node
-24.15.0 and experimental before it, where loading it prints a warning; the
-SDK loads it only when a SQLite store is first constructed.
+The calls run on the addon's own threads, off the event loop and libuv's
+thread pool, so a wait for a write lock or a stalled database holds up
+neither requests nor `fs`, `dns` or `crypto` work. A store runs as many
+calls at once as it has connections (one for SQLite, `poolSize` for
+Postgres) and queues the rest.
+
+fasten-core carries its own SQLite. Don't open a store's file with
+`node:sqlite` (or another SQLite library) in the same process while the
+store is open: two SQLite libraries in one process don't see each other's
+locks, and closing the other connection drops the store's, which then
+fails with "disk I/O error" and can corrupt the file. Read it from another
+process, or through the store.
 
 ## Stores from the environment
 
@@ -281,16 +294,19 @@ before connecting, keeping the other parameters in order; `?wal=false`
 turns WAL off on SQLite. A store passed to `init()` wins over the
 environment. Any other scheme (`mysql://`, `postgresql+psycopg://`,
 `file:`), compared in lower case, and libpq's keyword form (`host=db
-dbname=app`, which node-postgres cannot read) are errors, not files, for
+dbname=app`) are errors, not files, for
 every one of the three variables: `init()` throws, naming the scheme but no
 other part of the DSN, and creates nothing.
 
-A bad DSN surfaces in one of two places. A scheme, path or table name
-`init()` cannot use makes `init()` throw. A Postgres DSN that parses but
-cannot connect (a wrong host or password) surfaces on the store's first
-call, which is the first emit or log line: in queue mode the drainer
-retries it and logs `audit_drain_failed`, in raise mode `emit()` rejects,
-and a stream write is counted as failed.
+A bad DSN surfaces in one of two places. A scheme or table name `init()`
+cannot use makes `init()` throw. A store opens on its first call, so a
+SQLite path that cannot be opened (a missing directory, no permission) or
+a Postgres DSN that parses but cannot connect (a wrong host or password)
+surfaces there, which is the first emit or log line: in queue mode the
+drainer retries it and logs `audit_drain_failed`, in raise mode `emit()`
+rejects, and a stream write is counted as failed. To fail at startup
+instead, open the store yourself, `await store.init()`, and pass it to
+`init()`.
 
 A re-init with the same DSN keeps the store it opened; a re-init with
 another DSN, or with a store passed in instead, closes the store it no
@@ -372,8 +388,8 @@ who sent it.
 
 `verifyChain` checks the hash chain over a set of rows and reports the
 first break: an edited, inserted, deleted or reordered row
-([spec §3](../spec/chain-replication.md)). Chains sealed by the Python, Go
-and JS SDKs verify in each of them. Read stored rows with `chainRows(node)`
+([spec §3](../spec/chain-replication.md)). A chain sealed by any SDK
+verifies in every SDK that verifies. Read stored rows with `chainRows(node)`
 or `allChainRows()`: they keep each detail number as the text that was
 hashed, which `query()` does not (`JSON.parse` turns `75.0` into `75`).
 Captured stdout lines can be passed as they are, one string per line.
@@ -388,9 +404,10 @@ if (!result.ok) {
 ```
 
 `ok` covers only what was checked: `sealedRows` rows, and with checkpoints
-`checkpointsChecked` of them that had a row at their seq. It is also true
-when nothing was checked. `verifyChain` throws `ChainError` for a row it
-cannot read. On its own it cannot tell that rows were deleted from the end
+`checkpointsChecked` of them that had a row at their seq. A node with rows
+but no sealed row is a break, unless `partial` is set; `ok` is also true for
+no rows. `verifyChain` runs in fasten-core. It throws
+`ChainError` for a row it cannot read. On its own it cannot tell that rows were deleted from the end
 of a chain, that the start of a chain was deleted (that looks like a
 purge), or that a whole chain was sealed again; checkpoints catch the
 first and the last.
@@ -473,14 +490,11 @@ app.use(apiLogger({ skip: ['/healthz'] }));   // Express; see below for node:htt
   `path`, `status` columns, and the whole row as JSON in `payload`), so any
   SDK reads what another wrote. `table` is required, so api rows cannot land
   in the syslog table. `SqliteStreamStore` from `fasten-sdk/store/stream_sqlite`
-  is the same on `node:sqlite` (synchronous, WAL, file created 0600).
-- `PostgresStreamStore` and `PostgresStore` take a pg `Pool` in place of
-  the DSN, so they can share one; `close()` leaves a pool it was given open.
-  Neither connects until `init()` or its first call, which creates the
-  table. `SqliteStreamStore` opens its file when constructed and creates
-  the table on `init()` or its first call; its methods return promises, as
-  `PostgresStreamStore`'s do, and `busyTimeoutMs` (default 5000) sets how
-  long a write waits for another connection's write lock.
+  is the same on SQLite (WAL, file created 0600).
+- `PostgresStreamStore` and `PostgresStore` take a connection string (a pg
+  `Pool` is refused) and `poolSize` (at most 64). No store opens its
+  database until `init()` or its first call, which creates the table;
+  `close()` waits for calls still running.
 - `persistStreams` (or `FASTEN_PERSIST_STREAMS`) is optional. When set,
   `init()` throws unless it names exactly the streams with a store: a named
   stream without one, or a store not named, is an error.
@@ -587,7 +601,8 @@ front of the reader sees the same path the reader matches.
   that option, when `init({ searchEnabled: true })` was passed or
   `FASTEN_SEARCH_ENABLED` is `1`, `true` or `yes` (an init option of
   `false` does not turn the variable off). It needs `since`, matches case-insensitive
-  substrings of the stored JSON (on SQLite, ASCII letters only), and a
+  substrings of the stored JSON, ignoring case for every letter on SQLite
+  as on PostgreSQL, and a
   stream without a store gets an entry in `errors`. `q=` on `/sys` cannot be combined with filters (400), and
   `/api` refuses `q=` (400).
 - Each response has `completeness` per stream, as in the Python and Go
@@ -601,9 +616,9 @@ front of the reader sees the same path the reader matches.
   tail of `chainRows()`), which read the detail text as stored, so rows
   sealed by any SDK verify; it never verifies `query()` rows, whose numbers
   `JSON.parse` has changed. `chain.verified` is `true` when the sampled
-  sealed rows verify, `false` when they break or the store does not seal
-  (`chain_unavailable`), and `null` when nothing was checked: no rows, no
-  sealed rows in the sample (`reason` says so), no node id, a store with
+  sealed rows verify, `false` when they break, when the sample holds no
+  sealed row, or when the store does not seal (`chain_unavailable`), and
+  `null` when nothing was checked: no rows, no node id, a store with
   neither method, or a failed check (`error`). `sealed_rows` is how many
   were checked, and `breaks` is `null` whenever `verified` is not a
   verdict. `store.reachable` is true only after a call to the store

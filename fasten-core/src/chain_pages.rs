@@ -7,7 +7,8 @@
 //! span are checked with that page; at the end, unless the verify is
 //! partial, the checkpoint range rules (one below the node's oldest row or
 //! above its newest, or a node with no rows) are checked by the same code as
-//! a whole batch. No verify rule is written a second time here.
+//! a whole batch. Only the rule that a node with rows needs a sealed row is
+//! applied here, at the end, since a page may hold none.
 //!
 //! Pages come in `monotonic_seq` order and never split the rows that share a
 //! seq: [`crate::Store::chain_page`] reads them so. The rows must hold one
@@ -15,7 +16,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::chain::{verify_chain_with_checkpoints, ChainRow};
+use crate::chain::{no_sealed_row, verify_chain_with_checkpoints, ChainRow};
 use crate::checkpoint::{checkpoint_break, Checkpoint, CheckpointOptions};
 use crate::error::Error;
 use crate::store::Store;
@@ -134,6 +135,15 @@ impl NodeVerifier {
     /// verify applied unless it is partial.
     pub fn finish(self) -> NodeVerifyResult {
         let mut found = self.found;
+        let mut found_in_chain = self.found_in_chain;
+        // Each page is checked as partial, so a node with no sealed row is
+        // caught here, once its last page is in.
+        if let (false, 0, Some(low)) = (self.partial, self.sealed, &self.lowest) {
+            if found.as_ref().is_none_or(|(at, _)| low.monotonic_seq <= *at) {
+                found = Some((low.monotonic_seq, no_sealed_row(&self.node)));
+                found_in_chain = true;
+            }
+        }
         if !self.partial {
             let ends: Vec<&ChainRow> = self.lowest.iter().chain(self.highest.iter()).collect();
             let (lo, hi) = (ends.first().map(|r| r.monotonic_seq), ends.last().map(|r| r.monotonic_seq));
@@ -156,7 +166,7 @@ impl NodeVerifier {
                 // At one seq a batch reports a chain break before a checkpoint
                 // break, and among checkpoint breaks the one checked first,
                 // which is a range break below the rows.
-                if found.as_ref().is_none_or(|(at, _)| b.seq < *at || (b.seq == *at && !self.found_in_chain)) {
+                if found.as_ref().is_none_or(|(at, _)| b.seq < *at || (b.seq == *at && !found_in_chain)) {
                     found = Some((b.seq, b.reason));
                 }
             }

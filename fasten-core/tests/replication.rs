@@ -93,7 +93,8 @@ impl Drop for TempDb {
 }
 
 /// Each SDK's sealed rows are stored as they were sealed: they verify with
-/// their hashes, and the detail column holds the sender's text.
+/// their hashes, and the detail column holds the sender's detail, its
+/// number tokens as sent and its text unescaped.
 fn check_vectors(store: &dyn Store, raw: &dyn Fn() -> HashMap<String, String>, clear: &dyn Fn()) {
     for batch in vector_batches() {
         clear();
@@ -106,7 +107,7 @@ fn check_vectors(store: &dyn Store, raw: &dyn Fn() -> HashMap<String, String>, c
         for sent in &batch {
             let stored = back.iter().find(|b| b.id == sent.row.id).unwrap();
             assert_eq!(stored.hash, sent.row.hash);
-            assert_eq!(raw[&sent.row.id], sent.row.detail.to_string(), "{}", sent.row.id);
+            assert_eq!(raw[&sent.row.id], fasten_core::chain::stored_json(&sent.row.detail), "{}", sent.row.id);
             assert_eq!(Json::parse(&raw[&sent.row.id]).unwrap(), sent.row.detail);
         }
         // Delivered again: nothing new, nothing refused.
@@ -120,6 +121,16 @@ fn sqlite_ingests_every_sdks_sealed_rows_as_sealed() {
     let store = SqliteStore::open(&db.path(), "audit_log", true).unwrap();
     let clear = || rusqlite::Connection::open(db.path()).unwrap().execute_batch("DELETE FROM audit_log").unwrap();
     check_vectors(&store, &|| db.raw_details(), &clear);
+}
+
+/// A batch may hold only a node's rows below its first sealed row: they are
+/// not stored and are not a break, so the sender is not sent back to them.
+#[test]
+fn a_batch_of_unsealed_rows_alone_is_not_a_break() {
+    let store = SqliteStore::open(":memory:", "audit_log", false).unwrap();
+    let batch: Vec<ReplicatedRow> = [1, 2].iter().map(|&s| ReplicatedRow::from(wire(s, &format!("u-{s}"), "node-1"))).collect();
+    let r = store.ingest_replicated(&batch, None).unwrap();
+    assert_eq!(got(&r), (0, None), "{:?}", r.reason);
 }
 
 /// The checks against stored rows and the local-node rule, on any store.
@@ -294,7 +305,9 @@ mod postgres {
         /// A store on this table whose connection is named after it.
         fn store(&self) -> PostgresStore {
             let sep = if self.dsn.contains('?') { '&' } else { '?' };
-            PostgresStore::connect(&format!("{}{sep}application_name={}", self.dsn, self.name), &self.name).unwrap()
+            // One connection: these tests end it and count it.
+            PostgresStore::connect_pooled(&format!("{}{sep}application_name={}", self.dsn, self.name), &self.name, 1)
+                .unwrap()
         }
 
         /// End the store's connection, as a server restart would.
@@ -410,7 +423,8 @@ mod postgres {
         // The table is created without the timeout: on a busy runner its DDL
         // can take longer than 300ms, and only the insert below is under test.
         drop(PostgresStore::connect(&dsn, &t.name).unwrap());
-        let store = PostgresStore::connect(&timed, &t.name).unwrap();
+        // One connection, so the same one is checked before and after.
+        let store = PostgresStore::connect_pooled(&timed, &t.name, 1).unwrap();
         // Advisory locks are shared by the whole database, so this test locks a
         // node no other test uses: under its timeout, another test's lock on the
         // same node would fail an insert that should succeed.

@@ -9,8 +9,9 @@ import { join } from 'node:path';
 import {
     Checkpoint, FileCheckpointSink, HttpCheckpointSink, PartialLastLineError,
     checkpointsSince, loadCheckpoints, publishCheckpoints, takeCheckpoints,
-    seal, verifyChain, GENESIS,
+    verifyChain, GENESIS,
 } from '../src/index.js';
+import { sealRow as seal } from '../src/chain.js';
 
 const HASH = 'ab'.repeat(32);
 const AT = '2026-06-15T11:00:00.000000Z';
@@ -218,7 +219,9 @@ describe('publishing from a store', () => {
         assert.equal(new Set(published.map((c) => c.anchored_at)).size, 1);
         const checkpoints = await loadCheckpoints(path);
         assert.deepEqual(checkpoints, published);
-        assert.ok(verifyChain(rows, { checkpoints }).ok);
+        // node-x holds no sealed row, so it is the one node that breaks.
+        assert.equal(verifyChain(rows, { checkpoints }).firstBreakNode, 'node-x');
+        assert.ok(verifyChain(rows.filter((r) => r.source_node_id !== 'node-x'), { checkpoints }).ok);
         const cut = rows.filter((r) => r.id !== 'evt-node-\ue000-3');
         const res = verifyChain(cut, { checkpoints });
         assert.equal(res.reason, "node 'node-\ue000': chain ends at seq 2 before checkpoint at seq 3");

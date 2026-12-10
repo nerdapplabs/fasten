@@ -18,8 +18,6 @@ std::vector<fasten::Row> stored;
 
 void reset_state() {
     fasten_registry_clear();
-    auto& g = fasten::detail_::globals();
-    g.registry.clear();
     std::lock_guard<std::mutex> lk(mu);
     stored.clear();
 }
@@ -55,7 +53,7 @@ fasten::Row emit_and_store(const std::string& tenant, const std::string& strateg
             {"expr",          "a}b"},
             {"other",         "ok"},
         }));
-    assert(fasten::flush());
+    { bool flushed = fasten::flush(); assert(flushed); (void)flushed; }
     std::lock_guard<std::mutex> lk(mu);
     assert(stored.size() == 1);
     return stored[0];

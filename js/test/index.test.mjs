@@ -176,7 +176,7 @@ describe('register', () => {
         const m = metaOf('P1_23_PII_NO_RETENTION');
         assert.equal(m.retentionClass, 'short');
         assert.ok(
-            warnings.some(w => /piiInDetail=true/.test(w) && /forced to SHORT/.test(w)),
+            warnings.some(w => /P1_23_PII_NO_RETENTION has pii_in_detail=True/.test(w) && /forced to SHORT \(was MEDIUM\)/.test(w)),
             `expected PII force-SHORT warn; got: ${JSON.stringify(warnings)}`,
         );
     });
@@ -544,10 +544,10 @@ describe('log', () => {
     });
 });
 
-test('emit keeps a null detail as null', () => {
+test('emit stores a null detail as {}', () => {
     initTestSDK();
     const row = emit({ code: 'USER_CREATED', target: 'u', detail: null });
-    assert.equal(row.detail, null);
+    assert.deepEqual(row.detail, {});
 });
 
 test('emit still rejects a detail that is not JSON', () => {

@@ -15,8 +15,9 @@ use crate::{
 
 use super::{
     at_seq_sql, chain_row, chain_tips_sql, check_originated, column_seq, non_empty, purge_cutoff, purge_sql,
-    sealed_at, sealed_columns, seq_taken, stored_seq, tip_sql, wire_ts, Outcome, RedactGate, RedactionCandidates, Store,
-    missing_required, select_list, CHAIN_COLUMNS, SELECT_COLUMNS,
+    sealed_at, sealed_columns, seq_taken, stored_seq, tip_sql, where_of, detail_column, rendered_detail, wire_row, AuditQuery, AuditSearch, Outcome,
+    RedactGate, RedactionCandidates, Source, Store, added_columns, audit_indexes, audit_table_sql, missing_required,
+    object_name, select_list, SELECT_COLUMNS,
 };
 
 // The live connection and its prepared INSERT. When the connection is lost,
@@ -32,14 +33,37 @@ struct Inner {
 
 impl Inner {
     fn connect(dsn: &str, insert_sql: &str, readonly: bool) -> Result<Self, Error> {
-        let mut client = connect_client(dsn)?;
         if readonly {
-            client.batch_execute("SET default_transaction_read_only = on")?;
-            return Ok(Self { client, stmt: None });
+            return Ok(Self { client: connect_readonly_client(dsn)?, stmt: None });
         }
+        let mut client = connect_client(dsn)?;
         let stmt = client.prepare(insert_sql)?;
         Ok(Self { client, stmt: Some(stmt) })
     }
+}
+
+/// A client whose session refuses writes, for a read-only store.
+pub(crate) fn connect_readonly_client(dsn: &str) -> Result<pg::Client, Error> {
+    let mut client = connect_client(dsn)?;
+    client.batch_execute("SET default_transaction_read_only = on")?;
+    Ok(client)
+}
+
+/// A failed reconnect, reported by kind and SQLSTATE only: the driver's
+/// message can name the role or the user. The first connect, when a store opens, reports the
+/// driver's message, so a misconfigured DSN says what is wrong.
+pub(crate) fn reconnect_failed(e: &Error) -> Error {
+    let kind = match e {
+        // The SQLSTATE names no one and says what failed: 53300 for too
+        // many clients, 28000 or 28P01 for a refused login.
+        Error::Postgres(pg) => match pg.code() {
+            Some(code) => format!("postgres {}", code.code()),
+            None => "postgres".to_owned(),
+        },
+        Error::TlsUnavailable(_) | Error::TlsConnector(_) => "tls".to_owned(),
+        _ => "store".to_owned(),
+    };
+    Error::Store(format!("cannot connect again ({kind})"))
 }
 
 /// Whether `e` means the connection is gone, so a new one can help, as the
@@ -120,7 +144,7 @@ fn parse_dsn(dsn: &str) -> Result<pg::Config, Error> {
 /// - `verify-ca` uses TLS and checks the certificate but not the host name;
 /// - `disable` uses plaintext.
 ///
-/// `verify-full` is strict in every SDK; libpq's `require` (Python, C++)
+/// `verify-full` is strict in every SDK; libpq's `require` (and Go's lib/pq)
 /// does not check the certificate.
 ///
 /// Without the feature, connects with `NoTls` and refuses a DSN that asks for
@@ -262,9 +286,102 @@ mod tls_tests {
     }
 }
 
+/// Connections a store opens at most when no size is given: one is opened
+/// at connect, the rest when calls overlap.
+pub const DEFAULT_POOL_SIZE: usize = 4;
+
+/// The largest pool size a store takes: the pool's slots are allocated at
+/// connect, and a typo of a huge number would abort the process on the
+/// allocation.
+pub const MAX_POOL_SIZE: usize = 64;
+
+/// `pool_size` refused when 0 or above [`MAX_POOL_SIZE`], before anything
+/// connects, with the message an open's options JSON gets for it.
+pub(crate) fn check_pool_size(pool_size: usize) -> Result<(), Error> {
+    if pool_size == 0 || pool_size > MAX_POOL_SIZE {
+        return Err(Error::BadOption(format!("pool_size must be 1 to {MAX_POOL_SIZE}")));
+    }
+    Ok(())
+}
+
+/// A store's connections: `size` slots, each connected when first used. A
+/// call takes a free slot, or waits for one; a slot holds `None` until it
+/// connects, and again after its connection is found lost.
+pub(crate) struct Pool<T> {
+    slots: Vec<Mutex<Option<T>>>,
+    next: std::sync::atomic::AtomicUsize,
+}
+
+impl<T> Pool<T> {
+    /// A pool of `size` slots (at least one), the first holding `first`.
+    pub(crate) fn new(size: usize, first: T) -> Self {
+        let mut slots: Vec<Mutex<Option<T>>> = (0..size.max(1)).map(|_| Mutex::new(None)).collect();
+        slots[0] = Mutex::new(Some(first));
+        Self { slots, next: std::sync::atomic::AtomicUsize::new(0) }
+    }
+
+    /// A free slot holding a connection; else a free empty one, so a new
+    /// connection is opened only when every connected slot is busy; else the
+    /// next slot in turn, once it is free.
+    pub(crate) fn checkout(&self) -> std::sync::MutexGuard<'_, Option<T>> {
+        let mut empty = None;
+        for s in &self.slots {
+            let slot = match s.try_lock() {
+                Ok(slot) => slot,
+                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => continue,
+            };
+            if slot.is_some() {
+                return slot;
+            }
+            if empty.is_none() {
+                empty = Some(slot);
+            }
+        }
+        if let Some(slot) = empty {
+            return slot;
+        }
+        let i = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % self.slots.len();
+        self.slots[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A slot holding a connection `healthy` accepts: the next free slot's
+    /// own, or a new one from `connect`. When a new one cannot be opened (the
+    /// server is at its connection limit, say) another slot's connection is
+    /// taken instead, waiting for it while it is busy, and only a store with
+    /// none fails.
+    pub(crate) fn take(
+        &self,
+        healthy: impl Fn(&mut T) -> bool,
+        connect: impl FnOnce() -> Result<T, Error>,
+    ) -> Result<std::sync::MutexGuard<'_, Option<T>>, Error> {
+        let mut slot = self.checkout();
+        if slot.as_mut().is_some_and(&healthy) {
+            return Ok(slot);
+        }
+        *slot = None;
+        match connect() {
+            Ok(c) => {
+                *slot = Some(c);
+                Ok(slot)
+            }
+            Err(e) => {
+                drop(slot);
+                for s in &self.slots {
+                    let mut other = s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if other.as_mut().is_some_and(&healthy) {
+                        return Ok(other);
+                    }
+                }
+                Err(e)
+            }
+        }
+    }
+}
+
 /// How long a call that must run once waits to learn whether an idle
 /// connection still works.
-const VALID_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const VALID_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Which time columns are TIMESTAMPTZ, as in Go's own tables, rather than
 /// the TEXT the other stores declare.
@@ -275,7 +392,7 @@ struct TzColumns {
 }
 
 pub struct PostgresStore {
-    inner: Mutex<Inner>,
+    pool: Pool<Inner>,
     table: String,
     bare: String,          // bare name used for index identifiers
     dsn: String,           // retained for reconnect
@@ -312,7 +429,15 @@ impl PostgresStore {
     ///           (`"audit.audit_log"`).  Both parts must match
     ///           `[A-Za-z_][A-Za-z0-9_]*`.
     pub fn connect(dsn: &str, table: &str) -> Result<Self, Error> {
+        Self::connect_pooled(dsn, table, DEFAULT_POOL_SIZE)
+    }
+
+    /// [`PostgresStore::connect`], with at most `pool_size` connections, 1
+    /// to [`MAX_POOL_SIZE`] (any other size is `Error::BadOption`): calls
+    /// that overlap run on their own connections.
+    pub fn connect_pooled(dsn: &str, table: &str, pool_size: usize) -> Result<Self, Error> {
         validate_table_name(table)?;
+        check_pool_size(pool_size)?;
 
         let (schema, bare) = split_table(table);
 
@@ -322,7 +447,7 @@ impl PostgresStore {
         let types = column_types(&mut client, bare, schema)?;
         let insert_sql = build_insert_sql(table, &types);
         let stmt = client.prepare(&insert_sql)?;
-        Ok(Self::new(Inner { client, stmt: Some(stmt) }, table, dsn, insert_sql, false, &types))
+        Ok(Self::new(Inner { client, stmt: Some(stmt) }, table, dsn, insert_sql, false, &types, pool_size))
     }
 
     /// Connect to an existing audit table read-only: nothing is created or
@@ -340,41 +465,28 @@ impl PostgresStore {
         let insert_sql = build_insert_sql(table, &[]);
         let inner = Inner::connect(dsn, &insert_sql, true)?;
         let mut client = inner.client;
-        let info = column_info(&mut client, bare, schema)?;
-        if info.iter().all(|(_, _, readable)| !readable) {
-            // Missing, or not granted at all: let Postgres say which.
-            let why = match client.batch_execute(&format!("SELECT 1 FROM {table} LIMIT 0")) {
-                Err(e) if e.code() == Some(&pg::error::SqlState::UNDEFINED_TABLE) => "does not exist".to_owned(),
-                Err(e) => format!("cannot be read: {}", e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_owned())),
-                Ok(()) => "has no columns this role can see".to_owned(),
-            };
-            return Err(Error::Store(format!("table {table} {why}")));
-        }
         // An audit column the role cannot read would be read as missing: a
         // sealed table would verify with nothing sealed.
-        let unreadable: Vec<&str> = info
-            .iter()
-            .filter(|(n, _, readable)| !readable && SELECT_COLUMNS.split(',').any(|c| c == n))
-            .map(|(n, _, _)| n.as_str())
-            .collect();
-        if !unreadable.is_empty() {
-            return Err(Error::Store(format!(
-                "this role cannot read column {} of {table}; grant SELECT on the whole table",
-                unreadable.join(", ")
-            )));
-        }
-        let types: Vec<(String, String)> = info.into_iter().map(|(n, t, _)| (n, t)).collect();
-        let addable: Vec<_> = ROW_COLUMNS.into_iter().chain(CHAIN_COLUMNS).collect();
+        let types = readable_columns(&mut client, table, bare, schema, |n| SELECT_COLUMNS.split(',').any(|c| c == n))?;
+        let addable = added_columns(true);
         let missing = missing_required(&addable, |c| types.iter().any(|(n, _)| n == c));
         if !missing.is_empty() {
             return Err(Error::Store(format!("{table} is not an audit table: no {}", missing.join(", "))));
         }
-        Ok(Self::new(Inner { client, stmt: None }, table, dsn, insert_sql, true, &types))
+        Ok(Self::new(Inner { client, stmt: None }, table, dsn, insert_sql, true, &types, DEFAULT_POOL_SIZE))
     }
 
-    fn new(inner: Inner, table: &str, dsn: &str, insert_sql: String, readonly: bool, types: &[(String, String)]) -> Self {
+    fn new(
+        inner: Inner,
+        table: &str,
+        dsn: &str,
+        insert_sql: String,
+        readonly: bool,
+        types: &[(String, String)],
+        pool_size: usize,
+    ) -> Self {
         let tz = |col: &str| is_tz(types, col);
-        let addable: Vec<_> = ROW_COLUMNS.into_iter().chain(CHAIN_COLUMNS).collect();
+        let addable = added_columns(true);
         let columns = select_list(
             &addable,
             |c| types.iter().any(|(n, _)| n == c),
@@ -385,7 +497,7 @@ impl PostgresStore {
         );
         let (_, bare) = split_table(table);
         Self {
-            inner: Mutex::new(inner),
+            pool: Pool::new(pool_size, inner),
             table: table.to_owned(),
             bare: bare.to_owned(),
             dsn: dsn.to_owned(),
@@ -426,17 +538,26 @@ impl PostgresStore {
     where
         F: Fn(&mut Inner) -> Result<R, Error>,
     {
-        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.client.is_closed() {
-            *guard = Inner::connect(&self.dsn, &self.insert_sql, self.readonly)?;
+        let mut slot = self.pool.take(
+            |i| !i.client.is_closed(),
+            || Inner::connect(&self.dsn, &self.insert_sql, self.readonly).map_err(|e| reconnect_failed(&e)),
+        )?;
+        let Some(inner) = slot.as_mut() else {
+            return Err(Error::Store("no connection".into()));
+        };
+        let r = f(inner);
+        if !matches!(&r, Err(Error::Postgres(e)) if connection_lost(e) || inner.client.is_closed()) {
+            return r;
         }
-        match f(&mut guard) {
-            Err(Error::Postgres(ref e)) if connection_lost(e) || guard.client.is_closed() => {
-                *guard = Inner::connect(&self.dsn, &self.insert_sql, self.readonly)?;
-                f(&mut guard)
-            }
-            other => other,
+        *slot = None;
+        let inner = slot.insert(Inner::connect(&self.dsn, &self.insert_sql, self.readonly).map_err(|e| reconnect_failed(&e))?);
+        let r = f(inner);
+        // Lost again: the next call starts on a new connection, not on one
+        // the client has yet to find closed.
+        if matches!(&r, Err(Error::Postgres(e)) if connection_lost(e) || inner.client.is_closed()) {
+            *slot = None;
         }
+        r
     }
 
     /// Run `f` once on the live connection, replacing a connection that
@@ -447,44 +568,35 @@ impl PostgresStore {
     where
         F: FnOnce(&mut Inner) -> Result<R, Error>,
     {
-        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.client.is_closed() || guard.client.is_valid(VALID_TIMEOUT).is_err() {
-            *guard = Inner::connect(&self.dsn, &self.insert_sql, self.readonly)?;
-        }
-        match f(&mut guard) {
-            Err(Error::Postgres(ref e)) if connection_lost(e) || guard.client.is_closed() => Err(Error::Store(format!(
+        let mut slot = self.pool.take(
+            |i| !i.client.is_closed() && i.client.is_valid(VALID_TIMEOUT).is_ok(),
+            || Inner::connect(&self.dsn, &self.insert_sql, self.readonly).map_err(|e| reconnect_failed(&e)),
+        )?;
+        let Some(inner) = slot.as_mut() else {
+            return Err(Error::Store(format!("{what}: no connection")));
+        };
+        let r = f(inner);
+        if matches!(&r, Err(Error::Postgres(e)) if connection_lost(e) || inner.client.is_closed()) {
+            *slot = None;
+            return Err(Error::Store(format!(
                 "{what}: the connection was lost while it ran, so its outcome is unknown; run it again"
-            ))),
-            other => other,
+            )));
         }
+        r
     }
 
     /// Write `row`, with `detail` as the text of its detail column or, when
     /// `None`, `row.detail` as `serde_json` renders it. A stored id is left
     /// as it is.
     fn put(&self, row: &Row, detail: Option<&str>) -> Result<Outcome, Error> {
-        // A TIMESTAMPTZ column holds the instant, so the row is written in
-        // the wire form it reads back in, and is sealed over that form.
-        let in_columns;
-        let row = if self.tz.timestamp || self.tz.shipped_at {
-            let mut r = row.clone();
-            if self.tz.timestamp {
-                r.timestamp = wire_ts(&r.id, "timestamp", &r.timestamp)?;
-            }
-            if self.tz.shipped_at {
-                r.shipped_at = r.shipped_at.as_deref().map(|s| wire_ts(&r.id, "shipped_at", s)).transpose()?;
-            }
-            in_columns = r;
-            &in_columns
-        } else {
-            row
-        };
+        let row = &wire_row(row)?;
+        let given = detail;
         let cols = &self.columns;
         let rendered;
         let detail = if let Some(text) = detail {
             text
         } else {
-            rendered = serde_json::to_string(&row.detail)?;
+            rendered = rendered_detail(row)?;
             &rendered
         };
         let bare = self.bare.as_str();
@@ -520,7 +632,7 @@ impl PostgresStore {
                     Some(r) => Some(r.try_get(0)?),
                     None => None,
                 };
-                sealed_at(row, seq, tip.as_deref().unwrap_or(crate::chain::GENESIS))?
+                sealed_at(row, seq, tip.as_deref().unwrap_or(crate::chain::GENESIS), given)?
             } else {
                 // A table the Python store created, or one from before the
                 // UNIQUE constraint, does not stop a second row at this seq.
@@ -532,9 +644,11 @@ impl PostgresStore {
             };
             let written = execute_insert(&mut tx, stmt, &stored, column_seq(&stored)?, detail, bare)?;
             if written == 0 {
-                // The id was stored under another node's lock meanwhile.
+                // The id was stored under another node's lock meanwhile; or,
+                // with no row under it, the database dropped the insert (a
+                // trigger, say), and sending it again is dropped too.
                 let held = held_row(&mut tx, &held_sql, &row.id)?
-                    .ok_or_else(|| Error::Store(format!("row {}: not inserted and not stored", row.id)))?;
+                    .ok_or_else(|| Error::RowRejected(format!("row {}: not inserted and not stored", row.id)))?;
                 tx.commit()?;
                 return Ok(held);
             }
@@ -543,8 +657,31 @@ impl PostgresStore {
         })
     }
 
+    /// A time bound as a TIMESTAMPTZ column compares it: a canonical UTC
+    /// time, since Postgres would read a bound without a zone in the
+    /// session's zone. Text that is not a time is left for Postgres to
+    /// refuse; a TEXT column compares the bound as given.
+    fn utc_bound(&self, bound: &str) -> String {
+        if self.tz.timestamp { purge_cutoff(bound).unwrap_or_else(|_| bound.to_string()) } else { bound.to_string() }
+    }
+
+    fn utc_bounds(&self, q: &AuditQuery) -> AuditQuery {
+        let bound = |b: &Option<String>| b.as_deref().filter(|s| !s.is_empty()).map(|s| self.utc_bound(s));
+        AuditQuery { since: bound(&q.since), until: bound(&q.until), ..q.clone() }
+    }
+
+    /// Chain rows from a statement over this table's select list.
+    fn chain_read(&self, sql: &str, values: &[Box<dyn ToSql + Sync>]) -> Result<Vec<ReplicatedRow>, Error> {
+        let refs: Vec<&(dyn ToSql + Sync)> = values.iter().map(AsRef::as_ref).collect();
+        let rows = self.with_reconnect(|inner| Ok(inner.client.query(sql, &refs)?))?;
+        rows.iter().map(flagged_from_pg).collect()
+    }
+
     /// The rows matching `filter`, ordered by `order`.
     fn select(&self, filter: &Filter, order: &str) -> Result<Vec<pg::Row>, Error> {
+        if filter_holds_nul(filter) {
+            return Ok(Vec::new());
+        }
         let (sql, all_params) = self.select_sql(filter, order)?;
         let params_refs: Vec<&(dyn ToSql + Sync)> =
             all_params.iter().map(AsRef::as_ref).collect();
@@ -584,12 +721,137 @@ impl PostgresStore {
 }
 
 impl Store for PostgresStore {
+    fn read_rows(&self, q: &AuditQuery) -> Result<Vec<ReplicatedRow>, Error> {
+        let q = &self.utc_bounds(q);
+        let (mut conds, params) = q.conditions("source_node_id", |n| self.ts_param(n), |n| format!("${n}"));
+        if holds_nul(params.iter().map(String::as_str)) {
+            return Ok(Vec::new());
+        }
+        let mut values: Vec<Box<dyn ToSql + Sync>> = params.into_iter().map(|p| Box::new(p) as Box<dyn ToSql + Sync>).collect();
+        if q.after_seq > 0 {
+            values.push(Box::new(i64::try_from(q.after_seq).unwrap_or(i64::MAX)));
+            conds.push(format!("monotonic_seq < ${}", values.len()));
+        }
+        // LIMIT and OFFSET are integers, so writing them into the SQL is safe.
+        let sql = format!(
+            "SELECT {} FROM {} {} ORDER BY timestamp DESC, monotonic_seq DESC LIMIT {} OFFSET {}",
+            self.columns,
+            self.table,
+            where_of(&conds),
+            q.sql_limit(),
+            i64::try_from(q.offset).unwrap_or(i64::MAX)
+        );
+        self.chain_read(&sql, &values)
+    }
+
+    fn count_rows(&self, q: &AuditQuery) -> Result<u64, Error> {
+        let q = &self.utc_bounds(q);
+        let (conds, params) = q.conditions("source_node_id", |n| self.ts_param(n), |n| format!("${n}"));
+        if holds_nul(params.iter().map(String::as_str)) {
+            return Ok(0);
+        }
+        let sql = format!("SELECT COUNT(*) FROM {} {}", self.table, where_of(&conds));
+        let refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
+        let n: i64 = self.with_reconnect(|inner| Ok(inner.client.query_one(sql.as_str(), &refs)?.try_get(0)?))?;
+        Ok(n.unsigned_abs())
+    }
+
+    fn search_rows(&self, s: &AuditSearch) -> Result<Vec<ReplicatedRow>, Error> {
+        if super::term_matches_nothing(&s.q) || holds_nul([s.since.as_str()].into_iter().chain(s.until.as_deref()).chain(s.tenant_id.as_deref())) {
+            return Ok(Vec::new());
+        }
+        // A TIMESTAMPTZ column is never NULL-coalesced to text.
+        let ts = if self.tz.timestamp { "timestamp" } else { "COALESCE(timestamp, '')" };
+        // E'\\' is one backslash whatever standard_conforming_strings says.
+        let mut conds = vec!["detail ILIKE $1 ESCAPE E'\\\\'".to_string()];
+        let mut values: Vec<Box<dyn ToSql + Sync>> = vec![Box::new(super::stream::like_pattern(&s.q))];
+        // An empty since is no lower bound: cast to TIMESTAMPTZ it is an error.
+        if !s.since.is_empty() {
+            values.push(Box::new(self.utc_bound(&s.since)));
+            conds.push(format!("{ts} >= {}", self.ts_param(values.len())));
+        }
+        if let Some(u) = s.until.as_deref().filter(|u| !u.is_empty()) {
+            values.push(Box::new(self.utc_bound(u)));
+            conds.push(format!("{ts} <= {}", self.ts_param(values.len())));
+        }
+        if let Some(t) = &s.tenant_id {
+            values.push(Box::new(t.clone()));
+            conds.push(format!("tenant_id = ${}", values.len()));
+        }
+        let sql = format!(
+            "SELECT {} FROM {} {} ORDER BY timestamp DESC, monotonic_seq DESC LIMIT {}",
+            self.columns,
+            self.table,
+            where_of(&conds),
+            s.sql_limit()
+        );
+        self.chain_read(&sql, &values)
+    }
+
+    fn sources(&self, since: Option<&str>, until: Option<&str>) -> Result<Vec<Source>, Error> {
+        let q = self.utc_bounds(&AuditQuery { since: since.map(str::to_string), until: until.map(str::to_string), ..Default::default() });
+        let (conds, params) = q.conditions("source_node_id", |n| self.ts_param(n), |n| format!("${n}"));
+        if holds_nul(params.iter().map(String::as_str)) {
+            return Ok(Vec::new());
+        }
+        let (first, last) = if self.tz.timestamp {
+            (
+                format!("to_char(MIN(timestamp) AT TIME ZONE 'UTC', '{CANONICAL_TS}')"),
+                format!("to_char(MAX(timestamp) AT TIME ZONE 'UTC', '{CANONICAL_TS}')"),
+            )
+        } else {
+            ("MIN(timestamp)".to_string(), "MAX(timestamp)".to_string())
+        };
+        let sql = format!(
+            "SELECT source_node_id, service_id, tenant_id, COUNT(*) AS n, {first}, {last} FROM {} {} \
+             GROUP BY source_node_id, service_id, tenant_id ORDER BY n DESC, source_node_id, service_id",
+            self.table,
+            where_of(&conds)
+        );
+        let refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
+        let rows = self.with_reconnect(|inner| Ok(inner.client.query(sql.as_str(), &refs)?))?;
+        rows.iter()
+            .map(|r| {
+                Ok(Source {
+                    source_node_id: r.try_get(0)?,
+                    service_id: r.try_get(1)?,
+                    tenant_id: r.try_get(2)?,
+                    rows: r.try_get::<_, i64>(3)?.unsigned_abs(),
+                    first_seen: r.try_get(4)?,
+                    last_seen: r.try_get(5)?,
+                })
+            })
+            .collect()
+    }
+
+    fn chain_tail(&self, source_node_id: &str, limit: u32) -> Result<Vec<ReplicatedRow>, Error> {
+        if holds_nul([source_node_id]) {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT {} FROM {} WHERE source_node_id = $1 ORDER BY monotonic_seq DESC LIMIT {limit}",
+            self.columns, self.table
+        );
+        let mut rows = self.chain_read(&sql, &[Box::new(source_node_id.to_string()) as Box<dyn ToSql + Sync>])?;
+        rows.reverse();
+        Ok(rows)
+    }
+
     fn insert(&self, row: &Row) -> Result<(), Error> {
         self.put(row, None).map(|_| ())
     }
 
+    fn insert_text(&self, row: &Row, detail: &str) -> Result<(), Error> {
+        self.put(row, Some(&detail_column(row, detail)?)).map(|_| ())
+    }
+
     fn insert_stored(&self, row: &Row) -> Result<Row, Error> {
-        self.put(row, None)?.stored(row)
+        self.put(row, None)?.stored(&wire_row(row)?)
+    }
+
+    fn insert_stored_text(&self, row: &Row, detail: &str) -> Result<(Row, String), Error> {
+        let detail = detail_column(row, detail)?;
+        self.put(row, Some(&detail))?.stored_text(&wire_row(row)?, &detail)
     }
 
     fn insert_sealed(&self, row: &ChainRow, pii_in_detail: bool) -> Result<(), Error> {
@@ -679,6 +941,9 @@ impl Store for PostgresStore {
     }
 
     fn count(&self, filter: &Filter) -> Result<u64, Error> {
+        if filter_holds_nul(filter) {
+            return Ok(0);
+        }
         let (where_clause, all_params) = build_filter_where(filter, self.tz.timestamp)?;
         let sql = format!("SELECT COUNT(*) FROM {}{}", self.table, where_clause);
         let params_refs: Vec<&(dyn ToSql + Sync)> =
@@ -731,13 +996,7 @@ impl Store for PostgresStore {
             );
             self.with_reconnect(|inner| Ok(inner.client.query(sql.as_str(), &[&limit])?))?
         };
-        rows.iter()
-            .map(|r| {
-                let row = row_from_pg(r)?;
-                let detail: String = column(r, 18, &format!("row {}", row.id))?;
-                Ok(ReplicatedRow { row: chain_row(&row, &detail)?, pii_in_detail: row.pii_in_detail })
-            })
-            .collect()
+        rows.iter().map(flagged_from_pg).collect()
     }
 
     fn ingest_replicated(&self, rows: &[ReplicatedRow], local_node_id: Option<&str>) -> Result<IngestResult, Error> {
@@ -895,7 +1154,7 @@ impl Store for PostgresStore {
 fn seq_clash(e: pg::Error, bare: &str) -> Error {
     let clash = e.as_db_error().is_some_and(|db| {
         *db.code() == pg::error::SqlState::UNIQUE_VIOLATION
-            && db.constraint().is_some_and(|c| c.eq_ignore_ascii_case(&format!("uq_{bare}_node_seq")))
+            && db.constraint().is_some_and(|c| c.eq_ignore_ascii_case(&object_name("uq", bare, "node_seq", true)))
     });
     if clash {
         Error::SeqClash(e.to_string())
@@ -967,6 +1226,12 @@ fn execute_insert(
     detail_str: &str,
     bare: &str,
 ) -> Result<u64, Error> {
+    if let Some(field) = nul_field(row) {
+        return Err(Error::RowRejected(format!(
+            "row {}: {field} holds a NUL byte, which PostgreSQL text cannot store",
+            row.id
+        )));
+    }
     let pii: i16 = i16::from(row.pii_in_detail);
     let tenant: Option<&str> = row.tenant_id.as_deref();
     let shipped: Option<&str> = row.shipped_at.as_deref();
@@ -1037,41 +1302,7 @@ fn migrate(
         pg_exec(client, &format!("CREATE SCHEMA IF NOT EXISTS {s}"))?;
     }
 
-    let chain = CHAIN_COLUMNS.iter().fold(String::new(), |mut s, (name, def)| {
-        let _ = write!(s, "{name} {def},\n                ");
-        s
-    });
-    pg_exec(
-        client,
-        &format!(
-            "CREATE TABLE IF NOT EXISTS {table} (
-                id              TEXT        NOT NULL,
-                wire_version    TEXT        NOT NULL DEFAULT '1',
-                origin_id       TEXT        NOT NULL,
-                monotonic_seq   BIGINT      NOT NULL DEFAULT 0,
-                timestamp       TEXT        NOT NULL,
-                code            TEXT        NOT NULL,
-                action          TEXT        NOT NULL DEFAULT '',
-                severity        TEXT        NOT NULL DEFAULT 'info',
-                service_id      TEXT        NOT NULL DEFAULT '',
-                source_node_id  TEXT        NOT NULL DEFAULT '',
-                tenant_id       TEXT,
-                actor           TEXT        NOT NULL DEFAULT '',
-                actor_kind      TEXT        NOT NULL DEFAULT '',
-                target          TEXT        NOT NULL DEFAULT '',
-                category        TEXT        NOT NULL DEFAULT '',
-                domain          TEXT        NOT NULL DEFAULT '',
-                method          TEXT        NOT NULL DEFAULT '',
-                request_id      TEXT        NOT NULL DEFAULT '',
-                detail          TEXT        NOT NULL DEFAULT '{{}}',
-                pii_in_detail   SMALLINT    NOT NULL DEFAULT 0,
-                shipped_at      TEXT,
-                {chain}PRIMARY KEY (id),
-                -- The Go store declares the same constraint under this name.
-                CONSTRAINT uq_{bare}_node_seq UNIQUE (source_node_id, monotonic_seq)
-            )"
-        ),
-    )?;
+    pg_exec(client, &audit_table_sql(table, bare, true))?;
 
     let missing = schema_missing(client, bare, schema)?;
     // A table an older fasten-core created has no chain columns, and one the
@@ -1082,13 +1313,8 @@ fn migrate(
         pg_exec(client, &format!("ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {name} {def}"))?;
     }
 
-    for sql in &[
-        format!("CREATE INDEX IF NOT EXISTS idx_{bare}_req  ON {table} (request_id)"),
-        format!("CREATE INDEX IF NOT EXISTS idx_{bare}_code ON {table} (code)"),
-        format!("CREATE INDEX IF NOT EXISTS idx_{bare}_ts   ON {table} (timestamp)"),
-        format!("CREATE INDEX IF NOT EXISTS idx_{bare}_svc  ON {table} (service_id)"),
-    ] {
-        pg_exec(client, sql)?;
+    for (_, sql) in audit_indexes(table, bare, missing.pii_index, true) {
+        pg_exec(client, &sql)?;
     }
 
     // A table created before the UNIQUE constraint has no node-seq index and
@@ -1097,8 +1323,8 @@ fn migrate(
         pg_exec(
             client,
             &format!(
-                "CREATE INDEX IF NOT EXISTS idx_{bare}_node_seq \
-                 ON {table} (source_node_id, monotonic_seq)"
+                "CREATE INDEX IF NOT EXISTS {} ON {table} (source_node_id, monotonic_seq)",
+                object_name("idx", bare, "node_seq", true)
             ),
         )?;
     }
@@ -1134,6 +1360,37 @@ fn column_info(
         &[&schema.map(str::to_lowercase), &bare.to_lowercase()],
     )?;
     Ok(rows.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect())
+}
+
+/// The columns of an existing `table` and their types, for a read-only
+/// store. A missing table, one this role may read no column of, and one
+/// with a `needed` column the role may not read are errors.
+pub(crate) fn readable_columns(
+    client: &mut pg::Client,
+    table: &str,
+    bare: &str,
+    schema: Option<&str>,
+    needed: impl Fn(&str) -> bool,
+) -> Result<Vec<(String, String)>, Error> {
+    let info = column_info(client, bare, schema)?;
+    if info.iter().all(|(_, _, readable)| !readable) {
+        // Missing, or not granted at all: let Postgres say which.
+        let why = match client.batch_execute(&format!("SELECT 1 FROM {table} LIMIT 0")) {
+            Err(e) if e.code() == Some(&pg::error::SqlState::UNDEFINED_TABLE) => "does not exist".to_owned(),
+            Err(e) => format!("cannot be read: {}", e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_owned())),
+            Ok(()) => "has no columns this role can see".to_owned(),
+        };
+        return Err(Error::Store(format!("table {table} {why}")));
+    }
+    let unreadable: Vec<&str> =
+        info.iter().filter(|(n, _, readable)| !readable && needed(n)).map(|(n, _, _)| n.as_str()).collect();
+    if !unreadable.is_empty() {
+        return Err(Error::Store(format!(
+            "this role cannot read column {} of {table}; grant SELECT on the whole table",
+            unreadable.join(", ")
+        )));
+    }
+    Ok(info.into_iter().map(|(n, t, _)| (n, t)).collect())
 }
 
 /// Refuse a TIMESTAMPTZ `timestamp` that keeps fewer than 6 fractional
@@ -1182,14 +1439,19 @@ fn column_types(
 /// `to_char` pattern for the canonical timestamp (spec 4.3).
 const CANONICAL_TS: &str = "YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"";
 
+/// Indexes `migrate` creates whenever it runs but does not run for: a table
+/// an older core, Rust or C++ created lacks only these, and building them
+/// would need a role that may create in the schema, and would hold off every
+/// writer while it ran.
+const OPTIONAL_INDEXES: [&str; 2] = ["unshipped", "pii"];
+
 /// Row columns a table the Python store created lacks. `migrate` adds them
 /// with the chain columns.
-const ROW_COLUMNS: [(&str, &str); 2] =
-    [("wire_version", "TEXT NOT NULL DEFAULT '1'"), ("pii_in_detail", "SMALLINT NOT NULL DEFAULT 0")];
-
 struct Missing {
     indexes: bool,
     node_seq_index: bool,
+    /// Whether `pii_in_detail` can take its partial index.
+    pii_index: bool,
     columns: Vec<(&'static str, &'static str)>,
 }
 
@@ -1218,18 +1480,66 @@ fn schema_missing(
         .iter()
         .map(|r| r.get(0))
         .collect();
-    let have: Vec<String> =
-        column_types(client, &bare, schema.as_deref())?.into_iter().map(|(n, _)| n).collect();
-    let has = |n: String| names.contains(&n);
+    let types = column_types(client, &bare, schema.as_deref())?;
+    let has = |n: &str| names.iter().any(|x| x == n);
+    // A missing pii_in_detail is added as SMALLINT; a boolean one, as in an
+    // older Go table, takes no partial index on `= 1`.
+    let pii_index = types.iter().find(|(n, _)| n == "pii_in_detail").is_none_or(|(_, t)| {
+        matches!(t.as_str(), "smallint" | "integer" | "bigint")
+    });
     Ok(Missing {
-        indexes: !["req", "code", "ts", "svc"].iter().all(|s| has(format!("idx_{bare}_{s}"))),
-        node_seq_index: !has(format!("uq_{bare}_node_seq")) && !has(format!("idx_{bare}_node_seq")),
-        columns: ROW_COLUMNS
-            .into_iter()
-            .chain(CHAIN_COLUMNS)
-            .filter(|(name, _)| !have.iter().any(|h| h == name))
-            .collect(),
+        indexes: !audit_indexes(&bare, &bare, pii_index, true)
+            .iter()
+            .filter(|(name, _)| !OPTIONAL_INDEXES.iter().any(|s| name.ends_with(&format!("_{s}"))))
+            .all(|(name, _)| has(name)),
+        node_seq_index: !has(&object_name("uq", &bare, "node_seq", true)) && !has(&object_name("idx", &bare, "node_seq", true)),
+        pii_index,
+        columns: added_columns(true).into_iter().filter(|(name, _)| !types.iter().any(|(h, _)| h == name)).collect(),
     })
+}
+
+/// Whether a read's text value holds a NUL, which a `PostgreSQL` TEXT column
+/// never does, so the read matches no row instead of failing with SQLSTATE
+/// 22021.
+fn holds_nul<'a>(values: impl IntoIterator<Item = &'a str>) -> bool {
+    values.into_iter().any(|v| v.contains('\0'))
+}
+
+fn filter_holds_nul(f: &Filter) -> bool {
+    holds_nul([&f.request_id, &f.code, &f.domain, &f.source_node_id, &f.since, &f.until].into_iter().filter_map(|v| v.as_deref()))
+}
+
+/// The first text field of `row` that holds a NUL byte, which a `PostgreSQL`
+/// TEXT column refuses; `detail` is JSON, where a NUL is escaped.
+fn nul_field(row: &Row) -> Option<&'static str> {
+    let opt = |v: &Option<String>| v.as_deref().unwrap_or("").contains('\0');
+    [
+        ("id", row.id.contains('\0')),
+        ("wire_version", row.wire_version.contains('\0')),
+        ("origin_id", row.origin_id.contains('\0')),
+        ("timestamp", row.timestamp.contains('\0')),
+        ("code", row.code.contains('\0')),
+        ("action", row.action.contains('\0')),
+        ("severity", row.severity.contains('\0')),
+        ("service_id", row.service_id.contains('\0')),
+        ("source_node_id", row.source_node_id.contains('\0')),
+        ("tenant_id", opt(&row.tenant_id)),
+        ("actor", row.actor.contains('\0')),
+        ("actor_kind", row.actor_kind.contains('\0')),
+        ("target", row.target.contains('\0')),
+        ("category", row.category.contains('\0')),
+        ("domain", row.domain.contains('\0')),
+        ("method", row.method.contains('\0')),
+        ("request_id", row.request_id.contains('\0')),
+        ("shipped_at", opt(&row.shipped_at)),
+        ("prev_hash", opt(&row.prev_hash)),
+        ("hash", opt(&row.hash)),
+        ("canonical_form_id", opt(&row.canonical_form_id)),
+        ("detail_salt", opt(&row.detail_salt)),
+        ("detail_commitment", opt(&row.detail_commitment)),
+    ]
+    .into_iter()
+    .find_map(|(name, has)| has.then_some(name))
 }
 
 /// Whether `col` is TIMESTAMPTZ in `types`, from `column_types`.
@@ -1335,7 +1645,7 @@ fn row_from_pg(r: &pg::Row) -> Result<Row, Error> {
     let col_str = |idx: usize| column::<String>(r, idx, &owner);
     let col_opt = |idx: usize| column::<Option<String>>(r, idx, &owner);
     let detail_str = col_str(18)?;
-    let detail = serde_json::from_str(&detail_str).unwrap_or(serde_json::Value::Null);
+    let detail = super::detail_value(&detail_str);
     let pii: i16 = column(r, 19, &owner)?;
     let seq = stored_seq(&id, column(r, 3, &owner)?)?;
     Ok(Row {
@@ -1371,9 +1681,14 @@ fn row_from_pg(r: &pg::Row) -> Result<Row, Error> {
 
 /// A selected row for verification, its `detail` parsed from the column text.
 fn chain_row_from_pg(r: &pg::Row) -> Result<ChainRow, Error> {
+    Ok(flagged_from_pg(r)?.row)
+}
+
+/// A stored row as hashed, with its `pii_in_detail`, which the hash leaves out.
+fn flagged_from_pg(r: &pg::Row) -> Result<ReplicatedRow, Error> {
     let row = row_from_pg(r)?;
     let detail: String = column(r, 18, &format!("row {}", row.id))?;
-    chain_row(&row, &detail)
+    Ok(ReplicatedRow { row: chain_row(&row, &detail)?, pii_in_detail: row.pii_in_detail })
 }
 
 #[cfg(test)]
@@ -1427,6 +1742,26 @@ mod tests {
         }
         let f: Filter = serde_json::from_str(r#"{"code": "OFFSET_ONLY", "offset": 3}"#).unwrap();
         assert_eq!(store.query(&f).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_read_value_holding_a_nul_matches_no_row() {
+        let Some(dsn) = dsn() else { return };
+        let store = PostgresStore::connect(&dsn, "fasten_sc_pg_nultest").unwrap();
+        store.insert(&make_row("evt-pgnul-001", "NUL_READ")).unwrap();
+        let filters = [
+            Filter { code: Some("NUL_READ\0".into()), ..Default::default() },
+            Filter { code: Some("NUL_READ".into()), since: Some("2026\0".into()), ..Default::default() },
+            Filter { code: Some("NUL_READ".into()), until: Some("2027\0".into()), ..Default::default() },
+        ];
+        for f in &filters {
+            assert!(store.query(f).unwrap().is_empty(), "{f:?}");
+            assert!(store.chain_rows(f).unwrap().is_empty(), "{f:?}");
+            assert_eq!(store.count(f).unwrap(), 0, "{f:?}");
+        }
+        assert!(store.chain_tail("node-1\0", 10).unwrap().is_empty());
+        assert!(store.sources(Some("2026\0"), None).unwrap().is_empty());
+        assert!(store.sources(None, Some("2027\0")).unwrap().is_empty());
     }
 
     #[test]

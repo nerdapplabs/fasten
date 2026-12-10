@@ -36,6 +36,7 @@ from fasten.context import mint_id
 from fasten.engine import AuditStoreError, Engine
 from fasten.retention import start_purger
 from fasten.store.sqlite import SQLiteStore
+from ._sqlite_tool import sqlite_exec
 
 PII = "RR_USER_EXPORTED"
 OPS = "RR_SERVICE_PINGED"
@@ -448,10 +449,10 @@ class TestRecordBeforeDestroy:
         pii = aged(SQLiteStore(db), PII, {"email": "a@b.c"}, 40)
 
         class RejectsTheRecord(SQLiteStore):
-            def allocate_and_insert_originated(self, row):  # type: ignore[no-untyped-def]
+            def allocate_and_insert_originated(self, row, seal=None):  # type: ignore[no-untyped-def]
                 if row.code == REDACTION:
                     raise RuntimeError("store rejected the redaction event")
-                return super().allocate_and_insert_originated(row)
+                return super().allocate_and_insert_originated(row, seal)
 
         e = engine_with(db, store=RejectsTheRecord(db))   # default: queue
         try:
@@ -481,11 +482,7 @@ class TestFormCompatibility:
         db = new_db()
         store = SQLiteStore(db)
         row = aged(store, PII, {"email": "a@b.c"}, 40)
-        conn = store._connect()
-        conn.execute(
-            f"UPDATE {store._table} SET canonical_form_id = '1' WHERE id = ?",
-            (row.id,))
-        conn.commit()
+        sqlite_exec(db, "UPDATE audit_log SET canonical_form_id = '1' WHERE id = ?", (row.id,))
 
         records: list[logging.LogRecord] = []
 
@@ -493,7 +490,7 @@ class TestFormCompatibility:
             def emit(self, record: logging.LogRecord) -> None:
                 records.append(record)
 
-        logger = logging.getLogger("fasten.store.sqlite")
+        logger = logging.getLogger("fasten.store.core")
         handler = Capture()
         logger.addHandler(handler)
         try:

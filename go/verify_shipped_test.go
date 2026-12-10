@@ -2,7 +2,6 @@ package fasten
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"path/filepath"
 	"testing"
@@ -13,18 +12,10 @@ import (
 // change their hashes.
 func TestMarkShippedKeepsTheChainVerifying(t *testing.T) {
 	ctx := context.Background()
-	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "audit.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
-	store, err := NewSQLiteStore(db, "fasten_audit")
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := fileSQLiteStore(t, filepath.Join(t.TempDir(), "audit.db"), "fasten_audit")
 	for _, r := range makeRemoteChain(3, "svc", "node-1") {
 		r.OriginID = r.ID
-		if _, err := store.AllocateAndInsertOriginated(ctx, r); err != nil {
+		if _, err := store.AllocateAndInsertOriginated(ctx, r, nil); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -1,9 +1,9 @@
 package fasten
 
 import (
-	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -20,7 +20,7 @@ import (
 //   - sqlite:///rel.db (relative), sqlite:////abs.db (absolute), or a bare
 //     path;
 //   - ?table=name names the table, and ?wal=false turns SQLite's WAL
-//     journal off.
+//     journal off. A bare path with any other parameter is an error.
 //
 // A SQLite path is used as written, without decoding %XX escapes, and a
 // #fragment is dropped, as Python's urlparse does. Any other scheme, and
@@ -37,13 +37,10 @@ var (
 	dsnLikeEnvRe = regexp.MustCompile(`^FASTEN_\w*(DSN|DNS|URL)$`)
 )
 
-// sqlDrivers lists the registered database/sql drivers.
-var sqlDrivers = sql.Drivers
-
 // storeDSN is a parsed store DSN.
 type storeDSN struct {
 	scheme string // "postgres" or "sqlite"
-	conn   string // postgres: the DSN for the driver; sqlite: the file path
+	conn   string // postgres: the DSN as given; sqlite: the file path
 	table  string
 	wal    bool // sqlite only
 }
@@ -78,13 +75,19 @@ func parseStoreDSN(dsn, defaultTable string) (storeDSN, error) {
 		return sqliteDSN(path, table, wal, defaultTable)
 	case "":
 		path, query := splitDSNPath(dsn)
-		// table and wal are ours; any other parameter is left for the driver.
+		// fasten-core takes a bare path as the file name, so a driver
+		// parameter would open a second, empty database named with it.
 		table, wal, kept := dsnParams(query)
-		d, err := sqliteDSN(path, table, wal, defaultTable)
-		if err == nil && len(kept) > 0 {
-			d.conn += "?" + strings.Join(kept, "&")
+		if len(kept) > 0 {
+			names := make([]string, len(kept))
+			for i, p := range kept {
+				k, _, _ := strings.Cut(p, "=")
+				names[i] = queryUnescape(k)
+			}
+			return storeDSN{}, fmt.Errorf("SQLite DSN parameter %s not supported; "+
+				"only table and wal are", strings.Join(names, ", "))
 		}
-		return d, err
+		return sqliteDSN(path, table, wal, defaultTable)
 	default:
 		// Text before a ':' is a scheme only when "//" follows; otherwise
 		// it can be a user name or a host.
@@ -182,16 +185,11 @@ func queryUnescape(s string) string {
 }
 
 // check refuses, before any store is opened, a DSN whose table name the
-// store would refuse, whose SQLite directory does not exist, or whose
-// Postgres driver is not registered.
+// store would refuse or whose SQLite directory does not exist.
 func (d storeDSN) check() error {
 	if d.scheme == "postgres" {
 		if !validPgIdentifierRe.MatchString(d.table) {
 			return errors.New("the table name is not a valid SQL identifier")
-		}
-		if !slices.Contains(sqlDrivers(), "postgres") {
-			return errors.New(`a postgres DSN needs a database/sql driver registered as "postgres", ` +
-				`such as github.com/lib/pq, or pgx registered with sql.Register("postgres", stdlib.GetDefaultDriver())`)
 		}
 		return nil
 	}
@@ -216,60 +214,44 @@ func (d storeDSN) check() error {
 type envStore struct {
 	name  string // the variable
 	dsn   string
-	store any // AuditRepository or StreamRepository
-	db    *sql.DB
+	store any       // AuditRepository or StreamRepository
+	db    io.Closer // the store itself
 }
 
 // openAuditStore opens the audit store for d.
 func openAuditStore(d storeDSN) (*envStore, error) {
 	if d.scheme == "postgres" {
-		db, err := sql.Open("postgres", d.conn)
+		s, err := NewPostgresStore(d.conn, d.table)
 		if err != nil {
 			return nil, err
 		}
-		s, err := NewPostgresStore(db, d.table)
-		if err != nil {
-			db.Close()
-			return nil, err
-		}
-		return &envStore{store: s, db: db}, nil
+		return &envStore{store: s, db: s}, nil
 	}
-	createOwnerOnly(d.conn)
-	db, err := sql.Open("sqlite", d.conn)
+	var opts []StoreOption
+	if !d.wal {
+		opts = append(opts, WithoutWAL())
+	}
+	s, err := NewSQLiteStore(d.conn, d.table, opts...)
 	if err != nil {
 		return nil, err
 	}
-	if d.conn == ":memory:" {
-		// Each connection to :memory: is its own database.
-		db.SetMaxOpenConns(1)
-	}
-	s, err := newSQLiteStore(db, d.table, d.wal)
-	if err != nil {
-		db.Close()
-		return nil, err
-	}
-	return &envStore{store: s, db: db}, nil
+	return &envStore{store: s, db: s}, nil
 }
 
 // openStreamStore opens the api or sys stream store for d.
 func openStreamStore(d storeDSN) (*envStore, error) {
 	if d.scheme == "postgres" {
-		db, err := sql.Open("postgres", d.conn)
+		s, err := NewPostgresStreamStore(d.conn, d.table)
 		if err != nil {
 			return nil, err
 		}
-		s, err := NewPostgresStreamStore(db, d.table)
-		if err != nil {
-			db.Close()
-			return nil, err
-		}
-		return &envStore{store: s, db: db}, nil
+		return &envStore{store: s, db: s}, nil
 	}
 	s, err := openSQLiteStreamStore(d)
 	if err != nil {
 		return nil, err
 	}
-	return &envStore{store: s, db: s.db}, nil
+	return &envStore{store: s, db: s}, nil
 }
 
 // errorType names the innermost error, as open failures report it: the

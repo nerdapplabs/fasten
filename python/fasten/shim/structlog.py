@@ -57,6 +57,9 @@ class _CurrentRedactor:
     def redact(self, value: Any) -> Any:
         return self._get().redact(value)
 
+    def _redact(self, value: Any, kind: str) -> Any:
+        return self._get()._redact(value, kind)
+
     def structlog_processor(self, logger: Any, method: str,
                             event_dict: dict[str, Any]) -> dict[str, Any]:
         return self._get().as_structlog_processor()(logger, method, event_dict)

@@ -1,391 +1,446 @@
 import Foundation
+import CFastenCore
 
 /// How emit() writes to the store: `.queue` hands rows to a background
 /// QueueDrainer, `.raise` inserts inline and rethrows store errors.
 public enum FailureStrategy { case queue, raise }
 
-private let DEGRADED_AFTER = 5
-
-/// "<Type>: <message>", the error format of the drainer's sys events.
+/// "<Type>: <message>", the error format of the SDK's own sys events;
+/// "CoreError(<code>): <message>" for a CoreError, so the code is kept.
 func describeError(_ error: Error) -> String {
-    "\(type(of: error)): \(error.localizedDescription)"
+    if let e = error as? CoreError { return e.description }
+    return "\(type(of: error)): \(error.localizedDescription)"
 }
 
-private func round3(_ x: Double) -> Double { (x * 1000).rounded() / 1000 }
-
-/// Bounded queue plus a background thread that writes rows to the store,
-/// retrying with exponential backoff (spec/drainer-conformance.md).
-///
-/// When capacity > 0, `enqueue()` blocks while the queue is full, like the
-/// Python, Go and C++ drainers ("block" capacity_semantics). Sys events go
-/// to `sysLog(level, event, fields)`.
+/// A fasten-core pull-mode queue (spec/drainer-conformance.md section 11)
+/// in front of an `AuditStore`. fasten-core keeps the queue, retries,
+/// dead-letters and sends the events; a pump thread takes its items and
+/// logs the sys events, and an insert thread calls the store for each
+/// insert and settles it, so a store that hangs holds up no event. Sys
+/// events go to `sysLog(level, event, fields)`, each row the store returns
+/// to `onStored` (on a serial queue of its own, after the settle) and each
+/// failed insert's error to `onInsertError`, the
+/// only place a store's message is seen (spec §4).
 final class QueueDrainer: @unchecked Sendable {
 
-    let store:                  any AuditStore
-    private let capacity:       Int
-    private let retryInitialMs: Double
-    private let retryMaxMs:     Double
-    private let retryJitter:    Bool
-    private let maxAttempts:    Int
-    private let sysLog:         (String, String, [String: Any]) -> Void
-
-    private var q:                    [AuditRow] = []
-    private var inFlight:             Int    = 0
-    private var current:              AuditRow? = nil
-    private var drainedTotal:         Int    = 0
-    private var retryCount:           Int    = 0
-    private var highWater:            Int    = 0
-    private var deadLetteredTotal:    Int    = 0
-    private var lostTotal:            Int    = 0
-    private var dlq:                  [AuditRow] = []   // ring max 10
-    private var stopped:              Bool   = false
-    private var finished:             Bool   = false
-    private var lastError:            String? = nil
-    private var failureBurstStart:    Date?  = nil
-    private var inBackoffUntil:       Date   = .distantPast
-    private var degradedFired:        Bool   = false
-    private var highWaterFired:       Bool   = false
-    private var nearFullFired:        Bool   = false
-    // Rows close() reported lost while their insert was still running.
-    private var reportedLost:         Set<String> = []
-
-    private let cond = NSCondition()
-
-    init(
-        store:          any AuditStore,
-        capacity:       Int    = 500,
-        retryInitialMs: Double = 100,
-        retryMaxMs:     Double = 60_000,
-        retryJitter:    Bool   = true,
-        maxAttempts:    Int    = 50,
-        sysLog: @escaping (String, String, [String: Any]) -> Void = { _, _, _ in }
-    ) {
-        self.store          = store
-        self.capacity       = capacity
-        self.retryInitialMs = retryInitialMs
-        self.retryMaxMs     = retryMaxMs
-        self.retryJitter    = retryJitter
-        self.maxAttempts    = maxAttempts
-        self.sysLog         = sysLog
-        // The thread keeps the drainer alive until _run returns, so an insert
-        // still running after a close timeout finds it there.
-        Thread { self._run() }.start()
+    enum Submission {
+        case queued
+        /// Refused while closing, or full on the pump thread: the caller
+        /// stores the row and settles the token.
+        case inline(UInt64)
+        /// The queue is gone; the caller stores the row.
+        case stopped
     }
 
-    /// Queues the row. Returns false, after logging audit_drain_abandoned,
-    /// when the drainer has stopped; the caller then stores the row itself.
-    @discardableResult
-    func enqueue(_ row: AuditRow) -> Bool {
-        cond.lock()
-        while capacity > 0 && (q.count + inFlight) >= capacity && !stopped {
-            cond.wait(until: Date().addingTimeInterval(0.05))
+    let store: any AuditStore
+    private let pump: Pump
+    private let lock = Lock()
+    private var replaced = false
+    private var closeResult: Bool?
+    private var lost = 0
+    // Queues this one replaced: their pumps still write events that a
+    // flush or close here waits for.
+    private var retiring: [QueueDrainer] = []
+    private let onFlushError: (Error) -> Void
+    private let coreFlush: CoreFlush
+
+    typealias CoreFlush = (UInt64, UInt64, UnsafeMutablePointer<Int32>?, CoreOut) -> FastenErrorCode
+    typealias CoreNext = (UInt64, UInt64, CoreOut, CoreOut) -> FastenErrorCode
+
+    /// A capacity of 0 or less is no limit. `tuning` holds more of
+    /// fasten-core's queue settings, for tests; unset ones take its defaults.
+    /// Throws when fasten-core cannot open the queue. A flush that fasten-core
+    /// fails goes to `onFlushError`, and a failed take to `onPumpError`, at
+    /// most once every 10 s; `coreFlush` and `coreNext` stand in for
+    /// fasten_queue_flush and fasten_queue_next in tests.
+    init(
+        store:          any AuditStore,
+        capacity:       Int     = 500,
+        tuning:         [String: Any] = [:],
+        replacing old:  QueueDrainer? = nil,
+        sysLog: @escaping (String, String, [String: Any]) -> Void = { _, _, _ in },
+        onStored: @escaping (AuditRow) -> Void = { _ in },
+        onInsertError: @escaping (AuditRow, Error) -> Void = { _, _ in },
+        onFlushError: @escaping (Error) -> Void = { fputs("fasten: audit queue flush failed: \(describeError($0))\n", stderr) },
+        // The code only: the message can quote a row.
+        onPumpError: @escaping (Error) -> Void = { e in
+            fputs("fasten: audit queue pump failed: \((e as? CoreError).map { "fasten-core error \($0.code)" } ?? "\(type(of: e))")\n", stderr)
+        },
+        coreFlush: @escaping CoreFlush = { fasten_queue_flush($0, $1, $2, $3) },
+        coreNext: @escaping CoreNext = { fasten_queue_next($0, $1, $2, $3) }
+    ) throws {
+        self.store = store
+        self.onFlushError = onFlushError
+        self.coreFlush = coreFlush
+        var config = tuning
+        config["capacity"] = capacity > 0 ? capacity : Int(Int32.max)
+        var id: UInt64 = 0
+        var err: UnsafeMutablePointer<CChar>?
+        let rc = fasten_queue_open_pull(jsonText(config), old?.id ?? 0, &id, &err)
+        do {
+            try coreCheck(rc, err)
+        } catch {
+            throw FastenError("the audit queue did not start: \(error.localizedDescription)")
         }
-        if stopped {
-            cond.unlock()
-            sysLog("error", "audit_drain_abandoned", ["reason": "drainer_stopped", "row_id": row.id])
+        pump = Pump(id: id, store: store, sysLog: sysLog, onStored: onStored, onInsertError: onInsertError,
+                    onPumpError: onPumpError, coreNext: coreNext)
+        if let old {
+            old.lock.withLock { old.replaced = true }
+            retiring = [old]
+        }
+        pump.start()
+    }
+
+    // Without this, a drainer dropped before close() would leave its queue
+    // and pump running. A replaced queue is fasten-core's to retire.
+    deinit {
+        let id = pump.id
+        guard !replaced, closeResult == nil else { return }
+        DispatchQueue.global().async { _ = fasten_queue_close(id, 1000, nil, nil) }
+    }
+
+    var id: UInt64 { pump.id }
+
+    func submit(_ row: AuditRow) -> Submission {
+        guard let json = try? SQLiteStore.rowJSON(row) else { return .stopped }
+        var out: UnsafeMutablePointer<CChar>?
+        var err: UnsafeMutablePointer<CChar>?
+        let rc = fasten_queue_submit(pump.id, json, &out, &err)
+        defer { fasten_store_free_str(out) }
+        fasten_store_free_str(err)
+        guard rc.rawValue == 0 else { return .stopped }
+        let result = out.map { String(cString: $0) } ?? ""
+        if let token = memberText("insert_token", in: result).flatMap({ UInt64($0) }) {
+            return .inline(token)
+        }
+        return .queued
+    }
+
+    /// Reports the outcome of an insert token: nil for stored.
+    func settle(_ token: UInt64, _ error: Error?) {
+        pump.settle(token, error)
+    }
+
+    /// Waits for the rows pending at call time, and those of a queue this
+    /// one replaced, to be stored or dead-lettered (spec §6), then writes
+    /// the events they sent.
+    @discardableResult
+    func flush(timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        var drained: Int32 = 0
+        var err: UnsafeMutablePointer<CChar>?
+        // 0 is no limit to fasten-core.
+        let rc = coreFlush(pump.id, max(1, Self.millis(timeout)), &drained, &err)
+        var gone = false
+        do {
+            try coreCheck(rc, err)
+        } catch let e as CoreError where e.code == FASTEN_ERR_DRAINER_STOPPED {
+            // A queue already gone has nothing pending.
+            gone = true
+        } catch {
+            onFlushError(error)
             return false
         }
-        q.append(row)
-        let used = q.count + inFlight
-        if used > highWater { highWater = used }
-        _rearmLocked()
-        var crossed: [(String, String)] = []
-        if capacity > 0 {
-            let ratio = Double(used) / Double(capacity)
-            if ratio >= 0.5 && !highWaterFired {
-                highWaterFired = true
-                crossed.append(("warn", "audit_queue_high_water"))
+        let written = drainEvents(until: deadline)
+        return (gone || drained != 0) && written
+    }
+
+    /// Closes the queue within `timeout` (spec §10): queued rows get one
+    /// insert attempt each, rows not stored are reported with
+    /// audit_drain_lost_at_stop and close returns false. A queue this one
+    /// replaced is closed within the same deadline. A later call returns
+    /// the first one's result.
+    @discardableResult
+    func close(timeout: TimeInterval = 5.0) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        var out: UnsafeMutablePointer<CChar>?
+        var err: UnsafeMutablePointer<CChar>?
+        let rc = fasten_queue_close(pump.id, timeout <= 0 ? 0 : Self.millis(timeout), &out, &err)
+        defer { fasten_store_free_str(out) }
+        fasten_store_free_str(err)
+        guard rc.rawValue == 0 else {
+            return lock.withLock { closeResult ?? true }
+        }
+        let report = out.flatMap { parseJSON(String(cString: $0)) as? [String: Any] } ?? [:]
+        let lost = report["lost_row_ids"] as? [Any] ?? []
+        let ok = lost.isEmpty && report["stopped"] as? Bool == true
+        // So the lost_at_stop events are written before close returns.
+        drainEvents(until: deadline)
+        return lock.withLock {
+            if closeResult == nil {
+                closeResult = ok
+                self.lost = lost.count
             }
-            if ratio >= 0.8 && !nearFullFired {
-                nearFullFired = true
-                crossed.append(("error", "audit_queue_near_full"))
+            return closeResult ?? ok
+        }
+    }
+
+    /// fasten-core's queue stats, "null" once the queue is gone.
+    var statsJSON: String {
+        (try? coreText { out, err in fasten_queue_stats_json(pump.id, out, err) }) ?? "null"
+    }
+
+    /// Rows dead-lettered or lost at stop so far; nil once the queue is gone.
+    var unstoredTotal: Int? {
+        (parseJSON(statsJSON) as? [String: Any])?["unstored_total"] as? Int
+    }
+
+    /// Rows the first close reported lost.
+    var lostAtClose: Int { lock.withLock { lost } }
+    /// The audit_drain_dead_letter events its pump passed on.
+    var deadLettered: Int { pump.deadLettered }
+
+    // False when a sealed line is still being written at the deadline.
+    private func drainEvents(until deadline: Date) -> Bool {
+        pump.drain(until: deadline)
+        var written = pump.awaitSealed(until: deadline)
+        let old = lock.withLock { () -> [QueueDrainer] in
+            retiring.removeAll { $0.pump.idle }
+            return retiring
+        }
+        for d in old { written = d.drainEvents(until: deadline) && written }
+        return written
+    }
+
+    private static func millis(_ t: TimeInterval) -> UInt64 {
+        // Capped at 30 days, so an infinite timeout converts.
+        UInt64(min(max(0, (t * 1000).rounded(.up)), 30 * 24 * 3600 * 1000))
+    }
+}
+
+/// Takes a queue's items. The pump thread waits long on
+/// fasten_queue_next, which returns early for every item (spec §11,
+/// Wakes); a flush or close wakes it to take the gate and takes the items
+/// already waiting on its own thread, so the events it waited for are
+/// written before it returns. The gate lets one thread take items at a
+/// time, as fasten-core refuses a second concurrent next. Inserts go to
+/// their own serial queue, one at a time as fasten-core hands them out, so
+/// no thread taking items waits on the store; the pump waits for nothing
+/// but the gate, which a flush or close holds while it writes the events
+/// already waiting. While the queue is open a failed take is retried after
+/// 100 ms (spec §11, Pump).
+private final class Pump: @unchecked Sendable {
+    static let retryWait: TimeInterval = 0.1
+    static let reportEvery: TimeInterval = 10
+    static let waitMs: UInt64 = 60_000
+
+    let id: UInt64
+    private let store: any AuditStore
+    private let sysLog: (String, String, [String: Any]) -> Void
+    private let onStored: (AuditRow) -> Void
+    private let onInsertError: (AuditRow, Error) -> Void
+    private let onPumpError: (Error) -> Void
+    private let coreNext: QueueDrainer.CoreNext
+    private var lastReport: Date?
+
+    private let inserts = DispatchQueue(label: "fasten-queue-insert")
+    private let cond = NSCondition()
+    private var holder: Thread?
+    private var waiting = 0
+    private var done = false
+    private let sealedLines = DispatchQueue(label: "fasten-queue-sealed")
+    private var unsealed = 0           // stored rows whose sealed line is not written yet
+    private var sealer: Thread?        // the thread writing one
+    private var deadLetters = 0        // audit_drain_dead_letter events passed on
+
+    init(id: UInt64, store: any AuditStore,
+         sysLog: @escaping (String, String, [String: Any]) -> Void,
+         onStored: @escaping (AuditRow) -> Void,
+         onInsertError: @escaping (AuditRow, Error) -> Void,
+         onPumpError: @escaping (Error) -> Void,
+         coreNext: @escaping QueueDrainer.CoreNext) {
+        self.id = id
+        self.store = store
+        self.sysLog = sysLog
+        self.onStored = onStored
+        self.onInsertError = onInsertError
+        self.onPumpError = onPumpError
+        self.coreNext = coreNext
+    }
+
+    var finished: Bool { guarded { done } }
+    var deadLettered: Int { guarded { deadLetters } }
+    /// Gone from fasten-core, with every sealed line written.
+    var idle: Bool { guarded { done && unsealed == 0 } }
+
+    func start() {
+        let thread = Thread { [self] in run() }
+        thread.name = "fasten-queue-pump"
+        thread.start()
+    }
+
+    private func run() {
+        while true {
+            // The pump gives way to a flush or close waiting for the gate.
+            guard acquire(until: .distantFuture, yielding: true) else { continue }
+            let item = take(waitMs: Self.waitMs)
+            let more = handle(item)
+            release()
+            if !more { return }
+            // Off the gate, so a flush or close is not held up by the wait.
+            if case .failed = item { Thread.sleep(forTimeInterval: Self.retryWait) }
+        }
+    }
+
+    func drain(until deadline: Date) {
+        if finished { return }
+        // A flush from a sys line's output, on the thread holding the gate.
+        let reentrant = guarded { holder === Thread.current }
+        guard reentrant || acquire(until: deadline, yielding: false) else { return }
+        defer { if !reentrant { release() } }
+        while Date() < deadline {
+            let item = take(waitMs: 0)
+            switch item {
+            case .timeout, .failed: return
+            default: if !handle(item) { return }
             }
         }
-        cond.signal()
+    }
+
+    /// Waits for the sealed lines of the rows already settled, unless
+    /// called from one's output. False when one is still pending.
+    func awaitSealed(until deadline: Date) -> Bool {
+        cond.lock()
+        defer { cond.unlock() }
+        while unsealed > 0, sealer !== Thread.current, Date() < deadline {
+            _ = cond.wait(until: min(deadline, Date().addingTimeInterval(0.1)))
+        }
+        return unsealed == 0 || sealer === Thread.current
+    }
+
+    private func acquire(until deadline: Date, yielding: Bool) -> Bool {
+        cond.lock()
+        defer { cond.unlock() }
+        if !yielding {
+            waiting += 1
+            if holder != nil { _ = fasten_queue_wake(id, nil) }
+        }
+        defer { if !yielding { waiting -= 1 } }
+        while holder != nil || (yielding && waiting > 0) {
+            if Date() >= deadline { return false }
+            // In slices: Foundation on Linux traps on a wait until distantFuture.
+            _ = cond.wait(until: min(deadline, Date().addingTimeInterval(0.1)))
+        }
+        holder = Thread.current
+        return true
+    }
+
+    private func release() {
+        cond.lock()
+        holder = nil
+        cond.broadcast()
         cond.unlock()
-        for (level, event) in crossed {
-            sysLog(level, event, ["depth": used, "capacity": capacity])
+    }
+
+    private func guarded<T>(_ body: () -> T) -> T {
+        cond.lock()
+        defer { cond.unlock() }
+        return body()
+    }
+
+    private enum Item {
+        case insert(UInt64, String)
+        case sys(String)
+        case stored(String)
+        case timeout
+        case failed
+        case closed
+    }
+
+    private func take(waitMs: UInt64) -> Item {
+        let text: String
+        do {
+            text = try coreText { out, err in coreNext(id, waitMs, out, err) }
+        } catch let e as CoreError where e.code == FASTEN_ERR_DRAINER_STOPPED {
+            return .closed
+        } catch {
+            reportFailure(error)
+            return .failed
+        }
+        switch memberText("kind", in: text) {
+        case "\"insert\"":
+            guard let token = memberText("token", in: text).flatMap({ UInt64($0) }),
+                  let row = memberText("row", in: text) else { return .timeout }
+            return .insert(token, row)
+        case "\"sys\"": return memberText("line", in: text).map { .sys($0) } ?? .timeout
+        case "\"stored\"": return memberText("row", in: text).map { .stored($0) } ?? .timeout
+        case "\"closed\"": return .closed
+        default: return .timeout
+        }
+    }
+
+    // False once the queue is gone. Called holding the gate.
+    private func handle(_ item: Item) -> Bool {
+        switch item {
+        case .insert(let token, let text):
+            inserts.async { [self] in insert(token, text) }
+        case .sys(let text):
+            guard var fields = parseJSON(text) as? [String: Any],
+                  let event = fields["event"] as? String else { break }
+            let level = fields["level"] as? String ?? "info"
+            for k in ["shape", "level", "event", "timestamp"] { fields[k] = nil }
+            if event == "audit_drain_dead_letter" { guarded { deadLetters += 1 } }
+            sysLog(level, event, fields)
+        case .stored(let text):
+            if let row = try? AuditRow.fromCore(text) { onStored(row) }
+        case .timeout, .failed:
+            break
+        case .closed:
+            guarded { done = true }
+            return false
         }
         return true
     }
 
-    /// Waits for the rows pending at call time to be stored, dead-lettered
-    /// or lost at stop (spec §6), so new rows can't keep it waiting forever.
-    @discardableResult
-    func flush(timeout: TimeInterval) -> Bool {
-        cond.lock()
-        let target = _settledLocked + q.count + inFlight
-        cond.unlock()
+    private func reportFailure(_ error: Error) {
+        let now = Date()
+        let due = guarded { () -> Bool in
+            if let last = lastReport, now.timeIntervalSince(last) < Self.reportEvery { return false }
+            lastReport = now
+            return true
+        }
+        if due { onPumpError(error) }
+    }
 
-        let deadline = Date().addingTimeInterval(timeout)
-        while true {
+    private func insert(_ token: UInt64, _ text: String) {
+        guard let row = try? AuditRow.fromCore(text) else {
+            settle(token, RowRejectedError("fasten-core handed over a row the SDK cannot read"))
+            return
+        }
+        let stored: AuditRow
+        do {
+            stored = try store.insert(row)
+        } catch {
+            onInsertError(row, error)
+            settle(token, error)
+            return
+        }
+        // The row holds a queue slot until it is settled, and an emit from
+        // the sealed line's output waits for a slot while the queue is
+        // full, so the line is written after the settle, off this thread.
+        // Counted first, so a flush that sees the row settled waits for it.
+        guarded { unsealed += 1 }
+        settle(token, nil)
+        sealedLines.async { [self] in
+            guarded { sealer = Thread.current }
+            onStored(stored)
             cond.lock()
-            let done = _settledLocked >= target
-            cond.unlock()
-            if done { return true }
-            if Date() >= deadline { return false }
-            Thread.sleep(forTimeInterval: 0.01)
-        }
-    }
-
-    /// Sets the stop signal without waiting. The thread still gives each
-    /// queued row one attempt, then exits.
-    func requestStop() {
-        cond.lock()
-        stopped = true
-        cond.broadcast()
-        cond.unlock()
-    }
-
-    /// Stops the drainer (spec §10): queued rows get one insert attempt each,
-    /// and an insert in progress is waited for, up to `timeout`. Rows not
-    /// stored are reported with audit_drain_lost_at_stop and close returns
-    /// false. If an insert left running at the deadline later stores its
-    /// row, audit_drain_recovered_at_stop follows.
-    @discardableResult
-    func close(timeout: TimeInterval = 5.0) -> Bool {
-        cond.lock()
-        let lostBefore = lostTotal
-        stopped = true
-        cond.broadcast()
-        let deadline = Date().addingTimeInterval(timeout)
-        while !finished && Date() < deadline {
-            cond.wait(until: min(deadline, Date().addingTimeInterval(0.05)))
-        }
-        var lost: [AuditRow] = []
-        if !finished {
-            if let c = current {
-                lost.append(c)
-                reportedLost.insert(c.id)
-            }
-            current = nil
-            lost += q
-            q.removeAll()
-            lostTotal += lost.count
-            _rearmLocked()
+            unsealed -= 1
+            sealer = nil
             cond.broadcast()
-        }
-        let ok = lostTotal == lostBefore && (finished || inFlight == 0)
-        cond.unlock()
-        for row in lost {
-            sysLog("error", "audit_drain_lost_at_stop", ["error_type": "TimeoutError", "row_id": row.id])
-        }
-        return ok
-    }
-
-    /// Rows dead-lettered or lost at stop, over the drainer's lifetime.
-    var unstoredTotal: Int {
-        cond.lock()
-        defer { cond.unlock() }
-        return deadLetteredTotal + lostTotal
-    }
-
-    /// Rows lost at stop, over the drainer's lifetime.
-    var lostCount: Int {
-        cond.lock()
-        defer { cond.unlock() }
-        return lostTotal
-    }
-
-    var statsJSON: String {
-        cond.lock()
-        let depth  = q.count + inFlight
-        let hw     = highWater
-        let dt     = drainedTotal
-        let rc     = retryCount
-        let dl     = deadLetteredTotal
-        let dld    = dlq.count
-        let remMs  = inBackoffUntil.timeIntervalSinceNow
-        let backS  = remMs > 0 ? remMs : 0.0
-        let le     = lastError
-        cond.unlock()
-
-        var s  = "{"
-        s += "\"depth\":\(depth),"
-        s += "\"capacity\":\(capacity),"
-        s += "\"high_water\":\(hw),"
-        s += "\"drained_total\":\(dt),"
-        s += "\"retry_count_active\":\(rc),"
-        s += "\"in_backoff_seconds\":\(String(format: "%.3f", backS)),"
-        if let err = le {
-            let esc = err.replacingOccurrences(of: "\\", with: "\\\\")
-                        .replacingOccurrences(of: "\"", with: "\\\"")
-            s += "\"last_error\":\"\(esc)\","
-        } else {
-            s += "\"last_error\":null,"
-        }
-        s += "\"dead_lettered_total\":\(dl),"
-        s += "\"dead_letter_depth\":\(dld),"
-        s += "\"capacity_semantics\":\"block\""
-        s += "}"
-        return s
-    }
-
-    private var _settledLocked: Int { drainedTotal + deadLetteredTotal + lostTotal }
-
-    // Both threshold flags re-arm once depth is below 50 %.
-    private func _rearmLocked() {
-        if capacity > 0 && Double(q.count + inFlight) / Double(capacity) < 0.5 {
-            highWaterFired = false
-            nearFullFired  = false
-        }
-    }
-
-    private func _run() {
-        while true {
-            cond.lock()
-            while q.isEmpty && !stopped {
-                cond.wait(until: Date().addingTimeInterval(0.05))
-            }
-            if stopped && q.isEmpty {
-                finished = true
-                cond.broadcast()
-                cond.unlock()
-                break
-            }
-            if q.isEmpty            { cond.unlock(); continue }
-            let row = q.removeFirst()
-            inFlight += 1
-            current = row
-            cond.broadcast()    // wake enqueue() callers waiting for space
             cond.unlock()
-
-            _drainOne(row)
         }
     }
 
-    private func _drainOne(_ row: AuditRow) {
-        var attempt = 0
-        while true {
-            attempt += 1
-            do {
-                try store.insert(row)
-                _onSuccess(row)
-                return
-            } catch {
-                cond.lock()
-                let isStopped = stopped
-                cond.unlock()
-                // After a stop each row gets this one attempt (spec §10).
-                if isStopped { _onLostAtStop(row, error); return }
-                let msg = describeError(error)
-                if attempt >= maxAttempts {
-                    _onDeadLetter(row, attempt: attempt, error: msg)
-                    return
-                }
-                _onFailure(msg)
-                _waitBackoff()
-            }
+    func settle(_ token: UInt64, _ error: Error?) {
+        let result = error.map {
+            jsonText(["ok": false, "error_type": "\(type(of: $0))", "rejected": $0 is RowRejectedError] as [String: Any])
+        } ?? #"{"ok":true}"#
+        var err: UnsafeMutablePointer<CChar>?
+        let rc = fasten_queue_settle(id, token, result, &err)
+        fasten_store_free_str(err)
+        if rc.rawValue != 0 {
+            fputs("fasten: audit queue settle failed: fasten-core error \(rc.rawValue)\n", stderr)
         }
-    }
-
-    // Settles the row taken by _run, after its event is logged, so a flush()
-    // that returns has seen the event and depth 0. A row close() already
-    // counted as lost stays counted there; returns true for such a row.
-    @discardableResult
-    private func _settle(_ row: AuditRow, _ counter: ReferenceWritableKeyPath<QueueDrainer, Int>) -> Bool {
-        cond.lock()
-        inFlight -= 1
-        if current?.id == row.id { current = nil }
-        let reported = reportedLost.remove(row.id) != nil
-        if !reported { self[keyPath: counter] += 1 }
-        _rearmLocked()
-        cond.broadcast()
-        cond.unlock()
-        return reported
-    }
-
-    private func _onSuccess(_ row: AuditRow) {
-        cond.lock()
-        // Spec: recovered fires when an insert succeeds after failures, a
-        // success straight after a dead letter included.
-        let burstStart  = failureBurstStart
-        retryCount      = 0
-        inBackoffUntil  = .distantPast
-        failureBurstStart = nil
-        lastError       = nil
-        degradedFired   = false
-        cond.unlock()
-        if let s = burstStart {
-            sysLog("info", "audit_drain_recovered",
-                   ["recovery_after_seconds": round3(Date().timeIntervalSince(s))])
-        }
-        if _settle(row, \.drainedTotal) {
-            sysLog("info", "audit_drain_recovered_at_stop", ["row_ids": [row.id]])
-        }
-    }
-
-    private func _onFailure(_ msg: String) {
-        cond.lock()
-        // Spec: failed fires once per failing row (retry_count 0 to 1). The
-        // burst start is kept until a row is stored, across dead letters.
-        let isFirst = retryCount == 0
-        if failureBurstStart == nil { failureBurstStart = Date() }
-        retryCount += 1
-        lastError   = msg
-        let delayMs = _backoffMs(retryCount)
-        inBackoffUntil = Date().addingTimeInterval(delayMs / 1000.0)
-        let crossedDegraded = retryCount >= DEGRADED_AFTER && !degradedFired
-        if crossedDegraded { degradedFired = true }
-        let rc = retryCount
-        cond.unlock()
-        if isFirst {
-            sysLog("warn", "audit_drain_failed", ["error": msg])
-        }
-        if crossedDegraded {
-            sysLog("error", "audit_drain_degraded", [
-                "retry_count": rc,
-                "in_backoff_seconds": round3(delayMs / 1000.0),
-                "last_error": msg,
-            ])
-        }
-    }
-
-    private func _onDeadLetter(_ row: AuditRow, attempt: Int, error: String) {
-        cond.lock()
-        if current?.id == row.id { current = nil }   // close() must not report it lost too
-        retryCount         = 0
-        inBackoffUntil     = .distantPast
-        lastError          = error
-        if dlq.count >= 10 { dlq.removeFirst() }
-        dlq.append(row)
-        cond.unlock()
-        sysLog("error", "audit_drain_dead_letter",
-               ["row_id": row.id, "attempt_count": attempt, "last_error": error])
-        _settle(row, \.deadLetteredTotal)
-    }
-
-    private func _onLostAtStop(_ row: AuditRow, _ error: Error) {
-        cond.lock()
-        // close() may have reported it already, on timeout.
-        let report = !reportedLost.contains(row.id)
-        if current?.id == row.id { current = nil }
-        cond.unlock()
-        if report {
-            sysLog("error", "audit_drain_lost_at_stop",
-                   ["error_type": "\(type(of: error))", "row_id": row.id])
-        }
-        _settle(row, \.lostTotal)
-    }
-
-    // Spec §8, with n = retry_count.
-    private func _backoffMs(_ n: Int) -> Double {
-        var delay = retryInitialMs * pow(2.0, Double(max(0, n - 1)))
-        if delay > retryMaxMs { delay = retryMaxMs }
-        if retryJitter {
-            let j = delay * 0.2
-            delay += Double.random(in: -j...j)
-            if delay < 0 { delay = 0 }
-        }
-        return delay
-    }
-
-    // A stop cuts the wait short; the next attempt is the row's last.
-    private func _waitBackoff() {
-        cond.lock()
-        while !stopped && Date() < inBackoffUntil {
-            cond.wait(until: inBackoffUntil)
-        }
-        cond.unlock()
     }
 }

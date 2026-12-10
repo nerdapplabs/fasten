@@ -1,6 +1,6 @@
 // Fields with bytes that are not valid UTF-8 are still redacted, on emit()
-// (stdout line and stored row) and on log::info(). If the core can't parse
-// the input, every value is replaced and a redact_failed sys event is logged.
+// (stdout line and stored row) and on log::info(): those bytes reach the
+// core as U+FFFD.
 
 #include "fasten.hpp"
 
@@ -53,7 +53,6 @@ fasten::Fields invalid_fields() {
 void reset_state() {
     fasten::detail_::globals().reset_for_tests();
     fasten_registry_clear();
-    fasten::detail_::globals().registry.clear();
     fasten::Meta m;
     m.domain = "test"; m.category = "redact"; m.action = "emit";
     m.severity = fasten::Sev::Info; m.description = "x"; m.emitter = "t";
@@ -105,87 +104,12 @@ void json_str_writes_valid_utf8() {
     std::cout << "ok json_str_writes_valid_utf8\n";
 }
 
-// The path taken when the core returns an error.
-void core_error_replaces_every_value() {
-    reset_state();
-    fasten::init({"svc", "node"});
-
-    Capture err(2); err.start();
-    fasten::Fields out = fasten::detail_::redact_all_values_(invalid_fields(), "***", 4);
-    const std::string lines = err.stop();
-
-    if (out.size() != 2 || out["password"] != "***" || out["name"] != "***")
-        fail("fallback: values not replaced");
-    if (lines.find("\"event\":\"redact_failed\"") == std::string::npos)
-        fail("fallback: no redact_failed line on stderr");
-    bool found = false;
-    for (auto& r : fasten::query_syslog(100)) {
-        if (r["event"] == "redact_failed" && r["error_type"] == "invalid_input") found = true;
-    }
-    if (!found) fail("fallback: no redact_failed sys row");
-    std::cout << "ok core_error_replaces_every_value\n";
-}
-
-
-// An extra key too long for the core's key pattern makes every redact call
-// return an error from the core.
-fasten::Config failing_redact_config() {
-    fasten::Config c{"svc", "node", ""};
-    c.audit_store_failure_strategy = "raise";
-    c.extra_redact_keys = {std::string(200000, 'k')};
-    return c;
-}
-
-void redact_gets_core_error() {
-    reset_state();
-    fasten::set_audit_sink([](const fasten::Row&) {});
-    fasten::init(failing_redact_config());
-
-    Capture out(1); out.start();
-    Capture err(2); err.start();
-    fasten::Row row = fasten::emit("REDACT_INVALID_UTF8",
-        fasten::target("t-1"), fasten::detail({{"password", kSecret}, {"name", "alice"}}));
-    const std::string lines = err.stop();
-    const std::string line = out.stop();
-
-    if (row.detail["password"] != "***" || row.detail["name"] != "***")
-        fail("core error: values not replaced");
-    if (line.find(kSecret) != std::string::npos) fail("core error: stdout line has the password");
-    if (lines.find("\"event\":\"redact_failed\"") == std::string::npos)
-        fail("core error: no redact_failed line on stderr");
-    std::cout << "ok redact_gets_core_error\n";
-}
-
-// On the fallback path an AUDIT_ROW_REDACTED row keeps redacted_seq a number.
-void core_error_keeps_redacted_seq() {
-    reset_state();
-    fasten::init(failing_redact_config());
-    fasten::detail_::ensure_redaction_code_();
-    fasten::EmitOpts o;
-    o.target = "evt-1";
-    o.fields = {{"redacted_seq", "42"}, {"reason", "retention"}, {"redacted_id", "evt-1"}};
-
-    Capture out(1); out.start();
-    Capture err(2); err.start();
-    fasten::Row row = fasten::detail_::make_row_(fasten::kAuditRowRedacted, o);
-    err.stop();
-    out.stop();
-
-    if (row.detail["reason"] != "***") fail("redacted_seq: fallback not taken");
-    if (row.to_json().find("\"redacted_seq\":42") == std::string::npos)
-        fail("redacted_seq: not kept as a number");
-    std::cout << "ok core_error_keeps_redacted_seq\n";
-}
-
 }  // namespace
 
 int main() {
     emit_redacts_invalid_utf8();
     log_redacts_invalid_utf8();
     json_str_writes_valid_utf8();
-    core_error_replaces_every_value();
-    redact_gets_core_error();
-    core_error_keeps_redacted_seq();
     std::cout << "\nALL REDACT_INVALID_UTF8 TESTS PASSED\n";
     return 0;
 }

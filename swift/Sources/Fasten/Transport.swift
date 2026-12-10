@@ -32,12 +32,17 @@ final class StdoutTransport: @unchecked Sendable {
         return e
     }()
 
+    private func encode(_ row: AuditRow) throws -> String {
+        if let text = row.rowJSON { return text }
+        return try wireJSON(row, encoder: encoder)
+    }
+
     func emit(_ row: AuditRow) {
         let body: String
         do {
-            body = String(decoding: try encoder.encode(row), as: UTF8.self)
+            body = try encode(row)
         } catch {
-            // e.g. a NaN or infinite number in detail, which JSON cannot hold.
+            // e.g. a custom store's row with a NaN in its detail.
             warn("fasten: audit row \(row.id) not written to stdout: \(error)")
             return
         }
@@ -63,9 +68,6 @@ final class StdoutTransport: @unchecked Sendable {
 
         // The whole line, as the other SDKs do: a secret can be in the event.
         var out = redact(obj)
-        if out["_truncated"] as? Bool == true {
-            out = keepEnvelope(of: obj, beside: out, redact: redact)
-        }
         // shape names the stream, so a caller field cannot replace it (as in Go).
         out["shape"] = "sys"
         // JSONSerialization raises, rather than throws, on a value that is not
@@ -81,36 +83,6 @@ final class StdoutTransport: @unchecked Sendable {
         let line = String(decoding: data, as: UTF8.self)
         put(line)
     }
-}
-
-/// The fields a sys line keeps beside the truncation marker when the whole
-/// line is over the size cap (spec persistent-streams §1.3).
-let sysEnvelope = ["timestamp", "level", "event", "service_id", "node_id", "request_id", "logger"]
-let envelopeTextMax = 256
-
-/// `marker` with the envelope fields of `row` put back beside it, each
-/// redacted on its own. Only a scalar is put back: text cut to
-/// `envelopeTextMax` code points, a number, a boolean or null. An event over
-/// the cap on its own, or not a scalar, becomes "<truncated>".
-func keepEnvelope(of row: [String: Any], beside marker: [String: Any],
-                  redact: ([String: Any]) -> [String: Any]) -> [String: Any] {
-    var head: [String: Any] = [:]
-    for key in sysEnvelope {
-        guard let value = row[key] else { continue }
-        let r = redact([key: value])
-        if r["_truncated"] as? Bool != true, let v = r[key] {
-            if let s = v as? String {
-                head[key] = String(String.UnicodeScalarView(s.unicodeScalars.prefix(envelopeTextMax)))
-                continue
-            }
-            if v is NSNull || v is NSNumber || v is Int || v is Double || v is Bool {
-                head[key] = v
-                continue
-            }
-        }
-        if key == "event" { head[key] = "<truncated>" }
-    }
-    return head.merging(marker) { _, m in m }
 }
 
 func isoNow() -> String {

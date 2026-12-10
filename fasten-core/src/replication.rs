@@ -5,8 +5,8 @@
 //! already holds, and stores the verified prefix exactly as it was sealed,
 //! in one transaction. It stops at the first break and reports it, so the
 //! sender can resync from there. The steps are those of the Python
-//! (`store/repo.py`), Go (`ingest.go`) and JS (`replication.js`) SDKs, and
-//! the result has the same fields.
+//! (`store/repo.py`) and Go (`ingest.go`) SDKs, and the result has the same
+//! fields.
 //!
 //! The stores run the steps on their own transactions through `IngestTx`
 //! and `ingest`, which are for the stores of this crate and the SDK, not a
@@ -16,7 +16,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::LazyLock;
 
-use crate::chain::{verify_chain, ChainError, ChainRow, Json};
+use crate::chain::{verify_chain_with_checkpoints, ChainError, ChainRow, Json};
+use crate::checkpoint::CheckpointOptions;
 
 /// A sealed row as one node ships it to another: the row as it was hashed,
 /// with its detail number tokens exact, and its `pii_in_detail` flag, which
@@ -41,10 +42,11 @@ impl ReplicatedRow {
         Self { row, pii_in_detail }
     }
 
-    /// Parse one wire-format row, as [`ChainRow::from_json`] does, with its
-    /// `pii_in_detail` flag (`true`, `false`, `1` or `0`; missing is false).
+    /// Parse one wire-format row, as [`Json::parse_row`] parses a sealed row,
+    /// with its `pii_in_detail` flag (`true`, `false`, `1` or `0`; missing is
+    /// false).
     pub fn from_json(text: &str) -> Result<Self, ChainError> {
-        Self::from_value(&Json::parse(text)?)
+        Self::from_value(&Json::parse_row(text)?)
     }
 
     /// Build from a parsed wire-format row; see [`ReplicatedRow::from_json`].
@@ -235,7 +237,8 @@ fn verify_batch(rows: &[ReplicatedRow]) -> Verified {
     let mut sorted: Vec<&ReplicatedRow> = rows.iter().collect();
     sorted.sort_by_key(|r| r.row.monotonic_seq);
     let chain: Vec<ChainRow> = sorted.iter().map(|r| r.row.clone()).collect();
-    let result = verify_chain(&chain);
+    // Partial: a batch can hold only rows below a node's first sealed row.
+    let result = verify_chain_with_checkpoints(&chain, &[], CheckpointOptions::partial());
     let cut = result.first_break_at.zip(result.reason);
     let break_at = cut.as_ref().map(|(seq, _)| *seq);
     let below = |r: &ReplicatedRow| break_at.is_none_or(|b| r.row.monotonic_seq < b);

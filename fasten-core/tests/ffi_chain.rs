@@ -22,10 +22,11 @@ struct FastenStore {
 }
 
 type InsertFn = unsafe extern "C" fn(*const c_char, *mut c_void) -> i32;
+type RowFn = extern "C" fn(*const c_char, *mut c_void);
 
 extern "C" {
-    fn fasten_store_open(backend: *const c_char, connstr: *const c_char, table: *const c_char, out_err: *mut *mut c_char) -> *mut FastenStore;
-    fn fasten_store_open_readonly(backend: *const c_char, connstr: *const c_char, table: *const c_char, out_err: *mut *mut c_char) -> *mut FastenStore;
+    fn fasten_store_connect(backend: *const c_char, connstr: *const c_char, table: *const c_char, options_json: *const c_char, out_store: *mut *mut FastenStore, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_store_connect_readonly(backend: *const c_char, connstr: *const c_char, table: *const c_char, out_store: *mut *mut FastenStore, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_store_from_callback(f: Option<InsertFn>, ud: *mut c_void, out_err: *mut *mut c_char) -> *mut FastenStore;
     fn fasten_store_close(store: *mut FastenStore);
     fn fasten_store_free_str(s: *mut c_char);
@@ -40,6 +41,11 @@ extern "C" {
     fn fasten_store_chain_rows(store: *mut FastenStore, filter_json: *const c_char, out_rows_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_store_chain_tips(store: *mut FastenStore, out_tips_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_store_list_unshipped_sealed(store: *mut FastenStore, limit: u32, service_id: *const c_char, source_node_id: *const c_char, out_rows_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_store_search(store: *mut FastenStore, search_json: *const c_char, out_rows_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_drainer_start(store: *mut FastenStore, config_json: *const c_char, sys_log: Option<RowFn>, sys_log_userdata: *mut c_void, on_stored: Option<RowFn>, on_stored_userdata: *mut c_void, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_drainer_enqueue(store: *mut FastenStore, row_json: *const c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_drainer_flush(store: *mut FastenStore, timeout_ms: u64, out_fully_drained: *mut c_int, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_drainer_close(store: *mut FastenStore);
 }
 
 type Out = Result<String, (FastenErrorCode, String)>;
@@ -84,6 +90,12 @@ fn parse(text: &str) -> Value {
 /// unpaired surrogate in [`AWKWARD_DETAIL`].
 fn hash_of(row: &str) -> String {
     ChainRow::from_json(row).unwrap().hash
+}
+
+/// [`hash_of`] for a sealed row whose detail may be a level deeper than
+/// sealing takes.
+fn hash_of_row(row: &str) -> String {
+    ChainRow::from_value(&chain::Json::parse_row(row).unwrap()).unwrap().hash
 }
 
 /// An awkward detail: a float with a zero fraction, an integer past 2^53,
@@ -202,6 +214,46 @@ fn a_row_that_seals_verifies_in_a_batch() {
     assert!(msg.contains("nested too deeply"), "{msg}");
 }
 
+/// A row sealed with its detail one level deeper than fasten_chain_seal
+/// takes, as an older writer or another node sealed it, verifies, ingests,
+/// stores through insert_sealed and reads back through chain_rows and
+/// list_unshipped_sealed. A level deeper still is unreadable.
+#[test]
+fn a_row_sealed_one_level_deeper_still_reads_and_replicates() {
+    let sealed = |id: &str, levels: usize| {
+        let mut row = ChainRow::from_json(&wire(1, id, "older", "{}")).unwrap();
+        row.detail = (0..levels).fold(chain::Json::Number("0".into()), |v, _| chain::Json::Array(vec![v]));
+        let mut v = chain::seal("genesis", &row).unwrap().to_value();
+        if let chain::Json::Object(m) = &mut v {
+            m.insert("pii_in_detail".into(), chain::Json::Bool(false));
+        }
+        v.to_string()
+    };
+    let older = sealed("older-1", 128);
+    let r = verify(&format!("[{older}]"), None, false);
+    assert_eq!((r["ok"].clone(), r["sealed_rows"].clone()), (json!(true), json!(1)), "{r}");
+
+    let h = open("sqlite", ":memory:", "audit_log");
+    let out = call(|o, e| unsafe { fasten_store_ingest_replicated(h.0, cs(&format!("[{older}]")).as_ptr(), null(), o, e) });
+    let out = parse(&out.unwrap());
+    assert_eq!((out["inserted"].clone(), out["reason"].clone()), (json!(1), Value::Null), "{out}");
+    let stored = chain_rows(&h);
+    assert_eq!(stored.len(), 1);
+    assert_eq!(ChainRow::from_value(&chain::Json::parse_row(&stored[0]).unwrap()).unwrap().hash, hash_of_row(&older));
+    let unshipped = call(|o, e| unsafe { fasten_store_list_unshipped_sealed(h.0, 0, null(), null(), o, e) }).unwrap();
+    assert_eq!(chain::Json::parse_list(&unshipped).unwrap().len(), 1);
+
+    let h2 = open("sqlite", ":memory:", "audit_log");
+    status(|e| unsafe { fasten_store_insert_sealed(h2.0, cs(&older).as_ptr(), 0, e) }).unwrap();
+    status(|e| unsafe { fasten_store_insert_replicated(h2.0, cs(&older).as_ptr(), e) }).unwrap();
+    assert_eq!(chain_rows(&h2).len(), 1);
+
+    let too_deep = sealed("older-2", 129);
+    let (rc, msg) = status(|e| unsafe { fasten_store_insert_sealed(h2.0, cs(&too_deep).as_ptr(), 0, e) }).unwrap_err();
+    assert_eq!(rc, FastenErrorCode::ErrBadJson);
+    assert!(msg.contains("nested too deeply"), "{msg}");
+}
+
 /// A row that cannot be read is a break at its seq, with the rows below it
 /// stored, as a row that does not verify is. One with no readable seq
 /// refuses the batch.
@@ -271,13 +323,19 @@ fn verify_reports_a_break() {
     assert_eq!(r["sealed_rows"], 3);
 }
 
-/// `ok` with nothing sealed: `sealed_rows` says nothing was checked.
+/// A node with rows but none sealed breaks; partial, nothing was checked.
 #[test]
-fn verify_counts_unsealed_rows() {
-    let r = verify(&format!("[{}]", wire(1, "e1", "n", "{}")), None, false);
-    assert_eq!(r["ok"], true);
+fn verify_breaks_on_a_node_with_no_sealed_row() {
+    let rows = format!("[{},{}]", wire(4, "e4", "n", "{}"), wire(5, "e5", "n", "{}"));
+    let r = verify(&rows, None, false);
+    assert_eq!(r["ok"], false);
     assert_eq!(r["sealed_rows"], 0);
-    assert_eq!(r["total_rows"], 1);
+    assert_eq!(r["total_rows"], 2);
+    assert_eq!(r["first_break_at"], 4);
+    assert_eq!(r["first_break_node"], "n");
+    assert_eq!(r["reason"], "node 'n': no sealed row, so the chain covers none of its rows");
+    let partial = verify(&rows, None, true);
+    assert_eq!((partial["ok"].clone(), partial["sealed_rows"].clone()), (json!(true), json!(0)));
     assert_eq!(verify("[]", None, false)["ok"], true);
 }
 
@@ -351,9 +409,9 @@ impl Drop for Handle {
 }
 
 fn open(backend: &str, connstr: &str, table: &str) -> Handle {
-    let mut err: *mut c_char = null_mut();
-    let h = unsafe { fasten_store_open(cs(backend).as_ptr(), cs(connstr).as_ptr(), cs(table).as_ptr(), &mut err) };
-    assert!(!h.is_null(), "open {backend}");
+    let (mut h, mut err): (*mut FastenStore, *mut c_char) = (null_mut(), null_mut());
+    let rc = unsafe { fasten_store_connect(cs(backend).as_ptr(), cs(connstr).as_ptr(), cs(table).as_ptr(), std::ptr::null(), &mut h, &mut err) };
+    assert_eq!(rc, FastenErrorCode::Ok, "open {backend}");
     Handle(h)
 }
 
@@ -364,10 +422,7 @@ fn insert(h: &Handle, row: &str) -> Out {
 fn chain_rows(h: &Handle) -> Vec<String> {
     let out = call(|o, e| unsafe { fasten_store_chain_rows(h.0, null(), o, e) }).unwrap();
     // Split the array back into row texts with the crate's parser, which keeps tokens.
-    match chain::Json::parse(&out).unwrap() {
-        chain::Json::Array(items) => items.iter().map(ToString::to_string).collect(),
-        other => panic!("not an array: {other}"),
-    }
+    chain::Json::parse_list(&out).unwrap().iter().map(ToString::to_string).collect()
 }
 
 fn unshipped(h: &Handle, origin: Option<(&str, &str)>) -> Out {
@@ -428,6 +483,149 @@ fn insert_returns_the_stored_row(h: &Handle) {
     assert_eq!(without.unwrap_err().0, FastenErrorCode::ErrRowRejected);
 }
 
+/// An allocated row is sealed and stored with its detail as written: every
+/// awkward token survives the insert, the retry and the chain read, and the
+/// rows verify. Non-ASCII text is stored unescaped, however the writer
+/// escaped it (Python's json.dumps escapes it), so search finds it.
+fn insert_keeps_the_detail_as_written(h: &Handle) {
+    let detail = AWKWARD_DETAIL.replace('}', r#","city":"Z\u00fcrich"}"#);
+    let first = insert(h, &wire(0, "x-1", "x", &detail)).unwrap();
+    assert_tokens(&first);
+    let again = insert(h, &wire(0, "x-1", "x", &detail)).unwrap();
+    assert_tokens(&again);
+    assert_eq!(hash_of(&again), hash_of(&first));
+    // The same event with the long integer rounded is another event.
+    let rounded = detail.replace("123456789012345678901234567890", "1.2345678901234568e+29");
+    assert_eq!(insert(h, &wire(0, "x-1", "x", &rounded)).unwrap_err().0, FastenErrorCode::ErrRowRejected);
+    let back: Vec<String> = chain_rows(h).into_iter().filter(|r| r.contains(r#""source_node_id":"x""#)).collect();
+    assert_eq!(back.len(), 1);
+    assert_tokens(&back[0]);
+    let v = verify(&array(&back), None, false);
+    assert_eq!((v["ok"].clone(), v["sealed_rows"].clone()), (json!(true), json!(1)), "{v}");
+    let found = call(|o, e| unsafe { fasten_store_search(h.0, cs(r#"{"q":"zürich","since":"","limit":0}"#).as_ptr(), o, e) }).unwrap();
+    assert!(found.contains(r#""id":"x-1""#), "{found}");
+
+    // A timestamp is stored in the wire form; one that is not RFC 3339 is refused.
+    let offset = wire(0, "x-2", "x", "{}").replace("2026-01-01T00:00:00.000000Z", "2026-01-01T02:00:00.5+02:00");
+    assert_eq!(parse(&insert(h, &offset).unwrap())["timestamp"], json!("2026-01-01T00:00:00.500000Z"));
+    let undated = wire(0, "x-3", "x", "{}").replace("2026-01-01T00:00:00.000000Z", "yesterday");
+    assert_eq!(insert(h, &undated).unwrap_err().0, FastenErrorCode::ErrRowRejected);
+    let without = status(|e| unsafe { fasten_store_insert(h.0, cs(&undated).as_ptr(), e) });
+    assert_eq!(without.unwrap_err().0, FastenErrorCode::ErrRowRejected);
+
+    // Without the output pointer too: an allocated row, and one its writer
+    // sealed over its own seq.
+    let plain = |row: &str| status(|e| unsafe { fasten_store_insert(h.0, cs(row).as_ptr(), e) });
+    plain(&wire(0, "x-4", "x4", &detail)).unwrap();
+    plain(&sealed_chain("x5", 1, &detail).remove(0)).unwrap();
+    for node in ["x4", "x5"] {
+        let back: Vec<String> =
+            chain_rows(h).into_iter().filter(|r| r.contains(&format!(r#""source_node_id":"{node}""#))).collect();
+        assert_eq!(back.len(), 1, "{node}");
+        assert_tokens(&back[0]);
+        let v = verify(&array(&back), None, false);
+        assert_eq!((v["ok"].clone(), v["sealed_rows"].clone()), (json!(true), json!(1)), "{node}: {v}");
+    }
+}
+
+/// A row `serde` would refuse is bad JSON on every insert path, and on
+/// enqueue, where it is not queued.
+#[test]
+fn inserts_refuse_what_serde_refuses() {
+    let base = wire(0, "z-1", "z", "{}");
+    let rows = [
+        wire(0, "z-1", "z", r#"{"v":NaN}"#),
+        wire(0, "z-1", "z", "[Infinity]"),
+        wire(0, "z-1", "z", "-Infinity"),
+        wire(0, "z-1", "z", r#"{"v":1e400}"#),
+        base.replace(r#","detail":{}"#, ""),
+        base.replace(r#""actor":"u""#, r#""actor":"u","actor":"v""#),
+        base.replace(r#""detail":{}"#, r#""detail":{},"detail":{}"#),
+        "{}".to_owned(),
+    ];
+    let h = open("sqlite", ":memory:", "audit_log");
+    assert_eq!(unsafe { fasten_drainer_start(h.0, null(), None, null_mut(), None, null_mut(), null_mut()) }, FastenErrorCode::Ok);
+    for row in &rows {
+        let paths = [
+            insert(&h, row),
+            status(|e| unsafe { fasten_store_insert(h.0, cs(row).as_ptr(), e) }),
+            status(|e| unsafe { fasten_drainer_enqueue(h.0, cs(row).as_ptr(), e) }),
+        ];
+        for got in paths {
+            assert_eq!(got.unwrap_err().0, FastenErrorCode::ErrBadJson, "{row}");
+        }
+    }
+    let msg = status(|e| unsafe { fasten_store_insert(h.0, cs("{}").as_ptr(), e) }).unwrap_err().1;
+    assert!(msg.contains("missing field `wire_version`"), "{msg}");
+    let mut drained: c_int = 0;
+    assert_eq!(unsafe { fasten_drainer_flush(h.0, 5_000, &mut drained, null_mut()) }, FastenErrorCode::Ok);
+    unsafe { fasten_drainer_close(h.0) };
+    assert!(chain_rows(&h).is_empty());
+}
+
+/// Queue `rows` through a drainer on `h`, with `on_stored` when given, and
+/// wait until they are written.
+fn drain(h: &Handle, rows: &[String], on_stored: Option<RowFn>, userdata: *mut c_void) {
+    let rc = unsafe { fasten_drainer_start(h.0, null(), None, null_mut(), on_stored, userdata, null_mut()) };
+    assert_eq!(rc, FastenErrorCode::Ok);
+    for row in rows {
+        assert_eq!(status(|e| unsafe { fasten_drainer_enqueue(h.0, cs(row).as_ptr(), e) }), Ok(String::new()));
+    }
+    let mut drained: c_int = 0;
+    assert_eq!(unsafe { fasten_drainer_flush(h.0, 10_000, &mut drained, null_mut()) }, FastenErrorCode::Ok);
+    assert_eq!(drained, 1);
+    unsafe { fasten_drainer_close(h.0) };
+}
+
+extern "C" fn record(row: *const c_char, userdata: *mut c_void) {
+    let rows = unsafe { &*userdata.cast::<std::sync::Mutex<Vec<String>>>() };
+    rows.lock().unwrap().push(unsafe { CStr::from_ptr(row) }.to_str().unwrap().to_owned());
+}
+
+/// The rows of `h` hold every awkward token and verify.
+fn assert_kept(h: &Handle, n: usize) {
+    let back = chain_rows(h);
+    assert_eq!(back.len(), n);
+    back.iter().for_each(|r| assert_tokens(r));
+    let v = verify(&array(&back), None, false);
+    assert_eq!((v["ok"].clone(), v["sealed_rows"].clone()), (json!(true), json!(n)), "{v}");
+}
+
+/// Rows queued through the drainer keep every awkward token: in a SQLite
+/// store, in the rows `on_stored` gets, and through a callback store whose
+/// callback stores the row in its own store, as Python's and Go's do.
+#[test]
+fn the_drainer_keeps_the_detail_as_written() {
+    let rows = |node: &str| [wire(0, &format!("{node}-1"), node, AWKWARD_DETAIL), sealed_chain(&format!("{node}o"), 1, AWKWARD_DETAIL).remove(0)];
+
+    let h = open("sqlite", ":memory:", "audit_log");
+    drain(&h, &rows("q"), None, null_mut());
+    assert_kept(&h, 2);
+
+    let h = open("sqlite", ":memory:", "audit_log");
+    let stored = std::sync::Mutex::new(Vec::<String>::new());
+    drain(&h, &rows("s"), Some(record), std::ptr::from_ref(&stored).cast_mut().cast());
+    assert_kept(&h, 2);
+    let stored = stored.into_inner().unwrap();
+    assert_eq!(stored.len(), 2);
+    stored.iter().for_each(|r| assert_tokens(r));
+
+    unsafe extern "C" fn store_into(row: *const c_char, userdata: *mut c_void) -> i32 {
+        let (mut out, mut err): (*mut c_char, *mut c_char) = (null_mut(), null_mut());
+        let rc = unsafe { fasten_store_insert_returning(userdata.cast(), row, &mut out, &mut err) };
+        for p in [out, err] {
+            if !p.is_null() {
+                unsafe { fasten_store_free_str(p) };
+            }
+        }
+        i32::from(rc != FastenErrorCode::Ok)
+    }
+    let target = open("sqlite", ":memory:", "audit_log");
+    let h = Handle(unsafe { fasten_store_from_callback(Some(store_into), target.0.cast(), null_mut()) });
+    drain(&h, &rows("c"), None, null_mut());
+    assert_kept(&target, 2);
+}
+
 /// A row redacted after it was stored comes back from a retry as stored:
 /// detail null and no salt, so it still verifies.
 fn insert_returning_gives_a_redacted_row_as_stored(h: &Handle) {
@@ -460,9 +658,9 @@ fn sealed_rows_round_trip(h: &Handle) {
     // So is a timestamp that is not RFC 3339.
     let undated = seal("genesis", &wire(1, "b-t", "bt", "{}")).replace("2026-01-01T00:00:01.000000Z", "yesterday");
     assert_eq!(status(|e| unsafe { fasten_store_insert_sealed(h.0, cs(&undated).as_ptr(), 0, e) }).unwrap_err().0, FastenErrorCode::ErrRowRejected);
-    // Another row at a taken seq is a clash, which stays a backend error.
+    // Another row at a taken seq can never be stored there: refused.
     let clash = seal("genesis", &wire(1, "b-x", "b", "{}"));
-    assert_eq!(status(|e| unsafe { fasten_store_insert_sealed(h.0, cs(&clash).as_ptr(), 0, e) }).unwrap_err().0, FastenErrorCode::ErrBackend);
+    assert_eq!(status(|e| unsafe { fasten_store_insert_sealed(h.0, cs(&clash).as_ptr(), 0, e) }).unwrap_err().0, FastenErrorCode::ErrRowRejected);
 
     let back: Vec<String> = chain_rows(h).into_iter().filter(|r| r.contains(r#""source_node_id":"b""#)).collect();
     assert_eq!(back.len(), 2);
@@ -592,6 +790,7 @@ fn sqlite_store_chain_calls() {
     let h = open("sqlite", ":memory:", "audit_log");
     insert_returns_the_stored_row(&h);
     insert_returning_gives_a_redacted_row_as_stored(&h);
+    insert_keeps_the_detail_as_written(&h);
     sealed_rows_round_trip(&h);
     store_calls_refuse_bad_arguments(&h);
     rows_replicate(&open("sqlite", ":memory:", "audit_log"), &open("sqlite", ":memory:", "audit_log"));
@@ -609,9 +808,9 @@ fn readonly_open_reads_and_verifies_and_refuses_writes() {
     insert(&writer, &wire(0, "w-1", "n", r#"{"k":1.5}"#)).unwrap();
     insert(&writer, &wire(0, "w-2", "n", "{}")).unwrap();
 
-    let mut err: *mut c_char = null_mut();
-    let h = unsafe { fasten_store_open_readonly(cs("sqlite").as_ptr(), cs(&path).as_ptr(), cs("audit_log").as_ptr(), &mut err) };
-    assert!(!h.is_null());
+    let (mut h, mut err): (*mut FastenStore, *mut c_char) = (null_mut(), null_mut());
+    let rc = unsafe { fasten_store_connect_readonly(cs("sqlite").as_ptr(), cs(&path).as_ptr(), cs("audit_log").as_ptr(), &mut h, &mut err) };
+    assert_eq!(rc, FastenErrorCode::Ok);
     let reader = Handle(h);
     let rows = chain_rows(&reader);
     let r = verify(&array(&rows), None, false);
@@ -619,7 +818,9 @@ fn readonly_open_reads_and_verifies_and_refuses_writes() {
     assert!(insert(&reader, &wire(0, "w-3", "n", "{}")).is_err());
     assert_eq!(chain_rows(&reader).len(), 2);
 
-    let missing = unsafe { fasten_store_open_readonly(cs("sqlite").as_ptr(), cs(&path).as_ptr(), cs("other").as_ptr(), &mut err) };
+    let mut missing: *mut FastenStore = null_mut();
+    let rc = unsafe { fasten_store_connect_readonly(cs("sqlite").as_ptr(), cs(&path).as_ptr(), cs("other").as_ptr(), &mut missing, &mut err) };
+    assert_eq!(rc, FastenErrorCode::ErrBackend);
     assert!(missing.is_null());
     assert_eq!(unsafe { CStr::from_ptr(err) }.to_str().unwrap(), "table other does not exist");
     unsafe { fasten_store_free_str(err) };
@@ -709,6 +910,7 @@ mod postgres {
         let h = open("postgres", &dsn, &a);
         insert_returns_the_stored_row(&h);
         insert_returning_gives_a_redacted_row_as_stored(&h);
+        insert_keeps_the_detail_as_written(&h);
         sealed_rows_round_trip(&h);
         store_calls_refuse_bad_arguments(&h);
         rows_replicate(&open("postgres", &dsn, &b), &open("postgres", &dsn, &c));

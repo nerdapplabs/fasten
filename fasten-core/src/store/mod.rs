@@ -47,7 +47,8 @@ pub struct Filter {
 /// never widens a read to every tenant. `since` and `until` are canonical
 /// timestamps (spec §4.3), inclusive. `after_seq`, when above 0, keeps rows
 /// with a lower `monotonic_seq`: the cursor of the next page.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct AuditQuery {
     pub request_id:     Option<String>,
     pub code:           Option<String>,
@@ -100,7 +101,8 @@ impl AuditQuery {
 /// A free-text search of audit `detail` (spec §9): a case-insensitive
 /// substring match within `[since, until]`, newest first. `%`, `_` and `\`
 /// in `q` match literally. `tenant_id` scopes it to one tenant.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct AuditSearch {
     pub q:         String,
     pub since:     String,
@@ -124,6 +126,15 @@ impl AuditSearch {
     pub fn sql_limit(&self) -> i64 {
         sql_limit(self.limit)
     }
+}
+
+/// Whether a search term can match no row. A stored row is JSON text, which
+/// escapes a NUL, so a term with one matches nothing; `SQLite`'s LIKE would
+/// stop reading the pattern at it and match every row, and Postgres text
+/// cannot hold one.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn term_matches_nothing(q: &str) -> bool {
+    q.contains('\0')
 }
 
 /// A read's `limit` as a SQL LIMIT value: 0, no limit, is the largest
@@ -245,12 +256,28 @@ pub trait Store: Send + Sync {
     /// the hash of a row this process built, but not always of a row sealed
     /// elsewhere: a `Row` cannot hold `-0`, an integer past 64 bits, `NaN` or
     /// an unpaired surrogate as its writer hashed them. Store those with
-    /// [`Store::insert_sealed`].
+    /// [`Store::insert_sealed`], or pass the detail text to
+    /// [`Store::insert_text`].
+    ///
+    /// The timestamp, and `shipped_at` when set, are stored in the wire form
+    /// (spec §4.3); one that is not RFC 3339 is `RowRejected`, and so is a
+    /// detail nested deeper than 127 levels, past which its row does not
+    /// seal.
     fn insert(&self, row: &Row) -> Result<(), Error>;
+
+    /// [`Store::insert`], with `detail`, JSON text, in place of `row.detail`.
+    /// The detail is sealed and stored as that text, so each number token
+    /// and string in it is kept as written, an integer past 64 bits or an
+    /// unpaired surrogate included. A store without its own reads the text
+    /// into `row.detail`, and refuses a detail a `Row` cannot hold.
+    fn insert_text(&self, row: &Row, detail: &str) -> Result<(), Error> {
+        self.insert(&with_detail(row, detail)?)
+    }
 
     /// Insert `row` as [`Store::insert`] does and return it as stored: with
     /// the seq and chain fields the store gave it. A row with a seq of its
-    /// own is returned as given.
+    /// own is returned as given, its timestamp, and `shipped_at` when set,
+    /// in the wire form it was stored in.
     ///
     /// When a row with this id is already stored, nothing is written. If
     /// the stored row is the same event (and, for a row with its own seq,
@@ -260,9 +287,19 @@ pub trait Store: Send + Sync {
         Err(Error::Unsupported("insert_stored"))
     }
 
+    /// [`Store::insert_stored`], with `detail` as [`Store::insert_text`]
+    /// takes it. Returns the row as stored and the text of its detail,
+    /// which is `detail` for a row written now and the stored text for one
+    /// already stored; the returned row's own `detail` is not that text.
+    fn insert_stored_text(&self, row: &Row, detail: &str) -> Result<(Row, String), Error> {
+        let stored = self.insert_stored(&with_detail(row, detail)?)?;
+        let text = serde_json::to_string(&stored.detail)?;
+        Ok((stored, text))
+    }
+
     /// Persist a sealed row from elsewhere exactly as it was sealed: every
     /// field as given, and `detail` as the text of `row.detail`
-    /// ([`crate::chain::Json`]'s `Display`), so each number token and string
+    /// ([`crate::chain::stored_json`]), so each number token and string
     /// reads back as it was hashed. `pii_in_detail` is the row's flag, which
     /// a `ChainRow` does not carry.
     ///
@@ -270,7 +307,10 @@ pub trait Store: Send + Sync {
     /// else is `RowRejected`. The hash is not verified here: verify the
     /// batch with `verify_chain` first. Storing the same row again is a
     /// no-op; a different row under a stored id is `RowRejected`, and a
-    /// clash on `(source_node_id, monotonic_seq)` is `SeqClash`.
+    /// clash on `(source_node_id, monotonic_seq)` is `SeqClash`. The row
+    /// was sealed where it was written, so its detail may be nested as deep
+    /// as [`Store::chain_rows`] reads one back, a level more than
+    /// [`Store::insert`] takes; deeper is `RowRejected`.
     fn insert_sealed(&self, _row: &ChainRow, _pii_in_detail: bool) -> Result<(), Error> {
         Err(Error::Unsupported("insert_sealed"))
     }
@@ -288,6 +328,9 @@ pub trait Store: Send + Sync {
     fn ping(&self) -> Result<(), Error>;
 
     /// Return rows matching `filter`, ordered by `monotonic_seq ASC`.
+    /// In a stored `detail`, an unpaired surrogate reads as U+FFFD and a
+    /// number past `f64` (`NaN`, `1e400`) as null, the rest as stored;
+    /// [`Store::read_rows`] gives the text as stored.
     fn query(&self, filter: &Filter) -> Result<Vec<Row>, Error>;
 
     /// Rows matching `filter` as [`ChainRow`]s for
@@ -342,8 +385,43 @@ pub trait Store: Send + Sync {
     /// Return the count of rows matching `filter`.
     fn count(&self, filter: &Filter) -> Result<u64, Error>;
 
+    /// The reader's read: rows matching `q`, newest first (timestamp, then
+    /// `monotonic_seq`), at most `q.limit` (0 for all) after skipping
+    /// `q.offset`, read as stored, each with its `pii_in_detail`.
+    fn read_rows(&self, _q: &AuditQuery) -> Result<Vec<ReplicatedRow>, Error> {
+        Err(Error::Unsupported("read_rows"))
+    }
+
+    /// How many rows match `q`, ignoring `limit`, `offset` and `after_seq`.
+    fn count_rows(&self, _q: &AuditQuery) -> Result<u64, Error> {
+        Err(Error::Unsupported("count_rows"))
+    }
+
+    /// A free-text search of `detail` (spec §9), newest first, each row with
+    /// its `pii_in_detail`. A `q` with a NUL matches no row.
+    fn search_rows(&self, _s: &AuditSearch) -> Result<Vec<ReplicatedRow>, Error> {
+        Err(Error::Unsupported("search_rows"))
+    }
+
+    /// Row count and first and last timestamp per `(source_node_id,
+    /// service_id, tenant_id)` within `[since, until]`, busiest first.
+    fn sources(&self, _since: Option<&str>, _until: Option<&str>) -> Result<Vec<Source>, Error> {
+        Err(Error::Unsupported("sources"))
+    }
+
+    /// The node's newest `limit` rows by `monotonic_seq`, oldest first, read
+    /// as stored: the doctor's chain sample. Ordered by seq, not time, so a
+    /// clock step back does not read as a break. Each row has its
+    /// `pii_in_detail`.
+    fn chain_tail(&self, _source_node_id: &str, _limit: u32) -> Result<Vec<ReplicatedRow>, Error> {
+        Err(Error::Unsupported("chain_tail"))
+    }
+
     /// Return up to `limit` rows whose `shipped_at` is NULL, ordered by
     /// `monotonic_seq ASC`.  `limit == 0` returns all unshipped rows.
+    /// In a stored `detail`, an unpaired surrogate reads as U+FFFD and a
+    /// number past `f64` (`NaN`, `1e400`) as null, the rest as stored;
+    /// [`Store::read_rows`] gives the text as stored.
     fn list_unshipped(&self, limit: u32) -> Result<Vec<Row>, Error>;
 
     /// Unshipped rows exactly as they were sealed, for shipping to another
@@ -427,8 +505,9 @@ pub trait Store: Send + Sync {
 /// store read for the node, sealed after `prev_hash`. Chain fields the caller
 /// set are dropped first: the store picks the seq, so a hash sealed over
 /// another seq could never verify.
+/// `detail`, when given, is the detail's text, which is what is sealed.
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
-pub(crate) fn sealed_at(row: &Row, seq: i64, prev_hash: &str) -> Result<Row, Error> {
+pub(crate) fn sealed_at(row: &Row, seq: i64, prev_hash: &str, detail: Option<&str>) -> Result<Row, Error> {
     // The hash covers the seq, so it must be the number the column holds.
     let seq = u64::try_from(seq).map_err(|_| {
         Error::Store(format!("node '{}': next monotonic_seq {seq} is negative", row.source_node_id))
@@ -442,7 +521,80 @@ pub(crate) fn sealed_at(row: &Row, seq: i64, prev_hash: &str) -> Result<Row, Err
         detail_commitment: None,
         ..row.clone()
     };
-    crate::chain::seal_row(prev_hash, &row).map_err(|e| Error::Seal(e.to_string()))
+    let chain = match detail {
+        Some(text) => chain_row(&row, text)?,
+        None => ChainRow::from(&row),
+    };
+    let mut sealed = row;
+    crate::chain::seal(prev_hash, &chain).map_err(|e| Error::Seal(e.to_string()))?.stamp(&mut sealed);
+    Ok(sealed)
+}
+
+/// `row` with `detail` read into its `detail`, for a store that holds the
+/// detail as a `serde_json::Value`.
+fn with_detail(row: &Row, detail: &str) -> Result<Row, Error> {
+    let value = serde_json::from_str(detail)
+        .map_err(|e| Error::RowRejected(format!("row {}: detail: {e}", row.id)))?;
+    Ok(Row { detail: value, ..row.clone() })
+}
+
+/// A stored `detail` text as a `serde_json::Value`. Where the text holds
+/// what a `Value` cannot, only that part changes: an unpaired surrogate
+/// reads as U+FFFD, and a number token past `f64` (`NaN`, `1e400`) as null.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn detail_value(text: &str) -> serde_json::Value {
+    use crate::chain::Json;
+    fn lossy(v: &Json) -> serde_json::Value {
+        match v {
+            Json::Null => serde_json::Value::Null,
+            Json::Bool(b) => serde_json::Value::Bool(*b),
+            Json::Number(t) => serde_json::from_str(t).unwrap_or(serde_json::Value::Null),
+            Json::String(s) => serde_json::Value::String(s.to_string_lossy()),
+            Json::Array(items) => serde_json::Value::Array(items.iter().map(lossy).collect()),
+            Json::Object(map) => {
+                serde_json::Value::Object(map.iter().map(|(k, v)| (k.to_string_lossy(), lossy(v))).collect())
+            }
+        }
+    }
+    serde_json::from_str(text).unwrap_or_else(|_| Json::parse(text).map_or(serde_json::Value::Null, |v| lossy(&v)))
+}
+
+/// The `detail` column text for a detail given as JSON text: each number
+/// token and string as written, keys sorted, non-ASCII text unescaped
+/// whatever escapes the writer used, so search matches it. A detail is
+/// parsed as [`crate::chain::Json::parse_detail`] parses it, so a row
+/// stored seals and its reader parses it whole.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn detail_column(row: &Row, detail: &str) -> Result<String, Error> {
+    crate::chain::Json::parse_detail(detail)
+        .map(|v| crate::chain::stored_json(&v))
+        .map_err(|e| detail_rejected(row, &e))
+}
+
+/// The `detail` column text for `row.detail`, as `serde_json` renders it,
+/// refused as [`detail_column`] refuses it.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn rendered_detail(row: &Row) -> Result<String, Error> {
+    let text = serde_json::to_string(&row.detail)?;
+    crate::chain::Json::parse_detail(&text).map_err(|e| detail_rejected(row, &e))?;
+    Ok(text)
+}
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+fn detail_rejected(row: &Row, e: &crate::chain::ChainError) -> Error {
+    Error::RowRejected(format!("row {}: detail: {e}", row.id))
+}
+
+/// `row` with its timestamp, and `shipped_at` when set, in the wire form
+/// (spec §4.3), which the stores compare as text and the other SDKs read
+/// back; one that is not RFC 3339 is `RowRejected`. The hash covers the
+/// instant, not the text, so a sealed row keeps its hash.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn wire_row(row: &Row) -> Result<Row, Error> {
+    let mut r = row.clone();
+    r.timestamp = wire_ts(&r.id, "timestamp", &r.timestamp)?;
+    r.shipped_at = r.shipped_at.as_deref().map(|s| wire_ts(&r.id, "shipped_at", s)).transpose()?;
+    Ok(r)
 }
 
 /// The seq of a row with one of its own, as the BIGINT column takes it.
@@ -454,7 +606,7 @@ pub(crate) fn column_seq(row: &Row) -> Result<i64, Error> {
 }
 
 /// A seq read from the BIGINT column. A negative one is not a seq.
-#[cfg(any(feature = "sqlite", feature = "postgres"))]
+#[cfg(feature = "postgres")]
 pub(crate) fn stored_seq(id: &str, seq: i64) -> Result<u64, Error> {
     u64::try_from(seq).map_err(|_| Error::Store(format!("row {id}: monotonic_seq {seq} is negative")))
 }
@@ -513,18 +665,34 @@ impl Outcome {
     /// `RowRejected`. Its detail is the stored one, null once redacted, so
     /// the row returned is the row stored and verifies as it does.
     pub(crate) fn stored(self, row: &Row) -> Result<Row, Error> {
+        self.stored_as(row, &ChainRow::from(row)).map(|(held, _)| held)
+    }
+
+    /// [`Outcome::stored`] for a row inserted with `detail` as its detail
+    /// text, and the text of the stored row's detail.
+    pub(crate) fn stored_text(self, row: &Row, detail: &str) -> Result<(Row, String), Error> {
+        match self {
+            Outcome::Inserted(stored) => Ok((stored, detail.to_string())),
+            held @ Outcome::Held(..) => held.stored_as(row, &chain_row(row, detail)?),
+        }
+    }
+
+    fn stored_as(self, row: &Row, chain: &ChainRow) -> Result<(Row, String), Error> {
         let (held, detail) = match self {
-            Outcome::Inserted(stored) => return Ok(stored),
+            Outcome::Inserted(stored) => {
+                let text = serde_json::to_string(&stored.detail)?;
+                return Ok((stored, text));
+            }
             Outcome::Held(held, detail) => (held, detail),
         };
-        let same = chain_row(&held, &detail)?.same_event(&ChainRow::from(row))
+        let same = chain_row(&held, &detail)?.same_event(chain)
             && (row.monotonic_seq == 0
                 || (row.monotonic_seq == held.monotonic_seq
                     && row.hash.as_deref().unwrap_or("") == held.hash.as_deref().unwrap_or("")));
         if !same {
             return Err(differs(&row.id));
         }
-        Ok(held)
+        Ok((held, detail))
     }
 
     /// The result of `insert_sealed` for `row`: a row already stored must
@@ -541,7 +709,7 @@ impl Outcome {
 /// Python and Go stores cannot read back.
 pub(crate) fn wire_ts(id: &str, field: &str, ts: &str) -> Result<String, Error> {
     crate::replication::canonical_timestamp(ts)
-        .ok_or_else(|| Error::RowRejected(format!("row {id}: {field} is not an RFC 3339 timestamp")))
+        .ok_or_else(|| Error::RowRejected(format!("row {id}: {field} {ts:?} is not an RFC 3339 timestamp")))
 }
 
 /// `row` as the columns `insert_sealed` writes, and the text of its detail.
@@ -588,7 +756,14 @@ pub fn sealed_columns(row: &ChainRow, pii_in_detail: bool) -> Result<(Row, Strin
         detail_commitment: row.detail_commitment.clone(),
         ..Default::default()
     };
-    Ok((columns, row.detail.to_string()))
+    // A sealed row was hashed where it was written, so its detail is taken
+    // as deep as `chain_rows` reads one back rather than refused at the
+    // insert limit: refusing it would break replication of a row that
+    // verifies.
+    let detail = crate::chain::stored_json(&row.detail);
+    crate::chain::Json::parse(&detail)
+        .map_err(|e| Error::RowRejected(format!("row {}: detail: {e}", row.id)))?;
+    Ok((columns, detail))
 }
 
 /// Selects the hash of a node's sealed row with the highest seq, which its
@@ -629,26 +804,73 @@ pub(crate) fn chain_row(row: &Row, detail_text: &str) -> Result<ChainRow, Error>
     ChainRow::from_row(row, detail_text).map_err(|e| Error::Store(format!("row {}: detail: {e}", row.id)))
 }
 
-/// Chain columns (spec §1, §2), in table order. A table an older
-/// fasten-core created lacks them; `migrate` adds them. `detail_salt` and
-/// `detail_commitment` are written as `''` when absent, since a table the Go
-/// store created declares them NOT NULL.
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
-pub(crate) const CHAIN_COLUMNS: [(&str, &str); 5] = [
-    ("prev_hash", "TEXT NOT NULL DEFAULT ''"),
-    ("hash", "TEXT NOT NULL DEFAULT ''"),
-    ("canonical_form_id", "TEXT NOT NULL DEFAULT '1'"),
-    ("detail_salt", "TEXT"),
-    ("detail_commitment", "TEXT"),
-];
+pub(crate) use schema::SELECT_COLUMNS;
 
-/// Every column a store reads back, in the order the row mappers expect.
+/// The audit columns a table created before them lacks, as (name,
+/// declaration on this backend), in table order: opening such a table adds
+/// them.
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
-pub(crate) const SELECT_COLUMNS: &str = "id,wire_version,origin_id,monotonic_seq,timestamp,\
-     code,action,severity,service_id,source_node_id,tenant_id,\
-     actor,actor_kind,target,category,domain,method,\
-     request_id,detail,pii_in_detail,shipped_at,\
-     prev_hash,hash,canonical_form_id,detail_salt,detail_commitment";
+pub(crate) fn added_columns(postgres: bool) -> Vec<(&'static str, &'static str)> {
+    schema::AUDIT_COLUMNS
+        .iter()
+        .filter(|c| c.added)
+        .map(|c| (c.name, if postgres { c.postgres } else { c.sqlite }))
+        .collect()
+}
+
+/// `{prefix}_{bare}_{suffix}`, the name of one of a table's indexes or
+/// constraints. On Postgres a name over 63 bytes would be cut short, and two
+/// cut the same way would collide, so it keeps as much of `bare` as fits
+/// and an FNV-1a hash of all of it (folded: unquoted `Foo` and `foo` are one
+/// table), as the Rust SDK's store named them.
+pub(crate) fn object_name(prefix: &str, bare: &str, suffix: &str, postgres: bool) -> String {
+    const MAX: usize = 63;
+    let name = format!("{prefix}_{bare}_{suffix}");
+    if !postgres || name.len() <= MAX {
+        return name;
+    }
+    let mut h: u32 = 0x811c_9dc5;
+    for b in bare.to_ascii_lowercase().bytes() {
+        h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
+    }
+    let keep = MAX.saturating_sub(prefix.len() + 3 + 8 + suffix.len()).min(bare.len());
+    format!("{prefix}_{}_{h:08x}_{suffix}", &bare[..keep])
+}
+
+/// The audit table's CREATE TABLE, from spec/store-schema.json.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn audit_table_sql(table: &str, bare: &str, postgres: bool) -> String {
+    let columns: Vec<String> = schema::AUDIT_COLUMNS
+        .iter()
+        .map(|c| format!("{} {}", c.name, if postgres { c.postgres } else { c.sqlite }))
+        .collect();
+    let (unique_suffix, unique_columns) = schema::AUDIT_UNIQUE;
+    format!(
+        "CREATE TABLE IF NOT EXISTS {table} (\n    {},\n    PRIMARY KEY ({}),\n    CONSTRAINT {} UNIQUE ({unique_columns})\n)",
+        columns.join(",\n    "),
+        schema::AUDIT_PRIMARY_KEY,
+        object_name("uq", bare, unique_suffix, postgres),
+    )
+}
+
+/// The audit table's indexes, as (name, CREATE INDEX), named as
+/// [`object_name`] names them. `pii` is false on a table whose
+/// `pii_in_detail` is not an integer (a boolean in an older Go table), where
+/// its partial index cannot be declared.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn audit_indexes(table: &str, bare: &str, pii: bool, postgres: bool) -> Vec<(String, String)> {
+    schema::AUDIT_INDEXES
+        .iter()
+        .filter(|i| pii || i.suffix != "pii")
+        .map(|i| {
+            let name = object_name("idx", bare, i.suffix, postgres);
+            let filter = i.filter.map(|f| format!(" WHERE {f}")).unwrap_or_default();
+            let sql = format!("CREATE INDEX IF NOT EXISTS {name} ON {table} ({}){filter}", i.columns);
+            (name, sql)
+        })
+        .collect()
+}
 
 /// One page of `node`'s chain read through `rows`, as [`Store::chain_page`]
 /// describes: never ending inside a seq.
@@ -771,6 +993,7 @@ pub fn purge_sql(table: &str, param: &str, respect_unshipped: bool, postgres: bo
 /// `InvalidTimestamp` error. As given, an offset or a lowercase `t` sorts
 /// differently from the stored form and deletes too much, and a string
 /// like "tomorrow" sorts after every row.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) fn purge_cutoff(before: &str) -> Result<String, Error> {
     let bad = || Error::InvalidTimestamp(before.to_string());
     let utc = match chrono::DateTime::parse_from_rfc3339(before) {
@@ -784,10 +1007,25 @@ pub(crate) fn purge_cutoff(before: &str) -> Result<String, Error> {
     Ok(utc.to_rfc3339_opts(chrono::SecondsFormat::Micros, true))
 }
 
+/// `WHERE` and `conds` joined with `AND`, or nothing when there are none.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn where_of(conds: &[String]) -> String {
+    if conds.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", conds.join(" AND "))
+    }
+}
+
 /// `''` and NULL both mean "no salt" or "no commitment".
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) fn non_empty(v: Option<String>) -> Option<String> {
     v.filter(|s| !s.is_empty())
 }
+
+// Without a backend only the stream table is read.
+#[cfg_attr(not(any(feature = "sqlite", feature = "postgres")), allow(dead_code))]
+pub(crate) mod schema;
 
 pub mod stream;
 
@@ -800,9 +1038,33 @@ pub mod stream_sqlite;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 
+#[cfg(feature = "postgres")]
+pub mod stream_postgres;
+
 #[cfg(test)]
 mod tests {
     use super::Filter;
+
+    #[test]
+    fn object_names_fit_postgres_identifiers() {
+        use super::object_name;
+        assert_eq!(object_name("idx", "audit_logs", "node_seq", true), "idx_audit_logs_node_seq");
+        let long = "a".repeat(63);
+        let names: std::collections::HashSet<String> =
+            ["req", "code", "ts", "svc", "unshipped", "pii", "node_seq"].iter().map(|s| object_name("idx", &long, s, true)).collect();
+        assert_eq!(names.len(), 7);
+        assert!(names.iter().all(|n| n.len() <= 63), "{names:?}");
+        let other = format!("{}b", "a".repeat(62));
+        assert_ne!(object_name("idx", &long, "node_seq", true), object_name("idx", &other, "node_seq", true));
+        assert!(object_name("uq", &long, "node_seq", true).len() <= 63);
+        // Folded: unquoted Foo and foo are one table.
+        assert_eq!(
+            object_name("idx", &"F".repeat(63), "ts", true).to_lowercase(),
+            object_name("idx", &"f".repeat(63), "ts", true)
+        );
+        // SQLite has no limit, and tables other SDKs created keep their names.
+        assert_eq!(object_name("idx", &long, "ts", false), format!("idx_{long}_ts"));
+    }
 
     /// Every key is optional in the JSON form, `limit` and `offset` included.
     #[test]

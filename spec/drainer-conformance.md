@@ -1,7 +1,7 @@
 # Drainer conformance spec
 
-**Version:** 1.1  
-**Date:** 2026-05-14  
+**Version:** 1.2  
+**Date:** 2026-12-09  
 **Status:** Normative. All SDK drainer implementations MUST conform.
 
 ---
@@ -13,10 +13,14 @@ backoff on insert failures, and sys events that report its state.
 
 - The shared `fasten-core` C ABI (`libfasten_core.so` / `.dylib`) provides
   the implementation.
-- Python, Go and C++ bind to it over FFI (ctypes, cgo, `extern "C"`).
-- Rust implements it natively and is the reference implementation.
-- JS and Swift each run their own in-process drainer loop in the host
-  language, with no Rust dependency, conforming to this spec.
+- Python, Go, C++ and Swift bind to it over FFI (ctypes, cgo,
+  `extern "C"`, a Swift C module).
+  Python opens its queues in pull mode (§11): its stores are Python
+  objects, called on a Python pump thread.
+- JS drains through fasten-core's pull-mode queues (§11), its store in
+  JS.
+- Rust links fasten-core as a crate and runs its queues (§11) over its own
+  stores, called on fasten-core's drain thread.
 
 This document is the single source of truth for the externally visible
 drainer contract. Where an SDK differs from it, the spec wins.
@@ -31,8 +35,10 @@ do not drift apart again unnoticed.
 **Queue.** A bounded in-memory FIFO of audit `Row` objects waiting to be
 inserted into the store.
 
-**Drainer thread.** One long-lived background thread (goroutine, Worker
-thread) that pops rows from the queue and calls `store.insert(row)`.
+**Drain thread.** fasten-core's long-lived background thread that takes
+rows from the queue and stores each one. Over a fasten-core store it calls
+the store itself; in pull mode the host's pump thread performs each insert
+and settles it (§11).
 
 **Slot.** One unit of capacity. A slot is _occupied_ from the moment
 `put()` acquires it until `store.insert` succeeds, or until the row is
@@ -70,7 +76,7 @@ emit()
   slot full   -> block until a slot is released
   slot free   -> acquire a slot, push the row onto the queue
 
-drainer thread
+drain thread
   pop row from queue
   store.insert(row)
     success                           -> _on_success(): release slot
@@ -106,9 +112,11 @@ rows:
 - a SQLite constraint or datatype-mismatch error: primary result code 19
   (`SQLITE_CONSTRAINT`, with its extended codes) or 20 (`SQLITE_MISMATCH`);
 - the store's own refusal of the row: `AuditRowRejectedError` from the JS
-  stores, `AuditStoreRejected` from a Rust SDK store, `RowRejected` in
-  fasten-core. A store raises it for a row no retry can store, such as a
-  different row under a stored id or a row it cannot seal as given.
+  stores, `AuditStoreRejected` from a Rust SDK store, `InsertRejected`
+  from a C++ store or sink, `RowRejectedError` from a Swift store,
+  `RowRejected` in fasten-core. A store raises it for a row no retry can
+  store, such as a different row under a stored id or a row it cannot seal
+  as given.
 
 Class 42 (syntax error or access rule violation) is retried: it usually
 means the deploy, such as a revoked grant or a table renamed mid-migration,
@@ -117,27 +125,35 @@ which a retry can outlast. Connection and resource errors are retried too.
 Over the shared C ABI, an insert callback signals a rejected row by
 returning a negative code (`FASTEN_INSERT_REJECTED`); any positive code is
 retried as usual. fasten-core's native stores, the Rust SDK's Postgres
-store and store adapter, and the Python, Go and JS drainers apply these
-rules. Where they differ:
+store and store adapter, Python's pull queue, and fasten-core's pull queues
+(§11), which the Go SDK settles, apply these rules, and so do the JS queue for a row its store refuses
+(`AuditRowRejectedError` or a SQLSTATE or SQLite code above, settled with
+`rejected`, `sqlstate` or `sqlite_code`, §11), the C++ drainer for a row its
+store or sink refuses (`InsertRejected`, settled with `"rejected": true` on its
+fasten-core queue, §11) and
+the Swift queue for a row its store refuses (`RowRejectedError`, settled
+with `"rejected": true`, §11). Where
+they differ:
 
 - Python also takes any DB-API `DataError` or `IntegrityError` as a
-  rejected row, whatever its SQLSTATE.
+  rejected row, whatever its SQLSTATE, and settles it with `rejected`.
 - fasten-core also dead-letters a row with its own `monotonic_seq` when
   another row holds that seq on its node.
-- The C++ and Swift SDKs do not read a SQLSTATE yet, so they retry a
-  rejected row until `max_attempts`.
 
 ---
 
 ## §4 Sys-stream events
 
-All events MUST be written to **stderr**, not stdout. A slow stdout
-consumer would stall the drainer thread, the queue would fill, and every
-`emit()` would block.
-
 Events are JSON objects with `shape:"sys"`, the same shape as the
-structured log output. They are emitted through the `sys_log` callback
-passed in when the drainer is constructed.
+structured log output. A drainer on a store handle sends them to the
+`sys_log` callback passed to `fasten_drainer_start`, or to stderr without
+one. A queue (§11) puts them in its outbox, and the host's pump thread
+takes them and writes them.
+
+The SDKs MUST write them to **stderr**, not stdout: a slow stdout consumer
+would stall the thread writing them, the queue would fill, and every
+`emit()` would block. Swift is the documented exception: it writes its own
+events to stdout, and so to its `output` function.
 
 ### Capacity threshold events
 
@@ -169,23 +185,37 @@ early warning again. A dip into the 50 to 80 % band re-arms neither flag.
 | `audit_drain_recovered` | `info` | An insert succeeds after one or more failures |
 | `audit_drain_dead_letter` | `error` | A row uses up `max_attempts`, or the store rejects it (§3) |
 | `audit_drain_abandoned` | `error` | `put()` is called after the drainer has stopped |
-| `audit_drain_stop_slow` | `warn` | Joining the drainer thread at stop took longer than the stop timeout (§10) |
+| `audit_drain_stop_slow` | `warn` | Joining the drain thread at stop took longer than the stop timeout (§10) |
 | `audit_drain_install_incomplete` | `warn` | Re-install could not flush the old drainer in time, or rows it held were not stored (§10) |
 | `audit_drain_lost_at_stop` | `error` | Row not stored at shutdown (§10) |
 | `audit_drain_recovered_at_stop` | `info` | Rows the drainer still held at shutdown were stored after it stopped |
 | `audit_drain_stored_inline` | `info` | A row the drainer refused is stored synchronously by the SDK |
+| `audit_queue_events_dropped` | `warn` | A fasten-core queue's outbox dropped its oldest items (§11) |
 
 **Errors.** `error` and `last_error` SHOULD name the error type only, not
 its message: a driver message can carry row values, SQL or the database
 host.
-The JS drainer records the error's name (its class name when the name is
-pg's `error`); the Rust SDK records the variant of its error, such as
-`AuditStoreInsert` or `AuditStoreRejected`. Python and Go drain through
-fasten-core over the C ABI, where the insert callback returns only a code,
-so their events carry fasten-core's `insert callback returned non-zero
-rc=<n>` in place of a type; the exception itself goes to their own logger,
-redacted. The Swift drainer does not follow this yet: it writes
-`"<Type>: <message>"`.
+JS drains through fasten-core too, and its events and `last_error` name the
+store error's name (its class name when it has none, or when a custom
+store's driver names it a bare `error`), which it settles each insert
+with, and `TimeoutError` in place of `stop_timeout`, and writes the
+store's message to stderr, redacted; the Rust SDK
+records the variant of its error, such as
+`AuditStoreInsert` or `AuditStoreRejected`. Swift settles each insert of its fasten-core queue (§11)
+with the error's type name, such as `FastenError` or `RowRejectedError`,
+and writes the message to stderr, redacted.
+Go drains through a fasten-core queue
+(§11). Over a fasten-core store its events carry fasten-core's error kind,
+such as `Sqlite`, `Postgres` or `StoreClosed`; over a Go store they carry
+`Store` or `RowRejected`, and `audit_sync_fallback_failed` for a row stored
+inline carries the Go type of the store's error, such as
+`*errors.errorString`.
+C++ drains through a pull-mode queue (§11) and settles a failed insert
+with no type, so its events carry `RowRejected` for a row its sink refuses
+and `Store` otherwise, and writes the sink's message to stderr, redacted.
+Python settles each insert of its pull-mode queue with the exception's
+class name as `error_type`, so its events carry that type, and logs the
+exception itself, redacted.
 
 **`audit_drain_failed` fields:**
 
@@ -224,6 +254,9 @@ redacted. The Swift drainer does not follow this yet: it writes
 ```json
 { "reason": "drainer_stopped", "row_id": "<string|null>" }
 ```
+
+A fasten-core queue also sends `"reason": "queue_full_on_pump_thread"`
+(§11).
 
 **`audit_drain_stop_slow` fields:**
 
@@ -283,10 +316,11 @@ Each SDK can send these lines to an `output` function in place of stdout.
 A failed call is reported as a failed stdout write is, with two additions:
 Go and C++ say a panicking or throwing function once on stderr, and Python,
 JS and Rust say a failed sys or api line once on stderr. The function runs
-on the thread that wrote the line, which for a sealed line can be the
-drainer thread, so a slow one stalls the drainer as a slow stdout consumer
-would (§4), and an audit row emitted from it waits, once the queue is full,
-for the drainer that is running it. The function must not emit audit rows.
+on the thread that wrote the line, which for a sealed line is the SDK's
+pump or writer thread (§11), so a slow one stalls that thread as a slow
+stdout consumer would (§4). Except in Go, whose sealed line is written
+after the settle, the function must not emit audit rows: once the queue is
+full, a row emitted from it waits for the thread that is running it.
 In JS a returned promise that rejects is a failed call.
 
 ---
@@ -308,10 +342,14 @@ these fields:
 | `last_error` | string\|null | Error string from the most recent failure, null when healthy |
 | `dead_lettered_total` | int | Total rows moved to the DLQ |
 | `dead_letter_depth` | int | Rows currently in the DLQ ring |
-| `capacity_semantics` | string | `"block"`: `put()` blocks when full. All SDKs except JS, which reports `"warn_only"` and never blocks. |
+| `capacity_semantics` | string | `"block"`: `put()` blocks when full. All SDKs except JS, which reports `"warn_only"` and never blocks. fasten-core's drainer reports `"warn_only"` when started with `"on_full": "warn_only"` and then never blocks either. |
 
 `dead_letter_depth` is bounded by an internal ring of 10 entries. Once the
 ring is full, the oldest entry is dropped.
+
+fasten-core's drainer and queues also report `lost_total` (rows reported
+with `audit_drain_lost_at_stop`) and `unstored_total` (`dead_lettered_total`
+plus `lost_total`), and a queue adds `events_dropped` (§11).
 
 ---
 
@@ -338,7 +376,7 @@ strategy is `raise`.
 
 These scenarios are the normative conformance corpus. Each SDK's test
 suite SHOULD cover all of them. The reference implementation is
-`python/tests/test_audit_queue.py`.
+`fasten-core/tests/queue.rs`.
 
 ### V-1 Happy path: queue mode drains within 1 second
 
@@ -539,11 +577,15 @@ first five delays are 100 ms, 200 ms, 400 ms, 800 ms and 1600 ms.
 2. Interrupt any backoff sleep in progress immediately.
 3. Drain the remaining queue entries with at most one attempt each. There
    is no retry on the shutdown path.
-4. Join the drainer thread. Where the thread may be inside a host store
+4. Join the drain thread. Where the thread may be inside a host store
    callback (the shared C ABI), the join has no timeout, since the host
    may release that callback once stop returns; if it takes longer than
    the stop timeout, emit `audit_drain_stop_slow`. Other implementations
    MAY join with a short timeout.
+   fasten-core's `fasten_drainer_close_within` is the bounded form: at
+   its deadline it reports the rows still queued and the one in the
+   store call lost, and leaves the thread to finish that call without
+   calling the host again.
 
 A row that fails its shutdown attempt, or is still unstored when the
 shutdown timeout passes, is reported with `audit_drain_lost_at_stop`, not
@@ -570,3 +612,130 @@ stored.
 This order means no in-flight rows are dropped during re-init.
 Closing the drainer also waits for an old drainer that a concurrent
 re-install is still stopping.
+
+---
+
+## §11 Queues by id
+
+fasten-core exposes its drainer to SDKs as queues addressed by a `u64` id
+(`fasten_queue_*` in `fasten_core.h`), over a fasten-core store or, in pull
+mode, over a store in the host language. Retry, backoff, dead-letter, the
+§4 events, flush (§6) and the shutdown protocol (§10) are the drainer's,
+whichever the store.
+
+**No calls into the host.** Sys events, stored rows (`notify_stored`) and,
+in pull mode, inserts wait in the queue's outbox until the host's pump
+thread takes them with `fasten_queue_next`. One pump per queue: a second
+concurrent `next` is refused. An insert goes out ahead of other items.
+
+**Ids.** An id is never reused. It names its queue until the pump is
+handed `closed`, which comes once the close has finished, every item is
+taken, every token is settled, no refused submit is still storing its row
+inline, a queue this one replaced has finished retiring, and the drain
+thread has exited. Every call on an id that names no queue fails with
+`FASTEN_ERR_DRAINER_STOPPED`.
+
+**Wakes.** `fasten_queue_next` returns `timeout` before its timeout when
+something a pump may wait on changes without an item: a row is stored,
+dead-lettered or lost (after its events), a flush returns drained, a
+close finishes, a replaced queue finishes retiring, or the host calls
+`fasten_queue_wake`. A wake while no call is waiting makes the next call
+that finds no item return `timeout` at once. A pump therefore waits long
+in `fasten_queue_next` and keeps no timer of its own: it checks its own
+state before each call, and an SDK that changes that state from another
+thread, such as a flush that waits for the pump to find the outbox empty,
+calls `fasten_queue_wake`.
+
+**Pump.** While the queue is open, a pump keeps taking after a failed
+`fasten_queue_next`: it takes again after 100 ms and reports the failure
+on stderr at most once every 10 s, redacted, with the number of failures
+since the last report where the SDK counts them. Only
+`FASTEN_ERR_DRAINER_STOPPED` or a `closed` item ends the pump.
+
+**Fork.** A queue belongs to the process that opened it. A child of
+`fork()` inherits the parent's queues without their drain threads, so in
+the child every `fasten_queue_*` call on an inherited id fails with
+`FASTEN_ERR_DRAINER_STOPPED` and leaves the queue untouched, and an
+inherited `replaces_id` is ignored. The parent's queues are unaffected. A
+child that audits opens a queue of its own.
+
+**Outbox bound.** The outbox holds at most 10000 sys and stored items. A
+stored row, and a sys line that is an error, names rows (`row_id`,
+`row_ids`) or is `audit_drain_install_incomplete`, is kept over other
+lines. Past the bound the oldest other line is dropped; with none left a
+new other line is dropped; with only kept items the oldest is dropped and
+its row ids are named. The pump's next item is then
+`audit_queue_events_dropped`, so a loss is never missed:
+
+```json
+{ "dropped": <int>,
+  "row_ids": ["<id>", ...], "row_ids_omitted": <int>,
+  "stored_row_ids": ["<id>", ...], "stored_row_ids_omitted": <int> }
+```
+
+`stored_row_ids` are the rows of dropped items that say the row is
+stored (a stored row, `audit_drain_stored_inline`,
+`audit_drain_recovered_at_stop`); `row_ids` are the rows of the other
+dropped items. Each list carries at most 100 ids, and its `_omitted`
+field counts the ids left out. A field is present only when it is not
+empty or zero. `events_dropped` in the queue's stats counts every item
+dropped.
+
+**Pull mode.** Each insert reaches the pump with a token. The host writes
+the row and settles the token with `{"ok":true}` or `{"ok":false, ...}`,
+and the drainer waits for that settle before its next insert. A failure is
+a rejection (§3), dead-lettered without retry, when `rejected` is true, its
+`sqlstate` class is 22, 23 or 54, or `sqlite_code & 0xff` is 19
+(`SQLITE_CONSTRAINT`) or 20 (`SQLITE_MISMATCH`). Its `error_type` is
+recorded, `RowRejected` or `Store` when it names none; its `message` is
+never recorded. Keys the settle does not know are ignored. A settle that
+cannot be read fails its token as a store error, `SettleUnreadable`, so
+the drainer retries the row, or as a rejection when it is a JSON object
+whose `rejected` is true, and the call still fails with
+`FASTEN_ERR_BAD_JSON`. A token settled twice, or never issued, is refused.
+The host settles before it writes the row's sealed line: until the settle
+the row holds its queue slot, and an output that emits from that line
+would wait for it.
+
+**Refused submits.** A queue refuses a row while it is closing and, in pull
+mode, when it is full in `block` mode and the caller is the pump thread,
+which the drainer is waiting on: the last thread to call
+`fasten_queue_next` on the queue, or any thread while none has called it
+yet, since the caller may be the pump before its first call. The row gets `audit_drain_abandoned` with
+reason `drainer_stopped` or `queue_full_on_pump_thread`. Over a core store
+fasten-core then stores it inline: `audit_drain_stored_inline`, or
+`audit_sync_fallback_failed` when that fails. In pull mode the submit
+returns an insert token instead; the caller stores the row and settles the
+token, and the settle sends the same event. A submit with no result
+pointer is refused with `FASTEN_ERR_NULL_ARG` before anything happens, as
+the token would be lost with the result. Once the close has finished,
+submit fails with `FASTEN_ERR_DRAINER_STOPPED` and emits nothing, and the
+SDK stores the row itself.
+
+**Close** is bounded, as `fasten_drainer_close_within` is (§10). In pull
+mode, at the deadline, an insert the pump never took is withdrawn and
+reported lost; one the pump holds is reported lost and may still be
+settled, a success sending `audit_drain_recovered_at_stop` and a failure
+nothing. Over a core store, a store call left behind that stores its row
+sends `audit_drain_recovered_at_stop` too. A row the drain thread gives up
+on as the deadline passes is reported lost or dead-lettered, with its
+event, before the close can report it, so it is in one or the other. A
+second close brings the first close's deadline forward to its own when
+that is earlier, and both return the first close's report. An SDK's close
+(or shutdown) returns false when a row queued before it returns is not
+stored: lost at stop, or dead-lettered while the close runs, its flush
+included.
+
+**Replace.** A queue opened with `replaces_id` retires the old queue on a
+thread of its own as §10 re-installs do: flush for up to 5 s, then close
+within 2 s, and `audit_drain_install_incomplete` from the new queue when
+the flush timed out or rows were not stored. Until then flush and close on
+the new queue cover the old one within the same deadline, and the close
+report names the rows the old queue loses; a close of the new queue also
+ends the old one's flush. The old queue's pump keeps pumping it until it
+gets `closed`.
+
+The §7 vectors run against queues in `fasten-core/tests/queue.rs`. V-2,
+V-3 and V-6 are about the raise strategy, which has no queue; a stale id
+and a flush of an empty queue stand in for them.
+

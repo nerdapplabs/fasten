@@ -4,6 +4,7 @@ exit code an inspection script reads (0 clean, 1 break, 2 unverified).
 Postgres is skipped unless FASTEN_TEST_POSTGRES_DSN is set."""
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import io
 import json
@@ -15,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from fasten.attrs import AuditRow
-from fasten.chain import seal
+from fasten.chain import _seal as seal
 from fasten.checkpoints import FileCheckpointSink, publish_checkpoints
 from fasten import core_ffi
 from fasten.cli import main as cli_main
@@ -24,6 +25,8 @@ from fasten.cli._verify import target
 from fasten.store.sqlite import SQLiteStore
 
 from .test_go_tables import _GO_INSERT, _go_ddl, _go_params
+
+from ._sqlite_tool import sqlite_exec
 
 T0 = datetime(2026, 6, 15, 10, 30, 0, 123456, tzinfo=timezone.utc)
 
@@ -114,8 +117,7 @@ def test_json_report_is_stable(sqlite_dsn):
 def test_a_tampered_row_exits_1_naming_node_and_seq(sqlite_dsn, tmp_path):
     store, dsn = sqlite_dsn
     _fill(store, _chain([1, 2, 3]) + _chain([1, 2], node="node-2"))
-    with sqlite3.connect(tmp_path / "audit.db") as conn:
-        conn.execute("UPDATE audit_log SET actor = 'mallory' WHERE id = 'evt-node-1-2'")
+    sqlite_exec(tmp_path / "audit.db", "UPDATE audit_log SET actor = 'mallory' WHERE id = 'evt-node-1-2'")
     code, r = report("--dsn", dsn)
     assert (code, r["result"]) == (1, "break")
     n1, n2 = r["nodes"]
@@ -126,17 +128,21 @@ def test_a_tampered_row_exits_1_naming_node_and_seq(sqlite_dsn, tmp_path):
     assert out.splitlines()[-1] == "result: break on 1 of 2 nodes"
 
 
-def test_a_node_with_nothing_sealed_cannot_be_verified(sqlite_dsn):
+def test_a_node_with_rows_but_nothing_sealed_is_a_break(sqlite_dsn):
+    """Rows planted with an empty hash under a node of their own are not
+    covered by the chain, so they are a break, not clean or unverified."""
     store, dsn = sqlite_dsn
     _fill(store, _chain([1, 2]))
-    store.insert_originated(dataclasses.replace(_row(1, node="legacy"), hash="", prev_hash=""))
+    for seq in (1, 2):
+        store.insert_originated(dataclasses.replace(_row(seq, node="planted"), hash="", prev_hash=""))
     code, r = report("--dsn", dsn)
-    assert (code, r["result"]) == (2, "unverified")
-    got = [(n["node"], n["rows"], n["sealed"]) for n in r["nodes"]]
-    assert got == [("legacy", 1, 0), ("node-1", 2, 2)]
+    assert (code, r["result"]) == (1, "break")
+    got = [(n["node"], n["rows"], n["sealed"], n["first_break_at"]) for n in r["nodes"]]
+    assert got == [("node-1", 2, 2, None), ("planted", 2, 0, 1)]
+    assert r["nodes"][1]["reason"] == "node 'planted': no sealed row, so the chain covers none of its rows"
     _, out, _ = run("--dsn", dsn)
-    assert "nothing sealed" in out
-    assert out.splitlines()[-1] == "result: unverified on 1 of 2 nodes"
+    assert "no sealed row" in out
+    assert out.splitlines()[-1] == "result: break on 1 of 2 nodes"
 
 
 def test_an_empty_table_cannot_be_verified(sqlite_dsn):
@@ -157,13 +163,13 @@ def test_a_missing_table_or_file_exits_2_and_creates_nothing(tmp_path):
     assert not path.exists()
 
     path = tmp_path / "other.db"
-    sqlite3.connect(path).execute("CREATE TABLE users (id TEXT)").connection.commit()
+    sqlite_exec(path, "CREATE TABLE users (id TEXT)")
     code, r = report("--dsn", f"sqlite:///{path}?table=audit_log")
     assert (code, r["result"]) == (2, "unverified")
     assert r["error"] == "table audit_log does not exist"
     code, r = report("--dsn", f"sqlite:///{path}?table=users")
     assert "users is not an audit table" in r["error"]
-    tables = sqlite3.connect(path).execute("SELECT name FROM sqlite_master").fetchall()
+    tables = sqlite_exec(path, "SELECT name FROM sqlite_master")
     assert tables == [("users",)]
 
 
@@ -183,8 +189,7 @@ def test_dsn_defaults_to_the_audit_dsn_variable(sqlite_dsn, monkeypatch):
 def test_node_option_verifies_one_node(sqlite_dsn, tmp_path):
     store, dsn = sqlite_dsn
     _fill(store, _chain([1, 2]) + _chain([1, 2], node="node-2"))
-    with sqlite3.connect(tmp_path / "audit.db") as conn:
-        conn.execute("UPDATE audit_log SET actor = 'mallory' WHERE id = 'evt-node-2-1'")
+    sqlite_exec(tmp_path / "audit.db", "UPDATE audit_log SET actor = 'mallory' WHERE id = 'evt-node-2-1'")
     code, r = report("--dsn", dsn, "--node", "node-1")
     assert (code, [n["node"] for n in r["nodes"]], r["node"]) == (0, ["node-1"], "node-1")
     assert report("--dsn", dsn, "--node", "node-2")[0] == 1
@@ -199,8 +204,7 @@ def test_checkpoints_catch_a_chain_resealed_from_genesis(sqlite_dsn, tmp_path):
     publish_checkpoints(store, FileCheckpointSink(str(cp_file)))
     assert report("--dsn", dsn, "--checkpoints", str(cp_file))[0] == 0
 
-    with sqlite3.connect(tmp_path / "audit.db") as conn:
-        conn.execute("DELETE FROM audit_log")
+    sqlite_exec(tmp_path / "audit.db", "DELETE FROM audit_log")
     _fill(store, _chain([1, 2, 3], actor="rewritten"))
     assert report("--dsn", dsn)[0] == 0
     code, r = report("--dsn", dsn, "--checkpoints", str(cp_file))
@@ -215,16 +219,14 @@ def test_purged_at_drops_checkpoints_taken_before_the_purge(sqlite_dsn, tmp_path
     _fill(store, _chain([1, 2, 3]))
     cp_file = tmp_path / "checkpoints.jsonl"
     publish_checkpoints(store, FileCheckpointSink(str(cp_file)))
-    with sqlite3.connect(tmp_path / "audit.db") as conn:
-        conn.execute("DELETE FROM audit_log WHERE monotonic_seq < 3")
+    sqlite_exec(tmp_path / "audit.db", "DELETE FROM audit_log WHERE monotonic_seq < 3")
     # The chain no longer starts at genesis: only --purged-at accounts for it.
     code, r = report("--dsn", dsn, "--checkpoints", str(cp_file))
     assert (code, r["nodes"][0]["first_seq"], r["nodes"][0]["starts_at_genesis"]) == (2, 3, False)
     assert report("--dsn", dsn, "--checkpoints", str(cp_file),
                   "--purged-at", "2026-01-01T00:00:00Z")[0] == 0
     # Purge the rest; the next row is the node's first sealed row left.
-    with sqlite3.connect(tmp_path / "audit.db") as conn:
-        conn.execute("DELETE FROM audit_log WHERE monotonic_seq = 3")
+    sqlite_exec(tmp_path / "audit.db", "DELETE FROM audit_log WHERE monotonic_seq = 3")
     # The next row is written after the purge.
     _fill(store, [seal("genesis", _row(4, timestamp=datetime.now(timezone.utc) + timedelta(seconds=5)))])
     assert report("--dsn", dsn, "--checkpoints", str(cp_file))[0] == 1
@@ -240,8 +242,7 @@ def test_a_checkpointed_node_with_no_rows_is_a_break(sqlite_dsn, tmp_path):
     _fill(store, _chain([1, 2]) + _chain([1], node="gone"))
     cp_file = tmp_path / "checkpoints.jsonl"
     publish_checkpoints(store, FileCheckpointSink(str(cp_file)))
-    with sqlite3.connect(tmp_path / "audit.db") as conn:
-        conn.execute("DELETE FROM audit_log WHERE source_node_id = 'gone'")
+    sqlite_exec(tmp_path / "audit.db", "DELETE FROM audit_log WHERE source_node_id = 'gone'")
     code, r = report("--dsn", dsn, "--checkpoints", str(cp_file))
     gone = next(n for n in r["nodes"] if n["node"] == "gone")
     assert (code, gone["rows"]) == (1, 0)
@@ -351,23 +352,23 @@ def test_sqlite_dsn_forms_name_the_same_table(tmp_path, monkeypatch):
 
 def test_a_break_wins_over_a_node_that_cannot_be_verified(sqlite_dsn, tmp_path):
     store, dsn = sqlite_dsn
-    _fill(store, _chain([1, 2]) + _chain([1, 2], node="node-2"))
+    _fill(store, _chain([1, 2]) + _chain([1, 2], node="node-2") + _chain([2], node="legacy"))
     store.insert_originated(dataclasses.replace(_row(1, node="legacy"), hash="", prev_hash=""))
-    with sqlite3.connect(tmp_path / "audit.db") as conn:
-        conn.execute("UPDATE audit_log SET actor = 'mallory' WHERE id = 'evt-node-2-1'")
+    sqlite_exec(tmp_path / "audit.db", "UPDATE audit_log SET actor = 'mallory' WHERE id = 'evt-node-2-1'")
     code, r = report("--dsn", dsn)
     assert (code, r["result"]) == (1, "break")
     _, out, _ = run("--dsn", dsn)
     lines = out.splitlines()
     assert lines[-1] == "result: break on 1 of 3 nodes"
-    assert lines[2].split() == ["legacy", "1", "0", "-", "nothing", "sealed"]
+    assert lines[2].split() == ["legacy", "2", "1", "-", "1", "unsealed", "row", "not", "covered", "by", "the", "chain"]
     assert lines[4].split() == ["node-2", "2", "2", "1", "row", "evt-node-2-1:", "hash", "mismatch"]
 
 
 def _go_sqlite_table(path, rows_by_node):
     """A table the Go SDK created on SQLite, its rows sealed by core over
     detail text written with number tokens Python renders differently."""
-    with sqlite3.connect(path) as conn:
+    # Closed here, before a store opens the file (see _sqlite_tool).
+    with contextlib.closing(sqlite3.connect(path)) as conn, conn:
         conn.executescript(_go_ddl("audit_log", postgres=False))
         for node, n in rows_by_node.items():
             prev = "genesis"
@@ -393,8 +394,7 @@ def test_rows_another_sdk_wrote_verify_from_their_stored_text(tmp_path, nodes):
     _go_sqlite_table(path, nodes)
     code, r = report("--dsn", f"sqlite:///{path}")
     assert (code, [n["sealed"] for n in r["nodes"]]) == (0, list(nodes.values())), r
-    with sqlite3.connect(path) as conn:
-        conn.execute("UPDATE audit_log SET detail = replace(detail, '1e3', '1e4') WHERE id = 'evt-go-1-2'")
+    sqlite_exec(path, "UPDATE audit_log SET detail = replace(detail, '1e3', '1e4') WHERE id = 'evt-go-1-2'")
     code, r = report("--dsn", f"sqlite:///{path}")
     assert (code, r["nodes"][0]["first_break_at"]) == (1, 2)
 
@@ -407,8 +407,7 @@ def test_every_option_reaches_verify_through_the_cli(sqlite_dsn, tmp_path, capsy
     cp_file = str(tmp_path / "checkpoints.jsonl")
     since = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     publish_checkpoints(store, FileCheckpointSink(cp_file))
-    with sqlite3.connect(tmp_path / "audit.db") as conn:
-        conn.execute("UPDATE audit_log SET actor = 'mallory' WHERE id = 'evt-node-2-1'")
+    sqlite_exec(tmp_path / "audit.db", "UPDATE audit_log SET actor = 'mallory' WHERE id = 'evt-node-2-1'")
 
     args = ["verify", "--dsn", dsn, "--checkpoints", cp_file, "--purged-at", since, "--json"]
     assert cli_main(args + ["--node", "node-1"]) == 0
@@ -434,8 +433,7 @@ def test_node_with_checkpoints(sqlite_dsn, tmp_path):
     _fill(store, _chain([1, 2]) + _chain([1], node="gone"))
     cp_file = str(tmp_path / "checkpoints.jsonl")
     publish_checkpoints(store, FileCheckpointSink(cp_file))
-    with sqlite3.connect(tmp_path / "audit.db") as conn:
-        conn.execute("DELETE FROM audit_log WHERE source_node_id = 'gone'")
+    sqlite_exec(tmp_path / "audit.db", "DELETE FROM audit_log WHERE source_node_id = 'gone'")
     code, r = report("--dsn", dsn, "--node", "node-1", "--checkpoints", cp_file)
     assert (code, [n["node"] for n in r["nodes"]]) == (0, ["node-1"])
     code, r = report("--dsn", dsn, "--node", "gone", "--checkpoints", cp_file)
@@ -545,8 +543,7 @@ def test_an_unexpected_error_is_unverified_not_a_break(sqlite_dsn, monkeypatch):
 def _add_unsealed(store, path, seq: int, node: str = "node-1") -> None:
     """A row with no hash, as a store holds one written before sealing."""
     _fill(store, [seal("genesis", _row(seq, node))])
-    with sqlite3.connect(path) as conn:
-        conn.execute("UPDATE audit_log SET hash = '', prev_hash = '' WHERE id = ?",
+    sqlite_exec(path, "UPDATE audit_log SET hash = '', prev_hash = '' WHERE id = ?",
                      (f"evt-{node}-{seq}",))
 
 
@@ -612,8 +609,7 @@ class _Unwritable(io.StringIO):
 def test_a_report_that_cannot_be_written_is_unverified_not_a_break(sqlite_dsn, tmp_path, exc, as_json):
     store, dsn = sqlite_dsn
     _fill(store, _chain([1, 2]))
-    with sqlite3.connect(tmp_path / "audit.db") as conn:
-        conn.execute("UPDATE audit_log SET actor = 'mallory' WHERE id = 'evt-node-1-2'")
+    sqlite_exec(tmp_path / "audit.db", "UPDATE audit_log SET actor = 'mallory' WHERE id = 'evt-node-1-2'")
     out, err = _Unwritable(exc), io.StringIO()
     assert verify(dsn, None, None, as_json, out, err) == 2
 
@@ -633,8 +629,7 @@ def _cp_file(store, path) -> str:
 
 
 def _delete(path, where: str) -> None:
-    with sqlite3.connect(path) as conn:
-        conn.execute(f"DELETE FROM audit_log WHERE {where}")
+    sqlite_exec(path, f"DELETE FROM audit_log WHERE {where}")
 
 
 def test_purged_at_cannot_hide_a_cut_off_tail(sqlite_dsn, tmp_path):
@@ -790,8 +785,7 @@ def test_control_characters_in_stored_names_are_escaped(tmp_path):
     store = SQLiteStore(str(path))
     evil = "a\nresult: clean, 5 sealed rows on 2 nodes\n\x1b[8m\u202e"
     _fill(store, _chain([1, 2], node=evil))
-    with sqlite3.connect(path) as conn:
-        conn.execute("UPDATE audit_log SET actor = 'mallory' WHERE monotonic_seq = 2")
+    sqlite_exec(path, "UPDATE audit_log SET actor = 'mallory' WHERE monotonic_seq = 2")
     code, out, _ = run("--dsn", f"sqlite:///{path}")
     assert code == 1
     assert "\x1b" not in out and "\u202e" not in out

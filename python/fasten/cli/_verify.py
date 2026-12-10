@@ -69,10 +69,11 @@ def verify_table(
     own: a checkpointed node with no rows is broken, and a node with sealed
     rows but no checkpoint cannot be verified against them.
 
-    A node cannot be verified when nothing in it is sealed, when it has
-    unsealed rows below its first sealed seq (the chain does not cover them,
-    so they could have been added at any time), or when its chain does not
-    start at genesis and ``purged_at`` does not say rows were purged.
+    A node with rows but no sealed row is a break: the chain covers none of
+    them. A node cannot be verified when it has unsealed rows below its
+    first sealed seq (the chain does not cover them, so they could have been
+    added at any time), or when its chain does not start at genesis and
+    ``purged_at`` does not say rows were purged.
 
     ``purged_at`` (canonical UTC) is when the latest purge finished. It is
     the audited operator's claim, so it never hides a row that is still
@@ -168,8 +169,11 @@ def verify_table(
             r["reason"] = (f"node '{name}': the row at seq {first_seq} does not link to the "
                            f"checkpoint at seq {joint.monotonic_seq}")
         unsealed = r["unsealed_below"]
-        if r["sealed_rows"] == 0:
-            why: Optional[str] = "nothing sealed"
+        why: Optional[str]
+        # Rows with none sealed are a break core reports; this is a node with
+        # no rows at all.
+        if r["sealed_rows"] == 0 and r["first_break_at"] is None:
+            why = "nothing sealed"
         elif unsealed:
             rows_word = "row" if unsealed == 1 else "rows"
             why = f"{unsealed} unsealed {rows_word} not covered by the chain"

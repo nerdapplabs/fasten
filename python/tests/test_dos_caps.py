@@ -2,8 +2,8 @@
 
   1) Per-row byte cap (FASTEN_MAX_DETAIL_BYTES, default 64 KiB). Oversize
      payloads are replaced with a `_truncated: true` marker.
-  2) A dict nested 129+ deep does not crash emit(); it is stored as
-     `<unredactable>`.
+  2) A detail nested deeper than its row holds does not crash emit(); it is
+     stored as `<unredactable>`.
   3) `q=` max_length on /sys, /api, /search: 422 above 1024 chars.
 """
 from __future__ import annotations
@@ -75,6 +75,35 @@ def test_emit_survives_deep_nesting_and_stores_marker():
     )
     # emit does not raise, and the row carries the marker instead of the payload.
     assert row.detail.get("_redact_failed") is True
+
+
+def test_detail_redaction_stops_where_its_row_does():
+    r = Redactor()
+    # _nested(126) is 127 objects, as deep as a row's detail may be.
+    assert r.redact(_nested(126), detail=True) == _nested(126)
+    assert r.redact(_nested(127), detail=True)["_redact_failed"] is True
+    assert r.redact(_nested(127)) == _nested(127)
+    native = {1: _nested(125)}
+    assert r.redact(native, detail=True) == native
+    assert r.redact({1: _nested(126)}, detail=True)["_redact_failed"] is True
+
+
+@pytest.mark.parametrize("strategy", ["raise", "queue"])
+def test_emit_stores_a_detail_at_the_row_limit(strategy):
+    from fasten.store.sqlite import SQLiteStore
+    store = SQLiteStore(":memory:")
+    fasten.init(
+        service_id="svc", node_id="n",
+        audit_store=store,
+        audit_store_failure_strategy=strategy,
+    )
+    kept = fasten.emit(code="USER_CREATED", target="u-1", actor="op", detail=_nested(126))
+    marked = fasten.emit(code="USER_CREATED", target="u-2", actor="op", detail=_nested(127))
+    assert kept.detail == _nested(126)
+    assert marked.detail.get("_redact_failed") is True
+    assert fasten.flush(timeout=5.0)
+    stored = {r.target: r.detail for r in store.query()}
+    assert stored == {"u-1": _nested(126), "u-2": marked.detail}
 
 
 def test_an_oversize_sys_line_keeps_its_envelope(capsys):
@@ -205,6 +234,41 @@ def test_an_oversize_line_from_the_logging_bridge_keeps_its_envelope():
     assert (row["event"], row["level"], row["logger"], row["request_id"]) == (
         "big.line", "warning", "app.big", "req-real")
     assert row["timestamp"]
+
+
+def test_a_logging_handler_with_a_redactor_of_its_own_keeps_the_envelope():
+    import logging
+
+    from fasten.shim.stdlib import LoggingHandler
+
+    class Own:
+        def __init__(self):
+            self._inner = Redactor(extra_keys=["note"])
+
+        def redact(self, value):
+            return self._inner.redact(value)
+
+    fasten.init(service_id="svc", node_id="n")
+    log = logging.getLogger("app.own")
+    log.propagate = False
+    handler = LoggingHandler(redactor=Own())
+    log.addHandler(handler)
+    try:
+        with fasten.with_request_id("req-own"):
+            log.warning("big.line", extra={"blob": "x" * 100_000, "note": "n"})
+            log.warning("e" * 1000, extra={"blob": "x" * 100_000})
+            log.warning("e" * 100_000)
+    finally:
+        log.removeHandler(handler)
+    # Newest first.
+    huge_event, long_event, row = fasten.transport().query_syslog()[:3]
+    assert row["_truncated"] is True and "blob" not in row
+    assert (row["event"], row["level"], row["logger"], row["request_id"]) == (
+        "big.line", "warning", "app.own", "req-own")
+    assert row["timestamp"]
+    assert long_event["_truncated"] is True
+    assert long_event["event"] == "e" * 256
+    assert huge_event["_truncated"] is True and huge_event["event"] == "<truncated>"
 
 
 def test_only_scalar_envelope_values_are_put_back(capsys):

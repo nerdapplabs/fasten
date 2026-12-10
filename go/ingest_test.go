@@ -2,7 +2,7 @@ package fasten
 
 import (
 	"context"
-	"errors"
+	"path/filepath"
 	"testing"
 
 	_ "modernc.org/sqlite"
@@ -21,8 +21,7 @@ func tamperChain(n, breakIdx int, serviceID, sourceNodeID string) ([]Row, int64)
 // ── Fix #4: poison-pill / verified-prefix (store-backed) ─────────────────────
 
 func TestIngestReplicated_PoisonPillInsertsVerifiedPrefix(t *testing.T) {
-	store, done := newMemStore(t, "fasten_audit")
-	defer done()
+	store := memSQLiteStore(t, "fasten_audit")
 	ctx := context.Background()
 
 	// 5-row batch, row 3 (index 2) tampered.
@@ -70,8 +69,7 @@ func TestIngestReplicated_PoisonPillInsertsVerifiedPrefix(t *testing.T) {
 }
 
 func TestIngestReplicated_HappyPathNoRejection(t *testing.T) {
-	store, done := newMemStore(t, "fasten_audit")
-	defer done()
+	store := memSQLiteStore(t, "fasten_audit")
 	ctx := context.Background()
 
 	rows := makeRemoteChain(4, "svc-b", "node-b")
@@ -91,62 +89,25 @@ func TestIngestReplicated_HappyPathNoRejection(t *testing.T) {
 	}
 }
 
-// ── Fix #3: single-transaction atomicity ─────────────────────────────────────
-
-// TestIngestReplicatedTx_RollsBackOnInsertError injects a failure on the 3rd
-// insert and proves the whole transaction rolls back — nothing is committed.
-// It drives ingestReplicatedTx directly so the failure can be injected at the
-// insert boundary (the same seam the store methods use).
-func TestIngestReplicatedTx_RollsBackOnInsertError(t *testing.T) {
-	store, done := newMemStore(t, "fasten_audit")
-	defer done()
+// TestIngestReplicated_RollsBackOnInsertError fails the third insert with a
+// trigger and checks the batch commits nothing.
+func TestIngestReplicated_RollsBackOnInsertError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "a.db")
+	store := fileSQLiteStore(t, path, "fasten_audit")
 	ctx := context.Background()
 
-	rows := makeRemoteChain(4, "svc-c", "node-c") // clean chain -> full prefix
-	injected := errors.New("injected insert failure")
-	calls := 0
+	rows := makeRemoteChain(4, "svc-c", "node-c")
+	sqliteExec(t, path, `CREATE TRIGGER fail_third BEFORE INSERT ON fasten_audit
+		WHEN NEW.id = '`+rows[2].ID+`' BEGIN SELECT RAISE(ABORT, 'injected insert failure'); END`)
 
-	insertTx := func(ctx context.Context, exec execContext, row Row) (int64, error) {
-		calls++
-		if calls == 3 { // fail mid-batch, after two successful inserts on the tx
-			return 0, injected
-		}
-		return store.insertReplicatedTx(ctx, exec, row)
+	if _, err := store.IngestReplicated(ctx, rows); err == nil {
+		t.Fatal("expected the injected insert error")
 	}
-
-	_, err := ingestReplicatedTx(ctx, store.db, rows, insertTx, store.lookup())
-	if !errors.Is(err, injected) {
-		t.Fatalf("expected injected insert error, got: %v", err)
-	}
-
-	// Real atomicity: the two inserts that ran before the failure are rolled
-	// back, so the batch committed nothing.
 	n, err := store.Count(ctx)
 	if err != nil {
 		t.Fatalf("Count: %v", err)
 	}
 	if n != 0 {
 		t.Fatalf("rollback failed: %d rows committed, want 0", n)
-	}
-}
-
-// TestIngestReplicatedTx_CleanBatchCommitsAtomically is the positive control
-// for the transaction path: a clean prefix commits as one unit.
-func TestIngestReplicatedTx_CleanBatchCommitsAtomically(t *testing.T) {
-	store, done := newMemStore(t, "fasten_audit")
-	defer done()
-	ctx := context.Background()
-
-	rows := makeRemoteChain(3, "svc-d", "node-d")
-	res, err := ingestReplicatedTx(ctx, store.db, rows, store.insertReplicatedTx, store.lookup())
-	if err != nil {
-		t.Fatalf("clean tx batch failed: %v", err)
-	}
-	if res.Inserted != 3 {
-		t.Fatalf("Inserted = %d, want 3", res.Inserted)
-	}
-	n, _ := store.Count(ctx)
-	if n != 3 {
-		t.Fatalf("stored = %d, want 3", n)
 	}
 }

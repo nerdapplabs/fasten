@@ -11,19 +11,26 @@
 // reload() re-reads every loaded file and swaps the yaml codes in one step.
 // If anything fails, the old catalog stays and the error is thrown. Codes
 // removed from the yaml are dropped; codes from register_codes() are kept.
+// Each code has one source: a file declaring a code that register_codes()
+// or another file holds is refused, on load and on reload.
+//
+// The file is read as YAML 1.2's core schema reads it, as the Go, JS and
+// Rust loaders read it, and fasten-core checks the codes and fills in their
+// defaults. A file holds one document.
 #pragma once
 
 #include "../fasten.hpp"
 
 #include <yaml-cpp/yaml.h>
 
+#include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <mutex>
 #include <regex>
 #include <set>
 #include <sstream>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace fasten {
@@ -34,195 +41,143 @@ inline std::mutex& yaml_mu() { static std::mutex m; return m; }
 inline std::vector<std::string>& loaded_paths() {
     static std::vector<std::string> v; return v;
 }
-inline std::set<std::string>& yaml_codes() {
-    static std::set<std::string> s; return s;
-}
 
-inline bool is_upper_snake(const std::string& s) {
-    if (s.empty() || !(s[0] >= 'A' && s[0] <= 'Z')) return false;
-    for (size_t i = 1; i < s.size(); ++i) {
-        char c = s[i];
-        if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'))
-            return false;
-    }
-    return true;
-}
-
-inline Sev parse_severity(const std::string& s) {
-    if (s.empty() || s == "info") return Sev::Info;
-    if (s == "debug")    return Sev::Debug;
-    if (s == "warn")     return Sev::Warn;
-    if (s == "error")    return Sev::Error;
-    if (s == "critical") return Sev::Critical;
-    throw AuditCatalogError(
-        "severity='" + s + "' is not one of {debug,info,warn,error,critical}");
-}
-
-inline Retention parse_retention(const std::string& s) {
-    if (s.empty() || s == "medium") return Retention::Medium;
-    if (s == "short") return Retention::Short;
-    if (s == "long")  return Retention::Long;
-    throw AuditCatalogError(
-        "retention_class='" + s + "' is not one of {short,medium,long}");
-}
-
-// Parse and validate every file into a new map. Throws on the first error
-// and never touches the live registry.
 namespace detail_ {
 
-// Whether a node is a string as YAML 1.2's core schema reads it (the schema
-// the Go, JS and Rust loaders use): quoted or tagged !!str, or plain text
-// that is not null, a bool or a number.
-inline bool yaml_string(const YAML::Node& n) {
-    if (!n.IsScalar()) return false;
+// A JSON number for a YAML 1.2 int or float. No catalog field is a number,
+// so only the type reaches fasten-core; .inf and .nan, which JSON cannot
+// hold, are 0.
+inline std::string json_number(const std::string& s) {
+    const bool neg = !s.empty() && s[0] == '-';
+    const std::string body = (!s.empty() && (s[0] == '-' || s[0] == '+')) ? s.substr(1) : s;
+    double v;
+    if (body.compare(0, 2, "0x") == 0) {
+        v = static_cast<double>(std::strtoull(body.c_str() + 2, nullptr, 16));
+    } else if (body.compare(0, 2, "0o") == 0) {
+        v = static_cast<double>(std::strtoull(body.c_str() + 2, nullptr, 8));
+    } else {
+        v = std::strtod(body.c_str(), nullptr);
+    }
+    if (neg) v = -v;
+    if (!std::isfinite(v)) return "0";
+    std::ostringstream out;
+    out.precision(17);
+    out << v;
+    return out.str();
+}
+
+// A scalar as JSON, typed as YAML 1.2's core schema types it: quoted or
+// tagged !!str is a string, and plain text is null, a bool, a number or
+// else a string.
+inline std::string scalar_json(const YAML::Node& n) {
+    const std::string& text = n.Scalar();
     const std::string& tag = n.Tag();
-    if (tag == "!" || tag == "tag:yaml.org,2002:str") return true;
-    if (tag != "?") return false;
-    static const std::regex not_a_string(
-        R"(~|null|Null|NULL|true|True|TRUE|false|False|FALSE|[-+]?[0-9]+|0o[0-7]+|0x[0-9a-fA-F]+)"
+    if (tag == "!" || tag == "tag:yaml.org,2002:str") return ::fasten::detail_::json_str(text);
+    static const std::regex null_re(R"(|~|null|Null|NULL)");
+    static const std::regex true_re(R"(true|True|TRUE)");
+    static const std::regex false_re(R"(false|False|FALSE)");
+    static const std::regex number_re(
+        R"([-+]?[0-9]+|0o[0-7]+|0x[0-9a-fA-F]+)"
         R"(|[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?|[-+]?\.(inf|Inf|INF)|\.(nan|NaN|NAN))");
-    return !n.Scalar().empty() && !std::regex_match(n.Scalar(), not_a_string);
+    if (std::regex_match(text, null_re)) return "null";
+    if (std::regex_match(text, true_re)) return "true";
+    if (std::regex_match(text, false_re)) return "false";
+    if (std::regex_match(text, number_re)) return json_number(text);
+    return ::fasten::detail_::json_str(text);
+}
+
+// Bounds on a document's nesting, node count and JSON size. An alias
+// repeats the node it names, so a self-referencing or many-times-nested
+// alias would otherwise recurse without end or grow without bound, and a
+// long scalar repeated through aliases would grow the JSON past memory
+// within the node bound.
+constexpr int         kMaxDepth = 64;
+constexpr std::size_t kMaxNodes = 1000000;
+constexpr std::size_t kMaxBytes = 8 * 1024 * 1024;
+
+// Nodes and scalar and key bytes written so far.
+struct Budget {
+    std::size_t nodes = 0;
+    std::size_t bytes = 0;
+};
+
+inline void spend_bytes(Budget& b, std::size_t n, const std::string& path) {
+    b.bytes += n;
+    if (b.bytes > kMaxBytes) {
+        throw AuditCatalogError(path + ": over " + std::to_string(kMaxBytes) +
+                                " bytes once its aliases are expanded");
+    }
+}
+
+// A YAML node as JSON. A mapping key must be a scalar and appear once, as
+// in a JSON object.
+inline std::string node_json(const YAML::Node& n, const std::string& path,
+                             int depth, Budget& budget) {
+    using ::fasten::detail_::json_str;
+    if (depth > kMaxDepth) {
+        throw AuditCatalogError(path + ": nested deeper than " + std::to_string(kMaxDepth) + " levels");
+    }
+    if (++budget.nodes > kMaxNodes) {
+        throw AuditCatalogError(path + ": more than " + std::to_string(kMaxNodes) + " nodes");
+    }
+    if (!n.IsDefined() || n.IsNull()) return "null";
+    if (n.IsScalar()) {
+        spend_bytes(budget, n.Scalar().size(), path);
+        return scalar_json(n);
+    }
+    std::string out;
+    if (n.IsSequence()) {
+        out = "[";
+        for (const auto& item : n) {
+            if (out.size() > 1) out += ',';
+            out += node_json(item, path, depth + 1, budget);
+        }
+        return out + "]";
+    }
+    std::set<std::string> keys;
+    out = "{";
+    for (const auto& kv : n) {
+        if (!kv.first.IsScalar()) throw AuditCatalogError(path + ": a mapping key must be a scalar");
+        const std::string key = kv.first.Scalar();
+        if (!keys.insert(key).second) throw AuditCatalogError(path + ": duplicate key '" + key + "'");
+        spend_bytes(budget, key.size(), path);
+        if (out.size() > 1) out += ',';
+        out += json_str(key) + ':' + node_json(kv.second, path, depth + 1, budget);
+    }
+    return out + "}";
 }
 
 }  // namespace detail_
 
-inline std::unordered_map<std::string, Meta> build_from_paths(
-    const std::vector<std::string>& paths)
-{
-    std::unordered_map<std::string, Meta> fresh;
-
-    for (const auto& path : paths) {
-        std::ifstream in(path);
-        if (!in) {
-            throw AuditCatalogError("fasten: reading " + path + ": cannot open");
-        }
-        std::stringstream ss;
-        ss << in.rdbuf();
-        const std::string text = ss.str();
-
-        YAML::Node doc;
-        try {
-            doc = YAML::Load(text);
-        } catch (const YAML::Exception& e) {
-            throw AuditCatalogError(
-                "fasten: parsing " + path + ": " + e.what());
-        }
-        if (!doc.IsMap()) {
-            throw AuditCatalogError(
-                "fasten: " + path + ": top-level must be a mapping");
-        }
-
-        const auto file_domain = doc["domain"].as<std::string>("");
-        if (file_domain.empty()) {
-            throw AuditCatalogError(
-                "fasten: " + path + ": top-level 'domain' is required");
-        }
-        const auto file_emitter = doc["emitter"].as<std::string>("");
-
-        const auto codes_node = doc["codes"];
-        if (codes_node && !codes_node.IsMap()) {
-            throw AuditCatalogError(
-                "fasten: " + path + ": 'codes' must be a mapping");
-        }
-
-        for (const auto& kv : codes_node) {
-            const auto code = kv.first.as<std::string>();
-            if (!is_upper_snake(code)) {
-                throw AuditCatalogError(
-                    "fasten: " + path + ":" + code +
-                    ": code key must be UPPER_SNAKE_CASE");
-            }
-            if (fresh.count(code)) {
-                throw AuditCatalogError(
-                    "fasten: " + path + ":" + code + ": duplicate code in yaml");
-            }
-            const auto& raw = kv.second;
-            if (!raw.IsMap()) {
-                throw AuditCatalogError(
-                    "fasten: " + path + ":" + code + ": entry must be a mapping");
-            }
-
-            const auto code_domain = raw["domain"].as<std::string>("");
-            if (!code_domain.empty() && code_domain != file_domain) {
-                throw AuditCatalogError(
-                    "fasten: " + path + ":" + code +
-                    ": domain='" + code_domain +
-                    "' disagrees with file-level domain='" + file_domain + "'");
-            }
-            Meta meta;
-            try {
-                meta.id              = code;
-                meta.domain          = file_domain;
-                meta.category        = raw["category"].as<std::string>("");
-                meta.action          = raw["action"].as<std::string>("");
-                meta.severity        = parse_severity(raw["severity"].as<std::string>(""));
-                meta.description     = raw["description"].as<std::string>("");
-                meta.emitter         = raw["emitter"].as<std::string>(file_emitter);
-                meta.retention_class = parse_retention(raw["retention_class"].as<std::string>(""));
-                meta.high_volume     = raw["high_volume"].as<bool>(false);
-                meta.pii_in_detail   = raw["pii_in_detail"].as<bool>(false);
-                // As in register_codes(): a pii_in_detail code is always
-                // short retention.
-                if (meta.pii_in_detail && meta.retention_class != Retention::Short) {
-                    std::cerr << "fasten: code " << code
-                              << " has pii_in_detail=true; retention_class forced to short (was "
-                              << fasten::to_string(meta.retention_class) << ").\n";
-                    meta.retention_class = Retention::Short;
-                }
-                // Absent means no keys; null or an empty value is an error,
-                // as in the other SDKs.
-                const auto passthrough = raw["detail_passthrough_keys"];
-                if (passthrough.IsDefined()) {
-                    if (!passthrough.IsSequence()) {
-                        throw AuditCatalogError(
-                            "fasten: detail_passthrough_keys must be a list of strings");
-                    }
-                    for (const auto& k : passthrough) {
-                        if (!detail_::yaml_string(k)) {
-                            throw AuditCatalogError(
-                                "fasten: detail_passthrough_keys must be a list of strings");
-                        }
-                        meta.detail_passthrough_keys.push_back(k.as<std::string>());
-                    }
-                }
-            } catch (const AuditCatalogError& e) {
-                // AuditCatalogError adds "fasten: "; drop the copies already
-                // on the message so it reads "fasten: <path>:<code>: <why>".
-                std::string why = e.what();
-                while (why.compare(0, 8, "fasten: ") == 0) why.erase(0, 8);
-                throw AuditCatalogError(path + ":" + code + ": " + why);
-            }
-
-            fresh.emplace(code, std::move(meta));
-        }
+// The yaml file at `path` as a JSON catalog document.
+inline std::string read_doc(const std::string& path) {
+    std::ifstream in(path);
+    if (!in) throw AuditCatalogError("reading " + path + ": cannot open");
+    std::stringstream ss;
+    ss << in.rdbuf();
+    std::vector<YAML::Node> docs;
+    try {
+        docs = YAML::LoadAll(ss.str());
+    } catch (const YAML::Exception& e) {
+        throw AuditCatalogError("parsing " + path + ": " + e.what());
     }
-    return fresh;
+    if (docs.size() > 1) throw AuditCatalogError(path + ": holds more than one yaml document");
+    detail_::Budget budget;
+    return docs.empty() ? "null" : detail_::node_json(docs[0], path, 0, budget);
 }
 
 }  // namespace detail_yaml
 
 // Add the codes in `path` to the catalog and remember the path for
-// reload(). Throws on any error without changing the catalog.
+// reload(). Loading a path again replaces its codes. Throws on any error
+// without changing the catalog.
 inline void load(const std::string& path) {
     std::lock_guard<std::mutex> ylk(detail_yaml::yaml_mu());
-    auto fresh = detail_yaml::build_from_paths({path});
-
-    auto& g = ::fasten::detail_::globals();
-    std::lock_guard<std::mutex> rlk(g.reg_mu);
-
-    auto& yc = detail_yaml::yaml_codes();
-    for (const auto& kv : fresh) {
-        if (g.registry.count(kv.first) && !yc.count(kv.first)) {
-            throw AuditCatalogError(
-                "fasten.load: " + path + ":" + kv.first +
-                ": duplicate code (already registered programmatically)");
-        }
-    }
-    for (auto& kv : fresh) {
-        g.registry[kv.first] = std::move(kv.second);
-        yc.insert(kv.first);
-    }
-
+    const std::string doc = detail_yaml::read_doc(path);
+    char* out = nullptr;
+    char* err = nullptr;
+    const int32_t rc = fasten_catalog_load_doc(path.c_str(), doc.c_str(), &out, &err);
+    ::fasten::detail_::catalog_call_(rc, out, err);
     auto& paths = detail_yaml::loaded_paths();
     if (std::find(paths.begin(), paths.end(), path) == paths.end()) {
         paths.push_back(path);
@@ -239,21 +194,19 @@ inline void reload() {
     }
     if (paths_snapshot.empty()) return;
 
-    auto fresh = detail_yaml::build_from_paths(paths_snapshot);
+    std::string docs = "[";
+    for (const auto& path : paths_snapshot) {
+        if (docs.size() > 1) docs += ',';
+        docs += "{\"source\":" + ::fasten::detail_::json_str(path) +
+                ",\"doc\":" + detail_yaml::read_doc(path) + "}";
+    }
+    docs += ']';
 
     std::lock_guard<std::mutex> ylk(detail_yaml::yaml_mu());
-    auto& g = ::fasten::detail_::globals();
-    std::lock_guard<std::mutex> rlk(g.reg_mu);
-
-    auto& yc = detail_yaml::yaml_codes();
-    for (const auto& code : yc) {
-        g.registry.erase(code);
-    }
-    yc.clear();
-    for (auto& kv : fresh) {
-        yc.insert(kv.first);
-        g.registry[kv.first] = std::move(kv.second);
-    }
+    char* out = nullptr;
+    char* err = nullptr;
+    const int32_t rc = fasten_catalog_reload(docs.c_str(), &out, &err);
+    ::fasten::detail_::catalog_call_(rc, out, err);
 }
 
 }  // namespace codes

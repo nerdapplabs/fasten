@@ -17,41 +17,48 @@ pub(crate) fn off_runtime<T: Send>(f: impl FnOnce() -> T + Send) -> T {
     std::thread::scope(|s| s.spawn(f).join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
 }
 
-/// A store's connection. Dropping a sync client closes it through the
-/// client's runtime, so on a runtime thread it is closed on a thread of its
-/// own instead. `None` only once dropped.
-pub(crate) struct Conn(pub(crate) Option<pg::Client>);
+/// A value that runs a Postgres client's runtime when dropped: a client, or
+/// a store holding one. On a runtime thread it is dropped on a thread of
+/// its own instead.
+pub(crate) struct DropOffRuntime<T: Send + 'static>(Option<T>);
 
-/// Closes `client` on a new thread. If the OS refuses one, the client is
-/// leaked rather than dropped here: dropping it on the runtime thread
-/// panics, and a panic in drop during unwinding aborts the process.
-fn close_off_runtime(client: pg::Client) {
-    let client = std::mem::ManuallyDrop::new(client);
+impl<T: Send + 'static> DropOffRuntime<T> {
+    pub(crate) fn new(value: T) -> Self {
+        Self(Some(value))
+    }
+}
+
+
+/// Drops `value` on a new thread. If the OS refuses one, it is leaked
+/// rather than dropped here: dropping it on the runtime thread panics, and
+/// a panic in drop during unwinding aborts the process.
+fn drop_off_runtime<T: Send + 'static>(value: T) {
+    let value = std::mem::ManuallyDrop::new(value);
     let spawned = std::thread::Builder::new()
         .name("fasten-pg-close".into())
-        .spawn(move || drop(std::mem::ManuallyDrop::into_inner(client)));
+        .spawn(move || drop(std::mem::ManuallyDrop::into_inner(value)));
     if spawned.is_err() {
         eprintln!("fasten: no thread to close a Postgres connection on; it was left open");
     }
 }
 
-impl std::ops::Deref for Conn {
-    type Target = pg::Client;
-    fn deref(&self) -> &pg::Client {
-        self.0.as_ref().expect("the connection is taken only on drop")
+impl<T: Send + 'static> std::ops::Deref for DropOffRuntime<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.0.as_ref().expect("the value is taken only on drop")
     }
 }
 
-impl std::ops::DerefMut for Conn {
-    fn deref_mut(&mut self) -> &mut pg::Client {
-        self.0.as_mut().expect("the connection is taken only on drop")
+impl<T: Send + 'static> std::ops::DerefMut for DropOffRuntime<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.0.as_mut().expect("the value is taken only on drop")
     }
 }
 
-impl Drop for Conn {
+impl<T: Send + 'static> Drop for DropOffRuntime<T> {
     fn drop(&mut self) {
-        if let Some(client) = self.0.take().filter(|_| in_runtime()) {
-            close_off_runtime(client);
+        if let Some(value) = self.0.take().filter(|_| in_runtime()) {
+            drop_off_runtime(value);
         }
     }
 }

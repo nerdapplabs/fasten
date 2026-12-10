@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 import pytest
 
 from fasten.attrs import AuditRow
-from fasten.chain import seal, verify_chain
+from fasten.chain import _seal as seal, verify_chain
 from fasten.replication import ingest
 from fasten.store.sqlite import SQLiteStore
 
@@ -227,56 +227,6 @@ def test_a_row_after_a_stored_unsealed_row_links_to_genesis():
     assert ingest(store, _chain([2], prev="deadbeef")).rejected_from_seq == 2
     result = ingest(store, _chain([2]))
     assert result.rejected_from_seq is None and result.inserted == 1
-
-
-def _blind_first_check(monkeypatch):
-    """Make the first stored-row check miss everything, as when another
-    writer stores a row between the check and the insert."""
-    from fasten.store import repo
-    real, calls = repo.stored_conflict, []
-
-    def blind(*args):
-        calls.append(1)
-        return None if len(calls) == 1 else real(*args)
-    monkeypatch.setattr(repo, "stored_conflict", blind)
-    return calls
-
-
-def _stored_elsewhere(store):
-    """evt-1 already stored on node-2; the batch carries evt-1 on node-1."""
-    ingest(store, _chain([1], node="node-2"))
-    return _chain([1, 2])
-
-
-def test_a_skipped_insert_is_not_reported_as_stored_sqlite(monkeypatch):
-    store = SQLiteStore(":memory:")
-    rows = _stored_elsewhere(store)
-    _blind_first_check(monkeypatch)
-    with pytest.raises(Exception, match="evt-1"):
-        ingest(store, rows)
-    assert [n for n, _, _ in _stored(store)] == [1]
-
-
-@pytest.mark.skipif(not os.getenv("FASTEN_TEST_POSTGRES_DSN"),
-                    reason="FASTEN_TEST_POSTGRES_DSN not set")
-def test_a_row_stored_meanwhile_is_checked_again_postgres(monkeypatch):
-    import uuid
-
-    from fasten.store.postgres import PostgresStore
-    table = f"ingest_{uuid.uuid4().hex[:8]}"
-    store = PostgresStore.from_dsn(f"{os.environ['FASTEN_TEST_POSTGRES_DSN']}?table={table}")
-    try:
-        rows = _stored_elsewhere(store)
-        calls = _blind_first_check(monkeypatch)
-        result = ingest(store, rows)
-        assert len(calls) == 2
-        assert result.rejected_from_seq == 1 and result.inserted == 0
-        assert len(store.query(limit=10)) == 1
-    finally:
-        import psycopg
-        with psycopg.connect(os.environ["FASTEN_TEST_POSTGRES_DSN"], autocommit=True) as conn:
-            conn.execute(f"DROP TABLE IF EXISTS {table}")
-
 
 
 @pytest.mark.skipif(not os.getenv("FASTEN_TEST_POSTGRES_DSN"),

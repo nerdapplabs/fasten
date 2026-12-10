@@ -64,7 +64,8 @@ const _SCHEMES = ["sqlite", "postgres", "postgresql", ""];
 // colon is not a scheme.
 function _checked(dsn, kind) {
 	const file = kind === "stream" ? "streams.db" : "audit.db";
-	// libpq's keyword form ("host=db dbname=app"): pg reads only URLs.
+	// libpq's keyword form ("host=db dbname=app") is refused, as in Python
+	// and Go.
 	if (/^\s*[A-Za-z_]+\s*=/.test(dsn)) {
 		throw new Error(
 			`fasten: ${kind} DSN in libpq keyword form not supported. Use postgres://user@host/db, sqlite:///./${file}, or a bare filesystem path.`,

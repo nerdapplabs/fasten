@@ -3,8 +3,8 @@
 
 The fixture pairs number tokens with json.dumps(json.loads(token)): "tokens"
 are tokens as stored text holds them, "js_numbers" the text String(n) gives
-for a JS number n. The JS tests check canonicalJSON against the second
-column; python/tests/test_canonical_form_2.py checks the second column
+for a JS number n. The JS tests check the text JS writes for a JS number
+against the second column; python/tests/test_canonical_form_2.py checks the second column
 against this interpreter. The first column is kept; add tokens there and
 run this to fill in the second.
 

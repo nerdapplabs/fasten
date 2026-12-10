@@ -2,12 +2,12 @@ package fasten
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -33,7 +33,7 @@ func TestRedactDetail_ReturnsTruncatedMarkerForOversize(t *testing.T) {
 	if _, kept := out["blob"]; kept {
 		t.Fatal("oversize: original PII-suspect key must not leak into marker")
 	}
-	if out["_max_detail_bytes"].(int) != MaxDetailBytesDefault {
+	if out["_max_detail_bytes"] != float64(MaxDetailBytesDefault) {
 		t.Fatalf("_max_detail_bytes: got %v, want %d", out["_max_detail_bytes"], MaxDetailBytesDefault)
 	}
 }
@@ -49,7 +49,7 @@ func TestRedactDetail_RespectsEnvOverride(t *testing.T) {
 	if out["_truncated"] != true {
 		t.Fatalf("env override: expected truncation at 256, got %v", out)
 	}
-	if out["_max_detail_bytes"].(int) != 256 {
+	if out["_max_detail_bytes"] != float64(256) {
 		t.Fatalf("_max_detail_bytes: got %v, want 256", out["_max_detail_bytes"])
 	}
 }
@@ -98,12 +98,7 @@ func TestRedactDetail_ReturnsUnredactableOnDeepNesting(t *testing.T) {
 func TestEmit_SurvivesDeepNesting(t *testing.T) {
 	registerTestCodes(t)
 	resetGlobals(t)
-	sdb, _ := sql.Open("sqlite", ":memory:")
-	t.Cleanup(func() { sdb.Close() })
-	store, err := NewSQLiteStore(sdb, "audit_deep")
-	if err != nil {
-		t.Fatalf("NewSQLiteStore: %v", err)
-	}
+	store := memSQLiteStore(t, "audit_deep")
 	if err := Init(Config{ServiceID: "svc", NodeID: "n", AuditStore: store}); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
@@ -118,24 +113,58 @@ func TestEmit_SurvivesDeepNesting(t *testing.T) {
 	}
 }
 
+// A detail is redacted as its row holds it: nested(126), 127 objects, is
+// kept, and one level deeper is the marker, stored in raise and queue mode.
+// redactDetail, for stream rows, keeps the limit of any JSON value.
+func TestEmit_DetailAtTheRowLimitIsStored(t *testing.T) {
+	for _, strategy := range []string{"raise", "queue"} {
+		t.Run(strategy, func(t *testing.T) {
+			registerTestCodes(t)
+			resetGlobals(t)
+			store := memSQLiteStore(t, "audit_limit")
+			if err := Init(Config{ServiceID: "svc", NodeID: "n", AuditStore: store,
+				AuditStoreFailureStrategy: strategy}); err != nil {
+				t.Fatalf("Init: %v", err)
+			}
+			if out := Default.redactDetail(nested(127)); out["_redact_failed"] == true {
+				t.Fatalf("stream redaction took the detail limit: %v", out)
+			}
+			for target, depth := range map[string]int{"u-kept": 126, "u-marked": 127} {
+				row, err := Emit(context.Background(), "USER_CREATED",
+					Target(target), Actor("op", "user"), WithDetail(nested(depth)))
+				if err != nil {
+					t.Fatalf("emit %d: %v", depth, err)
+				}
+				if marked := row.Detail["_redact_failed"] == true; marked != (depth == 127) {
+					t.Fatalf("emit %d: detail %v", depth, row.Detail)
+				}
+			}
+			if !Flush(5 * time.Second) {
+				t.Fatal("flush timed out")
+			}
+			rows, err := store.Query(context.Background(), Filter{Limit: 10})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := map[string]bool{}
+			for _, r := range rows {
+				got[r.Target] = r.Detail["_redact_failed"] == true
+			}
+			if len(got) != 2 || got["u-kept"] || !got["u-marked"] {
+				t.Fatalf("stored rows: %v", got)
+			}
+		})
+	}
+}
+
 // ── 3) q= length cap ───────────────────────────────────────────────────────
 
 func newReaderClient(t *testing.T, searchOn bool) http.Handler {
 	t.Helper()
 	registerTestCodes(t)
 	resetGlobals(t)
-	sdb, _ := sql.Open("sqlite", ":memory:")
-	t.Cleanup(func() { sdb.Close() })
-	store, err := NewSQLiteStore(sdb, "audit_q")
-	if err != nil {
-		t.Fatalf("NewSQLiteStore: %v", err)
-	}
-	ssdb, _ := sql.Open("sqlite", ":memory:")
-	t.Cleanup(func() { ssdb.Close() })
-	ss, err := NewStreamStore(ssdb, "sys_q")
-	if err != nil {
-		t.Fatalf("NewStreamStore: %v", err)
-	}
+	store := memSQLiteStore(t, "audit_q")
+	ss := newStreamStore(t, "sys_q")
 	if err := Init(Config{
 		ServiceID: "svc", NodeID: "n",
 		AuditStore:    store,

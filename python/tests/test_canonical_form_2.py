@@ -15,7 +15,7 @@ import pytest
 
 from fasten.attrs import AuditRow
 from fasten.canonical_ts import parse_canonical
-from fasten.chain import redact, seal, verify_chain
+from fasten.chain import redact, _seal as seal, verify_chain
 
 from ._chain_oracle import (
     _canonical_json,

@@ -2,13 +2,13 @@
 // truncation marker, as in Python and Go.
 import { test, describe, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { Worker } from 'node:worker_threads';
 
-import { register, init, emit, log, _clearCoreRegistry, registry } from '../src/index.js';
+import { register, init, emit, log, _clearCatalog } from '../src/index.js';
 
 describe('detail cap', () => {
     beforeEach(() => {
-        _clearCoreRegistry();
-        registry().clear();
+        _clearCatalog();
         delete process.env.FASTEN_MAX_DETAIL_BYTES;
         register('user', { USER_SEEN: { domain: 'user', action: 'read', severity: 'info' } });
         init({ serviceId: 'svc', nodeId: 'node' });
@@ -29,6 +29,7 @@ describe('detail cap', () => {
 
     test('FASTEN_MAX_DETAIL_BYTES sets the cap', () => {
         process.env.FASTEN_MAX_DETAIL_BYTES = '100';
+        init({ serviceId: 'svc', nodeId: 'node' });
         const row = emit({ code: 'USER_SEEN', target: 'u-1', detail: { note: 'x'.repeat(200) } });
         assert.equal(row.detail._truncated, true);
         assert.equal(row.detail._max_detail_bytes, 100);
@@ -36,9 +37,41 @@ describe('detail cap', () => {
 
     test('a value that is not all digits keeps the default cap', () => {
         process.env.FASTEN_MAX_DETAIL_BYTES = '64k';
+        init({ serviceId: 'svc', nodeId: 'node' });
         const row = emit({ code: 'USER_SEEN', target: 'u-1', detail: { note: 'x'.repeat(200) } });
         assert.equal(row.detail._truncated, undefined);
         assert.equal(row.detail.note.length, 200);
+    });
+
+    test('the cap is read at init', () => {
+        process.env.FASTEN_MAX_DETAIL_BYTES = '100';
+        const row = emit({ code: 'USER_SEEN', target: 'u-1', detail: { note: 'x'.repeat(200) } });
+        assert.equal(row.detail.note.length, 200);
+        delete process.env.FASTEN_MAX_DETAIL_BYTES;
+    });
+
+    test("a worker thread's own FASTEN_MAX_DETAIL_BYTES sets its cap", async () => {
+        const code = `
+            import { parentPort, workerData } from 'node:worker_threads';
+            const { register, init, emit } = await import(workerData.src);
+            process.env.FASTEN_MAX_DETAIL_BYTES = '100';
+            register('user', { USER_SEEN: { domain: 'user', action: 'read', severity: 'info' } });
+            init({ serviceId: 'svc', nodeId: 'node' });
+            const row = emit({ code: 'USER_SEEN', target: 'u-1', detail: { note: 'x'.repeat(200) } });
+            parentPort.postMessage(row.detail);
+        `;
+        const worker = new Worker(new URL(`data:text/javascript,${encodeURIComponent(code)}`), {
+            workerData: { src: new URL('../src/index.js', import.meta.url).href },
+            stdout: true,
+        });
+        const detail = await new Promise((resolve, reject) => {
+            worker.once('message', resolve);
+            worker.once('error', reject);
+        });
+        await worker.terminate();
+        assert.equal(detail._truncated, true);
+        assert.equal(detail._max_detail_bytes, 100);
+        assert.equal(process.env.FASTEN_MAX_DETAIL_BYTES, undefined, 'the main thread keeps its own');
     });
 
     test('the event on a line over the cap is redacted whole, then shortened', () => {

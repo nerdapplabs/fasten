@@ -43,6 +43,17 @@ func pgDB(t *testing.T) *sql.DB {
 	return db
 }
 
+// pgStore opens the audit table table at pgDSN, closed at cleanup.
+func pgStore(t *testing.T, table string, opts ...StoreOption) *PostgresStore {
+	t.Helper()
+	s, err := NewPostgresStore(pgDSN(t), table, opts...)
+	if err != nil {
+		t.Fatalf("NewPostgresStore(%s): %v", table, err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+
 func uniqueTable(prefix string) string {
 	return fmt.Sprintf("%s_%d", prefix, time.Now().UnixNano())
 }
@@ -77,8 +88,7 @@ func pgRow(id, requestID string) Row {
 }
 
 func TestPostgres_NewStore_InvalidTableName(t *testing.T) {
-	db := pgDB(t)
-	_, err := NewPostgresStore(db, "bad-name!")
+	_, err := NewPostgresStore(pgDSN(t), "bad-name!")
 	if err == nil {
 		t.Fatal("expected error for invalid table name")
 	}
@@ -87,12 +97,9 @@ func TestPostgres_NewStore_InvalidTableName(t *testing.T) {
 func TestPostgres_InsertAndQuery(t *testing.T) {
 	db := pgDB(t)
 	table := uniqueTable("pg_insert")
-	defer dropTable(t, db, table)
+	t.Cleanup(func() { dropTable(t, db, table) })
 
-	store, err := NewPostgresStore(db, table)
-	if err != nil {
-		t.Fatalf("NewPostgresStore: %v", err)
-	}
+	store := pgStore(t, table)
 
 	row := pgRow("evt-pg-001", "reqaabbccdd11")
 	if err := store.Insert(context.Background(), row); err != nil {
@@ -120,12 +127,9 @@ func TestPostgres_InsertAndQuery(t *testing.T) {
 func TestPostgres_InsertIdempotent(t *testing.T) {
 	db := pgDB(t)
 	table := uniqueTable("pg_idempotent")
-	defer dropTable(t, db, table)
+	t.Cleanup(func() { dropTable(t, db, table) })
 
-	store, err := NewPostgresStore(db, table)
-	if err != nil {
-		t.Fatalf("NewPostgresStore: %v", err)
-	}
+	store := pgStore(t, table)
 
 	row := pgRow("evt-pg-dup", "reqdup000001")
 	if err := store.Insert(context.Background(), row); err != nil {
@@ -147,12 +151,9 @@ func TestPostgres_InsertIdempotent(t *testing.T) {
 func TestPostgres_ListUnshipped(t *testing.T) {
 	db := pgDB(t)
 	table := uniqueTable("pg_unshipped")
-	defer dropTable(t, db, table)
+	t.Cleanup(func() { dropTable(t, db, table) })
 
-	store, err := NewPostgresStore(db, table)
-	if err != nil {
-		t.Fatalf("NewPostgresStore: %v", err)
-	}
+	store := pgStore(t, table)
 
 	for i := 0; i < 3; i++ {
 		r := pgRow(fmt.Sprintf("evt-unshipped-%d", i), fmt.Sprintf("req%012d", i))
@@ -179,12 +180,9 @@ func TestPostgres_ListUnshipped(t *testing.T) {
 func TestPostgres_MarkShipped(t *testing.T) {
 	db := pgDB(t)
 	table := uniqueTable("pg_shipped")
-	defer dropTable(t, db, table)
+	t.Cleanup(func() { dropTable(t, db, table) })
 
-	store, err := NewPostgresStore(db, table)
-	if err != nil {
-		t.Fatalf("NewPostgresStore: %v", err)
-	}
+	store := pgStore(t, table)
 
 	ids := []string{"evt-ship-1", "evt-ship-2", "evt-ship-3"}
 	for i, id := range ids {
@@ -214,12 +212,9 @@ func TestPostgres_MarkShipped(t *testing.T) {
 func TestPostgres_MarkShipped_Empty(t *testing.T) {
 	db := pgDB(t)
 	table := uniqueTable("pg_ship_empty")
-	defer dropTable(t, db, table)
+	t.Cleanup(func() { dropTable(t, db, table) })
 
-	store, err := NewPostgresStore(db, table)
-	if err != nil {
-		t.Fatalf("NewPostgresStore: %v", err)
-	}
+	store := pgStore(t, table)
 	if err := store.MarkShipped(context.Background(), nil); err != nil {
 		t.Fatalf("MarkShipped(nil): %v", err)
 	}
@@ -228,12 +223,9 @@ func TestPostgres_MarkShipped_Empty(t *testing.T) {
 func TestPostgres_Purge(t *testing.T) {
 	db := pgDB(t)
 	table := uniqueTable("pg_purge")
-	defer dropTable(t, db, table)
+	t.Cleanup(func() { dropTable(t, db, table) })
 
-	store, err := NewPostgresStore(db, table)
-	if err != nil {
-		t.Fatalf("NewPostgresStore: %v", err)
-	}
+	store := pgStore(t, table)
 
 	old := pgRow("evt-old", "reqold0000001")
 	old.Timestamp = time.Now().UTC().Add(-48 * time.Hour)
@@ -269,12 +261,9 @@ func TestPostgres_Purge(t *testing.T) {
 func TestPostgres_Purge_RespectUnshipped(t *testing.T) {
 	db := pgDB(t)
 	table := uniqueTable("pg_purge_unshipped")
-	defer dropTable(t, db, table)
+	t.Cleanup(func() { dropTable(t, db, table) })
 
-	store, err := NewPostgresStore(db, table)
-	if err != nil {
-		t.Fatalf("NewPostgresStore: %v", err)
-	}
+	store := pgStore(t, table)
 
 	shipped := pgRow("evt-shipped", "reqshipped001")
 	shipped.Timestamp = time.Now().UTC().Add(-48 * time.Hour)
@@ -314,12 +303,9 @@ func TestPostgres_Purge_RespectUnshipped(t *testing.T) {
 func TestPostgres_QueryFilters(t *testing.T) {
 	db := pgDB(t)
 	table := uniqueTable("pg_filters")
-	defer dropTable(t, db, table)
+	t.Cleanup(func() { dropTable(t, db, table) })
 
-	store, err := NewPostgresStore(db, table)
-	if err != nil {
-		t.Fatalf("NewPostgresStore: %v", err)
-	}
+	store := pgStore(t, table)
 
 	r1 := pgRow("evt-filter-1", "reqfilter00001")
 	r1.MonotonicSeq = 1
@@ -367,14 +353,11 @@ func TestPostgres_SchemaQualifiedTable(t *testing.T) {
 
 	schema := fmt.Sprintf("fasten_test_%d", time.Now().UnixNano())
 	table := schema + ".audit"
-	defer func() {
+	t.Cleanup(func() {
 		db.Exec(fmt.Sprintf(`DROP SCHEMA IF EXISTS %s CASCADE`, schema))
-	}()
+	})
 
-	store, err := NewPostgresStore(db, table)
-	if err != nil {
-		t.Fatalf("NewPostgresStore with schema: %v", err)
-	}
+	store := pgStore(t, table)
 
 	row := pgRow("evt-schema-1", "reqschema00001")
 	if err := store.Insert(context.Background(), row); err != nil {
@@ -393,12 +376,9 @@ func TestPostgres_SchemaQualifiedTable(t *testing.T) {
 func TestPostgres_PiiInDetail(t *testing.T) {
 	db := pgDB(t)
 	table := uniqueTable("pg_pii")
-	defer dropTable(t, db, table)
+	t.Cleanup(func() { dropTable(t, db, table) })
 
-	store, err := NewPostgresStore(db, table)
-	if err != nil {
-		t.Fatalf("NewPostgresStore: %v", err)
-	}
+	store := pgStore(t, table)
 
 	row := pgRow("evt-pii-1", "reqpii0000001")
 	row.PiiInDetail = true
@@ -419,12 +399,9 @@ func TestPostgres_PiiInDetail(t *testing.T) {
 func TestPostgres_QueryOrdersByTimeAcrossSubChains(t *testing.T) {
 	db := pgDB(t)
 	table := uniqueTable("pg_order")
-	defer dropTable(t, db, table)
+	t.Cleanup(func() { dropTable(t, db, table) })
 
-	store, err := NewPostgresStore(db, table)
-	if err != nil {
-		t.Fatalf("NewPostgresStore: %v", err)
-	}
+	store := pgStore(t, table)
 	ctx := context.Background()
 	now := time.Now().UTC()
 
@@ -457,11 +434,8 @@ func TestPostgres_QueryOrdersByTimeAcrossSubChains(t *testing.T) {
 func TestPostgres_DoctorCountsTheCallersRows(t *testing.T) {
 	db := pgDB(t)
 	table := uniqueTable("fasten_doctor")
-	store, err := NewPostgresStore(db, table)
-	if err != nil {
-		t.Fatalf("NewPostgresStore: %v", err)
-	}
 	t.Cleanup(func() { dropTable(t, db, table) })
+	store := pgStore(t, table)
 	for i, tenant := range []string{"tenant-a", "tenant-b"} {
 		row := pgRow(fmt.Sprintf("doctor-%d", i), "req")
 		row.TenantID = &tenant
@@ -491,22 +465,19 @@ func TestPostgres_DoctorCountsTheCallersRows(t *testing.T) {
 func TestPostgres_ChainTailKeepsTheNewestRowsInSeqOrder(t *testing.T) {
 	db := pgDB(t)
 	table := uniqueTable("fasten_tail")
-	store, err := NewPostgresStore(db, table)
-	if err != nil {
-		t.Fatalf("NewPostgresStore: %v", err)
-	}
 	t.Cleanup(func() { dropTable(t, db, table) })
+	store := pgStore(t, table)
 	ctx := context.Background()
 	for i := 1; i <= 5; i++ {
 		row := pgRow(fmt.Sprintf("tail-%d", i), "req")
 		row.MonotonicSeq = 0
-		if _, err := store.AllocateAndInsertOriginated(ctx, row); err != nil {
+		if _, err := store.AllocateAndInsertOriginated(ctx, row, nil); err != nil {
 			t.Fatalf("insert: %v", err)
 		}
 	}
 	other := pgRow("tail-other", "req")
 	other.SourceNodeID = "node-2"
-	if _, err := store.AllocateAndInsertOriginated(ctx, other); err != nil {
+	if _, err := store.AllocateAndInsertOriginated(ctx, other, nil); err != nil {
 		t.Fatalf("insert: %v", err)
 	}
 	rows, err := store.ChainTail(ctx, "node-1", 3)
@@ -550,10 +521,7 @@ func TestPostgres_OpensATablePythonCreated(t *testing.T) {
 		t.Fatalf("insert: %v", err)
 	}
 
-	store, err := NewPostgresStore(db, table)
-	if err != nil {
-		t.Fatalf("NewPostgresStore on a table Python created: %v", err)
-	}
+	store := pgStore(t, table)
 	rows, err := store.Query(context.Background(), Filter{Limit: 10})
 	if err != nil {
 		t.Fatalf("query: %v", err)

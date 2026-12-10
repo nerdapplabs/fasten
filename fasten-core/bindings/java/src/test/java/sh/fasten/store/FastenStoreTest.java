@@ -11,17 +11,17 @@ import static org.junit.jupiter.api.Assumptions.*;
 /**
  * Tests for {@link FastenStore}.
  *
- * <p>Requires libfasten_store_core to be built and findable:
+ * <p>Requires libfasten_core to be built and findable:
  * <pre>
- *   cd fasten/store-core
- *   cargo build --release --features all
+ *   cd fasten-core
+ *   cargo build --release --locked --features all
  *   cd bindings/java
- *   FASTEN_STORE_CORE_LIB=../../../../target/release/libfasten_store_core.so \
- *     mvn test
+ *   FASTEN_CORE_LIB=../../target/release/libfasten_core.so mvn test
  * </pre>
  *
- * <p>All tests are skipped gracefully when the native library is absent so
- * the Java SDK's own CI passes without Rust being installed.
+ * <p>All tests are skipped when the native library is absent, so the Java
+ * SDK's own CI passes without Rust installed. Set
+ * {@code FASTEN_REQUIRE_CORE_LIB=1} to fail instead.
  *
  * <p>PostgreSQL tests are additionally skipped when
  * {@code FASTEN_TEST_POSTGRES_DSN} is absent.
@@ -42,8 +42,11 @@ class FastenStoreTest {
     }
 
     void requireLib() {
-        assumeTrue(libAvailable,
-            "libfasten_store_core not found; build with `cargo build --release --features all`");
+        String why = "libfasten_core not found; build with `cargo build --release --locked --features all`";
+        if ("1".equals(System.getenv("FASTEN_REQUIRE_CORE_LIB"))) {
+            assertTrue(libAvailable, why);
+        }
+        assumeTrue(libAvailable, why);
     }
 
     String pgDsn() {
@@ -53,25 +56,25 @@ class FastenStoreTest {
     }
 
     static Map<String, Object> makeRow(String id, String code) {
-        return Map.of(
-            "wire_version",   "1",
-            "id",             id,
-            "origin_id",      id,
-            "monotonic_seq",  1,
-            "timestamp",      "2026-05-07T00:00:00.000Z",
-            "code",           code,
-            "action",         "test",
-            "severity",       "info",
-            "service_id",     "test-svc",
-            "source_node_id", "node-1",
-            "actor",          "tester",
-            "actor_kind",     "user",
-            "target",         "res-1",
-            "category",       "test",
-            "domain",         "test",
-            "method",         "sdk",
-            "request_id",     "req-001",
-            "detail",         Map.of("key", "value")
+        return Map.ofEntries(
+            Map.entry("wire_version", "1"),
+            Map.entry("id", id),
+            Map.entry("origin_id", id),
+            Map.entry("monotonic_seq", 1),
+            Map.entry("timestamp", "2026-05-07T00:00:00.000Z"),
+            Map.entry("code", code),
+            Map.entry("action", "test"),
+            Map.entry("severity", "info"),
+            Map.entry("service_id", "test-svc"),
+            Map.entry("source_node_id", "node-1"),
+            Map.entry("actor", "tester"),
+            Map.entry("actor_kind", "user"),
+            Map.entry("target", "res-1"),
+            Map.entry("category", "test"),
+            Map.entry("domain", "test"),
+            Map.entry("method", "sdk"),
+            Map.entry("request_id", "req-001"),
+            Map.entry("detail", Map.of("key", "value"))
         );
     }
 

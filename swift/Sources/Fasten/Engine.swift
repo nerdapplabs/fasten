@@ -1,4 +1,5 @@
 import Foundation
+import CFastenCore
 
 /// Holds all SDK state. The Fasten enum forwards to a shared instance.
 final class Engine: @unchecked Sendable {
@@ -11,14 +12,13 @@ final class Engine: @unchecked Sendable {
     private(set) var transport: StdoutTransport = StdoutTransport()
     private(set) var redactor:  Redactor = Redactor()
     private var drainer:        QueueDrainer?
-    private var retiring:       [QueueDrainer] = []   // old drainers a re-init is stopping
+    private var retiring:       [QueueDrainer] = []   // old queues a re-init without one is stopping
     private var strategy:       FailureStrategy = .queue
 
     // Internal so tests can shorten them.
     var installFlushTimeout: TimeInterval = 5.0
     var stopTimeout:         TimeInterval = 1.0
-    var retryInitialMs:      Double       = 100
-    var maxAttempts:         Int          = 50
+    var queueTuning:         [String: Any] = [:]
 
     private let lock        = Lock()
 
@@ -33,25 +33,27 @@ final class Engine: @unchecked Sendable {
         strategy: FailureStrategy = .queue,
         queueCapacity: Int = 500,
         output: (@Sendable (String) -> Void)? = nil
-    ) {
-        // Spec §10: build the new drainer and swap it in under the lock, so
-        // no emit sees the slot empty, then flush and stop the old one.
+    ) throws {
+        // Spec §10: build the new queue and swap it in under the lock, so no
+        // emit sees the slot empty. A new queue retires the one it replaces
+        // in fasten-core, and its flush and close cover the old one.
+        let current = lock.withLock { drainer }
         var next: QueueDrainer? = nil
         if strategy == .queue, let s = store {
-            next = QueueDrainer(
+            next = try QueueDrainer(
                 store:          s,
                 capacity:       queueCapacity,
-                retryInitialMs: retryInitialMs,
-                retryMaxMs:     60_000,
-                retryJitter:    true,
-                maxAttempts:    maxAttempts,
+                tuning:         queueTuning,
+                replacing:      current,
                 sysLog: { [weak self] level, event, fields in
                     self?.log(level: level, event: event, fields: fields)
-                }
+                },
+                onStored: { [weak self] row in self?.writeSealed(row) },
+                onInsertError: { [weak self] row, error in self?.reportInsertError(row, error) },
+                onFlushError: { [weak self] error in self?.reportFlushError(error) },
+                onPumpError: { [weak self] error in self?.reportPumpError(error) }
             )
         }
-        // The old drainer's unstored count is read at the swap, so a row
-        // pending then that dead-letters before retire() is still counted.
         let (old, unstoredBefore): (QueueDrainer?, Int) = lock.withLock {
             self.serviceID = serviceID
             self.nodeID    = nodeID
@@ -62,25 +64,37 @@ final class Engine: @unchecked Sendable {
                                       checkNumbers: redactNumbers)
             let old = drainer
             drainer = next
-            if let old { retiring.append(old) }
-            return (old, old?.unstoredTotal ?? 0)
+            // Left to stop here: no new queue, or a re-init on another
+            // thread swapped in a queue this one did not replace.
+            guard let old, next == nil || old !== current else { return (nil, 0) }
+            retiring.append(old)
+            return (old, old.unstoredTotal ?? 0)
         }
         // After the swap: setting it waits for a line being written to
         // stdout, which holds the transport lock and may be waiting for the
         // swap.
         transport.setOutput(output)
-        log(level: "error", event: "audit_chain_unavailable", fields: [
-            "store":  store.map { "\(type(of: $0))" } ?? "none",
-            "reason": "the Swift SDK does not seal rows (spec 2.1); rows are written unsealed",
-        ])
+        if store?.seals != true {
+            log(level: "error", event: "audit_chain_unavailable", fields: [
+                "store":  store.map { "\(type(of: $0))" } ?? "none",
+                "reason": store == nil
+                    ? "no audit store; rows are written to stdout unsealed (spec 8.1)"
+                    : "the store does not seal rows (spec 2.1); rows are stored unsealed",
+            ])
+        }
         if let old { retire(old, unstoredBefore: unstoredBefore) }
     }
 
-    // Give the old queue up to 5 s to drain so rows already emitted reach the old store.
+    // Give the old queue up to 5 s to drain so rows already emitted reach
+    // the old store; rows it then loses are reported lost at stop. A queue
+    // that replaces it gets audit_drain_install_incomplete from fasten-core,
+    // so this covers a re-init that drops the queue (spec §10 step 3).
     private func retire(_ old: QueueDrainer, unstoredBefore: Int) {
         let flushed = old.flush(timeout: installFlushTimeout)
+        // Read while the queue is open: its stats are gone once it closes.
+        let deadLettered = max(0, (old.unstoredTotal ?? unstoredBefore) - unstoredBefore)
         old.close(timeout: stopTimeout)
-        let unstored = old.unstoredTotal - unstoredBefore
+        let unstored = deadLettered + old.lostAtClose
         if !flushed || unstored > 0 {
             log(level: "warn", event: "audit_drain_install_incomplete",
                 fields: ["flushed": flushed, "unstored": unstored])
@@ -97,88 +111,109 @@ final class Engine: @unchecked Sendable {
         method: Method = .sdk,
         severity: Severity? = nil
     ) throws {
-        let meta = CodeRegistry.shared.lookup(code)
-        guard let meta else {
-            throw FastenError("unknown code \(code) — call Fasten.register() first")
-        }
-
-        let row = makeRow(code: code, meta: meta, target: target, actor: actor,
-                          actorKind: actorKind, detail: detail, method: method,
-                          severity: severity)
+        let row = try makeRow(code: code, target: target, actor: actor,
+                              actorKind: actorKind, detail: detail, method: method,
+                              severity: severity)
 
         let (d, strategy, store) = lock.withLock { (drainer, self.strategy, self.store) }
         if let d {
             transport.emit(row)
-            // A stopped drainer refuses the row; store it here instead.
-            if !d.enqueue(row) { storeInline(row, in: d.store, refused: true) }
+            switch d.submit(row) {
+            case .queued:
+                break
+            case .inline(let token):
+                // fasten-core sends the event for the outcome. Settled
+                // before the sealed line is written (spec §11).
+                do {
+                    let stored = try d.store.insert(row)
+                    d.settle(token, nil)
+                    writeSealed(stored)
+                } catch {
+                    reportInsertError(row, error)
+                    d.settle(token, error)
+                }
+            case .stopped:
+                storeInline(row, in: d.store)
+            }
         } else if strategy == .raise, let s = store {
-            try s.insert(row)
             transport.emit(row)
+            writeSealed(try s.insert(row))
         } else if let s = store {
             // Queue mode after close().
             transport.emit(row)
-            storeInline(row, in: s, refused: false)
+            storeInline(row, in: s)
         } else {
             transport.emit(row)
         }
     }
 
-    private func storeInline(_ row: AuditRow, in store: any AuditStore, refused: Bool) {
+    // The store's message, which drainer events leave out (spec §4), to
+    // stderr, redacted as a log line is: it can carry row values or a DSN.
+    private func reportFlushError(_ error: Error) {
+        let redactor = lock.withLock { self.redactor }
+        transport.warn("fasten: audit queue flush failed: \(redactor.redactText(describeError(error)))")
+    }
+
+    private func reportPumpError(_ error: Error) {
+        let redactor = lock.withLock { self.redactor }
+        transport.warn("fasten: audit queue pump failed: \(redactor.redactText(describeError(error)))")
+    }
+
+    private func reportInsertError(_ row: AuditRow, _ error: Error) {
+        let redactor = lock.withLock { self.redactor }
+        transport.warn("fasten: audit row \(row.id) not stored: \(redactor.redactText(describeError(error)))")
+    }
+
+    /// The sealed row as stored, written again (spec 8 phase 2). A row the
+    /// store did not seal has no second line.
+    func writeSealed(_ stored: AuditRow) {
+        if !stored.hash.isEmpty { transport.emit(stored) }
+    }
+
+    // No queue is left to send this event: spec §11 has the SDK store a row
+    // a closed queue refuses.
+    private func storeInline(_ row: AuditRow, in store: any AuditStore) {
         do {
-            try store.insert(row)
-            if refused {
-                log(level: "info", event: "audit_drain_stored_inline", fields: ["row_id": row.id])
-            }
+            writeSealed(try store.insert(row))
         } catch {
+            // The event names the error's type; its message, which can
+            // quote a row value, goes to stderr redacted, as a queued
+            // insert's does.
+            reportInsertError(row, error)
             log(level: "error", event: "audit_sync_fallback_failed",
-                fields: ["error": describeError(error), "row_id": row.id])
+                fields: ["error_type": "\(type(of: error))", "row_id": row.id])
         }
     }
 
-    // seq comes from the store (spec 2.1). Swift does not seal, so prev_hash
-    // and hash stay empty and verify_chain skips these rows.
+    // fasten-core builds the row: the code's meta from its registry, ids,
+    // timestamp, defaults from the meta, the PII passthrough and markers,
+    // and the redacted detail under the size cap. seq and the chain fields
+    // come from the store (spec 2.1), so the row has seq 0 and no hash.
     private func makeRow(
-        code: Code, meta: Meta, target: String, actor: String,
-        actorKind: ActorKind, detail: [String: Any], method: Method,
-        severity: Severity?
-    ) -> AuditRow {
-        let rowID = _mintEventID()
+        code: Code, target: String, actor: String, actorKind: ActorKind,
+        detail: [String: Any], method: Method, severity: Severity?
+    ) throws -> AuditRow {
         let (serviceID, nodeID, tenantID, redactor) =
             lock.withLock { (self.serviceID, self.nodeID, self.tenantID, self.redactor) }
-        // A PII code keeps only its passthrough keys, plus the two markers.
-        var stored = detail
-        if meta.piiInDetail {
-            let passthrough = Set(meta.detailPassthroughKeys)
-            stored = redactor.redact(detail.filter { passthrough.contains($0.key) })
-            stored["_redacted"] = "***"
-            stored["_pii_in_detail"] = true
-        } else {
-            stored = redactor.redact(detail)
+        var fields: [String: Any] = [
+            "code": code, "target": target, "actor": actor, "actor_kind": actorKind.rawValue,
+            "method": method.rawValue, "service_id": serviceID, "source_node_id": nodeID,
+        ]
+        if let severity { fields["severity"] = severity.rawValue }
+        if let tenantID { fields["tenant_id"] = tenantID }
+        if let requestID = _currentRequestID() { fields["request_id"] = requestID }
+        let input = jsonText(fields).dropLast() + ",\"redact\":" + redactor.rowOptions()
+            + ",\"detail\":" + jsonText(detail) + "}"
+        do {
+            return try AuditRow.fromCore(coreText { out, err in fasten_row_build(input, out, err) })
+        } catch let e as CoreError {
+            // fasten-core's message names its "meta" input, which Swift has no
+            // way to pass; looked up only once the build has failed.
+            if CodeRegistry.shared.metaJSON(code) == nil {
+                throw FastenError("unknown code \(code); call Fasten.register() first")
+            }
+            throw FastenError(e.message)
         }
-        return AuditRow(
-            wireVersion:  "1",
-            id:           rowID,
-            originID:     rowID,
-            monotonicSeq: 0,
-            timestamp:    isoNow(),
-            code:         code,
-            action:       meta.action,
-            severity:     (severity ?? meta.severity).rawValue,
-            serviceID:    serviceID,
-            sourceNodeID: nodeID,
-            tenantID:     tenantID,
-            actor:        actor,
-            actorKind:    actorKind.rawValue,
-            target:       target,
-            category:     meta.category,
-            domain:       meta.domain,
-            method:       method.rawValue,
-            requestID:    _currentRequestID() ?? _mintID(),
-            detail:       stored.toAnyCodable(),
-            shippedAt:    nil,
-            prevHash:     "",
-            hash:         ""
-        )
     }
 
     static let redactionCode: Code = "AUDIT_ROW_REDACTED"
@@ -191,14 +226,15 @@ final class Engine: @unchecked Sendable {
         guard let store = lock.withLock({ self.store }) else {
             throw FastenError("redactExpired needs an audit store")
         }
-        if CodeRegistry.shared.lookup(Self.redactionCode) == nil {
-            CodeRegistry.shared.register("fasten", [Self.redactionCode: Meta(
+        if CodeRegistry.shared.metaJSON(Self.redactionCode) == nil {
+            // Another thread may register it first; the lookup below decides.
+            try? CodeRegistry.shared.register("fasten", [Self.redactionCode: Meta(
                 id: Self.redactionCode, domain: "fasten", category: "retention",
                 action: "redact", severity: .warn,
                 description: "Audit row detail destroyed under a retention policy",
                 emitter: "fasten", retentionClass: .long_)])
         }
-        guard let meta = CodeRegistry.shared.lookup(Self.redactionCode) else {
+        guard CodeRegistry.shared.metaJSON(Self.redactionCode) != nil else {
             throw FastenError("cannot register \(Self.redactionCode)")
         }
         let codes = codes ?? CodeRegistry.shared.piiCodes()
@@ -213,20 +249,19 @@ final class Engine: @unchecked Sendable {
             log(level: "warn", event: "pii_redaction_skipped_legacy_form", fields: [
                 "rows": refused,
                 "reason": "canonical_form_id != 2; redacting would break the chain. The "
-                    + "personal data in these rows still exists. On a table only Swift wrote, "
-                    + "SQLiteStore.clearLegacySwiftHashes() makes them redactable.",
+                    + "personal data in these rows still exists.",
             ])
         }
         let candidates = try store.listRedactionCandidates(before: before, codes: codes)
         var redacted: [String] = []
         for c in candidates {
-            let record = makeRow(
-                code: Self.redactionCode, meta: meta, target: c.id, actor: "system",
+            let record = try makeRow(
+                code: Self.redactionCode, target: c.id, actor: "system",
                 actorKind: .service,
                 detail: ["redacted_seq": c.monotonicSeq, "reason": reason, "redacted_id": c.id],
                 method: .sdk, severity: nil)
             transport.emit(record)
-            try store.insert(record)
+            writeSealed(try store.insert(record))
             redacted += try store.redactRows(ids: [c.id])
         }
         return redacted
@@ -240,10 +275,10 @@ final class Engine: @unchecked Sendable {
                       nodeID: nodeID.isEmpty ? nil : nodeID,
                       requestID: requestID, fields: fields,
                       // The whole line, as Go and Python do: a secret can be in the event.
-                      redact: redactor.redact)
+                      redact: redactor.redactLine)
     }
 
-    /// Also waits for old drainers a concurrent re-init is still flushing.
+    /// Also waits for old queues a concurrent re-init is still stopping.
     func flush(timeout: TimeInterval) -> Bool {
         let all = lock.withLock { retiring + (drainer.map { [$0] } ?? []) }
         let deadline = Date().addingTimeInterval(timeout)
@@ -254,45 +289,29 @@ final class Engine: @unchecked Sendable {
         return ok
     }
 
-    /// Flushes for up to half of `timeout`, then stops the drainer and any
-    /// old ones a re-init is retiring (spec §10), all within `timeout`.
-    /// Returns false if any of them lost a row. Later emits in queue mode
-    /// write to the store inline.
+    /// Flushes for up to half of `timeout`, then closes the queue and any
+    /// old ones (spec §10), all within `timeout`. Returns false if any of
+    /// them lost a row. Later emits in queue mode write to the store inline.
     func close(timeout: TimeInterval) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
-        let seen = lock.withLock { retiring + (drainer.map { [$0] } ?? []) }
-        // Counted before any drainer stops: a stop can make another one's
-        // row fail its last attempt while close waits on the first.
-        var lostBefore = Dictionary(uniqueKeysWithValues: seen.map { (ObjectIdentifier($0), $0.lostCount) })
+        // A row dead-lettered from here on is not stored either (spec §11).
+        let before = lock.withLock { retiring + (drainer.map { [$0] } ?? []) }
+        let deadBefore = before.reduce(0) { $0 + $1.deadLettered }
         _ = flush(timeout: timeout / 2)
         let all = lock.withLock { () -> [QueueDrainer] in
             let d = drainer
             drainer = nil
             return retiring + (d.map { [$0] } ?? [])
         }
-        // A drainer a re-init installed during the flush starts from now.
-        for d in all where lostBefore[ObjectIdentifier(d)] == nil {
-            lostBefore[ObjectIdentifier(d)] = d.lostCount
-        }
-        // A drainer already retired during the flush is checked too.
-        let checked = seen + all.filter { d in !seen.contains { $0 === d } }
-        // Stop them all first so they drain in parallel.
-        for d in all { d.requestStop() }
+        let results = Lock()
         var ok = true
-        for d in all {
-            ok = d.close(timeout: max(0, deadline.timeIntervalSinceNow)) && ok
+        // Side by side, each from the deadline: with few cores they can run
+        // one after another.
+        DispatchQueue.concurrentPerform(iterations: all.count) { i in
+            let closed = all[i].close(timeout: max(0, deadline.timeIntervalSinceNow))
+            results.withLock { ok = ok && closed }
         }
-        for d in checked where d.lostCount > lostBefore[ObjectIdentifier(d)] ?? 0 {
-            ok = false
-        }
-        return ok
-    }
-
-    // Without this, an engine dropped before close() would leave its drain
-    // thread waiting forever. It does not wait for the rows.
-    deinit {
-        drainer?.requestStop()
-        for d in retiring { d.requestStop() }
+        return ok && before.reduce(0) { $0 + $1.deadLettered } == deadBefore
     }
 
     func reset() {
@@ -310,9 +329,10 @@ final class Engine: @unchecked Sendable {
 /// The engine behind the static Fasten API.
 let _defaultEngine = Engine()
 
-/// Error thrown by fasten itself (unknown code, bad table name, SQLite errors).
-/// Its localizedDescription is the message; the drainer's last_error is
-/// "FastenError: <message>".
+/// Error thrown by fasten itself (unknown code, a refused code batch, an
+/// emit fasten-core cannot build a row from, bad table name, a closed
+/// store). fasten-core store failures throw `CoreError` or
+/// `RowRejectedError`. Its localizedDescription is the message.
 public struct FastenError: Error, LocalizedError, CustomStringConvertible {
     public let message: String
     public init(_ message: String) { self.message = message }

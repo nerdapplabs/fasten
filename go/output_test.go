@@ -2,7 +2,6 @@ package fasten
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"path/filepath"
 	"strings"
@@ -43,8 +42,7 @@ func (s *lineSink) objects(t *testing.T) []map[string]any {
 func TestOutput_ReceivesAuditAndSysLines(t *testing.T) {
 	resetGlobals(t)
 	registerTestCodes(t)
-	store, done := newMemStore(t, "audit_output")
-	defer done()
+	store := memSQLiteStore(t, "audit_output")
 	sink := &lineSink{}
 	if err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: store,
 		AuditStoreFailureStrategy: "raise", Output: sink.write}); err != nil {
@@ -88,8 +86,7 @@ func TestOutput_APanicCostsOnlyTheLine(t *testing.T) {
 	resetGlobals(t)
 	registerTestCodes(t)
 	outputFailed.Store(false)
-	store, done := newMemStore(t, "audit_output_panic")
-	defer done()
+	store := memSQLiteStore(t, "audit_output_panic")
 	if err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: store,
 		AuditStoreFailureStrategy: "raise", Output: func(string) { panic("sink down") }}); err != nil {
 		t.Fatalf("Init: %v", err)
@@ -141,8 +138,7 @@ func TestOutput_SelfReportsStayOffTheOutput(t *testing.T) {
 	registerTestCodes(t)
 	// Said once per engine, so an earlier test may have used it up.
 	Default.unchainedStoreLogged.Store(false)
-	store, done := newMemStore(t, "audit_output_self")
-	defer done()
+	store := memSQLiteStore(t, "audit_output_self")
 	sink := &lineSink{}
 	if err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: unsealingStore{store},
 		AuditStoreFailureStrategy: "raise", Output: sink.write}); err != nil {
@@ -166,16 +162,7 @@ func TestOutput_SelfReportsStayOffTheOutput(t *testing.T) {
 func TestOutput_ConcurrentEmits(t *testing.T) {
 	resetGlobals(t)
 	registerTestCodes(t)
-	// A file, not :memory:, so every pooled connection sees one database.
-	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "audit.db"))
-	if err != nil {
-		t.Fatalf("sqlite open: %v", err)
-	}
-	defer db.Close()
-	store, err := NewSQLiteStore(db, "audit_output_conc")
-	if err != nil {
-		t.Fatalf("NewSQLiteStore: %v", err)
-	}
+	store := fileSQLiteStore(t, filepath.Join(t.TempDir(), "audit.db"), "audit_output_conc")
 	sink := &lineSink{}
 	if err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: store,
 		AuditStoreFailureStrategy: "raise", Output: sink.write}); err != nil {

@@ -2,19 +2,40 @@
 
 Audit and correlation SDK for C++14 and later. v1.0.0-beta.
 
-The SDK is header-only. Redaction, the code catalog and the audit queue live
-in `libfasten_core` (the Rust library in [`fasten-core/`](../fasten-core)),
-so programs must link with `-lfasten_core`.
+The SDK is header-only. The audit store, which seals each row into the hash
+chain, the audit queue's drainer, redaction, the code catalog and its
+checks, row building and id minting live in `libfasten_core` (the Rust
+library in [`fasten-core/`](../fasten-core)), so programs must link with
+`-lfasten_core`.
+
+Redaction settings (`extra_redact_keys`, `redact_replacement`,
+`redact_numbers`, and the `FASTEN_REDACT_*` variables they win over) are
+checked by fasten-core when `init()` runs, which throws `fasten::InitError`
+for settings it refuses. A `detail`, or a log line with its message and
+fields, over `FASTEN_MAX_DETAIL_BYTES` (default 64 KiB, read at each
+redaction) is written as a truncation marker (`_truncated`,
+`_truncated_bytes`, `_max_detail_bytes`, `_summary`) instead; a log line
+keeps its level, message and logger beside it (spec persistent-streams
+§1.3). `Fields`
+values are strings, so a detail holding a marker's keys (`_summary` with
+`_truncated` `"true"` and the two byte counts as digits, or `_summary` with
+`_redact_failed` `"true"`) is written with those values as a JSON boolean
+and numbers, as the marker is.
 
 ## Install
 
 You need the headers in [`include/`](include/) and `libfasten_core`, built
 with `--features all`. A program that only includes `fasten.hpp` compiles
-with `-std=c++14` (or later) and links `-lfasten_core -pthread`. Add
-`-lsqlite3` when you include `fasten_store_sqlite.hpp`, `-lpq` (and the
-libpq include path, `-I/usr/include/postgresql` on Debian) for
-`fasten_store_postgres.hpp`, and `-lyaml-cpp` for
+with `-std=c++14` (or later) and links `-lfasten_core -pthread`. The
+stores in `fasten_store_sqlite.hpp` and `fasten_store_postgres.hpp` are
+fasten-core's, so they need nothing more. Add `-lyaml-cpp` for
 `include/fasten/codes_yaml.hpp` (it loads code catalogs from YAML).
+
+fasten-core carries its own SQLite. Do not open the audit database file
+with another SQLite library in the same process (the system libsqlite3,
+say): two SQLite libraries in one process do not see each other's file
+locks, and a write can land under another's read. Read it from another
+process, or through the store.
 `fasten_core.h` is not needed; `fasten.hpp` declares the functions it calls.
 
 ### From a GitHub release
@@ -38,11 +59,11 @@ V=vX.Y.Z
 tar xzf fasten-cpp-$V.tar.gz
 tar xzf fasten-core-$V-linux-x86_64.tar.gz
 g++ -std=c++14 -O2 -I fasten-cpp-$V/cpp/include app.cpp \
-    -L fasten-core-$V-linux-x86_64/lib -lfasten_core -lsqlite3 -pthread -o app
+    -L fasten-core-$V-linux-x86_64/lib -lfasten_core -pthread -o app
 LD_LIBRARY_PATH=$PWD/fasten-core-$V-linux-x86_64/lib ./app
 ```
 
-Drop `-lsqlite3` if you do not use `SqliteStore`. To skip
+To skip
 `LD_LIBRARY_PATH`, copy `libfasten_core.so` to a directory the loader
 searches (for example `/usr/local/lib`, then run `ldconfig`).
 
@@ -56,7 +77,7 @@ OpenSSL headers (`libssl-dev` on Debian).
 git clone https://github.com/nerdapplabs/fasten.git
 (cd fasten/fasten-core && cargo build --release --locked --features all)
 g++ -std=c++14 -O2 -I fasten/cpp/include app.cpp \
-    -L fasten/fasten-core/target/release -lfasten_core -lsqlite3 -pthread -o app
+    -L fasten/fasten-core/target/release -lfasten_core -pthread -o app
 LD_LIBRARY_PATH=$PWD/fasten/fasten-core/target/release ./app
 ```
 
@@ -73,9 +94,8 @@ project(app LANGUAGES CXX)
 set(FASTEN_BUILD_EXAMPLES OFF CACHE BOOL "")
 add_subdirectory(fasten/cpp fasten)
 find_package(Threads REQUIRED)
-find_package(SQLite3 REQUIRED)
 add_executable(app app.cpp)
-target_link_libraries(app PRIVATE fasten SQLite::SQLite3 Threads::Threads)
+target_link_libraries(app PRIVATE fasten Threads::Threads)
 ```
 
 ## Quickstart
@@ -172,19 +192,37 @@ On Linux, add `fasten-core/target/release` to `LD_LIBRARY_PATH` when running.
 ## Audit-store failure handling
 
 When you register an audit sink and call `fasten::init()` with the default
-`audit_store_failure_strategy = "queue"`, fasten starts a background
-`std::thread` that drains the queue with exponential backoff (100 ms to
-60 s, plus or minus 20 % jitter). Sink exceptions stay off the request
-path. Set `audit_store_failure_strategy = "raise"` for synchronous writes
-that throw `fasten::AuditStoreError`. `fasten::queue_stats()` and
+`audit_store_failure_strategy = "queue"`, rows go to a fasten-core queue,
+which retries with exponential backoff (100 ms to 60 s, plus or minus 20 %
+jitter), and a background `std::thread` passes each row to the sink and the
+queue's events to stderr and `query_syslog()`. Sink exceptions stay off the
+request path. Set `audit_store_failure_strategy = "raise"` for synchronous
+writes that throw `fasten::AuditStoreError`. `fasten::queue_stats()` and
 `fasten::flush(timeout)` complete the public surface.
 `queue_drain_max_attempts` (default 50) sets how many inserts a row gets
 before it is dead-lettered.
 
 `emit()` returns the row with `monotonic_seq` 0. The bundled
-`SqliteStore` and `PostgresStore` give it the node's next seq in the
-insert's transaction; rows are not sealed. A row put on a drainer that
-`init()` has just replaced is reported as `audit_drain_abandoned`.
+`SqliteStore` and `PostgresStore`, which are fasten-core's, give it the
+node's next seq and seal it into the node's hash chain in the insert's
+transaction (spec §2.1), so `fasten verify` can check the table. With
+`store.sink()` as the audit sink the queue writes to the store inside
+fasten-core, and each sealed row goes to stdout (or `Config::output`) as a
+second audit line with its seq and hash (spec chain-replication §8), which
+`flush()` waits for: it returns false when they are not all written in
+time, as when the queue drops one it could not hand over
+(`audit_queue_events_dropped` with `stored_row_ids`).
+
+A re-init that opens a new queue hands the old one to fasten-core, which
+flushes it for up to 5 s and then closes it; `flush()` waits for its rows
+too. A re-init to raise mode or with no sink flushes and closes the old
+queue before `init()` returns. A row offered while a queue closes is
+reported as `audit_drain_abandoned` and stored at once, and `shutdown()`
+waits for that store. `shutdown()` and `uninstall_drainer()` give the
+queue 2 s for its last attempts and report rows still unstored as
+`audit_drain_lost_at_stop`; a sink call still running then is left to
+finish, and no other begins. A row it stores is reported as
+`audit_drain_recovered_at_stop`.
 
 ## PII retention
 
@@ -200,8 +238,9 @@ auto ids = fasten::redact_expired(store,
 Each row keeps its place, and its `detail` becomes `null`. An
 `AUDIT_ROW_REDACTED` row naming it is written to the store first. fasten
 runs no background job for this, so call it on a schedule. C++ rows are
-unsealed, so all of them can be redacted. A row sealed under canonical form
-`"1"` by another SDK is left alone and counted on the sys stream.
+sealed under canonical form `"2"`, which keeps `detail` out of the hash, so
+they can be redacted and still verify. A row sealed under form `"1"` by
+another SDK is left alone and counted on the sys stream.
 
 ## Reader authentication
 
@@ -246,7 +285,8 @@ LD_LIBRARY_PATH=$PWD/../fasten-core/target/release \
 ```
 
 ctest suites: `pii_in_detail_smoke`, `queue_row_columns_smoke`,
-`drainer_conformance_smoke`, `row_fields_smoke`, `shutdown_order_smoke`,
+`drainer_conformance_smoke`, `queue_pump_smoke`, `row_fields_smoke`,
+`shutdown_order_smoke`,
 `reader_scope_smoke`, `redact_substring_smoke`, `redact_env_keys_smoke`,
 `redact_invalid_utf8_smoke`, `redact_conformance_smoke`,
 `shim_spdlog_smoke`, `shim_glog_smoke`, and, when their dependencies are

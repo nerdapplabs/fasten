@@ -2,7 +2,6 @@ package fasten
 
 import (
 	"context"
-	"database/sql"
 	"io"
 	"log/slog"
 	"strconv"
@@ -45,6 +44,7 @@ func TestEnvDSN_EmitDuringStoreSwitchIsStoredInNewStore(t *testing.T) {
 // release.
 type blockingStreamStore struct {
 	*StreamStore
+	closer  *closeSpy
 	entered chan struct{}
 	release chan struct{}
 	once    sync.Once
@@ -70,6 +70,7 @@ func blockSysStore(t *testing.T) *blockingStreamStore {
 	testHookEnvOpened = func(es *envStore) {
 		if es.name == "FASTEN_SYSLOG_DSN" && b.StreamStore == nil {
 			b.StreamStore = es.store.(*StreamStore)
+			b.closer = spyOnClose(es)
 			es.store = b
 		}
 	}
@@ -83,17 +84,8 @@ func blockSysStore(t *testing.T) *blockingStreamStore {
 // sysRows counts the rows with event in the sys table of the file at path.
 func sysRows(t *testing.T, path, event string) int {
 	t.Helper()
-	// The store may still be checkpointing as it closes.
-	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	var n int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM syslog WHERE event = ?`, event).Scan(&n); err != nil {
-		t.Fatal(err)
-	}
-	return n
+	rows := sqliteExec(t, path, `SELECT COUNT(*) FROM syslog WHERE event = ?`, event)
+	return int(rows[0][0].(float64))
 }
 
 // Init waits for a push running on a stream store it closes, and a push
@@ -160,11 +152,11 @@ func TestEnvDSN_CloseWaitsForStreamPushesInBackground(t *testing.T) {
 	if d := time.Since(start); d > 2*time.Second {
 		t.Fatalf("Close took %v", d)
 	}
-	if err := b.db.Ping(); err != nil {
+	if b.closer.closed() {
 		t.Fatal("Close closed the store under a running push")
 	}
 	b.unblock()
-	waitFor(t, 5*time.Second, "the store to close", func() bool { return b.db.Ping() != nil })
+	waitFor(t, 5*time.Second, "the store to close", b.closer.closed)
 	if b.Degraded() {
 		t.Fatal("the push hit a closed store")
 	}
@@ -179,15 +171,7 @@ func TestInitRacesEmitAndSlog(t *testing.T) {
 	registerTestCodes(t)
 	clearDSNEnv(t)
 	t.Cleanup(Default.ResetForTests)
-	db, err := sql.Open("sqlite", t.TempDir()+"/a.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
-	store, err := NewSQLiteStore(db, "audit_log")
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := fileSQLiteStore(t, t.TempDir()+"/a.db", "audit_log")
 	cfg := func(i int) Config {
 		return Config{
 			ServiceID: "svc-" + strconv.Itoa(i), NodeID: "node", TenantID: "t" + strconv.Itoa(i),
