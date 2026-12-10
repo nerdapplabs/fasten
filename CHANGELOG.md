@@ -362,6 +362,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `flush()` waits for them.
 - Python: the `fasten-queue` thread waits in fasten-core until it has
   work, instead of waking at least once a second.
+- **Breaking:** Python: a codes file that declares a code twice fails to
+  load.
 
 ### Added: an option to send fasten's output lines somewhere other than stdout
 
@@ -582,6 +584,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   as 1 when no row in the sample is sealed, as every SDK does, and both as
   `null` when the sample is empty. The chain block has `sealed_rows`, the
   number checked, and keeps `chain_unavailable` once the check has run.
+- **Breaking:** Python: a node with rows but none sealed does not verify, so
+  `/audit/doctor` reports `verified: false`, `fasten verify` exits 1, and
+  stdout-only streams and stores that do not seal do not verify.
 - **Breaking:** Python: `fasten.seal` (`fasten.chain.seal`) is removed. A
   store of your own gets rows fasten-core seals: the engine calls
   `allocate_and_insert_originated(row, seal)`, and the store stores what
