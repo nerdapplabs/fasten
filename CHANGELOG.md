@@ -69,6 +69,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   does not know, and one that cannot be read fails the insert so the row
   is retried. `fasten_queue_submit` with a NULL result pointer fails with
   `FASTEN_ERR_NULL_ARG`.
+- fasten-core: a full pull-mode queue in `block` mode refuses a submit, as
+  it does on the pump thread, until some thread has called
+  `fasten_queue_next`, so a thread that submits and pumps cannot hang
+  before its first `next`.
 - fasten-core: a row submitted while a queue closes is stored inline, with
   `audit_drain_abandoned` then `audit_drain_stored_inline` or
   `audit_sync_fallback_failed`. `fasten_queue_close` returns by its

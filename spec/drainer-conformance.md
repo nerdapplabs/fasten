@@ -698,7 +698,8 @@ would wait for it.
 **Refused submits.** A queue refuses a row while it is closing and, in pull
 mode, when it is full in `block` mode and the caller is the pump thread,
 which the drainer is waiting on: the last thread to call
-`fasten_queue_next` on the queue. The row gets `audit_drain_abandoned` with
+`fasten_queue_next` on the queue, or any thread while none has called it
+yet, since the caller may be the pump before its first call. The row gets `audit_drain_abandoned` with
 reason `drainer_stopped` or `queue_full_on_pump_thread`. Over a core store
 fasten-core then stores it inline: `audit_drain_stored_inline`, or
 `audit_sync_fallback_failed` when that fails. In pull mode the submit

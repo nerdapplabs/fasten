@@ -1969,13 +1969,15 @@ FastenErrorCode fasten_queue_open_pull(
  *
  * A row is refused when the queue is closing, or, in pull mode, when it is
  * full in "block" mode and this is the pump thread, which the drainer is
- * waiting on. A refused row gets audit_drain_abandoned (reason
+ * waiting on, or no thread has called fasten_queue_next yet, as this may be
+ * the pump before its first call. A refused row gets audit_drain_abandoned (reason
  * "drainer_stopped" or "queue_full_on_pump_thread"). Over a core store it
  * is then stored inline: audit_drain_stored_inline and "stored":true, or
  * audit_sync_fallback_failed and "stored":false. In pull mode it comes back
  * as "insert_token": the caller stores the row itself and settles the
  * token, which sends the matching event. Submit blocks while a "block"
- * queue is full, on any other thread. Once the close has finished a submit
+ * queue is full, on any other thread once a pump has called
+ * fasten_queue_next. Once the close has finished a submit
  * is FASTEN_ERR_DRAINER_STOPPED and emits nothing; the caller stores the
  * row itself.
  *

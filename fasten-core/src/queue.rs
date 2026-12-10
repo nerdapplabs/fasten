@@ -668,13 +668,16 @@ impl Queue {
         self.shared.wake();
     }
 
+    /// Whether the calling thread may be the one the drainer waits on: the
+    /// pump thread, or any thread before one has called `next`, as the
+    /// caller may be the pump still to make its first call.
     fn on_pump_thread(&self) -> bool {
-        lock(&self.shared.m).pump == Some(thread::current().id())
+        lock(&self.shared.m).pump.is_none_or(|p| p == thread::current().id())
     }
 
     /// Queue `row_json`. A queue that is closing, or full in `block` mode
-    /// when called on the pump thread (which the drainer is waiting on),
-    /// refuses it: `audit_drain_abandoned`, then the row is stored inline
+    /// when called on the pump thread (which the drainer is waiting on) or
+    /// before any thread has called `next`, refuses it: `audit_drain_abandoned`, then the row is stored inline
     /// (`audit_drain_stored_inline` or `audit_sync_fallback_failed`), or in
     /// pull mode handed back for the caller to store and settle. A closed
     /// queue, or one another process opened, is `DrainerStopped`, with

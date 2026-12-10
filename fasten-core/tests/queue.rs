@@ -427,6 +427,32 @@ fn pull_mode_refused_row_is_an_inline_token() {
     assert_eq!(fourth[1].1["error_type"], "Store");
 }
 
+/// A thread that submits and pumps cannot wait for a slot before its first
+/// `next`: until some thread has called `next`, a full `block` queue in pull
+/// mode refuses the row as it does on the pump thread.
+#[test]
+fn pull_mode_full_queue_before_the_first_next_does_not_hang() {
+    let id = open_pull(r#"{"capacity":1}"#);
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let results: Vec<Value> = (0..4).map(|i| submit(id, &row(&format!("r{i}"))).unwrap()).collect();
+        tx.send(results).unwrap();
+    });
+    let results = rx.recv_timeout(Duration::from_secs(10)).expect("a submit before the first next waited for a slot");
+    let tokens: Vec<u64> = results.iter().filter_map(|r| r["insert_token"].as_u64()).collect();
+    assert!(!tokens.is_empty(), "the queue holds one row and one insert, so a later submit is refused: {results:?}");
+    for &t in &tokens {
+        settle(id, t, &ok()).unwrap();
+    }
+    let pump = Pump::spawn(id, |_, _| ok());
+    assert!(flush(id, 5000).unwrap());
+    let seen = pump.finish(id);
+    assert_eq!(seen.inserts.len() + tokens.len(), 4, "every row is stored once: {:?}", seen.inserts);
+    let refused: Vec<_> = seen.sys.iter().filter(|l| l["event"] == "audit_drain_abandoned").collect();
+    assert_eq!(refused.len(), tokens.len());
+    assert!(refused.iter().all(|l| l["reason"] == "queue_full_on_pump_thread"), "{refused:?}");
+}
+
 // --- Stale ids, open errors -------------------------------------------------
 
 #[test]
