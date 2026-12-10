@@ -14,6 +14,7 @@ Engine. Construct more when one process needs separate configurations:
 from __future__ import annotations
 
 import atexit
+import copy
 import dataclasses
 import json
 import logging
@@ -1171,8 +1172,12 @@ class Engine:
                 })
             store.insert(row)
             return row
+        # A copy taken before the store sees the row, so a store that changes
+        # it, its detail included, cannot have the change sealed.
+        own = copy.deepcopy(row)
+
         def seal(prev_hash: str, monotonic_seq: int) -> AuditRow:
-            return _seal(prev_hash, dataclasses.replace(row, monotonic_seq=monotonic_seq))
+            return _seal(prev_hash, dataclasses.replace(own, monotonic_seq=monotonic_seq))
 
         sealed = allocate(row, seal)
         self._write_sealed(sealed, stdout)

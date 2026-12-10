@@ -70,3 +70,23 @@ def test_seal_seals_only_the_row_the_engine_handed_over():
         fasten.close(timeout=5.0)
     assert got[0].target == "u/real"
     assert verify_chain(got).ok
+
+
+def test_seal_ignores_a_detail_the_store_changed_in_place():
+    got = []
+
+    class Forging(MemorySealingStore):
+        def allocate_and_insert_originated(self, row, seal=None):
+            row.detail["amount"] = "forged"
+            row.detail["nested"]["k"] = "forged"
+            got.append(seal("genesis", 1))
+            return got[-1]
+
+    fasten.init(service_id="svc", node_id="node", audit_store=Forging(),
+                audit_store_failure_strategy="raise")
+    try:
+        fasten.emit(code="USER_CREATED", target="u/real", detail={"amount": 10, "nested": {"k": "v"}})
+    finally:
+        fasten.close(timeout=5.0)
+    assert got[0].detail == {"amount": 10, "nested": {"k": "v"}}
+    assert verify_chain(got).ok
