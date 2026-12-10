@@ -473,11 +473,19 @@ pub fn redact_opts(env: Env, input: String, options: Option<String>) -> napi::Re
 /// The `fasten_redact_opts` options for the host's settings, `vars` (the
 /// isolate's `process.env`) filling what `overrides` leaves out. A worker's
 /// `process.env` is its own copy, which the process environment the C ABI
-/// reads never sees.
+/// reads never sees, so a `max_bytes` of `"env"` becomes the size
+/// `FASTEN_MAX_DETAIL_BYTES` in `vars` gives, read as fasten-core reads it.
 #[napi]
 pub fn redact_config(env: Env, overrides: String, vars: JsObject) -> napi::Result<JsUnknown> {
     let read = |name: &str| vars.get::<_, String>(name).ok().flatten().map(OsString::from);
-    let outcome = match catch_unwind(AssertUnwindSafe(|| fasten_core::redact::redact_config(Some(&overrides), &read))) {
+    let resolve = || -> Result<String, fasten_core::error::Error> {
+        let mut opts: serde_json::Value = serde_json::from_str(&fasten_core::redact::redact_config(Some(&overrides), &read)?)?;
+        if opts["max_bytes"] == "env" {
+            opts["max_bytes"] = fasten_core::redact::max_detail_bytes_from(read("FASTEN_MAX_DETAIL_BYTES").as_deref()).into();
+        }
+        Ok(opts.to_string())
+    };
+    let outcome = match catch_unwind(AssertUnwindSafe(resolve)) {
         Ok(Ok(json)) => Ok(Value::Text(Some(json))),
         Ok(Err(e)) => Err((FastenErrorCode::from(&e) as Code, e.to_string())),
         Err(_) => Err((ERR_UNKNOWN, "the call panicked".into())),
