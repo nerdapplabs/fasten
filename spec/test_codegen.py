@@ -356,6 +356,28 @@ LOGIC_ALLOWLIST = [
      "declares fasten's own audit_row_redacted code, which core registers"),
     ("rust/src/lib.rs", "duplicate code",
      "Error::DuplicateCode display text for core's refusal"),
+    ("python/fasten/shim/stdlib.py", "_truncated",
+     "_keep_envelope: a caller's own redactor runs in Python, where core's envelope "
+     "option cannot reach it, so its marker gets the sys envelope here"),
+    ("python/fasten/shim/stdlib.py", "_redact_failed",
+     "_keep_envelope: a caller's own redactor runs in Python, where core's envelope "
+     "option cannot reach it, so its marker gets the sys envelope here"),
+    ("js/src/audit_queue.js", "audit_drain_dead_letter",
+     "_event counts core's dead-letter events for close()'s result"),
+    ("swift/Sources/Fasten/QueueDrainer.swift", "audit_drain_dead_letter",
+     "handle counts core's dead-letter events for close's result"),
+    ("swift/Sources/Fasten/Engine.swift", "audit_drain_install_incomplete",
+     "retire: a re-init that drops the queue has no replacing core queue to report it"),
+    ("cpp/include/fasten.hpp", "audit_drain_dead_letter",
+     "the pump counts core's dead-letter events for dead_lettered()"),
+    ("cpp/include/fasten.hpp", "audit_queue_events_dropped",
+     "stored_items_dropped_ reads core's event to count the stored rows it dropped"),
+    ("cpp/include/fasten.hpp", "<unredactable>",
+     "warn_sink_failure_: stderr text when core's redacted error is not text"),
+    ("rust/src/engine.rs", "audit_drain_lost_at_stop",
+     "queue_sys_line reads core's event to tell the caller a row is lost"),
+    ("rust/src/engine.rs", "audit_drain_dead_letter",
+     "queue_sys_line reads core's event to tell the caller a row is lost"),
 ]
 
 
