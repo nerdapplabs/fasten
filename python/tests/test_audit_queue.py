@@ -1856,6 +1856,22 @@ def test_a_row_refused_at_stop_is_settled_before_its_sealed_line(tmp_path, monke
     assert seen[:refused + 1] == [("settle", True), ("line", "refused")], seen
 
 
+def test_flush_is_false_while_an_output_blocks_on_the_sealed_line(tmp_path):
+    entered, release = threading.Event(), threading.Event()
+
+    def output(line):
+        obj = json.loads(line)
+        if obj.get("shape") == "audit" and obj.get("hash"):
+            entered.set()
+            release.wait(10)
+    _init(FlakyStore(str(tmp_path / "a.db")), output=output)
+    fasten.emit(code="USER_CREATED", target="r0")
+    assert entered.wait(5)
+    assert not fasten.flush(timeout=0.1)
+    release.set()
+    assert fasten.flush(timeout=5.0)
+
+
 class _BadSqlstate(Exception):
     sqlstate = "\ud800"
 

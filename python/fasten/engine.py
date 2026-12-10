@@ -882,25 +882,25 @@ class Engine:
         if q is None:
             return all(x.finished.wait(max(0.0, deadline - time.monotonic())) for x in others)
         # Covers the queues it replaced.
-        drained = self._flush_queue(q, timeout)
-        if drained:
-            self._await_events(q, deadline)
-        return drained
+        return self._flush_queue(q, timeout) and self._await_events(q, deadline)
 
-    def _await_events(self, q: _Queue, deadline: float) -> None:
+    def _await_events(self, q: _Queue, deadline: float) -> bool:
         """Wait, until ``deadline``, for the events of the rows stored or
-        unstored so far, such as a recovery, to be written. Core queues each
-        before it counts the row. They are taken here only while the pump
-        is held up in a store call: taken beside the pump, they could be
-        written out of order."""
+        unstored so far, such as a recovery, and their sealed lines to be
+        written. Core queues each event before it counts the row. They are
+        taken here only while the pump is held up in a store call: taken
+        beside the pump, they could be written out of order. False if the
+        deadline passed first."""
         done = self._done_count(q)
         if done is None or threading.current_thread() is q.pump:
-            return
+            return True
         while True:
             left = deadline - time.monotonic()
             with q.lock:
-                if left <= 0 or ((q.done or q.empty_done >= done) and q.reporting == 0):
-                    return
+                if (q.done or q.empty_done >= done) and q.reporting == 0:
+                    return True
+                if left <= 0:
+                    return False
             if q.insert_lock.locked():
                 item = self._take(q, 0, lock_timeout=0)
                 if item is not None and item["kind"] not in ("timeout", "closed"):
