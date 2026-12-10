@@ -26,6 +26,7 @@ type flakyStore struct {
 	gate     chan struct{} // when set, the first insert waits for it to close
 	failWith error         // returned by failing inserts instead of "store down"
 	attempts int
+	storedAt time.Time // when the last insert that stored its row returned
 }
 
 func (s *flakyStore) AllocateAndInsertOriginated(ctx context.Context, row Row, seal Sealer) (Row, error) {
@@ -56,7 +57,13 @@ func (s *flakyStore) AllocateAndInsertOriginated(ctx context.Context, row Row, s
 		}
 		return row, errors.New("store down")
 	}
-	return s.SQLiteStore.AllocateAndInsertOriginated(ctx, row, seal)
+	sealed, err := s.SQLiteStore.AllocateAndInsertOriginated(ctx, row, seal)
+	if err == nil {
+		s.mu.Lock()
+		s.storedAt = time.Now()
+		s.mu.Unlock()
+	}
+	return sealed, err
 }
 
 func (s *flakyStore) tries() int {

@@ -376,7 +376,6 @@ func TestQueuePumpWaitsInCoreWhileARowIsInFlight(t *testing.T) {
 	store := newFlakyStore(t, 1)
 	initQueue(t, store, Config{QueueRetryInitial: time.Second, QueueRetryMax: time.Second})
 	q := Default.activeDrainer()
-	start := time.Now()
 	emitN(t, 1)
 	time.Sleep(200 * time.Millisecond)
 	if s := q.stats(); s == nil || s.Depth != 1 {
@@ -390,8 +389,13 @@ func TestQueuePumpWaitsInCoreWhileARowIsInFlight(t *testing.T) {
 	if !Flush(3 * time.Second) {
 		t.Fatal("Flush timed out")
 	}
-	if d := time.Since(start); d > 1500*time.Millisecond {
-		t.Fatalf("Flush returned %v after the emit; want soon after the retry at 1s", d)
+	// From the insert's return, so the bound is the wake alone: a pump that
+	// polled would wait out its minute in fasten_queue_next.
+	store.mu.Lock()
+	storedAt := store.storedAt
+	store.mu.Unlock()
+	if d := time.Since(storedAt); storedAt.IsZero() || d > time.Second {
+		t.Fatalf("Flush returned %v after the row was stored; want soon after", d)
 	}
 	if got := len(store.rows(t)); got != 1 {
 		t.Fatalf("rows = %d, want 1", got)
