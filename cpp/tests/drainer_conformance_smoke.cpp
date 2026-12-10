@@ -553,6 +553,26 @@ void sink_failure_message_goes_to_stderr_redacted() {
     std::cout << "sink failure message goes to stderr redacted: PASS\n";
 }
 
+// A row dead-lettered while shutdown runs is not stored, so shutdown is
+// false.
+void shutdown_is_false_for_a_row_dead_lettered_while_it_runs() {
+    reset_state();
+    std::atomic<int> calls{0};
+    fasten::set_audit_sink([&](const fasten::Row&) { ++calls; throw std::runtime_error("down"); });
+    auto c = cfg("queue");
+    // The second, last attempt comes once shutdown has begun.
+    c.queue_drain_max_attempts = 2;
+    c.queue_retry_initial_ms = 200; c.queue_retry_max_ms = 200; c.disable_queue_jitter = true;
+    Stderr err; err.start();
+    fasten::init(c);
+    emit_one();
+    const bool ok = fasten::shutdown(milliseconds(2000));
+    err.stop();
+    assert(!ok);
+    assert(calls == 2);
+    std::cout << "shutdown is false for a row dead-lettered while it runs: PASS\n";
+}
+
 // Core event values still go through the redactor, and only strings change.
 void core_event_fields_are_redacted() {
     reset_state();
@@ -689,6 +709,7 @@ int main() {
     core_events_keep_json_types();
     drain_event_errors_name_the_type();
     sink_failure_message_goes_to_stderr_redacted();
+    shutdown_is_false_for_a_row_dead_lettered_while_it_runs();
     core_event_fields_are_redacted();
     core_event_fields_unredactable_marker();
     sync_fallback_error_is_redacted();

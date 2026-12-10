@@ -721,7 +721,10 @@ sends `audit_drain_recovered_at_stop` too. A row the drain thread gives up
 on as the deadline passes is reported lost or dead-lettered, with its
 event, before the close can report it, so it is in one or the other. A
 second close brings the first close's deadline forward to its own when
-that is earlier, and both return the first close's report.
+that is earlier, and both return the first close's report. An SDK's close
+(or shutdown) returns false when a row queued before it returns is not
+stored: lost at stop, or dead-lettered while the close runs, its flush
+included.
 
 **Replace.** A queue opened with `replaces_id` retires the old queue on a
 thread of its own as §10 re-installs do: flush for up to 5 s, then close

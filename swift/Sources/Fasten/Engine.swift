@@ -294,6 +294,9 @@ final class Engine: @unchecked Sendable {
     /// them lost a row. Later emits in queue mode write to the store inline.
     func close(timeout: TimeInterval) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
+        // A row dead-lettered from here on is not stored either (spec §11).
+        let before = lock.withLock { retiring + (drainer.map { [$0] } ?? []) }
+        let deadBefore = before.reduce(0) { $0 + $1.deadLettered }
         _ = flush(timeout: timeout / 2)
         let all = lock.withLock { () -> [QueueDrainer] in
             let d = drainer
@@ -308,7 +311,7 @@ final class Engine: @unchecked Sendable {
             let closed = all[i].close(timeout: max(0, deadline.timeIntervalSinceNow))
             results.withLock { ok = ok && closed }
         }
-        return ok
+        return ok && before.reduce(0) { $0 + $1.deadLettered } == deadBefore
     }
 
     func reset() {

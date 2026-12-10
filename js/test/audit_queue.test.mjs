@@ -925,6 +925,23 @@ test('a failed insert writes the store message to stderr, redacted', async () =>
     ]);
 });
 
+// A row dead-lettered while close runs is not stored, so close resolves
+// false, as for a row lost at stop.
+test('close resolves false for a row dead-lettered while it runs', async () => {
+    const store = new BrokenStore();
+    let closed;
+    await captureSys(async () => {
+        // The second, last attempt comes once close has begun.
+        _initQueue(store, {
+            queueRetryInitialMs: 200, queueRetryMaxMs: 200, queueRetryJitter: false, queueDrainMaxAttempts: 2,
+        });
+        emit({ code: 'USER_CREATED', target: 'u-1' });
+        closed = await close(2000);
+    });
+    assert.equal(closed, false);
+    assert.equal(store.attempts, 2);
+});
+
 test('flush counts a dead-lettered row as done', async () => {
     _initQueue(new BrokenStore(), {
         queueRetryInitialMs: 1,

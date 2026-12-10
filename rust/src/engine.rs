@@ -632,21 +632,24 @@ impl Engine {
         // Read first: the stores of an init that runs while this closes stay.
         let installs = self.env_stores.lock_or_recover().installs;
         let deadline = std::time::Instant::now() + timeout;
+        // A row dead-lettered from here on is not stored either.
+        let unstored_before = self.queue.lock_or_recover().as_ref().map(|q| q.stats().unstored_total);
         let flushed = self.flush(timeout);
         self.stop_purger();
         self.stop_stream_purgers();
         let streams = self.streams().lock_or_recover().take();
         let written = streams.is_none_or(|s| s.close(deadline));
         let old = self.queue.lock_or_recover().take();
-        // Spec §10: close returns false when a row was lost at stop, also
-        // by a queue this one was retiring. Only this queue's own losses
-        // are a gap in the current store: a retired one's pump flags its
-        // own store.
+        // Spec §11: close returns false when a row was lost at stop, also
+        // by a queue this one was retiring, or dead-lettered while it ran.
+        // Only this queue's own losses are a gap in the current store: a
+        // retired one's pump flags its own store.
         let mut stored = true;
         if let Some(q) = old {
             let report = q.close(deadline.saturating_duration_since(std::time::Instant::now()));
-            stored = report.lost_row_ids.is_empty();
-            if q.stats().unstored_total > 0 {
+            let unstored = q.stats().unstored_total;
+            stored = report.lost_row_ids.is_empty() && unstored_before.is_none_or(|b| unstored == b);
+            if unstored > 0 {
                 self.swallowed().store(true, Ordering::Relaxed);
             }
         }

@@ -102,6 +102,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ### Changed: the Rust SDK runs on fasten-core's redaction, catalog and queues
 
+- Rust: `close()` returns false when a row is dead-lettered while it runs,
+  as for a row lost at stop.
 - Rust: a `detail` over `FASTEN_MAX_DETAIL_BYTES` (64 KiB by default)
   becomes the truncation marker, and a sys or api line over it keeps its
   envelope beside the marker.
@@ -148,6 +150,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ### Changed: Swift redaction, codes and queue run in fasten-core
 
+- Swift: `close(timeout:)` returns false when a row is dead-lettered while
+  it runs, as for a row lost at stop.
 - Swift: `audit_sync_fallback_failed` for a row stored inline after close
   carries `error_type`, the error's type, and the store's message goes to
   stderr redacted, as for a queued insert.
@@ -194,6 +198,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ### Changed: JS redaction, catalog and audit queue run in fasten-core
 
+- JS: `close()` resolves false when a row is dead-lettered while it runs,
+  as for a row lost at stop.
 - JS: a failed store insert in queue mode writes `fasten: audit row <id>
   not stored: <error>` to stderr, redacted; its events name only the
   error's type.
@@ -893,6 +899,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ### Changed: C++ drains, redacts and keeps its catalog through fasten-core
 
+- C++: `shutdown()` returns false when a row is dead-lettered while it
+  runs, as for a row lost at stop.
 - C++: an audit sink that throws in queue mode has its message written to
   stderr as `fasten: audit row <id> not stored: <message>`, redacted; its
   events name only `RowRejected` or `Store`.

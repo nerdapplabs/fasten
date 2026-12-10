@@ -187,6 +187,8 @@ final class QueueDrainer: @unchecked Sendable {
 
     /// Rows the first close reported lost.
     var lostAtClose: Int { lock.withLock { lost } }
+    /// The audit_drain_dead_letter events its pump passed on.
+    var deadLettered: Int { pump.deadLettered }
 
     // False when a sealed line is still being written at the deadline.
     private func drainEvents(until deadline: Date) -> Bool {
@@ -239,6 +241,7 @@ private final class Pump: @unchecked Sendable {
     private let sealedLines = DispatchQueue(label: "fasten-queue-sealed")
     private var unsealed = 0           // stored rows whose sealed line is not written yet
     private var sealer: Thread?        // the thread writing one
+    private var deadLetters = 0        // audit_drain_dead_letter events passed on
 
     init(id: UInt64, store: any AuditStore,
          sysLog: @escaping (String, String, [String: Any]) -> Void,
@@ -256,6 +259,7 @@ private final class Pump: @unchecked Sendable {
     }
 
     var finished: Bool { guarded { done } }
+    var deadLettered: Int { guarded { deadLetters } }
     /// Gone from fasten-core, with every sealed line written.
     var idle: Bool { guarded { done && unsealed == 0 } }
 
@@ -375,6 +379,7 @@ private final class Pump: @unchecked Sendable {
                   let event = fields["event"] as? String else { break }
             let level = fields["level"] as? String ?? "info"
             for k in ["shape", "level", "event", "timestamp"] { fields[k] = nil }
+            if event == "audit_drain_dead_letter" { guarded { deadLetters += 1 } }
             sysLog(level, event, fields)
         case .stored(let text):
             if let row = try? AuditRow.fromCore(text) { onStored(row) }

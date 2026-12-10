@@ -109,6 +109,7 @@ class AuditQueueDrainer {
 		this._queued = 0; // rows put on the queue
 		this._finished = 0; // of those, rows stored, dead-lettered or lost
 		this._unstored = 0;
+		this._deadLettered = 0; // audit_drain_dead_letter events passed on
 		this._waits = 0; // flush and close calls not yet settled
 		this._inStore = false;
 		this._refd = false;
@@ -235,6 +236,7 @@ class AuditQueueDrainer {
 
 	_event(line) {
 		const { level, event, shape: _s, timestamp: _t, ...fields } = line;
+		if (event === "audit_drain_dead_letter") this._deadLettered++;
 		for (const k of ["error", "last_error", "error_type"]) {
 			if (typeof fields[k] === "string") fields[k] = _type(fields[k]);
 		}

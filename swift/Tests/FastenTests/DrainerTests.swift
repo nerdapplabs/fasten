@@ -660,6 +660,23 @@ final class DrainerStopTests: FastenTestCase {
         XCTAssertEqual(store.all().map(\.target), ["b"])
     }
 
+    // A row dead-lettered while close runs is not stored, so close is false.
+    func testCloseIsFalseForARowDeadLetteredWhileItRuns() throws {
+        let engine = Engine()
+        engine.transport.write = { _ in }
+        engine.transport.warn = { _ in }
+        // The second, last attempt comes once close has begun.
+        engine.queueTuning["retry_initial_ms"] = 200
+        engine.queueTuning["retry_max_ms"] = 200
+        engine.queueTuning["retry_jitter"] = false
+        engine.queueTuning["max_attempts"] = 2
+        let store = TestStore(failures: 1_000)
+        try engine.configure(serviceID: "svc", nodeID: "node", store: store)
+        try engine.emit(code: "USER_CREATED", target: "a", actor: "x")
+        XCTAssertFalse(engine.close(timeout: 2))
+        XCTAssertEqual(store.insertCalls, 2)
+    }
+
     // A row stored inline after close whose insert fails: the event names
     // the error's type, never its message.
     func testInlineFallbackEventNamesTheErrorType() throws {

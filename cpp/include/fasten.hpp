@@ -1110,6 +1110,9 @@ class Queue {
     // deadline is left to finish on the pump thread, and no other begins:
     // once this returns nothing calls the sink. A later close does not wait
     // for that call again. True when no row was lost.
+    // The audit_drain_dead_letter events its pump has taken.
+    std::size_t dead_lettered() const { return st_->dead_lettered; }
+
     bool close(std::chrono::milliseconds timeout) {
         const auto deadline = std::chrono::steady_clock::now() + timeout;
         char* out = nullptr;
@@ -1169,6 +1172,7 @@ class Queue {
         std::size_t stored_dropped = 0;  // stored items the outbox dropped
         bool reported_pump_failure = false;
         std::chrono::steady_clock::time_point last_pump_report;
+        std::atomic<std::size_t> dead_lettered{0};  // audit_drain_dead_letter items taken
     };
 
     static uint64_t ms_(std::chrono::milliseconds t, int64_t floor) {
@@ -1272,6 +1276,9 @@ class Queue {
             if (kind == "insert") {
                 settle(st, token, call_sink(st, row_from_json_(row)));
             } else if (kind == "sys") {
+                if (json_value_text_(json_member_(line, "event")) == "audit_drain_dead_letter") {
+                    ++st.dead_lettered;
+                }
                 if (engine_alive_()) relay_sys_(line);
             } else if (kind == "stored" && !abandoned_(st)) {
                 write_sealed_(row);
@@ -1412,6 +1419,14 @@ struct Globals {
     // Stops the current queue, then every queue still stopping, all within
     // `timeout` (spec drainer-conformance §10). Newest first: closing a
     // queue closes the ones it is retiring too. False if a row was lost.
+    // The installed queue and those it is retiring.
+    std::vector<std::shared_ptr<Queue>> queues() {
+        std::lock_guard<std::mutex> lk(drainer_mu);
+        auto qs = retiring_drainers;
+        if (drainer) qs.push_back(drainer);
+        return qs;
+    }
+
     bool stop_queues(std::chrono::milliseconds timeout) {
         const auto deadline = std::chrono::steady_clock::now() + timeout;
         std::vector<std::shared_ptr<Queue>> qs;
@@ -2297,12 +2312,19 @@ inline void uninstall_drainer() {
 // engine is a static, destroyed after main()'s locals, so call this (or hold
 // a ShutdownGuard) before anything the sink writes to is destroyed. Don't
 // call it from the sink, or while another thread runs init().
-// Returns false if rows were still queued when the timeout passed, or were
-// lost when the drainer stopped.
+// Returns false if rows were still queued when the timeout passed, were
+// dead-lettered while it ran, or were lost when the drainer stopped.
 inline bool shutdown(std::chrono::milliseconds timeout = std::chrono::milliseconds(5000)) {
     auto& g = detail_::globals();
+    const auto qs = g.queues();
+    const auto dead = [&qs] {
+        std::size_t n = 0;
+        for (const auto& q : qs) n += q->dead_lettered();
+        return n;
+    };
+    const std::size_t dead_before = dead();
     const bool drained = flush(timeout);
-    const bool stopped = g.stop_queues(detail_::kQueueStopTimeout);
+    const bool stopped = g.stop_queues(detail_::kQueueStopTimeout) && dead() == dead_before;
     std::unique_lock<std::mutex> lk(g.sink_mu);
     g.audit_sink = nullptr;
     g.sink_idle.wait(lk, [&g] { return g.sink_calls == 0; });

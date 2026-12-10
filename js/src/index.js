@@ -1141,6 +1141,10 @@ export class Engine {
 		const left = () => Math.max(0, deadline - Date.now());
 		let ok = [true];
 		if (this._drainer || this._retiring.size > 0) {
+			// A row dead-lettered from here on is not stored either (spec §11).
+			const queues = [this._drainer, ...this._retiring].filter(Boolean);
+			const dead = () => queues.reduce((n, d) => n + d._deadLettered, 0);
+			const deadBefore = dead();
 			await this.flush(timeoutMs / 2);
 			// A queue a re-init is retiring is closed within this timeout too,
 			// first: fasten-core reports what it lost from the queue that
@@ -1154,6 +1158,7 @@ export class Engine {
 				retiring.map((d) => this._stopRetired(d, left() - reserve)),
 			);
 			ok.push(await this._uninstallDrainer(left()));
+			ok.push(dead() === deadBefore);
 		}
 		const settled = await this._settleStreams(left());
 		// Retention would go on purging and redacting stores closed here.

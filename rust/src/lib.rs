@@ -2496,6 +2496,26 @@ mod tests {
         e.reset_for_tests();
     }
 
+    // A row dead-lettered while close runs is not stored, so close is false.
+    #[test]
+    fn close_is_false_for_a_row_dead_lettered_while_it_runs() {
+        register("close_dead".into(), [("CLOSE_DEAD".into(), plain_meta("close_dead"))]).unwrap();
+        let store = Arc::new(IdStore { fail: true, ..Default::default() });
+        let e = Engine::new();
+        e.init(Config {
+            // The second, last attempt comes once close has begun.
+            queue_retry_initial: Some(Duration::from_millis(200)),
+            queue_retry_max: Some(Duration::from_millis(200)),
+            queue_drain_max_attempts: Some(2),
+            disable_queue_jitter: true,
+            ..queue_config("svc-close-dead", store)
+        })
+        .unwrap();
+        EmitBuilder::new("CLOSE_DEAD", "t").submit_to(&e).expect("submit");
+        assert!(!e.close(Duration::from_secs(2)));
+        e.reset_for_tests();
+    }
+
     // Raise mode returns the insert error.
     #[test]
     fn submit_errors_in_raise_mode_when_insert_fails() {
