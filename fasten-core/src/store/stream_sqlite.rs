@@ -2,7 +2,6 @@
 //! and JS `SQLite` stream stores (spec persistent-streams.md §2).
 
 use std::sync::Mutex;
-use std::time::Duration;
 
 use rusqlite::types::ToSqlOutput;
 use rusqlite::Connection;
@@ -53,9 +52,10 @@ impl SqliteStreamStore {
         super::sqlite::create_owner_only(path);
         let conn = super::sqlite::opened(Connection::open(path))?;
         super::sqlite::register_fold(&conn)?;
-        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.busy_timeout(super::sqlite::BUSY_TIMEOUT)?;
         if wal && path != ":memory:" {
-            conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
+            super::sqlite::enable_wal(&conn)?;
+            conn.execute_batch("PRAGMA synchronous=NORMAL;")?;
         }
         for stmt in ddl {
             conn.execute_batch(&stmt)?;
@@ -169,6 +169,36 @@ mod tests {
     fn bad_table_names_are_refused() {
         assert!(SqliteStreamStore::open(":memory:", "a.b", true).is_err());
         assert!(SqliteStreamStore::open(":memory:", "x;drop", true).is_err());
+    }
+
+    #[test]
+    fn stores_opening_one_new_file_together_all_switch_to_wal() {
+        let dir = std::env::temp_dir().join(format!("fasten-wal-race-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for round in 0..10 {
+            let path = dir.join(format!("r{round}.db")).to_str().unwrap().to_string();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(30));
+            let handles: Vec<_> = (0..30)
+                .map(|i| {
+                    let (path, barrier) = (path.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        if i % 2 == 0 {
+                            SqliteStreamStore::open(&path, "api_log", true).map(drop)
+                        } else {
+                            crate::store::sqlite::SqliteStore::open(&path, "audit_log", true).map(drop)
+                        }
+                    })
+                })
+                .collect();
+            let failed: Vec<String> =
+                handles.into_iter().filter_map(|h| h.join().unwrap().err()).map(|e| e.to_string()).collect();
+            assert!(failed.is_empty(), "round {round}: {} of 30 opens failed: {:?}", failed.len(), failed);
+            let mode: String =
+                Connection::open(&path).unwrap().query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+            assert_eq!(mode, "wal");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // Python's SQLite stream DDL (python/fasten/store/stream.py); Go's has

@@ -104,14 +104,14 @@ pub(crate) fn register_fold(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 /// How long a connection waits for another's lock.
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Switch to WAL. The switch takes an exclusive lock, and `SQLite` answers a
 /// connection that already holds a shared lock with `SQLITE_BUSY` at once
 /// rather than through the busy handler (to avoid deadlock), so a handle
 /// opening the file at the same moment can fail it. Retry for as long as
 /// the busy handler would wait.
-fn enable_wal(conn: &Connection) -> Result<(), Error> {
+pub(crate) fn enable_wal(conn: &Connection) -> Result<(), Error> {
     let deadline = std::time::Instant::now() + BUSY_TIMEOUT;
     loop {
         match conn.execute_batch("PRAGMA journal_mode=WAL;") {
