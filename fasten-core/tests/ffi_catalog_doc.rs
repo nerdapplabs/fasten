@@ -528,6 +528,39 @@ fn load_expands_merge_keys_at_every_level() {
     assert_eq!(dump(), "BILLING_ONE,billing,warn");
 }
 
+/// A document's JSON text that repeats a key is refused, naming the key
+/// and where it is; a JSON object read would keep only its last value.
+#[test]
+fn load_refuses_a_key_given_twice() {
+    let _held = fresh();
+    let raw_load = |text: &str| {
+        let (mut out, mut err) = (null_mut(), null_mut());
+        let code = unsafe { fasten_catalog_load_doc(c("x.codes.yaml").as_ptr(), c(text).as_ptr(), &mut out, &mut err) };
+        result(code, out, err)
+    };
+    let raw_reload = |doc: &str| {
+        let text = format!(r#"[{{"source":"ok.codes.yaml","doc":{{"domain":"ok"}}}},{{"source":"x.codes.yaml","doc":{doc}}}]"#);
+        let (mut out, mut err) = (null_mut(), null_mut());
+        let code = unsafe { fasten_catalog_reload(c(&text).as_ptr(), &mut out, &mut err) };
+        result(code, out, err)
+    };
+    for (doc, text) in [
+        (r#"{"domain":"x","codes":{"X_A":{"severity":"info"},"X_A":{"severity":"error"}}}"#,
+         "x.codes.yaml: codes: code 'X_A' appears twice"),
+        (r#"{"domain":"x","codes":{"X_A":{"severity":"info","severity":"error"}}}"#,
+         "x.codes.yaml: codes.X_A: key 'severity' appears twice"),
+        (r#"{"domain":"x","domain":"y"}"#, "x.codes.yaml: top-level: key 'domain' appears twice"),
+        (r#"{"domain":"x","codes":{"X_A":{"<<":[{"a":1,"a":2}]}}}"#,
+         "x.codes.yaml: codes.X_A.<<.0: key 'a' appears twice"),
+    ] {
+        assert_eq!(raw_load(doc), (FastenErrorCode::ErrBadJson, text.to_owned()), "{doc}");
+        assert_eq!(raw_reload(doc), (FastenErrorCode::ErrBadJson, text.to_owned()), "{doc}");
+        assert_eq!(dump(), "", "{doc}");
+    }
+    let (code, out) = raw_load(r#"{"domain":"x","codes":{"X_A":{},"X_B":{}}}"#);
+    assert_eq!(code, FastenErrorCode::Ok, "{out}");
+}
+
 #[test]
 fn load_refuses_a_merge_key_that_is_not_mappings() {
     let _held = fresh();

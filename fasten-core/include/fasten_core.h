@@ -1415,6 +1415,10 @@ FastenErrorCode fasten_register_codes_ex(
  * a codes yaml file loads the same whether or not the SDK's parser applies
  * merge keys itself.
  *
+ * A mapping in the document's JSON text that names a key twice is refused,
+ * not read as its last value: a code declared twice in "codes", or a field
+ * given twice in an entry.
+ *
  * Every code has one source: a register call or one document. A code is
  * never moved between sources: a document declaring a code a register call
  * or another document holds is refused (FASTEN_ERR_DUPLICATE_CODE), on load
@@ -1430,6 +1434,8 @@ FastenErrorCode fasten_register_codes_ex(
  *   <src>: <where>: merge key '<<' must be a mapping or a list of mappings,
  *     got <type>                 BAD_JSON; <where> is top-level or a dotted
  *                                path such as codes.<CODE>
+ *   <src>: codes: code '<CODE>' appears twice              BAD_JSON
+ *   <src>: <where>: key '<key>' appears twice              BAD_JSON
  *   <src>:<CODE>: entry must be a mapping, got <type>       BAD_JSON
  *   <src>:<CODE>: <field> must be a string|bool|list of strings  BAD_JSON
  *   <src>: <fasten_register_codes() message>                its code
