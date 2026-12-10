@@ -1,14 +1,19 @@
 """Fixed-size in-memory buffer for the sys and api streams.
 
-The oldest rows are dropped when it is full, and it is empty after a restart.
+The oldest rows are dropped while it holds more than ``maxlen`` rows or more
+than ``max_bytes`` of their JSON (``FASTEN_RING_MAX_BYTES``, 64 MiB unset),
+and it is empty after a restart.
 Filters are exact matches, as in the stream stores. since/until compare
 timestamps as strings, which only works for the canonical format.
 """
 from __future__ import annotations
 
+import json
 import threading
 from collections import deque
-from typing import Any
+from typing import Any, Optional
+
+from .. import core_ffi
 
 
 def _row_ts(row: dict[str, Any]) -> str:
@@ -18,14 +23,36 @@ def _row_ts(row: dict[str, Any]) -> str:
     return "" if t is None else str(t)
 
 
+def _size(row: dict[str, Any]) -> int:
+    return len(json.dumps(row, default=str, ensure_ascii=False,
+                          separators=(",", ":")).encode("utf-8", "surrogatepass"))
+
+
 class RingBuffer:
-    def __init__(self, maxlen: int = 2000) -> None:
-        self._buf: deque[dict[str, Any]] = deque(maxlen=maxlen)
+    def __init__(self, maxlen: int = 2000, max_bytes: Optional[int] = None) -> None:
+        self._max = maxlen
+        if max_bytes is None:
+            try:
+                max_bytes = core_ffi.ring_max_bytes()
+            except OSError:
+                # Without libfasten_core every row is the unredactable
+                # marker, so core's default stands in.
+                max_bytes = 64 << 20
+        self._max_bytes = max_bytes
+        self._buf: deque[dict[str, Any]] = deque()
+        self._sizes: deque[int] = deque()
+        self._bytes = 0
         self._lock = threading.Lock()
 
     def push(self, row: dict[str, Any]) -> None:
+        size = _size(row)
         with self._lock:
             self._buf.appendleft(row)
+            self._sizes.appendleft(size)
+            self._bytes += size
+            while self._buf and (len(self._buf) > self._max or self._bytes > self._max_bytes):
+                self._buf.pop()
+                self._bytes -= self._sizes.pop()
 
     def _matching(
         self,

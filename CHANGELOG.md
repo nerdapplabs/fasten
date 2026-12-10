@@ -328,6 +328,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ### Changed: Python's redaction, code catalog and audit queue run in fasten-core
 
+- Python: the sys and api rings drop their oldest rows while they hold
+  more than `FASTEN_RING_MAX_BYTES` of row JSON (64 MiB unset), as well as
+  past 2000 rows. `RingBuffer` takes `max_bytes`.
 - Python: `FASTEN_REDACT_KEYS`, `FASTEN_REDACT_REPLACEMENT`,
   `FASTEN_REDACT_NUMBERS` and `FASTEN_MAX_DETAIL_BYTES` are read by
   fasten-core. A `Redactor` built without `extra_keys`, `replacement` or

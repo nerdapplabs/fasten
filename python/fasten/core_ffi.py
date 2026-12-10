@@ -164,6 +164,9 @@ def _configure(lib: ctypes.CDLL) -> None:
     lib.fasten_chain_verifier_free.restype  = None
     lib.fasten_chain_verifier_free.argtypes = [vp]
 
+    lib.fasten_ring_max_bytes.restype  = ctypes.c_uint64
+    lib.fasten_ring_max_bytes.argtypes = []
+
 
 _lib: Optional[ctypes.CDLL] = None
 
@@ -292,6 +295,11 @@ def redact_config(overrides: dict[str, Any]) -> str:
 def redact_marker(kind: str) -> str:
     """The JSON of core's ``kind`` marker ("unredactable" or "truncated")."""
     return _call_out_str(get_lib().fasten_redact_marker, kind.encode())
+
+
+def ring_max_bytes() -> int:
+    """The byte cap for the sys and api rings (``FASTEN_RING_MAX_BYTES``)."""
+    return int(get_lib().fasten_ring_max_bytes())
 
 
 def mint_id(kind: str, service_id: Optional[str] = "") -> str:
