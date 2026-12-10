@@ -187,6 +187,8 @@ final class QueueDrainer: @unchecked Sendable {
 
     /// Rows the first close reported lost.
     var lostAtClose: Int { lock.withLock { lost } }
+    /// The audit_drain_dead_letter events its pump passed on.
+    var deadLettered: Int { pump.deadLettered }
 
     // False when a sealed line is still being written at the deadline.
     private func drainEvents(until deadline: Date) -> Bool {
@@ -206,18 +208,21 @@ final class QueueDrainer: @unchecked Sendable {
     }
 }
 
-/// Takes a queue's items. The pump thread waits on fasten_queue_next; a
-/// flush or close takes the items already waiting on its own thread, so
-/// the events it waited for are written before it returns. The gate lets
-/// one thread take items at a time, as fasten-core refuses a second
-/// concurrent next. Inserts go to their own serial queue, one at a time as
-/// fasten-core hands them out, so no thread taking items waits on the
-/// store; the pump waits for nothing but the gate, which a flush or close
-/// holds while it writes the events already waiting. While the queue is
-/// open a failed take is retried after 100 ms (spec §11, Pump).
+/// Takes a queue's items. The pump thread waits long on
+/// fasten_queue_next, which returns early for every item (spec §11,
+/// Wakes); a flush or close wakes it to take the gate and takes the items
+/// already waiting on its own thread, so the events it waited for are
+/// written before it returns. The gate lets one thread take items at a
+/// time, as fasten-core refuses a second concurrent next. Inserts go to
+/// their own serial queue, one at a time as fasten-core hands them out, so
+/// no thread taking items waits on the store; the pump waits for nothing
+/// but the gate, which a flush or close holds while it writes the events
+/// already waiting. While the queue is open a failed take is retried after
+/// 100 ms (spec §11, Pump).
 private final class Pump: @unchecked Sendable {
     static let retryWait: TimeInterval = 0.1
     static let reportEvery: TimeInterval = 10
+    static let waitMs: UInt64 = 60_000
 
     let id: UInt64
     private let store: any AuditStore
@@ -236,6 +241,7 @@ private final class Pump: @unchecked Sendable {
     private let sealedLines = DispatchQueue(label: "fasten-queue-sealed")
     private var unsealed = 0           // stored rows whose sealed line is not written yet
     private var sealer: Thread?        // the thread writing one
+    private var deadLetters = 0        // audit_drain_dead_letter events passed on
 
     init(id: UInt64, store: any AuditStore,
          sysLog: @escaping (String, String, [String: Any]) -> Void,
@@ -253,6 +259,7 @@ private final class Pump: @unchecked Sendable {
     }
 
     var finished: Bool { guarded { done } }
+    var deadLettered: Int { guarded { deadLetters } }
     /// Gone from fasten-core, with every sealed line written.
     var idle: Bool { guarded { done && unsealed == 0 } }
 
@@ -266,7 +273,7 @@ private final class Pump: @unchecked Sendable {
         while true {
             // The pump gives way to a flush or close waiting for the gate.
             guard acquire(until: .distantFuture, yielding: true) else { continue }
-            let item = take(waitMs: 50)
+            let item = take(waitMs: Self.waitMs)
             let more = handle(item)
             release()
             if !more { return }
@@ -304,7 +311,10 @@ private final class Pump: @unchecked Sendable {
     private func acquire(until deadline: Date, yielding: Bool) -> Bool {
         cond.lock()
         defer { cond.unlock() }
-        if !yielding { waiting += 1 }
+        if !yielding {
+            waiting += 1
+            if holder != nil { _ = fasten_queue_wake(id, nil) }
+        }
         defer { if !yielding { waiting -= 1 } }
         while holder != nil || (yielding && waiting > 0) {
             if Date() >= deadline { return false }
@@ -369,6 +379,7 @@ private final class Pump: @unchecked Sendable {
                   let event = fields["event"] as? String else { break }
             let level = fields["level"] as? String ?? "info"
             for k in ["shape", "level", "event", "timestamp"] { fields[k] = nil }
+            if event == "audit_drain_dead_letter" { guarded { deadLetters += 1 } }
             sysLog(level, event, fields)
         case .stored(let text):
             if let row = try? AuditRow.fromCore(text) { onStored(row) }
@@ -426,7 +437,10 @@ private final class Pump: @unchecked Sendable {
             jsonText(["ok": false, "error_type": "\(type(of: $0))", "rejected": $0 is RowRejectedError] as [String: Any])
         } ?? #"{"ok":true}"#
         var err: UnsafeMutablePointer<CChar>?
-        _ = fasten_queue_settle(id, token, result, &err)
+        let rc = fasten_queue_settle(id, token, result, &err)
         fasten_store_free_str(err)
+        if rc.rawValue != 0 {
+            fputs("fasten: audit queue settle failed: fasten-core error \(rc.rawValue)\n", stderr)
+        }
     }
 }

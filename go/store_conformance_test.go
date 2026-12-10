@@ -17,7 +17,7 @@ import (
 
 // conformStore is what the corpus drives; Sources is optional.
 type conformStore interface {
-	AllocateAndInsertOriginated(ctx context.Context, row Row) (Row, error)
+	AllocateAndInsertOriginated(ctx context.Context, row Row, seal Sealer) (Row, error)
 	InsertOriginated(ctx context.Context, row Row) error
 	Query(ctx context.Context, f Filter) ([]Row, error)
 	CountFiltered(ctx context.Context, f Filter) (int, error)
@@ -173,7 +173,7 @@ func conformStep(ctx context.Context, s conformStore, defaults, step map[string]
 		var stored Row
 		var err error
 		if r.MonotonicSeq == 0 {
-			stored, err = s.AllocateAndInsertOriginated(ctx, r)
+			stored, err = s.AllocateAndInsertOriginated(ctx, r, nil)
 		} else if err = s.InsertOriginated(ctx, r); err == nil {
 			stored, err = findRow(ctx, s, r.ID)
 		}

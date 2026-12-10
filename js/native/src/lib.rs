@@ -7,10 +7,10 @@
 //! or a `FastenErrorCode` and the error text, which the JS layer throws with
 //! the code. A handle crosses as a BigInt.
 //!
-//! `chainVerify`, `rowBuild`, the `redact*` and `catalog*` calls and `mintId`
-//! touch no store and do no I/O, so they return their `[code, value]` at
-//! once, for JS APIs that are synchronous (`verifyChain`, `emit`, `register`,
-//! the log lines). Their cost grows with the JSON they are given: the size
+//! `chainSeal`, `chainVerify`, `rowBuild`, the `redact*` and `catalog*` calls
+//! and `mintId` touch no store and do no I/O, so they return their
+//! `[code, value]` at once, for JS APIs that are synchronous (the seal a
+//! store is handed, `verifyChain`, `emit`, `register`, the log lines). Their cost grows with the JSON they are given: the size
 //! cap bounds what a detail or a log line keeps, not the reading of it, so
 //! a large one holds the JS thread for as long as it takes to read.
 
@@ -38,6 +38,7 @@ type Out = *mut *mut c_char;
 
 extern "C" {
     fn fasten_store_free_str(s: *mut c_char);
+    fn fasten_chain_seal(prev_hash: *const c_char, row: *const c_char, out: Out, err: Out) -> Code;
     fn fasten_chain_verify(rows: *const c_char, checkpoints: *const c_char, partial: c_int, out: Out, err: Out) -> Code;
     fn fasten_row_build(input: *const c_char, out: Out, err: Out) -> Code;
     fn fasten_redact_opts(input: *const c_char, options: *const c_char, out: Out, err: Out) -> Code;
@@ -445,6 +446,15 @@ fn open(f: Open, close: Close, backend: &str, connstr: &str, table: &str, option
 // Chain
 
 #[napi]
+pub fn chain_seal(env: Env, prev_hash: String, row: String) -> napi::Result<JsUnknown> {
+    let outcome = cs(&prev_hash).and_then(|p| {
+        let r = cs(&row)?;
+        text(|o, e| unsafe { fasten_chain_seal(p.as_ptr(), r.as_ptr(), o, e) })
+    });
+    pair(env, outcome)
+}
+
+#[napi]
 pub fn chain_verify(env: Env, rows: String, checkpoints: Option<String>, partial: bool) -> napi::Result<JsUnknown> {
     let outcome = cs(&rows).and_then(|r| {
         let c = opt_cs(checkpoints.as_deref())?;
@@ -473,11 +483,19 @@ pub fn redact_opts(env: Env, input: String, options: Option<String>) -> napi::Re
 /// The `fasten_redact_opts` options for the host's settings, `vars` (the
 /// isolate's `process.env`) filling what `overrides` leaves out. A worker's
 /// `process.env` is its own copy, which the process environment the C ABI
-/// reads never sees.
+/// reads never sees, so a `max_bytes` of `"env"` becomes the size
+/// `FASTEN_MAX_DETAIL_BYTES` in `vars` gives, read as fasten-core reads it.
 #[napi]
 pub fn redact_config(env: Env, overrides: String, vars: JsObject) -> napi::Result<JsUnknown> {
     let read = |name: &str| vars.get::<_, String>(name).ok().flatten().map(OsString::from);
-    let outcome = match catch_unwind(AssertUnwindSafe(|| fasten_core::redact::redact_config(Some(&overrides), &read))) {
+    let resolve = || -> Result<String, fasten_core::error::Error> {
+        let mut opts: serde_json::Value = serde_json::from_str(&fasten_core::redact::redact_config(Some(&overrides), &read)?)?;
+        if opts["max_bytes"] == "env" {
+            opts["max_bytes"] = fasten_core::redact::max_detail_bytes_from(read("FASTEN_MAX_DETAIL_BYTES").as_deref()).into();
+        }
+        Ok(opts.to_string())
+    };
+    let outcome = match catch_unwind(AssertUnwindSafe(resolve)) {
         Ok(Ok(json)) => Ok(Value::Text(Some(json))),
         Ok(Err(e)) => Err((FastenErrorCode::from(&e) as Code, e.to_string())),
         Err(_) => Err((ERR_UNKNOWN, "the call panicked".into())),

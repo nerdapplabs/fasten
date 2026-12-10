@@ -533,18 +533,21 @@ FastenErrorCode fasten_chain_seal(
  * object: {"ok", "total_rows", "sealed_rows", "first_break_at",
  * "first_break_node", "reason"}. A row's detail may be nested up to 128
  * levels, one more than fasten_chain_seal() takes, as a row sealed by an
- * older writer or another node holds it. "ok" is also true when nothing was sealed,
- * so read it with "sealed_rows": ok with sealed_rows 0 means nothing was
- * checked. "first_break_at" is the lowest seq of any break, null when ok.
+ * older writer or another node holds it. A node with rows but no sealed
+ * row is a break at its lowest seq, with the reason "node '<id>': no
+ * sealed row, ...", unless partial is set: ok with sealed_rows 0 then means
+ * nothing was checked. "first_break_at" is the lowest seq of any break,
+ * null when ok.
  *
  * @param rows_json         JSON array of rows, in any order.
  * @param checkpoints_json  JSON array of checkpoint objects,
  *                          {"source_node_id", "monotonic_seq", "hash",
  *                          "anchored_at"}, or NULL for none.
  * @param partial           Non-zero when the rows are a page, one node or a
- *                          sample: a checkpoint outside them is skipped.
- *                          Zero takes the rows as the whole chain, so a
- *                          cut-off tail is a break.
+ *                          sample: a checkpoint outside them, and a node
+ *                          with no sealed row, are skipped. Zero takes the
+ *                          rows as the whole chain, so a cut-off tail is a
+ *                          break.
  * @param out_result_json   On success: the result. Free with
  *                          fasten_store_free_str().
  * @param out_err           Set on error; may be NULL.
@@ -1403,6 +1406,19 @@ FastenErrorCode fasten_register_codes_ex(
  * ignored. Entries are then checked as fasten_register_codes() checks them
  * for the file's domain.
  *
+ * A document may carry YAML merge keys at any level: a "<<" member holding
+ * a mapping or a list of mappings, as a YAML parser gives `<<: *defaults`
+ * once it resolves the alias. Core expands them first, as YAML 1.1 does:
+ * the mapping's own members win over merged ones, an earlier mapping in a
+ * list wins over a later one, and merged mappings expand their own merge
+ * keys. A member both merged and given is one member, not a duplicate. So
+ * a codes yaml file loads the same whether or not the SDK's parser applies
+ * merge keys itself.
+ *
+ * A mapping in the document's JSON text that names a key twice is refused,
+ * not read as its last value: a code declared twice in "codes", or a field
+ * given twice in an entry.
+ *
  * Every code has one source: a register call or one document. A code is
  * never moved between sources: a document declaring a code a register call
  * or another document holds is refused (FASTEN_ERR_DUPLICATE_CODE), on load
@@ -1415,6 +1431,11 @@ FastenErrorCode fasten_register_codes_ex(
  *   <src>: top-level 'domain' is required (string)          BAD_JSON
  *   <src>: top-level 'emitter' must be a string             BAD_JSON
  *   <src>: 'codes' must be a mapping                        BAD_JSON
+ *   <src>: <where>: merge key '<<' must be a mapping or a list of mappings,
+ *     got <type>                 BAD_JSON; <where> is top-level or a dotted
+ *                                path such as codes.<CODE>
+ *   <src>: codes: code '<CODE>' appears twice              BAD_JSON
+ *   <src>: <where>: key '<key>' appears twice              BAD_JSON
  *   <src>:<CODE>: entry must be a mapping, got <type>       BAD_JSON
  *   <src>:<CODE>: <field> must be a string|bool|list of strings  BAD_JSON
  *   <src>: <fasten_register_codes() message>                its code
@@ -1529,7 +1550,13 @@ FastenErrorCode fasten_registry_dump(
  */
 void fasten_registry_clear(void);
 
-/* Buffer-based variants (no heap allocation) */
+/* Buffer-based variants (no heap allocation)
+ *
+ * An output too long for out_buf returns -FASTEN_ERR_UNKNOWN and leaves in
+ * out_buf the longest prefix that ends on a whole UTF-8 character,
+ * NUL-terminated. An error message too long for out_err_buf is cut the
+ * same way. Neither buffer ever ends in part of a character.
+ */
 
 /**
  * Buffer-based variant of fasten_redact.  No heap allocation; the caller
@@ -1948,13 +1975,15 @@ FastenErrorCode fasten_queue_open_pull(
  *
  * A row is refused when the queue is closing, or, in pull mode, when it is
  * full in "block" mode and this is the pump thread, which the drainer is
- * waiting on. A refused row gets audit_drain_abandoned (reason
+ * waiting on, or no thread has called fasten_queue_next yet, as this may be
+ * the pump before its first call. A refused row gets audit_drain_abandoned (reason
  * "drainer_stopped" or "queue_full_on_pump_thread"). Over a core store it
  * is then stored inline: audit_drain_stored_inline and "stored":true, or
  * audit_sync_fallback_failed and "stored":false. In pull mode it comes back
  * as "insert_token": the caller stores the row itself and settles the
  * token, which sends the matching event. Submit blocks while a "block"
- * queue is full, on any other thread. Once the close has finished a submit
+ * queue is full, on any other thread once a pump has called
+ * fasten_queue_next. Once the close has finished a submit
  * is FASTEN_ERR_DRAINER_STOPPED and emits nothing; the caller stores the
  * row itself.
  *
@@ -1986,12 +2015,31 @@ FastenErrorCode fasten_queue_submit(
  * queue: a call while another thread is in fasten_queue_next() on the same
  * queue is FASTEN_ERR_NULL_ARG.
  *
+ * "timeout" comes before timeout_ms on a wake: a row is stored,
+ * dead-lettered or lost (after its events, if any), fasten_queue_flush()
+ * returns drained, fasten_queue_close() finishes, a queue this one
+ * replaced finishes retiring, or fasten_queue_wake() is called. A wake
+ * while no call is waiting makes the next call that finds no item return
+ * "timeout" at once, so a pump that checks its own state before each call
+ * can wait long without missing a change.
+ *
  * @param out_item_json  Non-null.
  */
 FastenErrorCode fasten_queue_next(
     uint64_t id,
     uint64_t timeout_ms,
     char**   out_item_json,
+    char**   out_err
+);
+
+/**
+ * Wake the queue's pump: the fasten_queue_next() call waiting, or the next
+ * one, returns {"kind":"timeout"} once it has no item to hand out. A host
+ * calls it after changing state its pump checks between calls, such as a
+ * flush waiting for the pump to find the outbox empty.
+ */
+FastenErrorCode fasten_queue_wake(
+    uint64_t id,
     char**   out_err
 );
 
@@ -2012,7 +2060,8 @@ FastenErrorCode fasten_queue_next(
  *
  * A result_json that is NULL or cannot be read is FASTEN_ERR_NULL_ARG or
  * FASTEN_ERR_BAD_JSON, and still settles the token as a store error
- * ("SettleUnreadable"), so the drainer retries the row.
+ * ("SettleUnreadable"), so the drainer retries the row, or as a rejection
+ * when it is a JSON object whose "rejected" is true.
  *
  * A token settled already, or never issued, is FASTEN_ERR_NULL_ARG. A
  * token whose insert a bounded close reported lost may still be settled:

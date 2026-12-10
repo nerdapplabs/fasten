@@ -471,13 +471,13 @@ func TestPostgres_ChainTailKeepsTheNewestRowsInSeqOrder(t *testing.T) {
 	for i := 1; i <= 5; i++ {
 		row := pgRow(fmt.Sprintf("tail-%d", i), "req")
 		row.MonotonicSeq = 0
-		if _, err := store.AllocateAndInsertOriginated(ctx, row); err != nil {
+		if _, err := store.AllocateAndInsertOriginated(ctx, row, nil); err != nil {
 			t.Fatalf("insert: %v", err)
 		}
 	}
 	other := pgRow("tail-other", "req")
 	other.SourceNodeID = "node-2"
-	if _, err := store.AllocateAndInsertOriginated(ctx, other); err != nil {
+	if _, err := store.AllocateAndInsertOriginated(ctx, other, nil); err != nil {
 		t.Fatalf("insert: %v", err)
 	}
 	rows, err := store.ChainTail(ctx, "node-1", 3)

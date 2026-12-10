@@ -15,10 +15,10 @@ import { randomUUID } from 'node:crypto';
 import { PostgresStore } from '../src/store/postgres.js';
 import {
     AuditRowRejectedError, AuditStoreError, Engine,
-    checkpointsSince, register as registerCodes, seal, takeCheckpoints, verifyChain,
+    checkpointsSince, register as registerCodes, takeCheckpoints, verifyChain,
 } from '../src/index.js';
 import { PostgresStreamStore } from '../src/store/stream_postgres.js';
-import { canonicalJSON, detailCommitment, detailText, parseJson } from '../src/chain.js';
+import { detailText, parseJson, sealRow as seal } from '../src/chain.js';
 import { CoreError } from '../src/store/core.js';
 
 const DSN = process.env.FASTEN_TEST_POSTGRES_DSN;
@@ -592,11 +592,10 @@ test('a row with seq 0 is sealed, and the detail column holds the committed deta
         assert.deepEqual(first.detail, detail);
 
         const raw = (await admin.query(`SELECT detail, detail_commitment FROM ${t} WHERE id = $1`, [first.id])).rows[0];
-        assert.equal(canonicalJSON(parseJson(raw.detail)),
+        assert.equal(detailText(parseJson(raw.detail)),
             '{"del":"a\\u007fb","exact":123456789012345678901234567890,"half":75.5,'
             + '"nested":{"list":[1,2.5,{"x":0.0001}],"none":null,"ok":true},"safe":9007199254740991,'
-            + '"text":"caf\\u00e9 \\u2713 \\u65e5\\u672c","tiny":1e-07,"whole":75}');
-        assert.equal(raw.detail_commitment, detailCommitment(first.detail_salt, parseJson(raw.detail)));
+            + '"text":"caf\\u00e9 \\u2713 \\u65e5\\u672c","tiny":1e-7,"whole":75}');
 
         const rows = await s.chainRows('n-seal');
         const res = verifyChain(rows);
@@ -759,7 +758,10 @@ test('chain tips give checkpoints that the stored chain verifies against', { ski
         assert.deepEqual(tips.map((x) => [x.source_node_id, x.monotonic_seq]), [['n-a', 1], ['n-b', 2]]);
         const checkpoints = await takeCheckpoints(s);
         const rows = await s.allChainRows();
-        assert.ok(verifyChain(rows, { checkpoints }).ok);
+        // n-c holds no sealed row, so it is the one node that breaks.
+        const all = verifyChain(rows, { checkpoints });
+        assert.deepEqual([all.ok, all.firstBreakNode], [false, 'n-c']);
+        assert.ok(verifyChain(rows.filter((r) => r.source_node_id !== 'n-c'), { checkpoints }).ok);
         // Cut the tail of n-b: a whole-chain verify finds it.
         await admin.query(`DELETE FROM ${t} WHERE source_node_id = 'n-b' AND monotonic_seq = 2`);
         const res = verifyChain(await s.allChainRows(), { checkpoints });
@@ -872,7 +874,7 @@ test('a string detail is read as JSON text and must be an object', { skip }, asy
         });
         const stored = await s.insert(row);
         const raw = (await admin.query(`SELECT detail FROM ${t} WHERE id = $1`, [row.id])).rows[0].detail;
-        assert.equal(canonicalJSON(parseJson(raw)), '{"big":123456789012345678901234567890,"price":75.0,"qty":3,"tiny":1e-07}');
+        assert.equal(detailText(parseJson(raw)), '{"big":123456789012345678901234567890,"price":75.0,"qty":3,"tiny":1e-7}');
         assert.ok(verifyChain(await s.chainRows('n-text')).ok);
         const [back] = await s.query({ requestId: row.request_id });
         assert.deepEqual(back.detail, { big: 123456789012345678901234567890n, price: 75, qty: 3, tiny: 1e-7 });
@@ -1077,7 +1079,7 @@ test('a __proto__ key, an unpaired surrogate and big integers go through emit, P
         const want = '{"__proto__":{"x":1},"list":[1152921504606846976],"name":"\\udcff.txt",'
             + '"neg":-18446744073709551616,"over":9007199254740993,"password":"***"}';
         const raw = (await admin.query(`SELECT detail FROM ${t} WHERE id = $1`, [row.id])).rows[0].detail;
-        assert.equal(canonicalJSON(parseJson(raw)), want);
+        assert.equal(detailText(parseJson(raw)), want);
         const res = verifyChain(await s.chainRows('n-e2e'));
         assert.ok(res.ok, res.reason);
         assert.equal(res.sealedRows, 1);

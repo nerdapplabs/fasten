@@ -72,7 +72,7 @@ pub unsafe extern "C" fn fasten_catalog_load_doc(
         if source.is_empty() {
             return Err(Error::NullArg);
         }
-        let doc: serde_json::Value = serde_json::from_str(read_req(doc_json)?)?;
+        let doc = crate::catalog::read_doc(source, read_req(doc_json)?)?;
         outcome_json(&registry().load_doc(source, &doc)?)
     });
     finish(r, out_result_json, out_err)
@@ -85,18 +85,11 @@ pub unsafe extern "C" fn fasten_catalog_reload(
     out_result_json: *mut *mut c_char,
     out_err:         *mut *mut c_char,
 ) -> FastenErrorCode {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Doc {
-        source: String,
-        doc:    serde_json::Value,
-    }
     let r = guarded(|| {
-        let docs: Vec<Doc> = serde_json::from_str(read_req(docs_json)?)?;
-        if docs.iter().any(|d| d.source.is_empty()) {
+        let docs = crate::catalog::read_reload_docs(read_req(docs_json)?)?;
+        if docs.iter().any(|(source, _)| source.is_empty()) {
             return Err(Error::CatalogDoc("reload: a document's source is empty".to_owned()));
         }
-        let docs: Vec<(String, serde_json::Value)> = docs.into_iter().map(|d| (d.source, d.doc)).collect();
         outcome_json(&registry().reload(&docs)?)
     });
     finish(r, out_result_json, out_err)

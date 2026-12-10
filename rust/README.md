@@ -203,7 +203,7 @@ let rows = store.chain_rows("node-1")?;
 let result = fasten::verify_chain(&rows);
 assert!(result.ok, "node {:?} broken at seq {:?}: {:?}",
         result.first_break_node, result.first_break_at, result.reason);
-// `ok` alone is also true for no rows, and for rows that were never sealed.
+// `ok` is also true for no rows; a node with rows but none sealed breaks.
 println!("{} of {} rows are sealed and verify", result.sealed_rows, result.total_rows);
 ```
 
@@ -217,13 +217,15 @@ chain. It runs only when you call it, and on its own it does not show rows
 cut from the start or end of a chain, or a chain that was sealed again from
 its first row: that takes checkpoints (next section).
 
-A custom `AuditStore` seals rows only if it implements
-`allocate_and_insert_originated` and returns `true` from `seals()`; override
-both or neither. Inside its insert transaction it takes a per-node lock,
-reads the node's highest seq and the hash of its last sealed row
-(`fasten::GENESIS` when there is none) and stores what
-`fasten::seal_row(prev_hash, &row, seq)` returns. Its own failures go back
-as `fasten::Error::custom(e)`. Without a sealing store, or with no store at
+A custom `AuditStore` gets rows that fasten-core seals only if it implements
+`allocate_and_insert_originated(&self, row, seal)` and returns `true` from
+`seals()`; override both or neither. Inside its insert transaction it takes
+a per-node lock, returns the stored row when `row.id` is already stored,
+reads the node's highest seq (counting unsealed rows) and the hash of its
+last sealed row (`fasten::GENESIS` when there is none), and stores what
+`seal.seal(prev_hash, seq)` returns. The `fasten::Sealer` seals only the
+row the engine handed over. Its own failures go back as
+`fasten::Error::custom(e)`. Without a sealing store, or with no store at
 all, rows are unsealed and `init` logs `audit_chain_unavailable`. Rows
 written before sealing stay unsealed below the node's first sealed row and
 are not covered by the chain.
@@ -523,7 +525,8 @@ let res = reader.handle(&Request::new("GET", "/api/v1/logs/audit?limit=10")
   included, and a scoped doctor reports only the caller's row count and
   chain verdict.
 - `/audit/doctor` verifies the newest 50 rows of the node's chain, read
-  exactly as stored; `verified` is `null` when no sealed row was checked.
+  exactly as stored; `verified` is `null` when there are no rows, and
+  `false` when none of them is sealed.
 - Audit reads go through `AuditStore::query`, `count`, `search`, `sources`
   and `chain_tail`, which `SqliteStore` and `PostgresStore` implement. A
   custom store without them gets `Unsupported`, which the reader reports.

@@ -486,3 +486,92 @@ fn row_built_by_code_takes_the_registered_meta() {
     let row = ok(build(&by_doc));
     assert_eq!((&row["severity"], &row["action"]), (&json!("error"), &json!("failed")));
 }
+
+// YAML merge keys: the parser resolves `*defaults`, so a document carries
+// `"<<"` holding the aliased mapping or a list of them.
+#[test]
+fn load_expands_merge_keys_at_every_level() {
+    let _held = fresh();
+    let defaults = json!({"category": "billing", "severity": "warn", "retention_class": "long"});
+    let loud = json!({"severity": "error", "high_volume": true});
+    let doc = json!({
+        "<<": {"domain": "billing", "emitter": "merged-emitter"},
+        "emitter": "billing-svc",
+        "codes": {
+            "<<": {"BILLING_FROM_MERGE": {"<<": defaults, "action": "merged"}},
+            "BILLING_ONE": {"<<": defaults, "action": "charge"},
+            "BILLING_OWN": {"<<": defaults, "severity": "info"},
+            "BILLING_LIST": {"<<": [loud, defaults], "action": "list"},
+            "BILLING_CHAIN": {"<<": {"<<": defaults, "description": "chained"}},
+        }
+    });
+    let out = ok(load("billing.codes.yaml", &doc));
+    let one = meta_of("BILLING_ONE");
+    assert_eq!((&one["domain"], &one["emitter"], &one["category"]), (&json!("billing"), &json!("billing-svc"), &json!("billing")));
+    assert_eq!((&one["severity"], &one["retention_class"], &one["action"]), (&json!("warn"), &json!("long"), &json!("charge")));
+    assert_eq!(meta_of("BILLING_OWN")["severity"], "info");
+    let list = meta_of("BILLING_LIST");
+    assert_eq!((&list["severity"], &list["high_volume"], &list["category"]), (&json!("error"), &json!(true), &json!("billing")));
+    let chain = meta_of("BILLING_CHAIN");
+    assert_eq!((&chain["severity"], &chain["description"]), (&json!("warn"), &json!("chained")));
+    assert_eq!(meta_of("BILLING_FROM_MERGE")["action"], "merged");
+    assert_eq!(out["codes"].as_object().unwrap().len(), 5);
+    assert!(out["codes"].get("<<").is_none());
+
+    // An explicit code the codes merge also supplies is one code, not a duplicate.
+    let doc = json!({"domain": "billing", "codes": {
+        "<<": {"BILLING_ONE": {"severity": "debug"}},
+        "BILLING_ONE": {"<<": defaults},
+    }});
+    let out = ok(reload(&[("billing.codes.yaml", &doc)]));
+    assert_eq!(out["codes"]["BILLING_ONE"]["severity"], "warn");
+    assert_eq!(dump(), "BILLING_ONE,billing,warn");
+}
+
+/// A document's JSON text that repeats a key is refused, naming the key
+/// and where it is; a JSON object read would keep only its last value.
+#[test]
+fn load_refuses_a_key_given_twice() {
+    let _held = fresh();
+    let raw_load = |text: &str| {
+        let (mut out, mut err) = (null_mut(), null_mut());
+        let code = unsafe { fasten_catalog_load_doc(c("x.codes.yaml").as_ptr(), c(text).as_ptr(), &mut out, &mut err) };
+        result(code, out, err)
+    };
+    let raw_reload = |doc: &str| {
+        let text = format!(r#"[{{"source":"ok.codes.yaml","doc":{{"domain":"ok"}}}},{{"source":"x.codes.yaml","doc":{doc}}}]"#);
+        let (mut out, mut err) = (null_mut(), null_mut());
+        let code = unsafe { fasten_catalog_reload(c(&text).as_ptr(), &mut out, &mut err) };
+        result(code, out, err)
+    };
+    for (doc, text) in [
+        (r#"{"domain":"x","codes":{"X_A":{"severity":"info"},"X_A":{"severity":"error"}}}"#,
+         "x.codes.yaml: codes: code 'X_A' appears twice"),
+        (r#"{"domain":"x","codes":{"X_A":{"severity":"info","severity":"error"}}}"#,
+         "x.codes.yaml: codes.X_A: key 'severity' appears twice"),
+        (r#"{"domain":"x","domain":"y"}"#, "x.codes.yaml: top-level: key 'domain' appears twice"),
+        (r#"{"domain":"x","codes":{"X_A":{"<<":[{"a":1,"a":2}]}}}"#,
+         "x.codes.yaml: codes.X_A.<<.0: key 'a' appears twice"),
+    ] {
+        assert_eq!(raw_load(doc), (FastenErrorCode::ErrBadJson, text.to_owned()), "{doc}");
+        assert_eq!(raw_reload(doc), (FastenErrorCode::ErrBadJson, text.to_owned()), "{doc}");
+        assert_eq!(dump(), "", "{doc}");
+    }
+    let (code, out) = raw_load(r#"{"domain":"x","codes":{"X_A":{},"X_B":{}}}"#);
+    assert_eq!(code, FastenErrorCode::Ok, "{out}");
+}
+
+#[test]
+fn load_refuses_a_merge_key_that_is_not_mappings() {
+    let _held = fresh();
+    for (doc, text) in [
+        (json!({"domain": "x", "<<": "defaults"}), "bad.codes.yaml: top-level: merge key '<<' must be a mapping or a list of mappings, got string"),
+        (json!({"domain": "x", "codes": {"X_A": {"<<": [{"severity": "warn"}, 1]}}}),
+         "bad.codes.yaml: codes.X_A: merge key '<<' must be a mapping or a list of mappings, got a list with a number item"),
+        (json!({"domain": "x", "codes": {"<<": null}}), "bad.codes.yaml: codes: merge key '<<' must be a mapping or a list of mappings, got null"),
+    ] {
+        assert_eq!(load("bad.codes.yaml", &doc), (FastenErrorCode::ErrBadJson, text.to_owned()), "{doc}");
+        assert_eq!(reload(&[("bad.codes.yaml", &doc)]), (FastenErrorCode::ErrBadJson, text.to_owned()), "{doc}");
+        assert_eq!(dump(), "", "{doc}");
+    }
+}

@@ -74,6 +74,19 @@ private final class TestStore: AuditStore, @unchecked Sendable {
     var insertCalls: Int { lock.withLock { calls } }
 }
 
+private struct LeakyStoreError: Error {
+    let message: String
+}
+
+/// Fails every insert with an error whose message carries a credential.
+private final class FailingStore: AuditStore, @unchecked Sendable {
+    private let message: String
+    init(_ message: String) { self.message = message }
+    func insert(_ row: AuditRow) throws -> AuditRow { throw LeakyStoreError(message: message) }
+    func ping() throws {}
+    func maxMonotonicSeq(sourceNodeID: String?) -> Int { 0 }
+}
+
 private final class SlowStore: AuditStore, @unchecked Sendable {
     private let delay: TimeInterval
     init(delay: TimeInterval) { self.delay = delay }
@@ -482,6 +495,47 @@ final class DrainerStopTests: FastenTestCase {
         XCTAssertEqual(dead.first?["last_error"] as? String, "FastenError")
     }
 
+    // A settle fasten-core refuses is reported on stderr by its code.
+    func testSettleFailureIsReported() throws {
+        let drainer = try QueueDrainer(store: MemoryStore())
+        defer { drainer.close() }
+        fflush(stderr)
+        let pipe = Pipe()
+        let saved = dup(STDERR_FILENO)
+        dup2(pipe.fileHandleForWriting.fileDescriptor, STDERR_FILENO)
+        drainer.settle(1 << 40, nil)
+        fflush(stderr)
+        dup2(saved, STDERR_FILENO)
+        close(saved)
+        pipe.fileHandleForWriting.closeFile()
+        let err = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        XCTAssertTrue(err.contains("fasten: audit queue settle failed: fasten-core error 4"), err)
+    }
+
+    func testDrainEventErrorsNameTheTypeNeverTheMessage() throws {
+        let secret = "insert failed: bearer eyJhbGciOiJIUzI1NiJ9.c2VjcmV0"
+        let log = SysLog()
+        let drainer = try QueueDrainer(store: FailingStore(secret),
+                                       tuning: ["retry_initial_ms": 1, "retry_max_ms": 5, "retry_jitter": false, "max_attempts": 6],
+                                       sysLog: log.add)
+        defer { drainer.close() }
+        drainer.enqueue(row("r1"))
+        XCTAssertTrue(drainer.flush(timeout: 5))
+        var errors: [String: String] = [:]
+        for line in log.all {
+            for key in ["error", "last_error"] {
+                if let v = line[key] as? String { errors["\(line["event"] ?? "")." + key] = v }
+            }
+            let text = String(data: try JSONSerialization.data(withJSONObject: line), encoding: .utf8) ?? ""
+            XCTAssertFalse(text.contains("bearer"), text)
+        }
+        XCTAssertEqual(errors, [
+            "audit_drain_failed.error": "LeakyStoreError",
+            "audit_drain_degraded.last_error": "LeakyStoreError",
+            "audit_drain_dead_letter.last_error": "LeakyStoreError",
+        ])
+    }
+
     // §11: once the close has finished the queue is gone: a submit is
     // refused with no event, and the caller stores the row.
     func testSubmitAfterCloseIsRefused() throws {
@@ -604,6 +658,40 @@ final class DrainerStopTests: FastenTestCase {
         XCTAssertTrue(Fasten.close())
         try Fasten.emit("USER_CREATED", target: "b", actor: "x")
         XCTAssertEqual(store.all().map(\.target), ["b"])
+    }
+
+    // A row dead-lettered while close runs is not stored, so close is false.
+    func testCloseIsFalseForARowDeadLetteredWhileItRuns() throws {
+        let engine = Engine()
+        engine.transport.write = { _ in }
+        engine.transport.warn = { _ in }
+        // The second, last attempt comes once close has begun.
+        engine.queueTuning["retry_initial_ms"] = 200
+        engine.queueTuning["retry_max_ms"] = 200
+        engine.queueTuning["retry_jitter"] = false
+        engine.queueTuning["max_attempts"] = 2
+        let store = TestStore(failures: 1_000)
+        try engine.configure(serviceID: "svc", nodeID: "node", store: store)
+        try engine.emit(code: "USER_CREATED", target: "a", actor: "x")
+        XCTAssertFalse(engine.close(timeout: 2))
+        XCTAssertEqual(store.insertCalls, 2)
+    }
+
+    // A row stored inline after close whose insert fails: the event names
+    // the error's type, never its message.
+    func testInlineFallbackEventNamesTheErrorType() throws {
+        let engine = Engine()
+        let log = SysLog()
+        log.capture(engine)
+        engine.transport.warn = { _ in }
+        try engine.configure(serviceID: "svc", nodeID: "node", store: FailingStore("bearer secret-token"))
+        XCTAssertTrue(engine.close(timeout: 2))
+        try engine.emit(code: "USER_CREATED", target: "b", actor: "x")
+        let failed = log.named("audit_sync_fallback_failed")
+        XCTAssertEqual(failed.count, 1, "\(log.events)")
+        XCTAssertEqual(failed.first?["error_type"] as? String, "LeakyStoreError")
+        XCTAssertNil(failed.first?["error"])
+        XCTAssertFalse(log.all.contains { "\($0)".contains("secret-token") }, "\(log.all)")
     }
 
     // §10 step 3: a re-init that drops the queue (raise, or no store)

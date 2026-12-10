@@ -264,7 +264,7 @@ pub unsafe extern "C" fn fasten_drainer_start(
         // Spec §10: build the new drainer, swap it in, then flush and stop
         // the old one outside the lock.
         let store_box = Box::new(ArcStoreShim(Arc::clone(&h.store)));
-        let new = Drainer::with_hooks(store_box, cfg, DrainerHooks { sys_log, on_stored, on_late_stored: None });
+        let new = Drainer::with_hooks(store_box, cfg, DrainerHooks { sys_log, on_stored, on_late_stored: None, on_finished: None });
         if let Some(old) = install(&h, new)? {
             retire(&h, &old, Some(Duration::from_secs(5)));
         }

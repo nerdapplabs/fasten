@@ -12,7 +12,7 @@ import pytest
 
 from fasten import chain, core_ffi
 from fasten.attrs import AuditRow
-from fasten.chain import ChainInputError, seal, verify_chain
+from fasten.chain import ChainInputError, _seal as seal, verify_chain
 from fasten.checkpoints import Checkpoint
 from fasten.codes import AuditCatalogError
 from fasten.engine import _rejects_row
@@ -83,7 +83,7 @@ def test_result_says_how_many_rows_were_checked():
     r = verify_chain(rows)
     assert (r.ok, r.total_rows, r.sealed_rows, r.first_break_node) == (True, 3, 3, None)
     unsealed = [dataclasses.replace(row, hash="") for row in rows]
-    r = verify_chain(unsealed)
+    r = verify_chain(unsealed, partial=True)
     assert (r.ok, r.total_rows, r.sealed_rows) == (True, 3, 0)
 
 

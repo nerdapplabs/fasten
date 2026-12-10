@@ -157,7 +157,7 @@ class _FailingStore:
     def insert(self, row):
         _raise(_DataError(f"bad row: bearer {JWT}"))
 
-    def allocate_and_insert_originated(self, row):
+    def allocate_and_insert_originated(self, row, seal=None):
         _raise(_DataError(f"bad row: bearer {JWT}"))
 
     def count(self, **_):

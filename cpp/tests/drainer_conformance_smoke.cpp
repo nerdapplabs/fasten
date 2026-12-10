@@ -502,6 +502,77 @@ void core_events_keep_json_types() {
     std::cout << "core events keep JSON types: PASS\n";
 }
 
+// A drain event's error names the sink's error type, never its message.
+void drain_event_errors_name_the_type() {
+    reset_state();
+    const std::string jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1In0.c2lnbmF0dXJl";
+    const std::string secret = "insert failed: bearer " + jwt;
+    fasten::set_audit_sink([&](const fasten::Row&) { throw std::runtime_error(secret); });
+    auto c = cfg("queue");
+    c.queue_drain_max_attempts = 6;
+    c.queue_retry_initial_ms = 1; c.queue_retry_max_ms = 5; c.disable_queue_jitter = true;
+    Stderr err; err.start();
+    fasten::init(c);
+    emit_one();
+    fasten::flush(milliseconds(2000));
+    await_events({"audit_drain_failed", "audit_drain_degraded", "audit_drain_dead_letter"});
+    auto out = err.stop();
+    assert(line_of(out, "audit_drain_failed").find("\"error\":\"Store\"") != std::string::npos);
+    assert(line_of(out, "audit_drain_degraded").find("\"last_error\":\"Store\"") != std::string::npos);
+    assert(line_of(out, "audit_drain_dead_letter").find("\"last_error\":\"Store\"") != std::string::npos);
+    for (const char* ev : {"audit_drain_failed", "audit_drain_degraded", "audit_drain_dead_letter"}) {
+        assert(line_of(out, ev).find("insert failed") == std::string::npos);
+    }
+    assert(out.find(jwt) == std::string::npos);
+    for (auto& r : fasten::query_syslog(1000)) {
+        for (auto& kv : r) assert(kv.second.find(jwt) == std::string::npos);
+    }
+    std::cout << "drain event errors name the type: PASS\n";
+}
+
+// A failed sink insert writes its message to stderr, redacted.
+void sink_failure_message_goes_to_stderr_redacted() {
+    reset_state();
+    std::atomic<int> calls{0};
+    fasten::set_audit_sink([&](const fasten::Row&) {
+        if (++calls == 1) throw std::runtime_error("disk full");
+        throw std::runtime_error("connect to postgres://app:hunter2@db.internal/audit failed");
+    });
+    auto c = cfg("queue");
+    c.queue_drain_max_attempts = 2;
+    c.queue_retry_initial_ms = 1; c.queue_retry_max_ms = 5; c.disable_queue_jitter = true;
+    Stderr err; err.start();
+    fasten::init(c);
+    emit_one();
+    fasten::flush(milliseconds(2000));
+    await_events({"audit_drain_dead_letter"});
+    auto out = err.stop();
+    assert(out.find(" not stored: disk full\n") != std::string::npos);
+    assert(out.find(" not stored: ***URL_CREDENTIALS***\n") != std::string::npos);
+    assert(out.find("hunter2") == std::string::npos);
+    std::cout << "sink failure message goes to stderr redacted: PASS\n";
+}
+
+// A row dead-lettered while shutdown runs is not stored, so shutdown is
+// false.
+void shutdown_is_false_for_a_row_dead_lettered_while_it_runs() {
+    reset_state();
+    std::atomic<int> calls{0};
+    fasten::set_audit_sink([&](const fasten::Row&) { ++calls; throw std::runtime_error("down"); });
+    auto c = cfg("queue");
+    // The second, last attempt comes once shutdown has begun.
+    c.queue_drain_max_attempts = 2;
+    c.queue_retry_initial_ms = 200; c.queue_retry_max_ms = 200; c.disable_queue_jitter = true;
+    Stderr err; err.start();
+    fasten::init(c);
+    emit_one();
+    const bool ok = fasten::shutdown(milliseconds(2000));
+    err.stop();
+    assert(!ok);
+    assert(calls == 2);
+    std::cout << "shutdown is false for a row dead-lettered while it runs: PASS\n";
+}
+
 // Core event values still go through the redactor, and only strings change.
 void core_event_fields_are_redacted() {
     reset_state();
@@ -636,6 +707,9 @@ int main() {
     short_flush_does_not_wait_for_a_stuck_row();
     zero_flush_with_idle_drainer();
     core_events_keep_json_types();
+    drain_event_errors_name_the_type();
+    sink_failure_message_goes_to_stderr_redacted();
+    shutdown_is_false_for_a_row_dead_lettered_while_it_runs();
     core_event_fields_are_redacted();
     core_event_fields_unredactable_marker();
     sync_fallback_error_is_redacted();

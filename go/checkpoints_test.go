@@ -464,7 +464,7 @@ func TestHTTPCheckpointSink(t *testing.T) {
 // cpStore is what the store-backed checkpoint cases need from a store.
 type cpStore interface {
 	CheckpointStore
-	AllocateAndInsertOriginated(ctx context.Context, row Row) (Row, error)
+	AllocateAndInsertOriginated(ctx context.Context, row Row, seal Sealer) (Row, error)
 	InsertOriginated(ctx context.Context, row Row) error
 	ChainTail(ctx context.Context, sourceNodeID string, limit int) ([]Row, error)
 }
@@ -483,7 +483,7 @@ func runCheckpointStoreCases(t *testing.T, open func(t *testing.T) (cpStore, raw
 		for i := 1; i <= n; i++ {
 			r := cpRow(i, node, target)
 			r.MonotonicSeq = 0
-			sealed, err := s.AllocateAndInsertOriginated(ctx, r)
+			sealed, err := s.AllocateAndInsertOriginated(ctx, r, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

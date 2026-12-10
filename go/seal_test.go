@@ -30,19 +30,19 @@ func bareRow(seq int64, id string) Row {
 	}
 }
 
-// mustSeal is Seal for test rows that are valid as built; a refusal is a
+// mustSeal is sealRow for test rows that are valid as built; a refusal is a
 // bug in the test, so it panics rather than threading t through builders.
 func mustSeal(prevHash string, row Row) Row {
-	sealed, err := Seal(prevHash, row)
+	sealed, err := sealRow(prevHash, row)
 	if err != nil {
 		panic(err)
 	}
 	return sealed
 }
 
-// TestSeal_RoundTrip proves a Seal-sealed row verifies under VerifyChain.
+// TestSeal_RoundTrip proves a sealed row verifies under VerifyChain.
 func TestSeal_RoundTrip(t *testing.T) {
-	row, err := Seal("genesis", bareRow(1, "evt-1"))
+	row, err := sealRow("genesis", bareRow(1, "evt-1"))
 	if err != nil {
 		t.Fatalf("Seal: %v", err)
 	}
@@ -104,8 +104,8 @@ func TestSeal_ReturnsCoreRefusal(t *testing.T) {
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
-			sealed, err := Seal(c.prev, c.row)
-			if err == nil || !strings.Contains(err.Error(), "fasten.Seal: row evt-1") {
+			sealed, err := sealRow(c.prev, c.row)
+			if err == nil || !strings.Contains(err.Error(), "fasten: seal row evt-1") {
 				t.Fatalf("Seal error = %v, want a refusal naming the row", err)
 			}
 			if sealed.Hash != "" {

@@ -2,13 +2,13 @@
 """Generate spec/python-sealed-forms.json, rows sealed by Python for Go to verify.
 
 The rows are not written by hand. Form "2" rows come from the Python SDK's
-seal(), which seals in libfasten_core. Form "1" rows, which nothing seals any
+internal _seal(), which seals in libfasten_core. Form "1" rows, which nothing seals any
 more, are hashed by the form-1 functions earlier Python releases used, kept
 in python/tests/_chain_oracle.py. Go reads the file in
 TestCrossLanguage_GoAcceptsEveryPythonSealedForm; Python checks the committed
 copy is current in test_canonical_form_2.py.
 
-Timestamps and salts are fixed so the output is the same on every run. seal()
+Timestamps and salts are fixed so the output is the same on every run. _seal()
 reuses row.detail_salt when set and mints a random one otherwise.
 
 Usage:  python3 scripts/gen_cross_sdk_vectors.py [--check]
@@ -26,7 +26,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "python"))
 
 from fasten.attrs import AuditRow                                    # noqa: E402
-from fasten.chain import CURRENT_CANONICAL_FORM_ID, seal              # noqa: E402
+from fasten.chain import CURRENT_CANONICAL_FORM_ID, _seal as seal     # noqa: E402
 from tests._chain_oracle import _row_hash_form_1, _row_hash_form_1_legacy_z  # noqa: E402
 
 OUT = REPO / "spec" / "python-sealed-forms.json"

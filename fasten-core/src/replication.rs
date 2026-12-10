@@ -16,7 +16,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::LazyLock;
 
-use crate::chain::{verify_chain, ChainError, ChainRow, Json};
+use crate::chain::{verify_chain_with_checkpoints, ChainError, ChainRow, Json};
+use crate::checkpoint::CheckpointOptions;
 
 /// A sealed row as one node ships it to another: the row as it was hashed,
 /// with its detail number tokens exact, and its `pii_in_detail` flag, which
@@ -236,7 +237,8 @@ fn verify_batch(rows: &[ReplicatedRow]) -> Verified {
     let mut sorted: Vec<&ReplicatedRow> = rows.iter().collect();
     sorted.sort_by_key(|r| r.row.monotonic_seq);
     let chain: Vec<ChainRow> = sorted.iter().map(|r| r.row.clone()).collect();
-    let result = verify_chain(&chain);
+    // Partial: a batch can hold only rows below a node's first sealed row.
+    let result = verify_chain_with_checkpoints(&chain, &[], CheckpointOptions::partial());
     let cut = result.first_break_at.zip(result.reason);
     let break_at = cut.as_ref().map(|(seq, _)| *seq);
     let below = |r: &ReplicatedRow| break_at.is_none_or(|b| r.row.monotonic_seq < b);

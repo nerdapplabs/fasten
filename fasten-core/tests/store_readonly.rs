@@ -318,7 +318,7 @@ fn sqlite_table_without_chain_columns_reads_unsealed_rows() {
         let rows = store.chain_rows(&Filter::default()).unwrap();
         assert_eq!((rows.len(), rows[0].hash.as_str(), &rows[0].detail_salt), (1, "", &None), "{table}");
         let r = verify_chain(&rows);
-        assert_eq!((r.ok, r.sealed_rows), (true, 0), "{table}");
+        assert_eq!((r.ok, r.sealed_rows, r.first_break_at), (false, 0, Some(1)), "{table}");
         assert!(store.chain_tips().unwrap().is_empty(), "{table}");
     }
 }

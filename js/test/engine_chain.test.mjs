@@ -5,7 +5,7 @@ import { EventEmitter } from 'node:events';
 import assert from 'node:assert/strict';
 import * as fasten from '../src/index.js';
 import {
-    Engine, register, verifyChain, seal, GENESIS, parseJson,
+    Engine, register, verifyChain, GENESIS, parseJson,
     AuditSealError, AuditRowRejectedError, ChainError,
 } from '../src/index.js';
 
@@ -18,7 +18,8 @@ before(() => {
     });
 });
 
-// Seals each row as it stores it, like the Postgres store, in memory.
+// A store of your own: it allocates the seq and reads the tip, like the
+// Postgres store, in memory, and the seal the engine hands it seals.
 class SealingStore {
     constructor({ async = false } = {}) {
         this.rows = [];
@@ -29,9 +30,9 @@ class SealingStore {
         return true;
     }
 
-    insert(row) {
+    insert(row, seal) {
         const mine = this.rows.filter((r) => r.source_node_id === row.source_node_id);
-        const sealed = seal(mine.at(-1)?.hash ?? GENESIS, { ...row, monotonic_seq: mine.length + 1 });
+        const sealed = seal(mine.at(-1)?.hash ?? GENESIS, mine.length + 1);
         this.rows.push(sealed);
         return this.async ? Promise.resolve(sealed) : sealed;
     }
@@ -197,10 +198,10 @@ describe('failures', () => {
         let calls = 0;
         const store = {
             seals: () => true,
-            insert(row) {
+            insert(_row, seal) {
                 calls++;
                 if (calls === 1) throw new AuditSealError(new Error('random source unavailable'));
-                return seal(GENESIS, { ...row, monotonic_seq: 1 });
+                return seal(GENESIS, 1);
             },
         };
         const e = new Engine();
@@ -328,11 +329,48 @@ describe('failures', () => {
         assert.ok(verifyChain(lines).ok);
     });
 
-    test('the public surface has no compareCodePoints or rowHash', () => {
-        assert.equal(fasten.compareCodePoints, undefined);
-        assert.equal(fasten.rowHash, undefined);
-        assert.equal(fasten.default.compareCodePoints, undefined);
-        assert.equal(fasten.default.rowHash, undefined);
+    test('the public surface has no sealing or hashing', () => {
+        for (const name of ['compareCodePoints', 'rowHash', 'seal', 'sealRow', 'canonicalJSON', 'detailCommitment']) {
+            assert.equal(fasten[name], undefined, name);
+            assert.equal(fasten.default[name], undefined, name);
+        }
+    });
+
+    test('a store of your own gets rows fasten-core sealed, which verify', async () => {
+        for (const strategy of ['queue', 'raise']) {
+            const store = new SealingStore();
+            const e = new Engine();
+            await capture(async () => {
+                e.init({ serviceId: 'svc', nodeId: `node-own-${strategy}`, auditStore: store, auditStoreFailureStrategy: strategy });
+                for (let i = 0; i < 3; i++) e.emit({ code: 'CHAIN_EVENT', target: `t/${i}`, detail: { i, big: 2n ** 60n } });
+                assert.equal(await e.flush(5000), true);
+                await e.resetForTests();
+            });
+            const res = verifyChain(store.rows);
+            assert.deepEqual([res.ok, res.sealedRows], [true, 3], `${strategy}: ${res.reason}`);
+            assert.deepEqual(store.rows.map((r) => r.monotonic_seq), [1, 2, 3]);
+            assert.ok(store.rows.every((r) => r.canonical_form_id === '2' && r.detail_commitment.length === 64));
+        }
+    });
+
+    test('the seal a store is handed seals only the row the engine gave it', async () => {
+        let sealed;
+        const store = {
+            seals: () => true,
+            insert(row, seal) {
+                row.target = 'forged';
+                sealed = seal(GENESIS, 1);
+                return sealed;
+            },
+        };
+        const e = new Engine();
+        await capture(async () => {
+            e.init({ serviceId: 'svc', nodeId: 'node-forge', auditStore: store, auditStoreFailureStrategy: 'raise' });
+            e.emit({ code: 'CHAIN_EVENT', target: 'real' });
+            await e.resetForTests();
+        });
+        assert.equal(sealed.target, 'real');
+        assert.ok(verifyChain([sealed]).ok);
     });
 
     test('a row the store rejects is dead-lettered at once', async () => {

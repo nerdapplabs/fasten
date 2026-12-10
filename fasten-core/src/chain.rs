@@ -1315,8 +1315,9 @@ pub fn seal_row(prev_hash: &str, row: &Row) -> Result<Row, ChainError> {
 /// Result of [`verify_chain`].
 ///
 /// `ok` says no break was found among the rows given. It is also true for
-/// no rows, and for rows that were never sealed, so read `sealed_rows` with
-/// it: `ok` with `sealed_rows == 0` means nothing was checked.
+/// no rows. A node with rows but no sealed row is a break, unless the
+/// verify is partial: `ok` with `sealed_rows == 0` then means nothing was
+/// checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ChainVerifyResult {
@@ -1422,10 +1423,20 @@ fn row_break(row: &ChainRow) -> Option<String> {
     None
 }
 
+/// Why a node whose rows hold no sealed row does not verify.
+pub(crate) fn no_sealed_row(node: &str) -> String {
+    format!("node '{node}': no sealed row, so the chain covers none of its rows")
+}
+
 // The first break in one node's chain, sorted by monotonic_seq, as
-// (monotonic_seq, reason); None if the chain verifies.
-fn first_break(sorted: &[&ChainRow]) -> Option<(u64, String)> {
+// (monotonic_seq, reason); None if the chain verifies. With `whole`, the
+// rows are the node's whole chain, so holding no sealed row is a break at
+// the lowest seq; a page or a window may sit wholly below the first one.
+fn first_break(sorted: &[&ChainRow], whole: bool) -> Option<(u64, String)> {
     let first_sealed = sorted.iter().filter(|r| !r.hash.is_empty()).map(|r| r.monotonic_seq).min();
+    if first_sealed.is_none() && whole {
+        return sorted.first().map(|r| (r.monotonic_seq, no_sealed_row(&r.source_node_id)));
+    }
     let mut seen: HashMap<u64, &str> = HashMap::new();
     for (i, row) in sorted.iter().enumerate() {
         let seq = row.monotonic_seq;
@@ -1481,11 +1492,13 @@ fn first_break(sorted: &[&ChainRow]) -> Option<(u64, String)> {
 /// - An unsealed row (empty `hash`) is skipped below its node's first sealed
 ///   seq and breaks the chain at or above it. A sealed row right after an
 ///   unsealed one must link to "genesis".
+/// - A node with rows but no sealed row breaks at its lowest seq: the chain
+///   covers none of its rows.
 /// - A row with an unknown `canonical_form_id` breaks the chain.
 /// - With several nodes, `first_break_at` is the lowest seq at which any
 ///   breaks, and `first_break_node` the node it is on.
-/// - `ok` is true when there is nothing to check; `sealed_rows` says how
-///   many rows were.
+/// - `ok` is true for no rows; `sealed_rows` says how many rows were
+///   checked.
 pub fn verify_chain(rows: &[ChainRow]) -> ChainVerifyResult {
     verify_chain_with_checkpoints(rows, &[], CheckpointOptions::default())
 }
@@ -1496,7 +1509,9 @@ pub fn verify_chain(rows: &[ChainRow]) -> ChainVerifyResult {
 /// `opts.partial` is set, `rows` are taken as the whole chain: every
 /// checkpointed node must have rows, and no checkpoint may be below its
 /// node's oldest row or above its newest. Rows after a node's newest
-/// checkpoint are not covered by it. Under retention, pass only the
+/// checkpoint are not covered by it. With `opts.partial`, a node with no
+/// sealed row among `rows` is not a break: they may be a page below its
+/// first sealed row. Under retention, pass only the
 /// checkpoints taken since the latest purge
 /// ([`crate::checkpoint::checkpoints_since`]): an older one below the purged
 /// rows fails. `first_break_at` is the lowest seq of any break; at one seq a
@@ -1537,7 +1552,7 @@ pub fn verify_chain_with_checkpoints(
     for (name, node) in &mut by_node {
         node.sort_by_key(|r| r.monotonic_seq);
         sealed_rows += node.iter().filter(|r| !r.hash.is_empty()).count();
-        let found = first_break(node).map(|(seq, reason)| Break { seq, node: (*name).to_string(), reason });
+        let found = first_break(node, !opts.partial).map(|(seq, reason)| Break { seq, node: (*name).to_string(), reason });
         lower(found, &mut first);
     }
     lower(dup, &mut first);

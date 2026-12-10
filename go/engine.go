@@ -151,6 +151,9 @@ func (e *Engine) Init(cfg Config) error {
 			"queue", "raise", strategy,
 		)
 	}
+	if err := checkAllocator(cfg.AuditStore); err != nil {
+		return err
+	}
 	// Stores not passed in Config are opened from FASTEN_AUDIT_DSN,
 	// FASTEN_API_DSN and FASTEN_SYSLOG_DSN.
 	slots, err := planEnvStores(cfg, e.envStores)
@@ -527,8 +530,8 @@ func (e *Engine) emitRow(ctx context.Context, code Code, durable bool, opts ...E
 	// §2.1), so several engines on one node still produce one chain.
 	//
 	// With no audit store there is nothing to allocate against, so the row goes
-	// out unsealed (hash "") per spec §8.1. VerifyChain skips hashless rows, so
-	// such a stream verifies vacuously rather than failing. Fabricating an
+	// out unsealed (hash "") per spec §8.1, and VerifyChain reports such a
+	// node as having no sealed row. Fabricating an
 	// in-memory sequence here would be the exact non-conformance §2.1 forbids:
 	// it cannot survive a restart or a second process, so it is a chain in
 	// appearance only.
@@ -935,10 +938,14 @@ func (e *Engine) close(timeout time.Duration) bool {
 	earlier := e.pendingClose
 	e.drainerMu.Unlock()
 	q := e.activeDrainer()
-	var unstored int64
+	// A row dead-lettered from here on is not stored either, also by a
+	// queue q is retiring. Counted over the queues read now, so an Init
+	// meanwhile adds none.
+	var counted []*auditQueue
 	if q != nil {
-		unstored = q.unstoredTotal()
+		counted = append(q.retiring(), q)
 	}
+	unstored := unstoredTotal(counted)
 	e.closed.Store(true)
 	e.Flush(timeout / 2)
 	// From here an emit does not wait on a store opened from the
@@ -1008,7 +1015,16 @@ func (e *Engine) close(timeout time.Duration) bool {
 	if earlier != nil && !waitUntil(earlier, deadline) {
 		return false
 	}
-	return !lost && (q == nil || q != old || q.unstored.Load() == unstored) && closed
+	return !lost && unstoredTotal(counted) == unstored && closed
+}
+
+// unstoredTotal is the rows dead-lettered or lost by the queues qs.
+func unstoredTotal(qs []*auditQueue) int64 {
+	var n int64
+	for _, q := range qs {
+		n += q.unstoredTotal()
+	}
+	return n
 }
 
 // waitUntil waits for done to be closed until deadline, and reports whether
@@ -1223,12 +1239,12 @@ func (e *Engine) allocateAndStore(ctx context.Context, store AuditRepository, ou
 // insert before writing: an Output that emits must not wait on the slot
 // its own row still holds.
 //
-// Falls back to the legacy unallocated Insert for adopter stores that predate
-// the interface, and says so once, because VerifyChain SKIPS hashless rows and
-// would otherwise report verified over a fully unchained table.
+// Falls back to the plain Insert for adopter stores without the interface,
+// and says so once: their rows are unsealed, so none of them is covered by
+// the chain.
 func (e *Engine) storeUnwritten(ctx context.Context, store AuditRepository, out sysOut, row Row) (Row, func(), error) {
 	type allocator interface {
-		AllocateAndInsertOriginated(context.Context, Row) (Row, error)
+		AllocateAndInsertOriginated(context.Context, Row, Sealer) (Row, error)
 	}
 	a, ok := store.(allocator)
 	if !ok {
@@ -1244,11 +1260,98 @@ func (e *Engine) storeUnwritten(ctx context.Context, store AuditRepository, out 
 		}
 		return row, write, store.Insert(ctx, row)
 	}
-	sealed, err := a.AllocateAndInsertOriginated(ctx, row)
+	// A copy taken before the store sees the row, so a store that changes
+	// it, its Detail included, cannot have the change sealed.
+	own := cloneRow(row)
+	seal := func(prevHash string, monotonicSeq int64) (Row, error) {
+		r := cloneRow(own)
+		r.MonotonicSeq = monotonicSeq
+		return sealRow(prevHash, r)
+	}
+	sealed, err := a.AllocateAndInsertOriginated(ctx, row, seal)
 	if err != nil {
 		return row, func() {}, err
 	}
 	return sealed, func() { e.writeSealed(out, sealed) }, nil
+}
+
+// checkAllocator refuses a store whose AllocateAndInsertOriginated does not
+// take a Sealer, such as one written for the (ctx, Row) form: it would
+// still compile as an AuditRepository and store every row unsealed.
+func checkAllocator(store AuditRepository) error {
+	if store == nil {
+		return nil
+	}
+	m := reflect.ValueOf(store).MethodByName("AllocateAndInsertOriginated")
+	if !m.IsValid() {
+		return nil
+	}
+	if _, ok := store.(interface {
+		AllocateAndInsertOriginated(context.Context, Row, Sealer) (Row, error)
+	}); ok {
+		return nil
+	}
+	return fmt.Errorf("fasten.Init: audit store %T has AllocateAndInsertOriginated as %s, "+
+		"want func(context.Context, fasten.Row, fasten.Sealer) (fasten.Row, error): "+
+		"store the row seal returns, or every row is stored unsealed", store, m.Type())
+}
+
+// cloneRow is row sharing nothing with it: Detail copied all the way down,
+// and its pointers pointing to copies.
+func cloneRow(row Row) Row {
+	r := row
+	if row.Detail != nil {
+		r.Detail = cloneValue(reflect.ValueOf(row.Detail)).Interface().(map[string]any)
+	}
+	if row.TenantID != nil {
+		t := *row.TenantID
+		r.TenantID = &t
+	}
+	if row.ShippedAt != nil {
+		t := *row.ShippedAt
+		r.ShippedAt = &t
+	}
+	return r
+}
+
+// cloneValue copies v's maps, slices and pointers, at every depth.
+func cloneValue(v reflect.Value) reflect.Value {
+	switch v.Kind() {
+	case reflect.Interface:
+		if v.IsNil() {
+			return v
+		}
+		c := reflect.New(v.Type()).Elem()
+		c.Set(cloneValue(v.Elem()))
+		return c
+	case reflect.Map:
+		if v.IsNil() {
+			return v
+		}
+		c := reflect.MakeMapWithSize(v.Type(), v.Len())
+		for it := v.MapRange(); it.Next(); {
+			c.SetMapIndex(it.Key(), cloneValue(it.Value()))
+		}
+		return c
+	case reflect.Slice:
+		if v.IsNil() {
+			return v
+		}
+		c := reflect.MakeSlice(v.Type(), v.Len(), v.Len())
+		for i := range v.Len() {
+			c.Index(i).Set(cloneValue(v.Index(i)))
+		}
+		return c
+	case reflect.Pointer:
+		if v.IsNil() {
+			return v
+		}
+		c := reflect.New(v.Type().Elem())
+		c.Elem().Set(cloneValue(v.Elem()))
+		return c
+	default:
+		return v
+	}
 }
 
 // storeSettling is storeUnwritten for a row whose insert token is settled

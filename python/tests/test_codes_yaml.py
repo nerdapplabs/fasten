@@ -624,3 +624,33 @@ def test_a_load_from_a_handler_during_reload_is_refused(fasten_yaml, tmp_path, c
 
     fired, errors = _run_with_handler(reload, fasten_yaml, monkeypatch, handler)
     assert fired and seen and not errors
+
+
+def test_load_refuses_a_code_given_twice(tmp_path, clean_yaml_paths):
+    p = tmp_path / "twice.codes.yaml"
+    p.write_text(textwrap.dedent("""\
+        domain: x
+        codes:
+          X_TWICE:
+            severity: info
+          X_TWICE:
+            severity: error
+    """))
+    with pytest.raises(AuditCatalogError, match=f"{p}: codes: code 'X_TWICE' appears twice"):
+        load(str(p))
+    assert "X_TWICE" not in registry()
+
+
+def test_a_merged_field_given_again_is_not_a_repeat(tmp_path, clean_yaml_paths):
+    p = tmp_path / "merge.codes.yaml"
+    p.write_text(textwrap.dedent("""\
+        domain: x
+        defaults: &d {severity: warn, category: billing}
+        codes:
+          X_MERGED:
+            <<: *d
+            severity: error
+    """))
+    load(str(p))
+    m = registry()["X_MERGED"]
+    assert (m.severity, m.category) == (Severity.ERROR, "billing")

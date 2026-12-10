@@ -564,15 +564,17 @@ fn doctor_without_sealed_rows_and_with_failures() {
     assert_eq!(d["chain"]["verified"], Value::Null);
     assert_eq!(d["chain"]["breaks"], Value::Null);
     assert_eq!(d["chain"]["sealed_rows"], 0);
-    assert_eq!(d["chain"]["reason"], "no sealed rows in sample");
+    assert_eq!(d["chain"]["reason"], "no rows in sample");
     assert_eq!(d["store"]["reachable"], true);
     assert_eq!(d["store"]["rows"], 0);
-    // Unsealed rows only.
+    // Unsealed rows only: the chain covers none of them, so not verified.
     let mut row = sealed_rows(&env).remove(0);
     row.hash.clear();
     let store: Arc<dyn AuditStore> = Arc::new(Loose { rows: vec![row], tamper: false, fail: None });
     let d = get_ok(&env.builder().audit_store(Some(store)).build().unwrap(), "/audit/doctor");
-    assert_eq!((d["chain"]["verified"].clone(), d["chain"]["sealed_rows"].clone()), (Value::Null, json!(0)));
+    assert_eq!((d["chain"]["verified"].clone(), d["chain"]["breaks"].clone()), (json!(false), json!(1)));
+    assert_eq!(d["chain"]["sealed_rows"], 0);
+    assert!(d["chain"]["reason"].as_str().unwrap().contains("no sealed row"), "{d}");
     // A failing store: fixed text, logged by type, never reachable.
     let failing: Arc<dyn AuditStore> = Arc::new(Loose { rows: vec![], tamper: false, fail: Some("host=db password=hunter2") });
     let r = env.builder().audit_store(Some(failing)).build().unwrap();

@@ -791,16 +791,16 @@ describe('doctor chain check', () => {
         return e;
     }
 
-    test('only unsealed rows are not verified', async () => {
+    test('only unsealed rows are a break, not verified', async () => {
         const store = new MemoryAuditStore();
         store.rows.push({ ...auditRow(), monotonic_seq: 1, hash: '', prev_hash: '' });
         store.rows.push({ ...auditRow(), monotonic_seq: 2, hash: '', prev_hash: '' });
         await serve(reader({ auth: 'none', engine: await engineOver(store) }), async (get) => {
             const c = (await get('/audit/doctor')).body.chain;
-            assert.equal(c.verified, null);
-            assert.equal(c.breaks, null);
+            assert.equal(c.verified, false);
+            assert.equal(c.breaks, 1);
             assert.equal(c.sealed_rows, 0);
-            assert.equal(c.reason, 'no sealed rows in sample');
+            assert.match(c.reason, /no sealed row/);
         });
     });
 

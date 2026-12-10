@@ -42,10 +42,10 @@ type hungAuditStore struct {
 	free    sync.Once
 }
 
-func (s *hungAuditStore) AllocateAndInsertOriginated(ctx context.Context, row Row) (Row, error) {
+func (s *hungAuditStore) AllocateAndInsertOriginated(ctx context.Context, row Row, seal Sealer) (Row, error) {
 	s.enter.Do(func() { close(s.entered) })
 	<-s.release
-	return s.SQLiteStore.AllocateAndInsertOriginated(ctx, row)
+	return s.SQLiteStore.AllocateAndInsertOriginated(ctx, row, seal)
 }
 
 func (s *hungAuditStore) unblock() { s.free.Do(func() { close(s.release) }) }

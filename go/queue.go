@@ -45,18 +45,11 @@ type auditQueue struct {
 	// closed it is the queue's final count.
 	unstored atomic.Int64
 
-	// wake gets the pump out of its idle wait: a submit, a settle, a flush
-	// or a close may give core something for it to take.
-	wake    chan struct{}
-	closing atomic.Bool
-	nexts   atomic.Int64 // fasten_queue_next calls made
+	nexts atomic.Int64 // fasten_queue_next calls made
 	// replaced are the queues this one replaced, directly or through the
 	// queue it replaced, whose pumps were not done at open. Core retires
 	// them meanwhile, and its flush and close of this queue cover them.
 	replaced atomic.Pointer[[]*auditQueue]
-	// inserts counts the pull-mode inserts handed out whose sealed line is
-	// not written yet.
-	inserts atomic.Int64
 	// storing counts the pull-mode inserts whose store call has not been
 	// settled.
 	storing atomic.Int64
@@ -71,14 +64,10 @@ type auditQueue struct {
 }
 
 const (
-	// pumpBusyWait is how long one fasten_queue_next waits while rows are
-	// queued or a close runs: a row can finish without an item to wake it,
-	// and a caughtUp call registered meanwhile waits this long at most.
-	pumpBusyWait = 50 * time.Millisecond
-	// pumpIdleWait is how long an idle pump sleeps unless woken. Only a
-	// replaced queue's retirement can send an item without a call that
-	// wakes it: its install-incomplete event, just as its pump is done.
-	pumpIdleWait = 5 * time.Second
+	// pumpWait is how long one fasten_queue_next waits. Core returns early
+	// for every item and every change the pump waits on (spec §11, Wakes),
+	// so it bounds nothing.
+	pumpWait = time.Minute
 	// queueRetireTimeout is fasten-core's retirement of a replaced queue:
 	// a flush of up to 5 s, then a close within 2 s.
 	queueRetireTimeout = 7 * time.Second
@@ -123,7 +112,6 @@ func openQueue(e *Engine, store AuditRepository, config map[string]any, old *aud
 		out:    e.out(),
 		gen:    e.storeGen.Load(),
 		done:   make(chan struct{}),
-		wake:   make(chan struct{}, 1),
 		sealed: make(chan struct{}),
 	}
 	close(q.sealed)
@@ -171,9 +159,6 @@ func openQueue(e *Engine, store AuditRepository, config map[string]any, old *aud
 	}
 	q.ctx, q.cancel = context.WithCancel(context.Background())
 	if old != nil {
-		// Core closes it on a thread of its own, which wakes no pump.
-		old.closing.Store(true)
-		old.poke()
 		// Core gives up on the old queue's rows after its retirement; an
 		// insert still blocked in a store that heeds its context returns.
 		time.AfterFunc(queueRetireTimeout, old.cancel)
@@ -190,12 +175,12 @@ type queueItem struct {
 	Line  json.RawMessage `json:"line"`
 }
 
-// poke wakes the pump if it is idle.
-func (q *auditQueue) poke() {
-	select {
-	case q.wake <- struct{}{}:
-	default:
-	}
+// wake gets the pump out of fasten_queue_next, so a caughtUp waiter is
+// seen by a take that begins after it.
+func (q *auditQueue) wake() {
+	_ = errOut(func(cerr **C.char) C.FastenErrorCode {
+		return C.fasten_queue_wake(q.id, cerr)
+	})
 }
 
 // retiring is the queues this one replaced whose pumps are not done.
@@ -221,47 +206,19 @@ func (q *auditQueue) retiring() []*auditQueue {
 	return live
 }
 
-// busy reports whether core may hand the pump an item no call of the
-// engine's wakes it for: a queued row can finish, fail or be retried.
-// Every event a finished row sends is in the outbox before stats stop
-// counting the row queued.
-func (q *auditQueue) busy() bool {
-	if q.closing.Load() || q.inserts.Load() > 0 {
-		return true
-	}
-	if len(q.retiring()) > 0 {
-		return true
-	}
-	s := q.stats()
-	return s == nil || s.Depth > 0
-}
-
 func (q *auditQueue) pump() {
 	defer close(q.done)
 	defer q.cancel()
-	// idle: the last fasten_queue_next found the outbox empty, and began
-	// after busy reported false. Until something wakes the pump, core has
-	// nothing for it.
-	idle := false
 	var lastReport time.Time
 	for {
-		if idle {
-			t := time.NewTimer(pumpIdleWait)
-			select {
-			case <-q.wake:
-			case <-t.C:
-			}
-			t.Stop()
-		}
 		// Waiters registered before this call are answered if it finds the
 		// outbox empty.
 		q.waitMu.Lock()
 		waiting := q.waiters
 		q.waiters = nil
 		q.waitMu.Unlock()
-		busy := q.busy()
-		wait := pumpBusyWait
-		if len(waiting) > 0 || !busy {
+		wait := pumpWait
+		if len(waiting) > 0 {
 			wait = 0
 		}
 		q.nexts.Add(1)
@@ -284,11 +241,9 @@ func (q *auditQueue) pump() {
 				lastReport = time.Now()
 				fmt.Fprintf(os.Stderr, "fasten: audit queue pump failed: %s\n", errKind(err))
 			}
-			idle = false
 			time.Sleep(pumpRetryWait)
 			continue
 		}
-		idle = it.Kind == "timeout" && !busy
 		if it.Kind == "timeout" {
 			for _, w := range waiting {
 				close(w)
@@ -303,7 +258,6 @@ func (q *auditQueue) pump() {
 			// Off the pump, so a store that hangs does not hold up the
 			// queue's events; core hands out the next insert only once
 			// this one is settled, so one runs at a time.
-			q.inserts.Add(1)
 			q.storing.Add(1)
 			q.waitMu.Lock()
 			prev := q.sealed
@@ -328,8 +282,6 @@ func (q *auditQueue) pump() {
 // insert writes a row core handed out, settles its token, then writes the
 // sealed line once the insert before it has written its own.
 func (q *auditQueue) insert(token C.uint64_t, rowJSON []byte, prev, mine chan struct{}) {
-	defer q.poke()
-	defer q.inserts.Add(-1)
 	defer close(mine)
 	var row Row
 	err := json.Unmarshal(rowJSON, &row)
@@ -356,16 +308,22 @@ func (q *auditQueue) waitSealed(deadline time.Time) bool {
 	return waitUntil(last, deadline)
 }
 
-// settle reports the outcome of an insert token.
+// settle reports the outcome of an insert token. A settle fasten-core
+// refuses is reported on stderr by kind.
 func (q *auditQueue) settle(token C.uint64_t, err error) {
-	b, _ := json.Marshal(settleResult(err))
+	if serr := q.settleJSON(token, settleResult(err)); serr != nil {
+		fmt.Fprintf(os.Stderr, "fasten: audit queue settle failed: %s\n", errKind(serr))
+	}
+}
+
+func (q *auditQueue) settleJSON(token C.uint64_t, res map[string]any) error {
+	b, _ := json.Marshal(res)
 	var cs cstrings
 	defer cs.free()
 	in := cs.of(string(b))
-	_ = errOut(func(cerr **C.char) C.FastenErrorCode {
+	return errOut(func(cerr **C.char) C.FastenErrorCode {
 		return C.fasten_queue_settle(q.id, token, in, cerr)
 	})
-	q.poke()
 }
 
 // settleResult is the outcome fasten_queue_settle takes for a store error:
@@ -436,7 +394,6 @@ func (q *auditQueue) submit(row Row) (submitResult, error) {
 	text, err := jsonOut(func(out, cerr **C.char) C.FastenErrorCode {
 		return C.fasten_queue_submit(q.id, in, out, cerr)
 	})
-	q.poke()
 	if err != nil {
 		return submitResult{}, err
 	}
@@ -453,7 +410,7 @@ func (q *auditQueue) caughtUp(deadline time.Time) bool {
 	q.waitMu.Lock()
 	q.waiters = append(q.waiters, w)
 	q.waitMu.Unlock()
-	q.poke()
+	q.wake()
 	t := time.NewTimer(time.Until(deadline))
 	defer t.Stop()
 	select {
@@ -536,8 +493,6 @@ type closeReport struct {
 // taking the queue's last events until done is closed.
 func (q *auditQueue) close(timeout time.Duration) closeReport {
 	defer q.cancel()
-	q.closing.Store(true)
-	q.poke()
 	ms := C.uint64_t(0)
 	if timeout > 0 {
 		ms = C.uint64_t((timeout + time.Millisecond - 1) / time.Millisecond)

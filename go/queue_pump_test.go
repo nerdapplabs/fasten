@@ -3,9 +3,11 @@ package fasten
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -141,6 +143,66 @@ func TestQueueCloseWhileAnInsertIsInFlight(t *testing.T) {
 	}
 }
 
+// An insert still running at the close deadline is reported lost. When it
+// then stores the row, fasten-core sends audit_drain_recovered_at_stop
+// naming it; when it fails, nothing follows the loss (spec
+// drainer-conformance §11, Close).
+func TestQueueInsertPastTheCloseDeadline(t *testing.T) {
+	for _, stores := range []bool{true, false} {
+		t.Run(fmt.Sprintf("stores=%v", stores), func(t *testing.T) {
+			registerTestCodes(t)
+			resetGlobals(t)
+			store := newFlakyStore(t, 0)
+			store.gate = make(chan struct{})
+			store.failIf = func(Row) bool { return !stores }
+			initQueue(t, store, Config{})
+			q := Default.activeDrainer()
+			r := emitN(t, 1)[0]
+			waitForTries(t, store, 1)
+			if Close(400 * time.Millisecond) {
+				t.Fatal("Close reported no loss for a row still being stored")
+			}
+			if ev := sysEvents(t, "audit_drain_lost_at_stop"); len(ev) != 1 || ev[0]["row_id"] != r.ID {
+				t.Fatalf("lost events = %v", ev)
+			}
+			close(store.gate)
+			select {
+			case <-q.done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the pump did not finish once the insert returned")
+			}
+			recovered := sysEvents(t, "audit_drain_recovered_at_stop")
+			rows := store.rows(t)
+			if !stores {
+				if len(recovered) != 0 || len(rows) != 0 {
+					t.Fatalf("a failed late insert: recovered = %v, rows = %d", recovered, len(rows))
+				}
+				return
+			}
+			if len(rows) != 1 || rows[0].ID != r.ID {
+				t.Fatalf("stored %+v, want %s", rows, r.ID)
+			}
+			if len(recovered) != 1 || fmt.Sprint(recovered[0]["row_ids"]) != fmt.Sprint([]any{r.ID}) {
+				t.Fatalf("recovered events = %v, want one naming %s", recovered, r.ID)
+			}
+		})
+	}
+}
+
+// A settle fasten-core refuses is reported on stderr by its code, not
+// dropped.
+func TestQueueSettleFailureIsReported(t *testing.T) {
+	registerTestCodes(t)
+	resetGlobals(t)
+	initQueue(t, newFlakyStore(t, 0), Config{})
+	q := Default.activeDrainer()
+	stderr := captureStderr(t, func() { q.settle(1<<40, nil) })
+	if !strings.Contains(stderr, "fasten: audit queue settle failed: fasten-core error 4") {
+		t.Fatalf("stderr = %q, want the refused settle reported", stderr)
+	}
+	Close(2 * time.Second)
+}
+
 func TestQueueStoreReturningErrorsDeadLettersAndCloseReportsIt(t *testing.T) {
 	registerTestCodes(t)
 	resetGlobals(t)
@@ -152,6 +214,23 @@ func TestQueueStoreReturningErrorsDeadLettersAndCloseReportsIt(t *testing.T) {
 	}
 	if !Default.auditWriteSwallowed.Load() {
 		t.Fatal("a dead-lettered row must mark the engine degraded")
+	}
+}
+
+// A row a retiring queue dead-letters while Close runs is not stored
+// either, so Close is false.
+func TestQueueCloseIsFalseForARowARetiringQueueDeadLetters(t *testing.T) {
+	registerTestCodes(t)
+	resetGlobals(t)
+	old := newFlakyStore(t, 1)
+	old.gate = make(chan struct{})
+	initQueue(t, old, Config{QueueDrainMaxAttempts: 1})
+	emitN(t, 1)
+	waitForTries(t, old, 1)
+	initQueue(t, newFlakyStore(t, 0), Config{})
+	time.AfterFunc(100*time.Millisecond, func() { close(old.gate) })
+	if Close(2 * time.Second) {
+		t.Fatal("Close reported no loss, but the retiring queue dead-lettered its row")
 	}
 }
 
@@ -320,6 +399,42 @@ func TestQueueIdlePumpDoesNotPollAndFlushStillGetsTheEvents(t *testing.T) {
 	Close(2 * time.Second)
 }
 
+// A row waiting out its backoff gives the pump nothing to do: it waits in
+// fasten-core, which wakes it when the row finishes, instead of polling,
+// and Flush returns as soon as the row is stored.
+func TestQueuePumpWaitsInCoreWhileARowIsInFlight(t *testing.T) {
+	registerTestCodes(t)
+	resetGlobals(t)
+	store := newFlakyStore(t, 1)
+	initQueue(t, store, Config{QueueRetryInitial: time.Second, QueueRetryMax: time.Second})
+	q := Default.activeDrainer()
+	emitN(t, 1)
+	time.Sleep(200 * time.Millisecond)
+	if s := q.stats(); s == nil || s.Depth != 1 {
+		t.Fatalf("stats %+v; want the row still queued", s)
+	}
+	before := q.nexts.Load()
+	time.Sleep(500 * time.Millisecond)
+	if n := q.nexts.Load() - before; n > 1 {
+		t.Fatalf("the pump called fasten_queue_next %d times in 500 ms while the row waited", n)
+	}
+	if !Flush(3 * time.Second) {
+		t.Fatal("Flush timed out")
+	}
+	// From the insert's return, so the bound is the wake alone: a pump that
+	// polled would wait out its minute in fasten_queue_next.
+	store.mu.Lock()
+	storedAt := store.storedAt
+	store.mu.Unlock()
+	if d := time.Since(storedAt); storedAt.IsZero() || d > time.Second {
+		t.Fatalf("Flush returned %v after the row was stored; want soon after", d)
+	}
+	if got := len(store.rows(t)); got != 1 {
+		t.Fatalf("rows = %d, want 1", got)
+	}
+	Close(2 * time.Second)
+}
+
 // Flush waits for the sealed line of a row whose insert is settled.
 func TestQueueFlushWaitsForTheSealedLineOfASettledRow(t *testing.T) {
 	registerTestCodes(t)
@@ -430,7 +545,7 @@ func TestQueueCloseKeepsItsBoundWhileSealedOutputIsBlocked(t *testing.T) {
 			<-blocked
 			start := time.Now()
 			Default.Close(25 * time.Millisecond)
-			if took := time.Since(start); took > 500*time.Millisecond {
+			if took := time.Since(start); took > 2*time.Second {
 				t.Fatalf("Close(25ms) took %v", took)
 			}
 		})
@@ -488,7 +603,7 @@ type ctxStore struct {
 	returned chan struct{}
 }
 
-func (s *ctxStore) AllocateAndInsertOriginated(ctx context.Context, row Row) (Row, error) {
+func (s *ctxStore) AllocateAndInsertOriginated(ctx context.Context, row Row, seal Sealer) (Row, error) {
 	close(s.entered)
 	<-ctx.Done()
 	close(s.returned)

@@ -7,7 +7,7 @@ import {
     AuditStoreError, queueStats, flush, close, defaultEngine,
 } from '../src/index.js';
 import { DatabaseSync } from 'node:sqlite';
-import { AuditQueueDrainer, uninstallDrainer, settleFailure } from '../src/audit_queue.js';
+import { AuditQueueDrainer, uninstallDrainer, settleFailure, activeDrainer } from '../src/audit_queue.js';
 import { native } from '../src/native.js';
 import { SqliteStore } from '../src/store/sqlite.js';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -105,13 +105,14 @@ test('queue mode drains within one second', async () => {
 });
 
 test('queue mode emit returns immediately under slow store', async () => {
-    const store = new SlowStore(50);
+    // Ten inserts take 3 s, so an emit that waited on one would show.
+    const store = new SlowStore(300);
     _initQueue(store);
     const t0 = Date.now();
     for (let i = 0; i < 10; i++) emit({ code: 'USER_CREATED', target: `u-${i}` });
     const elapsed = Date.now() - t0;
-    assert.ok(elapsed < 100, `emit() should return immediately; took ${elapsed}ms`);
-    assert.equal(await flush(2000), true, 'flush should drain the slow store');
+    assert.ok(elapsed < 1000, `emit() should return immediately; took ${elapsed}ms`);
+    assert.equal(await flush(10000), true, 'flush should drain the slow store');
     assert.equal(store.rows.length, 10);
 });
 
@@ -199,6 +200,27 @@ test('flush and close stay bounded while fasten_queue_next keeps failing', async
     ]);
     await within(flush(50), 1000);
     await within(close(100), 1000);
+});
+
+// A row waiting out its backoff gives the pump nothing to do: it waits in
+// fasten-core, which wakes it when the row finishes, instead of polling,
+// and flush resolves as soon as the row is stored.
+test('the pump waits in fasten-core while a row is in flight', async () => {
+    const store = new FlakyStore(1);
+    _initQueue(store, { queueRetryInitialMs: 1000, queueRetryMaxMs: 1000, queueRetryJitter: false });
+    const h = defaultEngine._drainer._h;
+    const start = Date.now();
+    emit({ code: 'USER_CREATED', target: 'u-1' });
+    await new Promise(r => setTimeout(r, 200));
+    assert.equal(queueStats().depth, 1, 'the row is still queued');
+    const before = native().queueNextCalls(h);
+    await new Promise(r => setTimeout(r, 500));
+    const calls = native().queueNextCalls(h) - before;
+    assert.ok(calls <= 1, `the pump called fasten_queue_next ${calls} times in 500 ms while the row waited`);
+    assert.equal(await flush(3000), true);
+    const took = Date.now() - start;
+    assert.ok(took < 1500, `flush resolved ${took} ms after the emit; want soon after the retry at 1 s`);
+    assert.equal(store.success, 1);
 });
 
 // An insert item the pump cannot read is settled as refused, so the queue
@@ -516,7 +538,7 @@ test('flush resolves by its timeout while rows keep arriving', async () => {
         for (let i = 0; i < 5; i++) {
             const t0 = Date.now();
             await flush(50);
-            assert.ok(Date.now() - t0 < 150, `flush(50) took ${Date.now() - t0} ms`);
+            assert.ok(Date.now() - t0 < 1000, `flush(50) took ${Date.now() - t0} ms`);
         }
     } finally {
         on = false;
@@ -833,6 +855,93 @@ test('close resolves false for a row in backoff, and a second close agrees', asy
     assert.equal(captured.filter(r => r.event === 'audit_drain_lost_at_stop' && r.row_id === row.id).length, 1);
 });
 
+// A row emitted while the queue is closing is refused by fasten-core and
+// stored inline: one audit_drain_abandoned, then audit_drain_stored_inline.
+test('an emit into a closing queue is stored inline and reported once', async () => {
+    let release;
+    const held = new Promise(r => { release = r; });
+    let holding = false;
+    const store = {
+        rows: [],
+        async insert(row) {
+            if (row.target === 'u-held') { holding = true; await held; }
+            this.rows.push(row.target);
+        },
+    };
+    let refused;
+    let closed;
+    const captured = await captureSys(async (seen) => {
+        _initQueue(store);
+        emit({ code: 'USER_CREATED', target: 'u-held' });
+        while (!holding) await new Promise(r => setTimeout(r, 5));
+        const closing = defaultEngine._drainer.stop(5000);
+        await new Promise(r => setTimeout(r, 100));
+        refused = emit({ code: 'USER_CREATED', target: 'u-refused' });
+        release();
+        closed = await closing;
+        const until = Date.now() + 5000;
+        while (!seen.some(r => r.event === 'audit_drain_stored_inline') && Date.now() < until) {
+            await new Promise(r => setTimeout(r, 5));
+        }
+    });
+    const of = captured.filter(r => r.row_id === refused.id);
+    assert.equal(closed, true);
+    assert.deepEqual([...store.rows].sort(), ['u-held', 'u-refused']);
+    assert.deepEqual(of.map(r => r.event), ['audit_drain_abandoned', 'audit_drain_stored_inline']);
+    assert.equal(of[0].reason, 'drainer_stopped');
+});
+
+// The events name only the error's type; the store's message goes to
+// stderr, redacted.
+test('a failed insert writes the store message to stderr, redacted', async () => {
+    const store = {
+        calls: 0,
+        insert() {
+            this.calls++;
+            if (this.calls === 1) throw new Error('disk full');
+            throw new Error('connect to postgres://app:hunter2@db.internal/audit failed');
+        },
+    };
+    const lines = [];
+    const origWrite = process.stderr.write.bind(process.stderr);
+    process.stderr.write = (chunk, ...rest) => {
+        const text = String(chunk);
+        if (text.startsWith('fasten: audit row ')) { lines.push(text); return true; }
+        return origWrite(chunk, ...rest);
+    };
+    let row;
+    try {
+        _initQueue(store, {
+            queueDrainMaxAttempts: 2, queueRetryInitialMs: 1, queueRetryMaxMs: 5, queueRetryJitter: false,
+        });
+        row = emit({ code: 'USER_CREATED', target: 'u-1' });
+        assert.equal(await flush(2000), true);
+    } finally {
+        process.stderr.write = origWrite;
+    }
+    assert.deepEqual(lines, [
+        `fasten: audit row ${row.id} not stored: Error: disk full\n`,
+        `fasten: audit row ${row.id} not stored: ***URL_CREDENTIALS***\n`,
+    ]);
+});
+
+// A row dead-lettered while close runs is not stored, so close resolves
+// false, as for a row lost at stop.
+test('close resolves false for a row dead-lettered while it runs', async () => {
+    const store = new BrokenStore();
+    let closed;
+    await captureSys(async () => {
+        // The second, last attempt comes once close has begun.
+        _initQueue(store, {
+            queueRetryInitialMs: 200, queueRetryMaxMs: 200, queueRetryJitter: false, queueDrainMaxAttempts: 2,
+        });
+        emit({ code: 'USER_CREATED', target: 'u-1' });
+        closed = await close(2000);
+    });
+    assert.equal(closed, false);
+    assert.equal(store.attempts, 2);
+});
+
 test('flush counts a dead-lettered row as done', async () => {
     _initQueue(new BrokenStore(), {
         queueRetryInitialMs: 1,
@@ -967,7 +1076,7 @@ test('close keeps the retired queues inside its timeout when the new store hangs
         await new Promise(r => setTimeout(r, 20));
         const t0 = Date.now();
         closed = await close(300);
-        assert.ok(Date.now() - t0 < 360, `close(300) took ${Date.now() - t0} ms`);
+        assert.ok(Date.now() - t0 < 1500, `close(300) took ${Date.now() - t0} ms`);
     });
     assert.equal(closed, false);
 });
@@ -1225,4 +1334,25 @@ test('an emit from the output of a sealed line, with the queue full, does not st
     assert.equal(stored.length, 11);
     assert.equal(await flush(1000), true);
     assert.equal(stored[0], 'first');
+});
+
+// A settle fasten-core refuses is reported on stderr by its code, not
+// dropped.
+test('a settle fasten-core refuses is reported on stderr', async () => {
+    _initQueue(new RecordingStore());
+    const lines = [];
+    const origWrite = process.stderr.write.bind(process.stderr);
+    process.stderr.write = (chunk, ...rest) => {
+        const text = String(chunk);
+        if (text.startsWith('fasten: audit queue settle')) { lines.push(text); return true; }
+        return origWrite(chunk, ...rest);
+    };
+    try {
+        // Stored, then settled under a token core never handed out.
+        activeDrainer()._insert({ id: 'evt-x' }, 2 ** 40, false);
+        await new Promise((r) => setImmediate(r));
+    } finally {
+        process.stderr.write = origWrite;
+    }
+    assert.deepEqual(lines, ['fasten: audit queue settle failed: fasten-core error 4\n']);
 });

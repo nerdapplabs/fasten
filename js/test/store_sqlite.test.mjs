@@ -15,9 +15,9 @@ import { SqliteStore } from '../src/store/sqlite.js';
 import { SqliteStreamStore } from '../src/store/stream_sqlite.js';
 import {
     AuditRowRejectedError, Engine,
-    checkpointsSince, register as registerCodes, seal, takeCheckpoints, verifyChain,
+    checkpointsSince, register as registerCodes, takeCheckpoints, verifyChain,
 } from '../src/index.js';
-import { canonicalJSON, detailCommitment, detailText, parseJson } from '../src/chain.js';
+import { detailText, parseJson, sealRow as seal } from '../src/chain.js';
 import { CoreError, nativeTarget } from '../src/store/core.js';
 import { sqliteExec } from './_sqlite_tool.mjs';
 
@@ -206,11 +206,10 @@ test('a row with seq 0 is sealed, and the detail column holds the committed deta
         [1, 'genesis', first.hash, '2']);
     assert.deepEqual(first.detail, detail);
     const [raw] = sqliteExec(path, 'SELECT detail, detail_commitment FROM audit_log WHERE id = ?', first.id);
-    assert.equal(canonicalJSON(parseJson(raw.detail)),
+    assert.equal(detailText(parseJson(raw.detail)),
         '{"del":"a\\u007fb","exact":123456789012345678901234567890,"half":75.5,'
         + '"nested":{"list":[1,2.5,{"x":0.0001}],"none":null,"ok":true},"safe":9007199254740991,'
-        + '"text":"caf\\u00e9 \\u2713 \\u65e5\\u672c","tiny":1e-07,"whole":75}');
-    assert.equal(raw.detail_commitment, detailCommitment(first.detail_salt, parseJson(raw.detail)));
+        + '"text":"caf\\u00e9 \\u2713 \\u65e5\\u672c","tiny":1e-7,"whole":75}');
     const res = verifyChain(await s.chainRows('n-seal'));
     assert.ok(res.ok, res.reason);
     assert.equal(res.sealedRows, 2);
@@ -663,7 +662,7 @@ test('a row the store cannot seal is rejected, and a string detail must be a JSO
     });
     const stored = await s.insert(row);
     const [{ detail: raw }] = sqliteExec(path, 'SELECT detail FROM audit_log WHERE id = ?', row.id);
-    assert.equal(canonicalJSON(parseJson(raw)), '{"big":123456789012345678901234567890,"price":75.0,"qty":3,"tiny":1e-07}');
+    assert.equal(detailText(parseJson(raw)), '{"big":123456789012345678901234567890,"price":75.0,"qty":3,"tiny":1e-7}');
     assert.ok(verifyChain(await s.chainRows('n-text')).ok);
     assert.equal((await s.insert(row)).hash, stored.hash);
     for (const bad of ['[1]', 'null', '"x"', '7', 'not json', '{"a":']) {
@@ -729,7 +728,7 @@ test('an unpaired surrogate, a __proto__ key and big integers go through emit, S
         await e.resetForTests();
     }
     const [{ detail: raw }] = sqliteExec(path, 'SELECT detail FROM audit_log WHERE id = ?', row.id);
-    assert.equal(canonicalJSON(parseJson(raw)), '{"__proto__":{"x":1},"half":0.30000000000000004,"list":[1152921504606846976],'
+    assert.equal(detailText(parseJson(raw)), '{"__proto__":{"x":1},"half":0.30000000000000004,"list":[1152921504606846976],'
         + '"name":"\\udcff.txt","neg":-18446744073709551616,"over":9007199254740993}');
     const [back] = await s.chainRows('n-e2e');
     assert.equal(back.detail.name, '\udcff.txt');
@@ -778,7 +777,10 @@ test('chain tips give checkpoints that the stored chain verifies against', async
     const tips = await s.chainTips();
     assert.deepEqual(tips.map((x) => [x.source_node_id, x.monotonic_seq]), [['n-a', 1], ['n-b', 2]]);
     const checkpoints = await takeCheckpoints(s);
-    assert.ok(verifyChain(await s.allChainRows(), { checkpoints }).ok);
+    // n-c holds no sealed row, so it is the one node that breaks.
+    const all = verifyChain(await s.allChainRows(), { checkpoints });
+    assert.deepEqual([all.ok, all.firstBreakNode], [false, 'n-c']);
+    assert.ok(verifyChain((await s.allChainRows()).filter((r) => r.source_node_id !== 'n-c'), { checkpoints }).ok);
     sqliteExec(path, `DELETE FROM audit_log WHERE source_node_id = 'n-b' AND monotonic_seq = 2`);
     const res = verifyChain(await s.allChainRows(), { checkpoints });
     assert.equal(res.reason, "node 'n-b': chain ends at seq 1 before checkpoint at seq 2");

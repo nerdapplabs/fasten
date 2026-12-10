@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use crate::drainer::{
     error_type, sqlstate_rejects_row, sys_line, Drainer, DrainerConfig, DrainerHooks, LateStored, Offer, OnFull,
-    QueueStats, StopReport, StoredRow, SysLog,
+    QueueStats, RowFinished, StopReport, StoredRow, SysLog,
 };
 use crate::error::Error;
 use crate::row::Row;
@@ -145,9 +145,14 @@ pub struct Settle {
 
 impl Settle {
     /// The outcome recorded for a settle that could not be read: a store
-    /// error, so the drainer retries the row instead of waiting forever.
-    pub fn unreadable() -> Settle {
-        Settle { ok: false, error_type: Some("SettleUnreadable".into()), ..Settle::default() }
+    /// error, so the drainer retries the row instead of waiting forever,
+    /// or a rejection when `json` is an object that still says
+    /// `"rejected": true`, as the host meant.
+    pub fn unreadable(json: Option<&str>) -> Settle {
+        let rejected = json
+            .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+            .is_some_and(|v| v.get("rejected") == Some(&serde_json::Value::Bool(true)));
+        Settle { ok: false, error_type: Some("SettleUnreadable".into()), rejected, ..Settle::default() }
     }
 
     /// Whether retrying cannot store the row (spec §3).
@@ -344,6 +349,9 @@ struct Shared {
     m: Mutex<Inner>,
     cv: Condvar,
     pumping: AtomicBool,
+    /// A wake the pump has not had: the call waiting, or the next one,
+    /// returns `Timeout` once it has no item to hand out. Read under `m`.
+    woken: AtomicBool,
 }
 
 impl Shared {
@@ -353,6 +361,16 @@ impl Shared {
 
     fn push(&self, item: Item) {
         lock(&self.m).push(item);
+        self.cv.notify_all();
+    }
+
+    /// Get the pump out of [`Queue::next`]: something it waits on changed
+    /// without an item to hand it.
+    fn wake(&self) {
+        self.woken.store(true, Ordering::SeqCst);
+        // Taken so a pump between reading the flag and waiting gets the
+        // notify.
+        drop(lock(&self.m));
         self.cv.notify_all();
     }
 
@@ -561,6 +579,8 @@ impl Queue {
         let sys_log: SysLog = Arc::new(move |line: &str| sink.push(Item::Sys(line.to_owned())));
         let sink = Arc::clone(&shared);
         let on_late_stored: LateStored = Arc::new(move |id: &str| sink.recovered(id));
+        let sink = Arc::clone(&shared);
+        let on_finished: RowFinished = Arc::new(move || sink.wake());
         let (store, core, on_stored): (Box<dyn Store>, _, Option<StoredRow>) = match backing {
             Backing::Core { store, returns_rows } => {
                 if cfg.notify_stored && !returns_rows {
@@ -588,6 +608,7 @@ impl Queue {
             sys_log: Some(sys_log),
             on_stored,
             on_late_stored: Some(on_late_stored),
+            on_finished: Some(on_finished),
         });
         let q = Arc::new(Queue {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
@@ -649,16 +670,19 @@ impl Queue {
         }
         lock(&self.retiring).retain(|o| !Arc::ptr_eq(o, old));
         self.retiring_cv.notify_all();
-        self.shared.cv.notify_all();
+        self.shared.wake();
     }
 
+    /// Whether the calling thread may be the one the drainer waits on: the
+    /// pump thread, or any thread before one has called `next`, as the
+    /// caller may be the pump still to make its first call.
     fn on_pump_thread(&self) -> bool {
-        lock(&self.shared.m).pump == Some(thread::current().id())
+        lock(&self.shared.m).pump.is_none_or(|p| p == thread::current().id())
     }
 
     /// Queue `row_json`. A queue that is closing, or full in `block` mode
-    /// when called on the pump thread (which the drainer is waiting on),
-    /// refuses it: `audit_drain_abandoned`, then the row is stored inline
+    /// when called on the pump thread (which the drainer is waiting on) or
+    /// before any thread has called `next`, refuses it: `audit_drain_abandoned`, then the row is stored inline
     /// (`audit_drain_stored_inline` or `audit_sync_fallback_failed`), or in
     /// pull mode handed back for the caller to store and settle. A closed
     /// queue, or one another process opened, is `DrainerStopped`, with
@@ -747,6 +771,12 @@ impl Queue {
     /// time: a call while another is waiting is refused. `Closed` comes once
     /// the close has finished, every item is taken, every token is settled
     /// and the drain thread has exited; the id is gone from then on.
+    ///
+    /// `Timeout` comes early on a wake: a row finished, a flush returned
+    /// drained, a close finished, a replaced queue finished retiring, or
+    /// [`Queue::wake`]. A wake while no call waits ends the next call that
+    /// finds no item at once, so a pump that checks its own state before
+    /// each call can wait long.
     pub fn next(&self, timeout: Duration) -> Result<Item, Error> {
         struct Pumping<'a>(&'a AtomicBool);
         impl Drop for Pumping<'_> {
@@ -794,7 +824,7 @@ impl Queue {
                 break Item::Closed;
             }
             let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
+            if rem.is_zero() || shared.woken.swap(false, Ordering::SeqCst) {
                 break Item::Timeout;
             }
             let wait = if drained { rem.min(EXIT_POLL) } else { rem };
@@ -851,8 +881,8 @@ impl Queue {
     }
 
     /// Wait until the rows queued now, and those of a queue this one is
-    /// retiring, are handled. False at once in a process that did not open
-    /// the queue.
+    /// retiring, are handled, and wake the pump if they are. False at once
+    /// in a process that did not open the queue.
     pub fn flush(&self, timeout: Duration) -> bool {
         if !self.owned() {
             return false;
@@ -864,7 +894,18 @@ impl Queue {
         for old in retiring {
             drained &= old.flush(deadline.saturating_duration_since(Instant::now()));
         }
+        if drained {
+            self.shared.wake();
+        }
         drained
+    }
+
+    /// Wake the pump (see [`Queue::next`]). Does nothing in a process that
+    /// did not open the queue.
+    pub fn wake(&self) {
+        if self.owned() {
+            self.shared.wake();
+        }
     }
 
     /// All zero in a process that did not open the queue.
@@ -965,7 +1006,7 @@ impl Queue {
             }
         }
         lock(&self.shared.m).closed = true;
-        self.shared.cv.notify_all();
+        self.shared.wake();
         *lock(&self.state) = CloseState::Closed(report.clone());
         self.state_cv.notify_all();
         report

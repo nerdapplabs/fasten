@@ -177,14 +177,15 @@ describe('core engine', () => {
     });
 
     test('FASTEN_MAX_DETAIL_BYTES out of range keeps the default cap and never fails an emit', () => {
-        const { e } = engine();
         const detail = { note: 'x'.repeat(70_000) };
         for (const v of ['18446744073709551616', '99999999999999999999999', '-5', '0', '1e3', 'junk']) {
             process.env.FASTEN_MAX_DETAIL_BYTES = v;
+            const { e } = engine();
             assert.equal(e.emit({ code: 'CORE_SEEN', target: 'u', detail }).detail._max_detail_bytes, 65536, v);
             e.log.info('big', { blob: 'x'.repeat(70_000) });
         }
         process.env.FASTEN_MAX_DETAIL_BYTES = '18446744073709551615';
+        const { e } = engine();
         assert.equal(e.emit({ code: 'CORE_SEEN', target: 'u', detail }).detail.note.length, 70_000);
     });
 

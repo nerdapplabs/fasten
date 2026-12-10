@@ -19,11 +19,11 @@ func TestAllocateRetryReturnsTheStoredRow(t *testing.T) {
 	r.DetailSalt, r.DetailCommitment = "", ""
 	r.Detail = map[string]any{"k": "v"}
 
-	first, err := store.AllocateAndInsertOriginated(ctx, r)
+	first, err := store.AllocateAndInsertOriginated(ctx, r, nil)
 	if err != nil {
 		t.Fatalf("first insert: %v", err)
 	}
-	retry, err := store.AllocateAndInsertOriginated(ctx, r)
+	retry, err := store.AllocateAndInsertOriginated(ctx, r, nil)
 	if err != nil {
 		t.Fatalf("retry: %v", err)
 	}
@@ -52,7 +52,7 @@ func TestAllocateIgnoredInsertWithNoStoredRowFails(t *testing.T) {
 	r := makeRemoteChain(1, "svc", "node-1")[0]
 	r.MonotonicSeq, r.PrevHash, r.Hash, r.CanonicalFormID = 0, "", "", ""
 	r.DetailSalt, r.DetailCommitment = "", ""
-	_, err := store.AllocateAndInsertOriginated(context.Background(), r)
+	_, err := store.AllocateAndInsertOriginated(context.Background(), r, nil)
 	if err == nil || !strings.Contains(err.Error(), r.ID) {
 		t.Fatalf("got %v, want an ignored-insert error naming %s", err, r.ID)
 	}

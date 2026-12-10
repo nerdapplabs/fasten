@@ -640,9 +640,8 @@ def router(
         # 401s when isolation is on and the scope is unresolved/blank.
         tenant = _resolve_tenant(request)
 
-        # #5: the engine sets this when a store lacks §2.1 allocation, so rows
-        # go in unsealed. verify_chain SKIPS hashless rows, so without surfacing
-        # it here doctor reports verified=true over a fully unchained table.
+        # The engine sets this when a store lacks §2.1 allocation, so rows go
+        # in unsealed and the chain covers none of them.
         chain_unavailable = bool(
             getattr(_default_engine, "_audit_chain_unavailable", False))
 
@@ -714,10 +713,8 @@ def router(
             "breaks": None,
             "sealed_rows": None,
             "last_verified_at": None,
-            # #5: true when the store cannot chain (no §2.1 allocation), so
-            # rows are written unsealed. verify_chain SKIPS hashless rows, so
-            # "verified": true would otherwise be reported over a table that
-            # carries no tamper evidence at all.
+            # True when the store cannot chain (no §2.1 allocation), so rows
+            # are written unsealed and carry no tamper evidence.
             "chain_unavailable": chain_unavailable,
         }
         if s is not None and hasattr(s, "query"):
@@ -732,19 +729,18 @@ def router(
                     recent = s.query(source_node_id=node, limit=50)
                     recent.reverse()  # verify_chain requires oldest-first traversal
                 if recent:
+                    # The latest rows of a node that seals hold a sealed
+                    # row, so a sample with none is a break.
                     result = verify_chain(recent)
-                    # A sample with no sealed row checked nothing.
-                    sealed = result.sealed_rows
                     chain_block = {
                         # An unchained store can never be "verified".
-                        "verified": (False if chain_unavailable
-                                     else result.ok if sealed else None),
-                        "breaks": (None if chain_unavailable or not sealed
+                        "verified": False if chain_unavailable else result.ok,
+                        "breaks": (None if chain_unavailable
                                    else 0 if result.ok else 1),
-                        "sealed_rows": sealed,
+                        "sealed_rows": result.sealed_rows,
                         "first_break_at": result.first_break_at,
-                        "reason": result.reason if sealed else "no sealed rows in sample",
-                        "last_verified_at": canonical_now() if sealed else None,
+                        "reason": result.reason,
+                        "last_verified_at": canonical_now(),
                         "chain_unavailable": chain_unavailable,
                     }
                     # The sample is this node's chain, which can hold other

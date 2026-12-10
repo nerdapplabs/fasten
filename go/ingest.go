@@ -30,9 +30,8 @@ type IngestResult struct {
 //   - intact -> (the sealed rows, rejectedFromSeq=0, reason="")
 //   - broken -> (the sealed rows with MonotonicSeq < firstBreakAt, firstBreakAt, reason)
 //
-// Unsealed rows, which VerifyChain skips and replication does not insert, are
-// left out, and identical copies of a row on a node (a re-delivery, spec §4)
-// appear once.
+// Unsealed rows, which replication does not insert, are left out, and
+// identical copies of a row on a node (a re-delivery, spec §4) appear once.
 //
 // No I/O; the caller inserts the prefix and reports firstBreakAt as
 // RejectedFromSeq.
@@ -43,7 +42,8 @@ func verifiedPrefix(rows []Row) (prefix []Row, rejectedFromSeq int64, reason str
 		return sorted[i].MonotonicSeq < sorted[j].MonotonicSeq
 	})
 
-	res := VerifyChain(sorted)
+	// Partial: a batch can hold only rows below a node's first sealed row.
+	res := VerifyChainWithCheckpoints(sorted, nil, CheckpointOptions{Partial: true})
 	type copyKey struct{ id, node, hash string }
 	seen := map[copyKey]bool{}
 	for _, row := range sorted {

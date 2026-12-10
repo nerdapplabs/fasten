@@ -101,12 +101,15 @@ class AuditQueueDrainer {
 		retryJitter = true,
 		maxAttempts = 50,
 		replaces = null,
+		onInsertError = () => {},
 	}) {
 		this._store = store;
 		this._sysLog = sysLog;
+		this._onInsertError = onInsertError;
 		this._queued = 0; // rows put on the queue
 		this._finished = 0; // of those, rows stored, dead-lettered or lost
 		this._unstored = 0;
+		this._deadLettered = 0; // audit_drain_dead_letter events passed on
 		this._waits = 0; // flush and close calls not yet settled
 		this._inStore = false;
 		this._refd = false;
@@ -210,10 +213,17 @@ class AuditQueueDrainer {
 			if (settled) return;
 			settled = true;
 			if (pumped) this._inStore = false;
-			native().queueSettle(this._h, token, JSON.stringify(result));
+			this._settle(token, result);
 			this._ref();
 		};
-		const failed = (err) => settle(settleFailure(err));
+		const failed = (err) => {
+			settle(settleFailure(err));
+			try {
+				this._onInsertError(row, err);
+			} catch {
+				// Reporting must not fail the insert's settle.
+			}
+		};
 		try {
 			Promise.resolve(this._store.insert(row)).then(
 				() => settle({ ok: true }),
@@ -224,8 +234,19 @@ class AuditQueueDrainer {
 		}
 	}
 
+	// A settle fasten-core refuses is reported on stderr by its code.
+	_settle(token, result) {
+		const rc = native().queueSettle(this._h, token, JSON.stringify(result));
+		if (rc !== 0) {
+			process.stderr.write(
+				`fasten: audit queue settle failed: fasten-core error ${rc}\n`,
+			);
+		}
+	}
+
 	_event(line) {
 		const { level, event, shape: _s, timestamp: _t, ...fields } = line;
+		if (event === "audit_drain_dead_letter") this._deadLettered++;
 		for (const k of ["error", "last_error", "error_type"]) {
 			if (typeof fields[k] === "string") fields[k] = _type(fields[k]);
 		}

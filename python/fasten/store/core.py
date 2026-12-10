@@ -190,10 +190,13 @@ class CoreAuditStore(_CoreHandle):
     def _insert(self, row: AuditRow) -> AuditRow:
         return _row(json.loads(self._call("insert_returning", _row_json(row).encode())))
 
-    def allocate_and_insert_originated(self, row: AuditRow) -> AuditRow:
+    def allocate_and_insert_originated(
+        self, row: AuditRow, seal: Optional[Callable[[str, int], AuditRow]] = None,
+    ) -> AuditRow:
         """Number, seal and store a row this node originated, in one
         transaction (spec 2.1); returns it as stored. Any seq the row carries
-        is replaced. The same row again returns the stored one."""
+        is replaced. The same row again returns the stored one. fasten-core
+        seals the row inside the insert, so ``seal`` is not called."""
         return self._insert(dataclasses.replace(row, monotonic_seq=0))
 
     def insert_originated(self, row: AuditRow) -> None:

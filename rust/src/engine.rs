@@ -167,7 +167,7 @@ pub(crate) fn store_row(
     row: &crate::Row,
     output: Option<&crate::Output>,
 ) -> Result<crate::Row, Error> {
-    let stored = store.allocate_and_insert_originated(row)?;
+    let stored = store.allocate_and_insert_originated(row, &crate::Sealer::new(row))?;
     if !stored.hash.is_empty() {
         crate::EmitBuilder::write_audit_stdout(&stored, output);
     } else if row.monotonic_seq == 0 && store.seals() && !UNSEALED_REPORTED.swap(true, Ordering::Relaxed) {
@@ -287,6 +287,11 @@ type SharedStreams = Arc<Mutex<Option<Arc<Streams>>>>;
 pub struct Engine {
     pub(crate) config:  Mutex<Option<Config>>,
     queue:              Mutex<Option<Arc<Queue>>>,
+    /// The queues the active one replaced, directly or through the queue it
+    /// replaced, still in fasten-core's table at its install: fasten-core
+    /// retires them, and `close` counts the rows they dead-letter. Locked
+    /// after `queue`.
+    replaced:           Mutex<Vec<Arc<Queue>>>,
     purger:             Mutex<Option<Purger>>,
     env_stores:         Mutex<EnvStores>,
     /// Shared with the queue pumps: a pump writes to the streams current
@@ -306,6 +311,7 @@ impl Engine {
         Self {
             config:  Mutex::new(None),
             queue:   Mutex::new(None),
+            replaced: Mutex::new(Vec::new()),
             purger:  Mutex::new(None),
             env_stores: Mutex::new(EnvStores { audit: None, api: None, syslog: None, installs: 0 }),
             streams: OnceLock::new(),
@@ -583,7 +589,10 @@ impl Engine {
         let mut slot = self.queue.lock_or_recover();
         let q = Queue::open(backing, QueueConfig { drainer, notify_stored: false }, slot.clone())
             .map_err(|e| Error::InvalidConfig(format!("fasten: the audit queue did not start: {e}")))?;
-        *slot = Some(Arc::clone(&q));
+        let mut replaced = self.replaced.lock_or_recover();
+        replaced.retain(|r| fasten_core::queue::lookup(r.id()).is_ok());
+        replaced.extend(slot.replace(Arc::clone(&q)));
+        drop(replaced);
         let _ = pump.send((q, Arc::clone(self.streams()), self.swallowed()));
         Ok(())
     }
@@ -632,20 +641,28 @@ impl Engine {
         // Read first: the stores of an init that runs while this closes stay.
         let installs = self.env_stores.lock_or_recover().installs;
         let deadline = std::time::Instant::now() + timeout;
+        // A row dead-lettered from here on is not stored either. Counted
+        // over the queues read now, so an init meanwhile adds none.
+        let counted: Vec<Arc<Queue>> = {
+            let slot = self.queue.lock_or_recover();
+            slot.iter().cloned().chain(self.replaced.lock_or_recover().iter().cloned()).collect()
+        };
+        let unstored_of = |qs: &[Arc<Queue>]| qs.iter().map(|q| q.stats().unstored_total).sum::<usize>();
+        let unstored_before = unstored_of(&counted);
         let flushed = self.flush(timeout);
         self.stop_purger();
         self.stop_stream_purgers();
         let streams = self.streams().lock_or_recover().take();
         let written = streams.is_none_or(|s| s.close(deadline));
         let old = self.queue.lock_or_recover().take();
-        // Spec §10: close returns false when a row was lost at stop, also
-        // by a queue this one was retiring. Only this queue's own losses
-        // are a gap in the current store: a retired one's pump flags its
-        // own store.
+        // Spec §11: close returns false when a row was lost at stop, also
+        // by a queue this one was retiring, or dead-lettered while it ran.
+        // Only this queue's own losses are a gap in the current store: a
+        // retired one's pump flags its own store.
         let mut stored = true;
         if let Some(q) = old {
             let report = q.close(deadline.saturating_duration_since(std::time::Instant::now()));
-            stored = report.lost_row_ids.is_empty();
+            stored = report.lost_row_ids.is_empty() && unstored_of(&counted) == unstored_before;
             if q.stats().unstored_total > 0 {
                 self.swallowed().store(true, Ordering::Relaxed);
             }

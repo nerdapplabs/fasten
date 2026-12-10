@@ -186,6 +186,7 @@ struct DrainerInner {
     sys_log: Option<SysLog>,
     on_stored: Option<StoredRow>,
     on_late_stored: Option<LateStored>,
+    on_finished: Option<RowFinished>,
     /// FFI calls still using this drainer; see `begin_call`.
     calls: Mutex<usize>,
     calls_cv: Condvar,
@@ -237,6 +238,10 @@ pub type StoredRow = Arc<dyn Fn(&Row, &str) + Send + Sync>;
 /// thread, after [`Drainer::stop_within`] has returned.
 pub type LateStored = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// Called from the drain thread once a row counts as stored, dead-lettered
+/// or lost, after its events.
+pub type RowFinished = Arc<dyn Fn() + Send + Sync>;
+
 /// Why [`Drainer::offer_text`] did not queue a row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Offer {
@@ -253,6 +258,7 @@ pub struct DrainerHooks {
     pub sys_log: Option<SysLog>,
     pub on_stored: Option<StoredRow>,
     pub on_late_stored: Option<LateStored>,
+    pub on_finished: Option<RowFinished>,
 }
 
 // SAFETY: `Box<dyn Store>` is `Send` (Store trait requires `Send`).
@@ -307,6 +313,7 @@ impl Drainer {
             sys_log: hooks.sys_log,
             on_stored: hooks.on_stored,
             on_late_stored: hooks.on_late_stored,
+            on_finished: hooks.on_finished,
             calls: Mutex::new(0),
             calls_cv: Condvar::new(),
             in_flight: Mutex::new(None),
@@ -856,7 +863,7 @@ fn on_success(inner: &DrainerInner) {
     st.drained_total += 1;
     inner.slots.release();
     drop(st);
-    inner.flush_cv.notify_all();
+    row_finished(inner);
 }
 
 /// Records the failure and returns the backoff to sleep, the same one
@@ -926,7 +933,7 @@ fn on_dead_letter(inner: &DrainerInner, item: &Queued, attempts: usize, msg: &st
     st.in_backoff_until = None;
     inner.slots.release();
     drop(st);
-    inner.flush_cv.notify_all();
+    row_finished(inner);
 }
 
 /// Called holding the `detached` read guard, as [`on_dead_letter`] is.
@@ -944,7 +951,14 @@ fn on_lost_at_stop(inner: &DrainerInner, row: &Row, error_type: &str) {
     st.lost_ids.push(row.id.clone());
     inner.slots.release();
     drop(st);
+    row_finished(inner);
+}
+
+fn row_finished(inner: &DrainerInner) {
     inner.flush_cv.notify_all();
+    if let Some(hook) = &inner.on_finished {
+        hook();
+    }
 }
 
 fn compute_backoff_val(

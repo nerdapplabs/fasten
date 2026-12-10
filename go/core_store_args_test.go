@@ -77,7 +77,7 @@ func TestSources_RowsIsAnInt(t *testing.T) {
 	a := memSQLiteStore(t, "sources_int")
 	start := time.Now().UTC().Add(-time.Hour)
 	for i := int64(1); i <= 3; i++ {
-		if _, err := a.AllocateAndInsertOriginated(ctx, orderRow(i, start.Add(time.Duration(i)*time.Second), "svc", "n1")); err != nil {
+		if _, err := a.AllocateAndInsertOriginated(ctx, orderRow(i, start.Add(time.Duration(i)*time.Second), "svc", "n1"), nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -97,7 +97,7 @@ func TestListUnshippedOriginated_EmptyIdentityListsNothing(t *testing.T) {
 	ctx := context.Background()
 	a := memSQLiteStore(t, "unshipped_empty")
 	start := time.Now().UTC().Add(-time.Hour)
-	if _, err := a.AllocateAndInsertOriginated(ctx, orderRow(1, start, "svc", "n1")); err != nil {
+	if _, err := a.AllocateAndInsertOriginated(ctx, orderRow(1, start, "svc", "n1"), nil); err != nil {
 		t.Fatal(err)
 	}
 	ingested := orderRow(1, start, "svc", "n2")
@@ -121,7 +121,7 @@ func TestInsertOriginated_NilDetailResealsToItsHash(t *testing.T) {
 	a := memSQLiteStore(t, "nil_detail")
 	row := orderRow(1, time.Now().UTC(), "svc", "n1")
 	row.Detail = nil
-	if _, err := a.AllocateAndInsertOriginated(ctx, row); err != nil {
+	if _, err := a.AllocateAndInsertOriginated(ctx, row, nil); err != nil {
 		t.Fatal(err)
 	}
 	got, err := a.Query(ctx, Filter{})
@@ -129,7 +129,7 @@ func TestInsertOriginated_NilDetailResealsToItsHash(t *testing.T) {
 		t.Fatalf("Query: %d rows, %v", len(got), err)
 	}
 	stored := got[0]
-	resealed, err := Seal(stored.PrevHash, stored)
+	resealed, err := sealRow(stored.PrevHash, stored)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +156,7 @@ func TestCStringArguments_RefuseNUL(t *testing.T) {
 	}
 
 	a := memSQLiteStore(t, "nul_args")
-	if _, err := a.AllocateAndInsertOriginated(ctx, orderRow(1, time.Now().UTC(), "svc", "n1")); err != nil {
+	if _, err := a.AllocateAndInsertOriginated(ctx, orderRow(1, time.Now().UTC(), "svc", "n1"), nil); err != nil {
 		t.Fatal(err)
 	}
 	if rows, err := a.Search(ctx, "\x00nomatch", "2000-01-01T00:00:00Z", "", "", 10); err != nil || len(rows) != 0 {
@@ -165,7 +165,7 @@ func TestCStringArguments_RefuseNUL(t *testing.T) {
 	if rows, err := a.ChainTail(ctx, "n1\x00x", 10); err == nil {
 		t.Errorf("ChainTail took a NUL: %d rows", len(rows))
 	}
-	if _, err := Seal("genesis\x00x", orderRow(2, time.Now().UTC(), "svc", "n1")); err == nil {
+	if _, err := sealRow("genesis\x00x", orderRow(2, time.Now().UTC(), "svc", "n1")); err == nil {
 		t.Error("Seal took a NUL in prevHash")
 	}
 

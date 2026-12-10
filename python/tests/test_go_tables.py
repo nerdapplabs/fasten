@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 import pytest
 
 from fasten.attrs import AuditRow
-from fasten.chain import seal, verify_chain
+from fasten.chain import _seal as seal, verify_chain
 from fasten.context import mint_id
 from fasten.store.sqlite import SQLiteStore
 from ._sqlite_tool import sqlite_exec, sqlite_script

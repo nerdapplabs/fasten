@@ -127,8 +127,8 @@ impl Checkpoint {
 pub struct CheckpointOptions {
     /// The rows are a page, one node or a sample rather than the whole
     /// chain: a checkpoint below a node's oldest row or above its newest, or
-    /// for a node with no rows, is then skipped. Only a whole-chain verify
-    /// detects a cut-off tail.
+    /// for a node with no rows, is then skipped, as is a node with no sealed
+    /// row. Only a whole-chain verify detects a cut-off tail.
     pub partial: bool,
 }
 

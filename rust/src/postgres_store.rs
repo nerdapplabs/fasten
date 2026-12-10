@@ -506,7 +506,6 @@ mod tests {
     // A retried row comes back as it was stored, not sealed again.
     #[test]
     fn test_retry_returns_the_stored_seal() {
-        use crate::AuditStore;
         let Some(dsn) = dsn() else { return };
         let store = fresh_store(&dsn, "fasten_pg_chain_retry");
         let node = uniq("node");
@@ -524,7 +523,6 @@ mod tests {
     // Another row under a stored id is refused, not handed that row's seal.
     #[test]
     fn test_a_different_row_at_a_stored_id_is_refused() {
-        use crate::AuditStore;
         let Some(dsn) = dsn() else { return };
         let store = fresh_store(&dsn, "fasten_pg_chain_differs");
         let node = uniq("node");
@@ -558,7 +556,6 @@ mod tests {
     // stored row again is accepted.
     #[test]
     fn test_a_different_row_at_a_taken_seq_is_refused() {
-        use crate::AuditStore;
         let Some(dsn) = dsn() else { return };
         let store = fresh_store(&dsn, "fasten_pg_chain_seq_taken");
         let node = uniq("node");
@@ -646,7 +643,6 @@ mod tests {
     /// Go's rows on node-1 and a Python row with numeric detail, then a row
     /// of ours: it takes the next seq and links to the Go tip.
     fn assert_extends_other_sdks(dsn: &str, store: &PostgresStore, table: &str, ts_cast: &str) {
-        use crate::AuditStore;
         let mut c = pg::Client::connect(dsn, pg::NoTls).expect("connect");
         let go = vector_rows("go-sealed-form2.json", None);
         assert_eq!(go.len(), 2);
@@ -728,7 +724,6 @@ mod tests {
     // the row and the column, not a panic.
     #[test]
     fn test_unreadable_rows_are_read_errors() {
-        use crate::AuditStore;
         let Some(dsn) = dsn() else { return };
         let table = "fasten_pg_chain_unreadable";
         let store = fresh_store(&dsn, table);

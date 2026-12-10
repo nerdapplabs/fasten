@@ -8,13 +8,11 @@ import {
 	bigintReviver,
 	ChainError,
 	CURRENT_CANONICAL_FORM_ID,
-	canonicalJSON,
-	detailCommitment,
 	detailText,
 	GENESIS,
 	JsonNumber,
 	parseJson,
-	seal,
+	sealRow,
 	toChainRow,
 	verifyChain,
 } from "./chain.js";
@@ -331,9 +329,7 @@ export {
 	Checkpoint,
 	CoreError,
 	CURRENT_CANONICAL_FORM_ID,
-	canonicalJSON,
 	checkpointsSince,
-	detailCommitment,
 	FileCheckpointSink,
 	GENESIS,
 	HttpCheckpointSink,
@@ -342,7 +338,6 @@ export {
 	PartialLastLineError,
 	parseJson,
 	publishCheckpoints,
-	seal,
 	takeCheckpoints,
 	toChainRow,
 	verifyChain,
@@ -666,6 +661,7 @@ export class Engine {
 			this._installDrainer({
 				store: { insert: (row) => this._storeRow(store, row) },
 				sysLog: (l, e, f) => this._drainerSysLog(l, e, f),
+				onInsertError: (row, err) => this._warnInsertError(row, err),
 				capacity: opts.queueCapacity || 100,
 				retryInitialMs: opts.queueRetryInitialMs ?? 100,
 				retryMaxMs: opts.queueRetryMaxMs ?? 60_000,
@@ -824,7 +820,13 @@ export class Engine {
 			}
 			return out;
 		};
-		const p = store.insert(row);
+		// A store that seals is handed a seal bound to this row: fasten-core
+		// seals it at the seq the store allocated, after the tip it read.
+		// A copy, so a store that edits `row` cannot change what is sealed.
+		const bound = structuredClone(row);
+		const seal = (prevHash, monotonicSeq) =>
+			sealRow(prevHash, { ...bound, monotonic_seq: monotonicSeq });
+		const p = store.insert(row, seal);
 		return typeof p?.then === "function" ? p.then(done) : done(p);
 	}
 
@@ -1139,6 +1141,10 @@ export class Engine {
 		const left = () => Math.max(0, deadline - Date.now());
 		let ok = [true];
 		if (this._drainer || this._retiring.size > 0) {
+			// A row dead-lettered from here on is not stored either (spec §11).
+			const queues = [this._drainer, ...this._retiring].filter(Boolean);
+			const dead = () => queues.reduce((n, d) => n + d._deadLettered, 0);
+			const deadBefore = dead();
 			await this.flush(timeoutMs / 2);
 			// A queue a re-init is retiring is closed within this timeout too,
 			// first: fasten-core reports what it lost from the queue that
@@ -1152,6 +1158,7 @@ export class Engine {
 				retiring.map((d) => this._stopRetired(d, left() - reserve)),
 			);
 			ok.push(await this._uninstallDrainer(left()));
+			ok.push(dead() === deadBefore);
 		}
 		const settled = await this._settleStreams(left());
 		// Retention would go on purging and redacting stores closed here.
@@ -1275,6 +1282,7 @@ export class Engine {
 		const retirer = new AuditQueueDrainer({
 			store: old._store,
 			sysLog: old._sysLog,
+			onInsertError: old._onInsertError,
 			replaces: old,
 		});
 		this._retire(retirer);
@@ -1293,6 +1301,20 @@ export class Engine {
 		return drainer
 			.stop(timeoutMs)
 			.finally(() => this._retiring.delete(drainer));
+	}
+
+	// A failed store insert on stderr, redacted: its events name only the
+	// error's type, and the message says what went wrong.
+	_warnInsertError(row, err) {
+		const text = `${errorType(err)}: ${err?.message ?? String(err)}`;
+		const redacted = JSON.parse(
+			redactText(JSON.stringify({ error: text }), this._redactSettings().sys),
+		);
+		const msg =
+			typeof redacted.error === "string"
+				? redacted.error
+				: JSON.stringify(redacted);
+		process.stderr.write(`fasten: audit row ${row.id} not stored: ${msg}\n`);
 	}
 
 	// The fasten_redact_opts options of the current init, or before init()
@@ -1628,10 +1650,7 @@ export default {
 	CURRENT_CANONICAL_FORM_ID,
 	GENESIS,
 	JsonNumber,
-	canonicalJSON,
-	detailCommitment,
 	parseJson,
-	seal,
 	toChainRow,
 	verifyChain,
 	Checkpoint,

@@ -42,12 +42,24 @@ class AuditRepository(Protocol):
         """Insert a row this node ORIGINATED (origin_id == id)."""
         ...
 
-    def allocate_and_insert_originated(self, row: AuditRow) -> AuditRow:
+    def allocate_and_insert_originated(
+        self, row: AuditRow, seal: Callable[[str, int], AuditRow] | None = None,
+    ) -> AuditRow:
         """Allocate monotonic_seq + prev_hash and insert atomically (spec §2.1).
 
         Returns the sealed row. Implementations must serialise concurrent
         allocations for the same source_node_id, so that N writers on one node
         produce ONE verifiable chain rather than N rows claiming seq 1.
+
+        A store of your own seals with ``seal``, which the engine binds to
+        ``row``: in one transaction it takes a lock per source_node_id that
+        every writer on the node shares, returns the stored row when
+        ``row.id`` is already stored, reads the node's highest monotonic_seq
+        (counting unsealed rows) and the hash of its last sealed row
+        ("genesis" when there is none), calls ``seal(prev_hash, highest + 1)``,
+        which fasten-core seals, stores the row it returns and returns that
+        row. ``seal`` seals only ``row``, so a store cannot mint a hash over
+        content of its own.
         """
         ...
 
@@ -164,9 +176,10 @@ def verified_prefix(
       so the verified portion can be inserted while the break and everything
       after it is rejected.
 
-    Unsealed rows, which verify_chain skips and replication does not insert,
-    are left out, and identical copies of a row on a node (a re-delivery,
-    spec §4) appear once.
+    Unsealed rows, which replication does not insert, are left out, and
+    identical copies of a row on a node (a re-delivery, spec §4) appear once.
+    The batch is verified as partial, since it may hold only rows below a
+    node's first sealed row.
 
     A row core cannot read at all (a field of the wrong type, a negative seq)
     is a break at its seq like any other, so one bad row from a peer does not
@@ -195,7 +208,7 @@ def _verify_readable(rows: list[AuditRow]) -> ChainVerifyResult:
     """verify_chain over rows sorted by seq, with the first row core cannot
     read reported as the break unless the rows below it break first."""
     try:
-        return verify_chain(rows)
+        return verify_chain(rows, partial=True)
     except ChainInputError as e:
         refused = e
     for i, row in enumerate(rows):

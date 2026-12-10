@@ -14,7 +14,7 @@ import pytest
 
 from fasten.attrs import AuditRow
 from fasten.canonical_ts import parse_canonical
-from fasten.chain import seal, verify_chain
+from fasten.chain import _seal as seal, verify_chain
 from fasten.checkpoints import (
     Checkpoint,
     FileCheckpointSink,

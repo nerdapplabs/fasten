@@ -14,6 +14,7 @@ Engine. Construct more when one process needs separate configurations:
 from __future__ import annotations
 
 import atexit
+import copy
 import dataclasses
 import json
 import logging
@@ -28,7 +29,7 @@ from typing import Any, Callable, Optional
 from . import core_ffi as _ffi
 from .attrs import AuditRow
 from .canonical_ts import canonical_now
-from .chain import ChainInputError, ChainVerifyResult, seal, verify_chain
+from .chain import ChainInputError, ChainVerifyResult, _seal, verify_chain
 from .codes import Severity, meta_of
 from .context import current_request_id
 from .errors import describe_error
@@ -42,7 +43,6 @@ __all__ = [
     "Engine",
     "FastenConfig",
     "verify_chain",
-    "seal",
 ]
 
 
@@ -240,9 +240,9 @@ class _Queue:
 
 _LOST_LINE_REPORT_INTERVAL_S = 60.0
 
-# The longest the pump waits in fasten_queue_next before looking again; core
-# wakes it for every item.
-_PUMP_WAIT_MS = 1000
+# How long the pump waits in fasten_queue_next. Core returns early for every
+# item and as each row finishes (spec drainer-conformance §11, Wakes).
+_PUMP_WAIT_MS = 60_000
 
 # How long the pump waits after a failure before it takes again, and how
 # often it logs a run of failures.
@@ -816,9 +816,10 @@ class Engine:
         if token is None:
             return row
         # Refused while closing: core sent the abandoned event, and the
-        # settle sends the one for how the inline store went.
+        # settle sends the one for how the inline store went. Settled before
+        # the sealed line is written (spec §11).
         try:
-            sealed = self._allocate_and_store(row, q.store, self._stdout)
+            sealed = self._allocate_and_store(row, q.store, None)
         except Exception as e:  # noqa: BLE001
             with q.lock:
                 q.failed_inline += 1
@@ -826,6 +827,7 @@ class Engine:
             self._settle(q, token, _settle_failure(e))
             return row
         self._settle(q, token, {"ok": True})
+        self._write_sealed(sealed, self._stdout)
         return sealed
 
     def _build_row(self, code: str, *, target: str, actor: str, actor_kind: str,
@@ -880,25 +882,25 @@ class Engine:
         if q is None:
             return all(x.finished.wait(max(0.0, deadline - time.monotonic())) for x in others)
         # Covers the queues it replaced.
-        drained = self._flush_queue(q, timeout)
-        if drained:
-            self._await_events(q, deadline)
-        return drained
+        return self._flush_queue(q, timeout) and self._await_events(q, deadline)
 
-    def _await_events(self, q: _Queue, deadline: float) -> None:
+    def _await_events(self, q: _Queue, deadline: float) -> bool:
         """Wait, until ``deadline``, for the events of the rows stored or
-        unstored so far, such as a recovery, to be written. Core queues each
-        before it counts the row. They are taken here only while the pump
-        is held up in a store call: taken beside the pump, they could be
-        written out of order."""
+        unstored so far, such as a recovery, and their sealed lines to be
+        written. Core queues each event before it counts the row. They are
+        taken here only while the pump is held up in a store call: taken
+        beside the pump, they could be written out of order. False if the
+        deadline passed first."""
         done = self._done_count(q)
         if done is None or threading.current_thread() is q.pump:
-            return
+            return True
         while True:
             left = deadline - time.monotonic()
             with q.lock:
-                if left <= 0 or ((q.done or q.empty_done >= done) and q.reporting == 0):
-                    return
+                if (q.done or q.empty_done >= done) and q.reporting == 0:
+                    return True
+                if left <= 0:
+                    return False
             if q.insert_lock.locked():
                 item = self._take(q, 0, lock_timeout=0)
                 if item is not None and item["kind"] not in ("timeout", "closed"):
@@ -1153,15 +1155,15 @@ class Engine:
             return row
 
     def _allocate_and_store(self, row: AuditRow, store: Any, stdout: Any) -> AuditRow:
-        """Insert through the store's allocating method and write the sealed
-        row to stdout. Stores without allocate_and_insert_originated get a
-        plain insert, unsealed."""
+        """Insert through the store's allocating method, handing it a seal
+        callable bound to ``row``, and write the sealed row to stdout.
+        Stores without allocate_and_insert_originated get a plain insert,
+        unsealed."""
         allocate = getattr(store, "allocate_and_insert_originated", None)
         if not callable(allocate):
-            # This store predates spec §2.1, so rows go in UNSEALED: no seq, no
-            # hash. verify_chain SKIPS hashless rows, so /audit/doctor would
-            # otherwise report verified=true over a completely unchained table.
-            # Say it once, loudly, and set the degrade flag.
+            # This store does not allocate (spec §2.1), so rows go in
+            # unsealed: no seq, no hash, and none of them is covered by the
+            # chain. Say it once, loudly, and set the degrade flag.
             if not self._unchained_store_logged:
                 self._unchained_store_logged = True
                 self._audit_chain_unavailable = True
@@ -1172,7 +1174,14 @@ class Engine:
                 })
             store.insert(row)
             return row
-        sealed = allocate(row)
+        # A copy taken before the store sees the row, so a store that changes
+        # it, its detail included, cannot have the change sealed.
+        own = copy.deepcopy(row)
+
+        def seal(prev_hash: str, monotonic_seq: int) -> AuditRow:
+            return _seal(prev_hash, dataclasses.replace(own, monotonic_seq=monotonic_seq))
+
+        sealed = allocate(row, seal)
         self._write_sealed(sealed, stdout)
         return sealed
 
@@ -1290,10 +1299,12 @@ class Engine:
                     if item is None:
                         continue
                     if item["kind"] == "timeout":
-                        # Each empty take notes the rows whose events are all
-                        # taken, which a flush waits on, so they come often
-                        # after an item and rarely when idle.
-                        wait_ms = min(_PUMP_WAIT_MS, max(1, wait_ms * 2))
+                        # An empty take notes the rows whose events are all
+                        # taken, counted before it began, which a flush waits
+                        # on: after a row finished during the take, one more
+                        # notes that row too.
+                        settled = self._done_count(q) == q.empty_done
+                        wait_ms = _PUMP_WAIT_MS if settled else 0
                         continue
                     wait_ms = 0
                     if item["kind"] == "closed":
@@ -1378,20 +1389,20 @@ class Engine:
                                       describe_error(e, q.redactor))
             self._settle(q, token, _settle_failure(e))
             return
-        # After the lock: the output may block, or fork.
-        self._write_sealed(sealed, q.stdout)
+        # Settled first: until then the row holds its queue slot, and an
+        # output that emits would wait for it (spec §11). After the lock:
+        # the output may block, or fork.
         self._settle(q, token, {"ok": True})
+        self._write_sealed(sealed, q.stdout)
 
     def _settle(self, q: _Queue, token: int, result: dict[str, Any]) -> None:
         try:
             _ffi.queue_settle(q.id, token, result)
         except RuntimeError as e:
+            # Core settles a token whose result it cannot read, keeping
+            # "rejected", so there is nothing to settle again.
             self._stdlib_logger.error("audit queue settle failed: %s",
                                       describe_error(e, q.redactor))
-            # The drainer waits for this settle, so a field core refuses
-            # must not leave it unsettled.
-            if getattr(e, "rc", None) == _ffi.ERR_BAD_JSON and set(result) - {"ok", "rejected"}:
-                self._settle(q, token, {"ok": False, "rejected": bool(result.get("rejected"))})
 
     def _pump_sys(self, q: _Queue, line: dict[str, Any], background: bool) -> None:
         """Write one of the queue's sys events (spec §4) to its transport.

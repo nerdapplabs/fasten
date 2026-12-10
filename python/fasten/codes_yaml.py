@@ -89,17 +89,40 @@ def _yaml_loader() -> Any:
     return yaml
 
 
-def _jsonable(value: Any) -> Any:
-    """A parsed yaml value as JSON: keys as text, and a value JSON has no
-    type for (a date, bytes) as an object, so core refuses it naming the
+class _Pairs(list):
+    """A yaml mapping as its (key, value) pairs in file order, a key given
+    twice included, so fasten-core refuses the repeat instead of a dict
+    keeping only its last value. A merge key stays "<<" for core to
+    expand."""
+
+
+def _yaml_pairs_loader(yaml: Any) -> Any:
+    class Loader(yaml.SafeLoader):
+        pass
+
+    def mapping(loader: Any, node: Any) -> Any:
+        out = _Pairs()
+        yield out
+        for k, v in node.value:
+            merge = k.tag == "tag:yaml.org,2002:merge"
+            key = "<<" if merge else loader.construct_object(k, deep=True)
+            out.append((key, loader.construct_object(v, deep=True)))
+
+    Loader.add_constructor("tag:yaml.org,2002:map", mapping)
+    return Loader
+
+
+def _json(value: Any) -> str:
+    """A parsed yaml value as JSON text: keys as text, and a value JSON has
+    no type for (a date, bytes) as an object, so core refuses it naming the
     file, code and field."""
-    if isinstance(value, dict):
-        return {str(k): _jsonable(v) for k, v in value.items()}
+    if isinstance(value, _Pairs):
+        return "{" + ",".join(f"{json.dumps(str(k))}:{_json(v)}" for k, v in value) + "}"
     if isinstance(value, (list, tuple)):
-        return [_jsonable(v) for v in value]
+        return "[" + ",".join(_json(v) for v in value) + "]"
     if value is None or isinstance(value, (str, bool, int, float)):
-        return value
-    return {}
+        return json.dumps(value, allow_nan=False)
+    return "{}"
 
 
 def _parse(path: Path) -> str:
@@ -108,11 +131,11 @@ def _parse(path: Path) -> str:
     yaml = _yaml_loader()
     text = path.read_text()
     try:
-        doc = yaml.safe_load(text)
+        doc = yaml.load(text, Loader=_yaml_pairs_loader(yaml))  # noqa: S506  # a SafeLoader
     except yaml.YAMLError as e:
         raise AuditCatalogError(f"{path}: yaml parse error: {e}") from e
     try:
-        return json.dumps(_jsonable(doc), allow_nan=False)
+        return _json(doc)
     except ValueError as e:
         raise AuditCatalogError(f"{path}: {e}") from None
 

@@ -319,7 +319,174 @@ pub struct Outcome {
     pub removed:  Vec<String>,
 }
 
+/// `v` with every YAML merge key expanded, as YAML 1.1 has it: a `"<<"`
+/// member holds a mapping or a list of mappings whose members the mapping
+/// takes where it has no member of that name, earlier mappings in a list
+/// winning over later ones. A merged mapping's own merge keys expand first.
+/// `at` names `v` in error messages.
+fn expand_merges(source: &str, at: &str, v: Value) -> Result<Value, Error> {
+    let child = |key: &str| if at.is_empty() { key.to_owned() } else { format!("{at}.{key}") };
+    match v {
+        Value::Array(items) => Ok(Value::Array(
+            items
+                .into_iter()
+                .enumerate()
+                .map(|(i, item)| expand_merges(source, &child(&i.to_string()), item))
+                .collect::<Result<_, _>>()?,
+        )),
+        Value::Object(mut obj) => {
+            let merged = obj.remove("<<");
+            let mut out = serde_json::Map::with_capacity(obj.len());
+            for (key, value) in obj {
+                let value = expand_merges(source, &child(&key), value)?;
+                out.insert(key, value);
+            }
+            let from = match merged {
+                None => Vec::new(),
+                Some(Value::Object(m)) => vec![Value::Object(m)],
+                Some(Value::Array(list)) if list.iter().all(Value::is_object) => list,
+                Some(other) => {
+                    let place = if at.is_empty() { "top-level" } else { at };
+                    let got = match &other {
+                        Value::Array(list) => {
+                            let item = list.iter().find(|v| !v.is_object()).map_or("null", json_type);
+                            format!("a list with a {item} item")
+                        }
+                        v => json_type(v).to_owned(),
+                    };
+                    return Err(Error::CatalogDoc(format!(
+                        "{source}: {place}: merge key '<<' must be a mapping or a list of mappings, got {got}"
+                    )));
+                }
+            };
+            for m in from {
+                if let Value::Object(m) = expand_merges(source, &child("<<"), m)? {
+                    for (key, value) in m {
+                        out.entry(key).or_insert(value);
+                    }
+                }
+            }
+            Ok(Value::Object(out))
+        }
+        other => Ok(other),
+    }
+}
+
+/// A mapping key seen twice while reading a document: the keys leading to
+/// the mapping, and the key.
+struct Repeated {
+    path: Vec<String>,
+    key:  String,
+}
+
+/// Reads a JSON value as `serde_json` does, but records the first mapping
+/// that names a key twice instead of keeping its last value.
+struct NoRepeats<'a> {
+    path:     Vec<String>,
+    repeated: &'a std::cell::RefCell<Option<Repeated>>,
+}
+
+impl NoRepeats<'_> {
+    fn child(&self, key: String) -> Self {
+        let mut path = self.path.clone();
+        path.push(key);
+        NoRepeats { path, repeated: self.repeated }
+    }
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for NoRepeats<'_> {
+    type Value = Value;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for NoRepeats<'_> {
+    type Value = Value;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> { Ok(Value::Bool(v)) }
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> { Ok(Value::from(v)) }
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> { Ok(Value::from(v)) }
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> { Ok(Value::from(v)) }
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> { Ok(Value::String(v.to_owned())) }
+    fn visit_string<E>(self, v: String) -> Result<Value, E> { Ok(Value::String(v)) }
+    fn visit_unit<E>(self) -> Result<Value, E> { Ok(Value::Null) }
+    fn visit_none<E>(self) -> Result<Value, E> { Ok(Value::Null) }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element_seed(self.child(items.len().to_string()))? {
+            items.push(item);
+        }
+        Ok(Value::Array(items))
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut obj = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let value = map.next_value_seed(self.child(key.clone()))?;
+            if obj.contains_key(&key) {
+                *self.repeated.borrow_mut() = Some(Repeated { path: self.path.clone(), key });
+                return Err(serde::de::Error::custom("a key appears twice"));
+            }
+            obj.insert(key, value);
+        }
+        Ok(Value::Object(obj))
+    }
+}
+
+/// `text` as JSON, or the first mapping in it that names a key twice.
+fn read_no_repeats(text: &str) -> Result<Value, Result<Repeated, Error>> {
+    use serde::de::DeserializeSeed;
+    let repeated = std::cell::RefCell::new(None);
+    let mut de = serde_json::Deserializer::from_str(text);
+    let read = NoRepeats { path: Vec::new(), repeated: &repeated }
+        .deserialize(&mut de)
+        .and_then(|v| de.end().map(|()| v));
+    read.map_err(|e| repeated.into_inner().ok_or_else(|| Error::from(e)))
+}
+
+fn repeated_key(source: &str, path: &[String], key: &str) -> Error {
+    let place = if path.is_empty() { "top-level".to_owned() } else { path.join(".") };
+    let what = if path == ["codes"] { "code" } else { "key" };
+    Error::CatalogDoc(format!("{source}: {place}: {what} '{key}' appears twice"))
+}
+
+/// A catalog document's JSON text as the value [`Registry::load_doc`]
+/// takes. A mapping that names a key twice, which a JSON object read would
+/// keep only the last of, is `Error::CatalogDoc` naming the key and where it
+/// is, as `x.codes.yaml: codes: code 'X_A' appears twice`.
+pub fn read_doc(source: &str, text: &str) -> Result<Value, Error> {
+    read_no_repeats(text).map_err(|r| match r {
+        Ok(Repeated { path, key }) => repeated_key(source, &path, &key),
+        Err(e) => e,
+    })
+}
+
+/// `fasten_catalog_reload`'s JSON text, `[{"source": ..., "doc": ...}]`, as
+/// the `(source, document)` pairs [`Registry::reload`] takes, each document
+/// read as [`read_doc`] reads it.
+pub fn read_reload_docs(text: &str) -> Result<Vec<(String, Value)>, Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Doc {
+        source: String,
+        doc:    Value,
+    }
+    let docs: Vec<Doc> = serde_json::from_str(text)?;
+    if let Err(Ok(Repeated { path, key })) = read_no_repeats(text) {
+        let doc = path.first().and_then(|i| i.parse::<usize>().ok()).and_then(|i| docs.get(i));
+        return Err(match (doc, path.get(1).map(String::as_str)) {
+            (Some(d), Some("doc")) => repeated_key(&d.source, &path[2..], &key),
+            _ => repeated_key("reload", &path, &key),
+        });
+    }
+    Ok(docs.into_iter().map(|d| (d.source, d.doc)).collect())
+}
+
 /// A catalog document: a JSON object, as an SDK parses a codes yaml file.
+/// YAML merge keys (`"<<"`) are expanded at every level first (see
+/// [`expand_merges`]), so a member a merge supplies counts once.
 ///
 /// - `domain`: required, a non-empty string
 /// - `emitter`: optional string, the default for each entry (default `""`)
@@ -332,6 +499,7 @@ pub struct Outcome {
 /// `"medium"`, the bools `false` and `detail_passthrough_keys` `[]`. `id` is always the key. The codes are
 /// then checked as [`check_codes`] checks them for the file's domain.
 fn parse_doc(source: &str, doc: &Value) -> Result<(BTreeMap<String, Meta>, Vec<Warning>), Error> {
+    let doc = &expand_merges(source, "", doc.clone())?;
     let empty = serde_json::Map::new();
     let doc = match doc {
         Value::Null => &empty,

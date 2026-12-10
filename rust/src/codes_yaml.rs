@@ -27,8 +27,11 @@ static LOADED_PATHS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 fn read_doc(path: &Path) -> Result<(String, serde_json::Value), Error> {
     let text = fs::read_to_string(path)
         .map_err(|e| Error::YamlInvalid(format!("reading {}: {e}", path.display())))?;
-    let doc = serde_yaml::from_str(&text)
-        .map_err(|e| Error::YamlInvalid(format!("parsing {}: {e}", path.display())))?;
+    let parsing = |e: serde_yaml::Error| Error::YamlInvalid(format!("parsing {}: {e}", path.display()));
+    // A serde_yaml mapping refuses a key given twice, a code or a `<<`,
+    // which a JSON object read keeps only the last of.
+    serde_yaml::from_str::<serde_yaml::Value>(&text).map_err(parsing)?;
+    let doc = serde_yaml::from_str(&text).map_err(parsing)?;
     Ok((path.display().to_string(), doc))
 }
 
@@ -200,6 +203,48 @@ codes:
         load(f.path()).expect("load");
         let m = super::super::meta_of("USER_B").unwrap();
         assert_eq!(m.detail_passthrough_keys, vec!["tenant".to_string(), "region".to_string()]);
+    }
+
+    /// A merge key takes the aliased defaults, and the entry's own fields win.
+    #[test]
+    fn load_merge_key() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_yaml_state();
+        let f = write_yaml(
+            "domain: billing\ndefaults: &defaults\n  severity: warn\n  category: billing\ncodes:\n  \
+             BILLING_CHARGED:\n    <<: *defaults\n    action: charged\n  \
+             BILLING_REFUNDED:\n    <<: *defaults\n    severity: error\n",
+        );
+        load(f.path()).expect("load");
+        let m = super::super::meta_of("BILLING_CHARGED").unwrap();
+        assert_eq!((m.severity, m.category.as_str()), (Severity::Warn, "billing"));
+        assert_eq!(super::super::meta_of("BILLING_REFUNDED").unwrap().severity, Severity::Error);
+    }
+
+    /// A code given twice, or two merge keys in one mapping, is refused,
+    /// naming the file, as the other loaders refuse them.
+    #[test]
+    fn load_refuses_a_key_given_twice() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (key, yaml) in [
+            (
+                "X_TWICE",
+                "domain: x\ncodes:\n  X_TWICE:\n    severity: info\n  X_TWICE:\n    severity: error\n",
+            ),
+            (
+                "<<",
+                "domain: x\na: &a {severity: warn}\nb: &b {category: billing}\ncodes:\n  \
+                 X_MERGED:\n    <<: *a\n    <<: *b\n",
+            ),
+        ] {
+            reset_yaml_state();
+            let f = write_yaml(yaml);
+            let err = load(f.path()).expect_err(key);
+            assert!(matches!(err, Error::YamlInvalid(_)), "{key}: {err}");
+            let msg = err.to_string();
+            assert!(msg.contains(&f.path().display().to_string()) && msg.contains(key), "{key}: {msg}");
+            assert!(super::super::meta_of("X_TWICE").is_none() && super::super::meta_of("X_MERGED").is_none());
+        }
     }
 
     #[test]

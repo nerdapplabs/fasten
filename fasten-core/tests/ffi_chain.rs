@@ -323,13 +323,19 @@ fn verify_reports_a_break() {
     assert_eq!(r["sealed_rows"], 3);
 }
 
-/// `ok` with nothing sealed: `sealed_rows` says nothing was checked.
+/// A node with rows but none sealed breaks; partial, nothing was checked.
 #[test]
-fn verify_counts_unsealed_rows() {
-    let r = verify(&format!("[{}]", wire(1, "e1", "n", "{}")), None, false);
-    assert_eq!(r["ok"], true);
+fn verify_breaks_on_a_node_with_no_sealed_row() {
+    let rows = format!("[{},{}]", wire(4, "e4", "n", "{}"), wire(5, "e5", "n", "{}"));
+    let r = verify(&rows, None, false);
+    assert_eq!(r["ok"], false);
     assert_eq!(r["sealed_rows"], 0);
-    assert_eq!(r["total_rows"], 1);
+    assert_eq!(r["total_rows"], 2);
+    assert_eq!(r["first_break_at"], 4);
+    assert_eq!(r["first_break_node"], "n");
+    assert_eq!(r["reason"], "node 'n': no sealed row, so the chain covers none of its rows");
+    let partial = verify(&rows, None, true);
+    assert_eq!((partial["ok"].clone(), partial["sealed_rows"].clone()), (json!(true), json!(0)));
     assert_eq!(verify("[]", None, false)["ok"], true);
 }
 

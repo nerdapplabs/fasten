@@ -1,9 +1,22 @@
 """Shared fixtures for fasten unit tests."""
 import json
+import os
 
 import pytest
 from fasten.store.sqlite import SQLiteStore
 from fasten.codes import register, Meta, Severity, RetentionClass
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item, call):
+    """A test skipped for want of FASTEN_TEST_POSTGRES_DSN fails instead when
+    FASTEN_REQUIRE_POSTGRES=1 says the Postgres tests must run."""
+    report = yield
+    if (report.skipped and os.environ.get("FASTEN_REQUIRE_POSTGRES") == "1"
+            and "FASTEN_TEST_POSTGRES_DSN" in str(report.longrepr)):
+        report.outcome = "failed"
+        report.longrepr = "FASTEN_REQUIRE_POSTGRES=1 but FASTEN_TEST_POSTGRES_DSN is not set"
+    return report
 
 
 @pytest.fixture(autouse=True)

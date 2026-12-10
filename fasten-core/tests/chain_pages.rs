@@ -104,6 +104,12 @@ fn pages_match_a_batch_verify() {
     after[5].hash.clear();
     assert_same("unsealed after the start", &after, &[]);
 
+    // A node with no sealed row breaks at its lowest seq, unless partial.
+    let unsealed: Vec<ChainRow> = (2..=6).map(|s| base_row(s, &format!("u{s}"))).collect();
+    assert_same("no sealed row", &unsealed, &[]);
+    assert_same("no sealed row, checkpoint below", &unsealed, &[cp(&unsealed[0], 1, &clean[0].hash)]);
+    assert_same("no sealed row, checkpoint on a row", &unsealed, &[cp(&unsealed[0], 4, &clean[3].hash)]);
+
     // Two sealed rows at one seq, and unsealed rows sharing seq 0.
     let mut dup = clean.clone();
     let mut other = dup[2].clone();
@@ -132,6 +138,18 @@ fn pages_match_a_batch_verify() {
         &head_purged,
         &[cp(r, 2, &clean[1].hash), cp(r, 4, &"f".repeat(64))],
     );
+}
+
+#[test]
+fn a_node_with_no_sealed_row_does_not_verify() {
+    let rows: Vec<ChainRow> = (3..=7).map(|s| base_row(s, &format!("u{s}"))).collect();
+    let mut v = NodeVerifier::new("n", &[], false);
+    for page in pages(&rows, 2) {
+        v.feed(&page).unwrap();
+    }
+    let got = v.finish();
+    assert_eq!((got.ok, got.sealed_rows, got.first_break_at), (false, 0, Some(3)));
+    assert_eq!(got.reason.as_deref(), Some("node 'n': no sealed row, so the chain covers none of its rows"));
 }
 
 #[test]

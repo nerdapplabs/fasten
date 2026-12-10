@@ -26,9 +26,10 @@ type flakyStore struct {
 	gate     chan struct{} // when set, the first insert waits for it to close
 	failWith error         // returned by failing inserts instead of "store down"
 	attempts int
+	storedAt time.Time // when the last insert that stored its row returned
 }
 
-func (s *flakyStore) AllocateAndInsertOriginated(ctx context.Context, row Row) (Row, error) {
+func (s *flakyStore) AllocateAndInsertOriginated(ctx context.Context, row Row, seal Sealer) (Row, error) {
 	s.mu.Lock()
 	s.attempts++
 	failing := s.attempts <= s.fail || (s.failIf != nil && s.failIf(row))
@@ -42,6 +43,9 @@ func (s *flakyStore) AllocateAndInsertOriginated(ctx context.Context, row Row) (
 	s.mu.Unlock()
 	if gate != nil {
 		<-gate
+		// A held insert outlives the close that cancels its context, as a
+		// store call already past its own cancellation checks does.
+		ctx = context.WithoutCancel(ctx)
 	}
 	time.Sleep(delay)
 	if panicking {
@@ -53,7 +57,13 @@ func (s *flakyStore) AllocateAndInsertOriginated(ctx context.Context, row Row) (
 		}
 		return row, errors.New("store down")
 	}
-	return s.SQLiteStore.AllocateAndInsertOriginated(ctx, row)
+	sealed, err := s.SQLiteStore.AllocateAndInsertOriginated(ctx, row, seal)
+	if err == nil {
+		s.mu.Lock()
+		s.storedAt = time.Now()
+		s.mu.Unlock()
+	}
+	return sealed, err
 }
 
 func (s *flakyStore) tries() int {
@@ -345,8 +355,8 @@ type valueStore struct {
 	tags []string
 }
 
-func (s valueStore) AllocateAndInsertOriginated(ctx context.Context, row Row) (Row, error) {
-	return s.flakyStore.AllocateAndInsertOriginated(ctx, row)
+func (s valueStore) AllocateAndInsertOriginated(ctx context.Context, row Row, seal Sealer) (Row, error) {
+	return s.flakyStore.AllocateAndInsertOriginated(ctx, row, seal)
 }
 
 func TestQueueNonComparableStoreUsesTheDrainerAndReportsLoss(t *testing.T) {
@@ -763,6 +773,47 @@ func TestQueueSQLiteMismatchIsDeadLetteredAtOnce(t *testing.T) {
 	}
 }
 
+type leakyStoreErr struct{ msg string }
+
+func (e leakyStoreErr) Error() string { return e.msg }
+
+func TestQueueDrainEventErrorsNameTheTypeNeverTheMessage(t *testing.T) {
+	registerTestCodes(t)
+	resetGlobals(t)
+	const secret = "insert failed: bearer eyJhbGciOiJIUzI1NiJ9.c2VjcmV0"
+	store := newFlakyStore(t, math.MaxInt32)
+	store.failWith = leakyStoreErr{secret}
+	initQueue(t, store, Config{QueueDrainMaxAttempts: 6})
+	emitN(t, 1)
+	if !Flush(5 * time.Second) {
+		t.Fatal("Flush timed out")
+	}
+	// fasten-core records an error_type only when it is an identifier, so
+	// a Go type name such as fasten.leakyStoreErr is recorded as Store.
+	const want = "Store"
+	got := map[string]any{}
+	for _, ev := range []string{"audit_drain_failed", "audit_drain_degraded", "audit_drain_dead_letter"} {
+		for _, r := range sysEvents(t, ev) {
+			for _, k := range []string{"error", "last_error"} {
+				if v, ok := r[k]; ok {
+					got[ev+"."+k] = v
+				}
+			}
+			if strings.Contains(fmt.Sprint(r), "bearer") {
+				t.Fatalf("%s carries the store's message: %v", ev, r)
+			}
+		}
+	}
+	if fmt.Sprint(got) != fmt.Sprint(map[string]any{
+		"audit_drain_failed.error": want, "audit_drain_degraded.last_error": want, "audit_drain_dead_letter.last_error": want,
+	}) {
+		t.Fatalf("event errors = %v, want each %q", got, want)
+	}
+	if s := GetQueueStats(); s.LastError != want {
+		t.Fatalf("stats last_error = %q, want %q", s.LastError, want)
+	}
+}
+
 func TestQueueRejectedRowIsDeadLetteredAtOnce(t *testing.T) {
 	registerTestCodes(t)
 	resetGlobals(t)
@@ -827,7 +878,7 @@ type hangingStore struct {
 	release chan struct{}
 }
 
-func (s hangingStore) AllocateAndInsertOriginated(ctx context.Context, row Row) (Row, error) {
+func (s hangingStore) AllocateAndInsertOriginated(ctx context.Context, row Row, seal Sealer) (Row, error) {
 	select {
 	case <-ctx.Done():
 		return row, ctx.Err()
@@ -870,7 +921,7 @@ type stuckStore struct {
 	err     error
 }
 
-func (s stuckStore) AllocateAndInsertOriginated(_ context.Context, row Row) (Row, error) {
+func (s stuckStore) AllocateAndInsertOriginated(_ context.Context, row Row, seal Sealer) (Row, error) {
 	<-s.release
 	if s.err != nil {
 		return row, s.err

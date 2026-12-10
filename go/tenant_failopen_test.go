@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -197,7 +198,8 @@ func TestEngine_NoStoreEmitsUnsealed(t *testing.T) {
 		t.Fatalf("storeless emit sealed the row (hash=%q); spec §8.1 forbids "+
 			"fabricating a sequence with nothing to allocate against", row.Hash)
 	}
-	if res := VerifyChain([]Row{row}); !res.OK {
-		t.Fatal("VerifyChain must skip hashless rows, not reject them")
+	// A stdout-only stream carries no tamper evidence, so it does not verify.
+	if res := VerifyChain([]Row{row}); res.OK || res.SealedRows != 0 || !strings.Contains(res.Reason, "no sealed row") {
+		t.Fatalf("want a node with no sealed row, got %+v", res)
 	}
 }

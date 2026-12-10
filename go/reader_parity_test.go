@@ -138,6 +138,35 @@ func TestAuditDoctor_NoStoreReportsBreaksNull(t *testing.T) {
 	}
 }
 
+// Rows with no sealed row among them are not covered by the chain, so the
+// doctor reports them as a break rather than as verified.
+func TestAuditDoctor_UnsealedRowsAreNotVerified(t *testing.T) {
+	resetGlobals(t)
+	registerTestCodes(t)
+	chain := makeRemoteChain(2, "svc", "node")
+	store := &fixedRowsStore{rows: []Row{unsealed(chain[1]), unsealed(chain[0])}}
+	if err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: store,
+		AuditStoreFailureStrategy: "raise"}); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	body, _ := getJSON(t, NewReader(WithoutAuth()), "/audit/doctor")
+	got, _ := body["chain"].(map[string]any)
+	if got["verified"] != false || got["breaks"] != float64(1) {
+		t.Fatalf("want verified false with one break, got %v", got)
+	}
+	if reason, _ := got["reason"].(string); !strings.Contains(reason, "no sealed row") {
+		t.Fatalf("want the no sealed row reason, got %v", got)
+	}
+}
+
+// fixedRowsStore answers every Query with rows.
+type fixedRowsStore struct {
+	brokenQueryStore
+	rows []Row
+}
+
+func (s *fixedRowsStore) Query(context.Context, Filter) ([]Row, error) { return s.rows, nil }
+
 // PR #59 finding 10: a query error must surface an `error` field, not
 // silently collapse to breaks:0.
 func TestAuditDoctor_QueryErrorSurfacesError(t *testing.T) {
@@ -328,7 +357,7 @@ func TestAuditDoctor_SamplesBySeqAfterAClockStepBack(t *testing.T) {
 		}
 		row := orderRow(int64(i), ts, "svc", "node")
 		row.MonotonicSeq = 0
-		if _, err := store.AllocateAndInsertOriginated(context.Background(), row); err != nil {
+		if _, err := store.AllocateAndInsertOriginated(context.Background(), row, nil); err != nil {
 			t.Fatalf("insert %d: %v", i, err)
 		}
 	}

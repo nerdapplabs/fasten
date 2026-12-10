@@ -122,10 +122,12 @@ final class Engine: @unchecked Sendable {
             case .queued:
                 break
             case .inline(let token):
-                // fasten-core sends the event for the outcome.
+                // fasten-core sends the event for the outcome. Settled
+                // before the sealed line is written (spec §11).
                 do {
-                    writeSealed(try d.store.insert(row))
+                    let stored = try d.store.insert(row)
                     d.settle(token, nil)
+                    writeSealed(stored)
                 } catch {
                     reportInsertError(row, error)
                     d.settle(token, error)
@@ -174,8 +176,12 @@ final class Engine: @unchecked Sendable {
         do {
             writeSealed(try store.insert(row))
         } catch {
+            // The event names the error's type; its message, which can
+            // quote a row value, goes to stderr redacted, as a queued
+            // insert's does.
+            reportInsertError(row, error)
             log(level: "error", event: "audit_sync_fallback_failed",
-                fields: ["error": describeError(error), "row_id": row.id])
+                fields: ["error_type": "\(type(of: error))", "row_id": row.id])
         }
     }
 
@@ -288,6 +294,9 @@ final class Engine: @unchecked Sendable {
     /// them lost a row. Later emits in queue mode write to the store inline.
     func close(timeout: TimeInterval) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
+        // A row dead-lettered from here on is not stored either (spec §11).
+        let before = lock.withLock { retiring + (drainer.map { [$0] } ?? []) }
+        let deadBefore = before.reduce(0) { $0 + $1.deadLettered }
         _ = flush(timeout: timeout / 2)
         let all = lock.withLock { () -> [QueueDrainer] in
             let d = drainer
@@ -302,7 +311,7 @@ final class Engine: @unchecked Sendable {
             let closed = all[i].close(timeout: max(0, deadline.timeIntervalSinceNow))
             results.withLock { ok = ok && closed }
         }
-        return ok
+        return ok && before.reduce(0) { $0 + $1.deadLettered } == deadBefore
     }
 
     func reset() {

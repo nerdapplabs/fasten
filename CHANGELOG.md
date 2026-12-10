@@ -23,6 +23,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - fasten-core: `fasten_redact_opts_marked` reports which marker, if any,
   the output is, and `fasten_redact_marker` returns the unredactable marker
   and the `"<truncated>"` envelope event.
+- fasten-core: a `_buf` call whose buffer is too small cuts its output, or
+  its error message, at the end of a whole UTF-8 character.
 
 ### Added: fasten-core catalog documents, reload and register results
 
@@ -34,6 +36,15 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   another file in one reload.
   A reload swaps every file code in one step, keeps register codes, drops
   codes no longer in any file, and on error keeps the catalog it had.
+- fasten-core: a catalog document's YAML merge keys (`<<: *defaults`) are
+  expanded at every level as YAML 1.1 has them, so a codes yaml file loads
+  the same in every SDK; a `<<` that is not a mapping or a list of mappings
+  is an error.
+- fasten-core: a catalog document that names a key twice in one mapping,
+  such as a code declared twice, is refused with `FASTEN_ERR_BAD_JSON`
+  naming the key and where it is, instead of keeping the last value.
+  Python hands core its yaml with every repeat kept, so a codes file that
+  declares a code twice fails to load.
 - fasten-core: `fasten_register_codes_ex` registers and returns the codes as
   stored with a warning for each code whose `pii_in_detail` forces its
   retention class to `short`; `fasten_registry_pii_codes` lists the codes
@@ -61,8 +72,13 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   class 22, 23 or 54, a SQLite constraint or mismatch code, or
   `"rejected":true` dead-letters the row at once. A settle ignores keys it
   does not know, and one that cannot be read fails the insert so the row
-  is retried. `fasten_queue_submit` with a NULL result pointer fails with
-  `FASTEN_ERR_NULL_ARG`.
+  is retried, unless it is an object whose `rejected` is true, which
+  dead-letters it. `fasten_queue_submit` with a NULL result pointer fails
+  with `FASTEN_ERR_NULL_ARG`.
+- fasten-core: a full pull-mode queue in `block` mode refuses a submit, as
+  it does on the pump thread, until some thread has called
+  `fasten_queue_next`, so a thread that submits and pumps cannot hang
+  before its first `next`.
 - fasten-core: a row submitted while a queue closes is stored inline, with
   `audit_drain_abandoned` then `audit_drain_stored_inline` or
   `audit_sync_fallback_failed`. `fasten_queue_close` returns by its
@@ -78,10 +94,16 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   any it drops: stored rows in `stored_row_ids`, the others in `row_ids`,
   at most 100 of each, with `row_ids_omitted` and `stored_row_ids_omitted`
   counting the rest.
+- fasten-core: `fasten_queue_next` returns `{"kind":"timeout"}` early when
+  a row is stored, dead-lettered or lost, a flush returns drained, a close
+  finishes, a replaced queue finishes retiring, or the host calls
+  `fasten_queue_wake`, so a pump waits there with no timer of its own.
 - Rust: `queue_stats()` also reports `lost_total` and `unstored_total`.
 
 ### Changed: the Rust SDK runs on fasten-core's redaction, catalog and queues
 
+- Rust: `close()` returns false when a row is dead-lettered while it runs,
+  by its queue or one a re-init still retires, as for a row lost at stop.
 - Rust: a `detail` over `FASTEN_MAX_DETAIL_BYTES` (64 KiB by default)
   becomes the truncation marker, and a sys or api line over it keeps its
   envelope beside the marker.
@@ -94,6 +116,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - Rust: `register` and `codes::load` share fasten-core's registry. A code
   declared in two yaml files, or in a yaml file and a `register` call, is
   refused, and loading a file again replaces the codes it gave before.
+- **Breaking:** Rust: `codes::load` and `codes::reload` refuse a codes
+  file that names a key twice in one mapping, such as a code declared twice
+  or two `<<` merge keys, with `Error::YamlInvalid` naming the file.
 - Rust: queue events (`audit_drain_*`) carry `service_id`, are redacted
   and reach the sys stream as the SDK's own events do. A queue a re-init
   still retires writes them to the streams that re-init opened.
@@ -112,6 +137,15 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `error_type` `"panic"`, and `submit` returns.
 - Rust: `init` returns `Error::Io`, with the last init's queue and stores
   as they were, when the queue's pump thread cannot start.
+- **Breaking:** Rust: `seal_row` is removed. A custom `AuditStore` gets
+  rows fasten-core seals: `allocate_and_insert_originated` takes a
+  `&Sealer` bound to the row, and the store stores what
+  `seal.seal(prev_hash, seq)` returns. `SqliteStore` and `PostgresStore`
+  keep a one-argument `allocate_and_insert_originated`.
+- **Breaking:** Rust: `verify_chain` reports a node with rows but no
+  sealed row as a break, and `/audit/doctor` reports `chain.verified` as
+  `false` and `breaks` as 1 when the sample holds no sealed row (`null` for
+  no rows). Rows a store wrote unsealed do not verify.
 - Rust: when fasten-core fails to hand the queue's pump an item, the pump
   keeps taking while the queue is open, trying again after 100 ms, and
   writes fasten-core's error code to stderr at most once every 10 seconds,
@@ -119,6 +153,11 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ### Changed: Swift redaction, codes and queue run in fasten-core
 
+- Swift: `close(timeout:)` returns false when a row is dead-lettered while
+  it runs, as for a row lost at stop.
+- Swift: `audit_sync_fallback_failed` for a row stored inline after close
+  carries `error_type`, the error's type, and the store's message goes to
+  stderr redacted, as for a queued insert.
 - Swift: `Fasten.envRedactKeys()`, `envRedactReplacement()` and
   `envRedactNumbers()` return fasten-core's reading of the environment.
   When fasten-core refuses those settings (a value that is not UTF-8),
@@ -157,9 +196,16 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   writes the redacted reason to stderr at most once every 10 seconds, so
   the rows behind it are still stored and `flush` waits for them; `flush`
   and `close` still return by their timeout.
+- Swift: the queue's pump waits in fasten-core until it has work, instead
+  of waking every 50 ms.
 
 ### Changed: JS redaction, catalog and audit queue run in fasten-core
 
+- JS: `close()` resolves false when a row is dead-lettered while it runs,
+  as for a row lost at stop.
+- JS: a failed store insert in queue mode writes `fasten: audit row <id>
+  not stored: <error>` to stderr, redacted; its events name only the
+  error's type.
 - JS: in queue mode, rows are queued, retried and dead-lettered by a
   fasten-core queue on its own thread, as in the other SDKs. The store's
   `insert()`, a store of your own included, runs on the JS thread.
@@ -183,17 +229,31 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   with `audit_drain_stored_inline` or `audit_sync_fallback_failed`.
 - JS: `queueStats()` adds `lost_total`, `unstored_total` and
   `events_dropped`.
-- JS: in a worker thread, `FASTEN_MAX_DETAIL_BYTES` is read from the
-  process environment, not the worker's own `process.env`.
+- JS: `FASTEN_MAX_DETAIL_BYTES` is read from `process.env` at `init()`, as
+  the `FASTEN_REDACT_*` settings are, so a worker thread's own value sets
+  its cap; a value set later takes effect at the next `init()`.
 - JS: the undocumented `registry()` export is removed; use `metaOf()`,
   `dump()` and `piiCodes()`.
 - JS: when fasten-core fails to hand the queue's pump an item, the pump
   writes the redacted reason to stderr, at most once every 10 seconds, and
   tries again after 100 ms while the queue is open, and `flush` and `close` still
   resolve by their timeout. An insert it cannot read is dead-lettered.
+- JS: the queue's pump waits in fasten-core until it has work, instead of
+  waking every 20 ms while rows are in flight.
+- **Breaking:** JS: `seal`, `canonicalJSON` and `detailCommitment` are
+  removed; fasten-core hashes and seals every row. A store of your own gets
+  rows fasten-core seals: the engine calls `insert(row, seal)`, and the
+  store stores what `seal(prevHash, monotonicSeq)` returns.
+- **Breaking:** JS: `verifyChain` reports a node with rows but no sealed
+  row as a break, unless `partial` is set, and `/audit/doctor` reports
+  `chain.verified` as `false` and `breaks` as 1 when the sample holds no
+  sealed row (`null` for no rows). Rows a store wrote unsealed do not
+  verify.
 
 ### Changed: Go redaction, catalog and queue run in fasten-core
 
+- Go: `Close` returns false when a queue a re-init still retires
+  dead-letters a row while it runs.
 - Go: `Register`, `Load` and `Reload` hand codes to fasten-core, which
   applies the defaults and checks for every SDK. A code declared in two
   catalog files, or in a file and a `Register` call, is refused by `Load`
@@ -240,6 +300,21 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   line is written once its insert is settled, so an emit from it never
   waits on its own row's slot.
 - Go: `QueueStats` adds `LostTotal`, `UnstoredTotal` and `EventsDropped`.
+- Go: the queue's pump waits in fasten-core until it has work, instead of
+  waking every 50 ms while rows are in flight, and logs a replaced queue's
+  `audit_drain_install_incomplete` as soon as it is sent.
+- **Breaking:** Go: `Seal` is removed. A store of your own gets rows
+  fasten-core seals: `AllocateAndInsertOriginated(ctx, row, seal Sealer)`
+  is handed a `Sealer` bound to the row, and the store stores what
+  `seal(prevHash, seq)` returns. `SQLiteStore` and `PostgresStore` take the
+  argument and do not call it, so pass nil. To migrate, add the `seal
+  Sealer` parameter and store what it returns: `Init` refuses a store whose
+  `AllocateAndInsertOriginated` still takes `(ctx, Row)`.
+- Go: `VerifyResult` has `SealedRows`, the rows the walk checked.
+- **Breaking:** Go: `VerifyChain` reports a node with rows but no sealed
+  row as a break, unless `CheckpointOptions.Partial` is set, so
+  `/audit/doctor` reports `verified: false` for a sample with no sealed
+  row. Rows a store wrote unsealed do not verify.
 
 ### Changed: Python's redaction, code catalog and audit queue run in fasten-core
 
@@ -285,6 +360,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   after 100 ms, and logs the redacted reason to the `fasten` logger at
   most once every 10 seconds, so the rows behind it are still stored and
   `flush()` waits for them.
+- Python: the `fasten-queue` thread waits in fasten-core until it has
+  work, instead of waking at least once a second.
+- **Breaking:** Python: a codes file that declares a code twice fails to
+  load.
 
 ### Added: an option to send fasten's output lines somewhere other than stdout
 
@@ -398,10 +477,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - Python CLI: `fasten verify --dsn <dsn>` reads an audit table read-only and
   verifies each node's chain, printing rows, sealed rows and the first break
   per node, never a bare "ok". It exits `0` when every node is clean with
-  sealed rows, `1` on a break, and `2` when the table, or a node in it,
-  could not be verified (an unreachable store, a missing table, no rows, a
-  node with rows but none sealed, a node with unsealed rows the chain does
-  not cover, a chain that does not start at genesis without `--purged-at`
+  sealed rows, `1` on a break (a node with rows but none sealed is one),
+  and `2` when the table, or a node in it, could not be verified (an
+  unreachable store, a missing table, no rows, a node with unsealed rows
+  the chain does not cover, a chain that does not start at genesis without `--purged-at`
   or, with `--checkpoints`, a node no checkpoint covers). The report gives
   each node's first seq, and escapes control characters in stored names.
 - `--checkpoints FILE` also catches a cut-off tail or a chain re-sealed
@@ -438,6 +517,14 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   verifies rows and checkpoints, returning `sealed_rows` with the verdict so
   a chain with nothing sealed is not read as verified. The header lists the
   older encodings verify accepts.
+- **Breaking:** fasten-core: `fasten_chain_verify`,
+  `fasten_store_verify_node` and the chain verifier report a node with rows
+  but no sealed row as a break at its lowest seq, with the reason
+  `node '<id>': no sealed row, so the chain covers none of its rows`, so
+  rows planted with an empty hash under a node of their own do not verify. A partial verify and an ingested batch skip
+  that check, since their rows may all sit below the node's first sealed
+  row. `fasten verify` exits 1 for such a node, so a table filled by a store
+  that does not seal, or a stream kept only on stdout, does not verify.
 - fasten-core: the store's sealed-row methods are exported:
   `fasten_store_insert_sealed`, `fasten_store_insert_replicated`,
   `fasten_store_ingest_replicated`, `fasten_store_chain_rows`,
@@ -479,13 +566,13 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   with an empty `prev_hash` or `wire_version`, which fasten-core reads as
   "genesis" and "1".
 - Python: `ChainVerifyResult` has `sealed_rows`, the number of rows with a
-  hash, and `first_break_node`, the node the first break is on. `ok` is also
-  true when nothing was sealed, so read it with `sealed_rows`.
-- Python: `seal` and `verify_chain` raise `ChainInputError`, a `ValueError`,
-  for a row fasten-core cannot take as it is: a field of the wrong type, a
+  hash, and `first_break_node`, the node the first break is on. A node with
+  rows but none sealed is a break, unless `partial=True`.
+- Python: `verify_chain` raises `ChainInputError`, a `ValueError`, for a
+  row fasten-core cannot take as it is: a field of the wrong type, a
   negative `monotonic_seq`, a `detail_salt` that is not 64 lowercase hex
-  digits, an empty `prev_hash` (seal only), or `detail` nested past the
-  limit. `ingest_replicated` reports such a row as a break at its seq,
+  digits, or `detail` nested past the limit. The `seal` a store of your own
+  is handed raises it too. `ingest_replicated` reports such a row as a break at its seq,
   storing the rows before it, and the queue mode drainer drops it at once
   instead of retrying it.
 - **Breaking:** Python: `emit` raises `TypeError` when `target`, `actor`,
@@ -493,10 +580,17 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   text), as JS does for `target`, in every mode and before anything is
   written. Before, such a value was stored as given: on SQLite an integer
   then read back as a hash mismatch.
-- Python: `/audit/doctor` reports `chain.verified` and `breaks` as `null`
-  when no row in the sample is sealed, as JS does, instead of `true` over rows
-  nothing checked. The chain block has `sealed_rows`, the number checked,
-  and keeps `chain_unavailable` once the check has run.
+- Python: `/audit/doctor` reports `chain.verified` as `false` and `breaks`
+  as 1 when no row in the sample is sealed, as every SDK does, and both as
+  `null` when the sample is empty. The chain block has `sealed_rows`, the
+  number checked, and keeps `chain_unavailable` once the check has run.
+- **Breaking:** Python: a node with rows but none sealed does not verify, so
+  `/audit/doctor` reports `verified: false`, `fasten verify` exits 1, and
+  stdout-only streams and stores that do not seal do not verify.
+- **Breaking:** Python: `fasten.seal` (`fasten.chain.seal`) is removed. A
+  store of your own gets rows fasten-core seals: the engine calls
+  `allocate_and_insert_originated(row, seal)`, and the store stores what
+  `seal(prev_hash, monotonic_seq)` returns.
 - Python: `verify_chain` checks one node at a time, so it holds one node's
   rows as JSON rather than the whole list.
 
@@ -815,6 +909,11 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ### Changed: C++ drains, redacts and keeps its catalog through fasten-core
 
+- C++: `shutdown()` returns false when a row is dead-lettered while it
+  runs, as for a row lost at stop.
+- C++: an audit sink that throws in queue mode has its message written to
+  stderr as `fasten: audit row <id> not stored: <message>`, redacted; its
+  events name only `RowRejected` or `Store`.
 - C++: the audit queue is a fasten-core queue. A background thread passes
   each row to the audit sink and settles it, and passes the queue's events
   to stderr and `query_syslog()` just after the call that caused them

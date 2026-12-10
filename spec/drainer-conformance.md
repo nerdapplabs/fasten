@@ -198,7 +198,8 @@ host.
 JS drains through fasten-core too, and its events and `last_error` name the
 store error's name (its class name when it has none, or when a custom
 store's driver names it a bare `error`), which it settles each insert
-with, and `TimeoutError` in place of `stop_timeout`; the Rust SDK
+with, and `TimeoutError` in place of `stop_timeout`, and writes the
+store's message to stderr, redacted; the Rust SDK
 records the variant of its error, such as
 `AuditStoreInsert` or `AuditStoreRejected`. Swift settles each insert of its fasten-core queue (§11)
 with the error's type name, such as `FastenError` or `RowRejectedError`,
@@ -211,7 +212,7 @@ inline carries the Go type of the store's error, such as
 `*errors.errorString`.
 C++ drains through a pull-mode queue (§11) and settles a failed insert
 with no type, so its events carry `RowRejected` for a row its sink refuses
-and `Store` otherwise.
+and `Store` otherwise, and writes the sink's message to stderr, redacted.
 Python settles each insert of its pull-mode queue with the exception's
 class name as `error_type`, so its events carry that type, and logs the
 exception itself, redacted.
@@ -634,6 +635,17 @@ inline, a queue this one replaced has finished retiring, and the drain
 thread has exited. Every call on an id that names no queue fails with
 `FASTEN_ERR_DRAINER_STOPPED`.
 
+**Wakes.** `fasten_queue_next` returns `timeout` before its timeout when
+something a pump may wait on changes without an item: a row is stored,
+dead-lettered or lost (after its events), a flush returns drained, a
+close finishes, a replaced queue finishes retiring, or the host calls
+`fasten_queue_wake`. A wake while no call is waiting makes the next call
+that finds no item return `timeout` at once. A pump therefore waits long
+in `fasten_queue_next` and keeps no timer of its own: it checks its own
+state before each call, and an SDK that changes that state from another
+thread, such as a flush that waits for the pump to find the outbox empty,
+calls `fasten_queue_wake`.
+
 **Pump.** While the queue is open, a pump keeps taking after a failed
 `fasten_queue_next`: it takes again after 100 ms and reports the failure
 on stderr at most once every 10 s, redacted, with the number of failures
@@ -678,7 +690,8 @@ a rejection (§3), dead-lettered without retry, when `rejected` is true, its
 recorded, `RowRejected` or `Store` when it names none; its `message` is
 never recorded. Keys the settle does not know are ignored. A settle that
 cannot be read fails its token as a store error, `SettleUnreadable`, so
-the drainer retries the row, and the call still fails with
+the drainer retries the row, or as a rejection when it is a JSON object
+whose `rejected` is true, and the call still fails with
 `FASTEN_ERR_BAD_JSON`. A token settled twice, or never issued, is refused.
 The host settles before it writes the row's sealed line: until the settle
 the row holds its queue slot, and an output that emits from that line
@@ -687,7 +700,8 @@ would wait for it.
 **Refused submits.** A queue refuses a row while it is closing and, in pull
 mode, when it is full in `block` mode and the caller is the pump thread,
 which the drainer is waiting on: the last thread to call
-`fasten_queue_next` on the queue. The row gets `audit_drain_abandoned` with
+`fasten_queue_next` on the queue, or any thread while none has called it
+yet, since the caller may be the pump before its first call. The row gets `audit_drain_abandoned` with
 reason `drainer_stopped` or `queue_full_on_pump_thread`. Over a core store
 fasten-core then stores it inline: `audit_drain_stored_inline`, or
 `audit_sync_fallback_failed` when that fails. In pull mode the submit
@@ -707,7 +721,10 @@ sends `audit_drain_recovered_at_stop` too. A row the drain thread gives up
 on as the deadline passes is reported lost or dead-lettered, with its
 event, before the close can report it, so it is in one or the other. A
 second close brings the first close's deadline forward to its own when
-that is earlier, and both return the first close's report.
+that is earlier, and both return the first close's report. An SDK's close
+(or shutdown) returns false when a row queued before it returns is not
+stored: lost at stop, or dead-lettered while the close runs, its flush
+included.
 
 **Replace.** A queue opened with `replaces_id` retires the old queue on a
 thread of its own as §10 re-installs do: flush for up to 5 s, then close

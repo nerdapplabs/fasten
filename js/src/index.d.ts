@@ -470,6 +470,15 @@ export interface Filter {
 	afterSeq?: number;
 }
 
+/**
+ * Seals the row the engine handed to insert(), in fasten-core: that row at
+ * `monotonicSeq`, sealed after `prevHash` (the hash of the node's last sealed
+ * row, or "genesis"), with canonical_form_id, prev_hash, a detail salt and
+ * commitment, and hash set. It seals only that row. Throws ChainError for a
+ * row fasten-core cannot seal.
+ */
+export type RowSealer = (prevHash: string, monotonicSeq: number) => Row;
+
 export interface AuditRepository {
 	/**
 	 * Store the row, synchronously or with a promise. The engine uses the
@@ -477,9 +486,13 @@ export interface AuditRepository {
 	 * in raise mode returns it, and when it has a non-empty `hash` the
 	 * engine writes it to stdout a second time (spec §8). Anything else
 	 * (undefined, another id) is ignored and the row given is used.
+	 *
+	 * The engine passes `seal`, bound to `row`: a store that seals calls it
+	 * with the node's last sealed hash and the seq it allocated, inside its
+	 * insert transaction, and stores the row fasten-core sealed.
 	 */
 	// biome-ignore lint/suspicious/noConfusingVoidType: insert() may return nothing
-	insert(row: Row): Row | void | Promise<Row | void>;
+	insert(row: Row, seal: RowSealer): Row | void | Promise<Row | void>;
 	/**
 	 * True when insert() seals rows into the chain (spec §2.1). Such a store
 	 * returns the sealed row; if it does not, the engine logs
@@ -623,7 +636,7 @@ export interface ReplicationStore {
 
 // --- Hash chain (spec/chain-replication.md) ------------------------------
 
-/** Form stamped by seal(), "2" in this release. */
+/** Form fasten-core stamps on a sealed row, "2" in this release. */
 export const CURRENT_CANONICAL_FORM_ID: string;
 /** prev_hash of a node's first sealed row. */
 export const GENESIS: "genesis";
@@ -632,7 +645,7 @@ export const GENESIS: "genesis";
  * Input the chain functions cannot read: text that is not JSON (or nested
  * deeper than 128), a row that is not an object, a row field that is not a
  * string or holds an unpaired surrogate, a missing or bad monotonic_seq, a
- * circular value or one JSON cannot hold, a bad prevHash given to seal(), a
+ * circular value or one JSON cannot hold, a row fasten-core cannot seal, a
  * stored row a store cannot read back, and a row emit() cannot build.
  */
 export class ChainError extends Error {
@@ -698,7 +711,8 @@ export type ChainRowInput = Partial<ChainRow> | Row | string;
 export interface ChainVerifyResult {
 	/**
 	 * No break found in what was checked: sealedRows rows and
-	 * checkpointsChecked checkpoints. Also true when nothing was checked.
+	 * checkpointsChecked checkpoints. A node with rows but no sealed row is
+	 * a break unless `partial` is set. Also true for no rows.
 	 */
 	ok: boolean;
 	/** Rows passed in, repeats and unsealed rows included. */
@@ -721,27 +735,6 @@ export interface VerifyOptions {
 
 /** Python's json.loads: numbers keep their token, NaN and Infinity parse. */
 export function parseJson(text: string): JsonValue;
-/** CPython's json.dumps(v, sort_keys=True, separators=(",", ":")). */
-export function canonicalJSON(value: unknown): string;
-/** sha256(salt + canonical JSON of detail) as hex (spec §1.4). */
-export function detailCommitment(salt: string, detail: unknown): string;
-/**
- * A copy of row sealed after prevHash ("genesis" or 64 lowercase hex), at
- * the monotonic_seq it carries. The copy carries every hashed field as it
- * was hashed. Throws ChainError for a bad prevHash or a row toChainRow
- * cannot read.
- */
-export function seal<T extends { monotonic_seq: number | bigint }>(
-	prevHash: string,
-	row: T,
-): T & {
-	wire_version: string;
-	canonical_form_id: string;
-	prev_hash: string;
-	hash: string;
-	detail_salt: string;
-	detail_commitment: string;
-};
 /** Read a wire-format row or JSON line. Throws ChainError. */
 export function toChainRow(input: ChainRowInput): ChainRow;
 /**
@@ -878,10 +871,7 @@ declare const _default: {
 	CURRENT_CANONICAL_FORM_ID: typeof CURRENT_CANONICAL_FORM_ID;
 	GENESIS: typeof GENESIS;
 	JsonNumber: typeof JsonNumber;
-	canonicalJSON: typeof canonicalJSON;
-	detailCommitment: typeof detailCommitment;
 	parseJson: typeof parseJson;
-	seal: typeof seal;
 	toChainRow: typeof toChainRow;
 	verifyChain: typeof verifyChain;
 	Checkpoint: typeof Checkpoint;

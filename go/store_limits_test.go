@@ -16,7 +16,7 @@ func TestStoreLimits_NonPositive(t *testing.T) {
 	for i := 1; i <= 101; i++ {
 		row := orderRow(int64(i), start.Add(time.Duration(i)*time.Second), "svc", "n1")
 		row.Detail = map[string]any{"k": "needle"}
-		if _, err := a.AllocateAndInsertOriginated(ctx, row); err != nil {
+		if _, err := a.AllocateAndInsertOriginated(ctx, row, nil); err != nil {
 			t.Fatal(err)
 		}
 	}

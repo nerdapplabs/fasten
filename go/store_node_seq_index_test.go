@@ -76,14 +76,14 @@ func nodeSeqRow(id string) Row {
 
 // allocatesAChain checks that a store allocates and chains two new rows on
 // node-1, which already holds unchained rows at seq 0.
-func allocatesAChain(t *testing.T, alloc func(context.Context, Row) (Row, error)) {
+func allocatesAChain(t *testing.T, alloc func(context.Context, Row, Sealer) (Row, error)) {
 	t.Helper()
 	ctx := context.Background()
-	first, err := alloc(ctx, nodeSeqRow("evt-a0000000000000000001"))
+	first, err := alloc(ctx, nodeSeqRow("evt-a0000000000000000001"), nil)
 	if err != nil {
 		t.Fatalf("first insert: %v", err)
 	}
-	second, err := alloc(ctx, nodeSeqRow("evt-a0000000000000000002"))
+	second, err := alloc(ctx, nodeSeqRow("evt-a0000000000000000002"), nil)
 	if err != nil {
 		t.Fatalf("second insert: %v", err)
 	}
