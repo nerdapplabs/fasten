@@ -116,6 +116,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - Rust: `register` and `codes::load` share fasten-core's registry. A code
   declared in two yaml files, or in a yaml file and a `register` call, is
   refused, and loading a file again replaces the codes it gave before.
+- **Breaking:** Rust: `codes::load` and `codes::reload` refuse a codes
+  file that names a key twice in one mapping, such as a code declared twice
+  or two `<<` merge keys, with `Error::YamlInvalid` naming the file.
 - Rust: queue events (`audit_drain_*`) carry `service_id`, are redacted
   and reach the sys stream as the SDK's own events do. A queue a re-init
   still retires writes them to the streams that re-init opened.
