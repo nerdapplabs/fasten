@@ -55,7 +55,8 @@ pub(crate) unsafe fn set_error(out_err: *mut *mut c_char, msg: &str) {
 ///
 /// Returns bytes written (exclusive of NUL) on success.
 /// Returns `-(ErrUnknown as i32)` if `buf` is null, `buf_len` is 0, or the
-/// buffer is too small; writes a truncated NUL-terminated string in that case.
+/// buffer is too small; in that case it holds the longest prefix of `s`
+/// that ends on a whole character, NUL-terminated.
 ///
 /// # Safety
 /// `buf`, if non-null, must point to at least `buf_len` writable bytes.
@@ -68,7 +69,7 @@ pub(crate) unsafe fn write_to_buf(buf: *mut u8, buf_len: usize, s: &str) -> i32 
     let bytes = s.as_bytes();
     if bytes.len() + 1 > buf_len {
         // Truncate; the negative return tells the caller.
-        let n = buf_len - 1;
+        let n = char_floor(s, buf_len - 1);
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, n);
         *buf.add(n) = 0;
         return -(FastenErrorCode::ErrUnknown as i32);
@@ -78,8 +79,18 @@ pub(crate) unsafe fn write_to_buf(buf: *mut u8, buf_len: usize, s: &str) -> i32 
     bytes.len() as i32
 }
 
-/// Write an error message into `buf` (NUL-terminated, truncated to fit) and
-/// return `-(code as i32)`.
+/// The largest `n <= max` at which `s` can be cut without splitting a
+/// character.
+fn char_floor(s: &str, max: usize) -> usize {
+    let mut n = max.min(s.len());
+    while !s.is_char_boundary(n) {
+        n -= 1;
+    }
+    n
+}
+
+/// Write an error message into `buf` (NUL-terminated, cut on a character
+/// boundary to fit) and return `-(code as i32)`.
 ///
 /// # Safety
 /// `buf`, if non-null, must point to at least `buf_len` writable bytes.
@@ -91,7 +102,7 @@ pub(crate) unsafe fn write_err_to_buf(
 ) -> i32 {
     if !buf.is_null() && buf_len > 0 {
         let bytes = msg.as_bytes();
-        let n = bytes.len().min(buf_len - 1);
+        let n = char_floor(msg, buf_len - 1);
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, n);
         *buf.add(n) = 0;
     }

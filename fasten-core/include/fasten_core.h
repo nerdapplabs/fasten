@@ -1544,7 +1544,13 @@ FastenErrorCode fasten_registry_dump(
  */
 void fasten_registry_clear(void);
 
-/* Buffer-based variants (no heap allocation) */
+/* Buffer-based variants (no heap allocation)
+ *
+ * An output too long for out_buf returns -FASTEN_ERR_UNKNOWN and leaves in
+ * out_buf the longest prefix that ends on a whole UTF-8 character,
+ * NUL-terminated. An error message too long for out_err_buf is cut the
+ * same way. Neither buffer ever ends in part of a character.
+ */
 
 /**
  * Buffer-based variant of fasten_redact.  No heap allocation; the caller
