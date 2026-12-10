@@ -130,6 +130,13 @@ mux.Handle("/api/v1/logs/", http.StripPrefix("/api/v1/logs", reader))
 `RequireBearer` requires `Authorization: Bearer <token>` and panics at
 startup when the variable is unset. Pass your own middleware to `WithAuth`
 for other schemes.
+[`examples/server_with_reader.go`](examples/server_with_reader.go) is a
+server with the reader behind `RequireBearer`.
+
+A reader built `WithoutAuth()` writes a `reader_no_auth_exposed` warning to
+the sys stream and stderr the first time it serves a request on a
+non-loopback address (the server's `Addr`, else the connection's local
+address), naming the address.
 
 For a terminal view, the Python CLI's `fasten tail` and `fasten tui` work
 against this reader, at whatever prefix you mount it. Install the Python

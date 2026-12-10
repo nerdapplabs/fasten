@@ -256,6 +256,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ### Changed: Go redaction, catalog and queue run in fasten-core
 
+- Go: a reader built `WithoutAuth()` writes a `reader_no_auth_exposed`
+  warning to the sys stream and stderr the first time it serves a request
+  on a non-loopback address.
 - Go: `Close` returns false when a queue a re-init still retires
   dead-letters a row while it runs.
 - Go: `Register`, `Load` and `Reload` hand codes to fasten-core, which

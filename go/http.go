@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -178,8 +180,45 @@ func (e *Engine) NewReader(opts ...ReaderOption) http.Handler {
 	})
 	if scratch.readerAuth != nil {
 		h = scratch.readerAuth(h)
+	} else {
+		h = e.warnNoAuthExposed(h)
 	}
 	return h
+}
+
+// warnNoAuthExposed writes reader_no_auth_exposed once, on the first request
+// a reader built WithoutAuth serves on a non-loopback bind. A handler learns
+// its bind only from a request.
+func (e *Engine) warnNoAuthExposed(next http.Handler) http.Handler {
+	var warned atomic.Bool
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !warned.Load() {
+			if addr, exposed := servedOn(r); exposed && warned.CompareAndSwap(false, true) {
+				e.drainerSysLog("warn", "reader_no_auth_exposed", map[string]any{
+					"addr":   addr,
+					"reason": "the reader was built WithoutAuth and serves a non-loopback address; any caller that reaches it reads the audit trail",
+				})
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// servedOn returns the address r's server listens on (its Addr, else the
+// connection's local address) and whether that is not loopback.
+func servedOn(r *http.Request) (string, bool) {
+	if s, ok := r.Context().Value(http.ServerContextKey).(*http.Server); ok && s.Addr != "" {
+		host, _, err := net.SplitHostPort(s.Addr)
+		if err != nil {
+			host = s.Addr
+		}
+		ip := net.ParseIP(host)
+		return s.Addr, host != "localhost" && (ip == nil || !ip.IsLoopback())
+	}
+	if a, ok := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr); ok {
+		return a.String(), !a.IP.IsLoopback()
+	}
+	return "", false
 }
 
 // readerConfig is the per-reader scope policy. It lives on the request rather
@@ -223,7 +262,9 @@ func WithAuth(mw func(http.Handler) http.Handler) ReaderOption {
 
 // WithoutAuth builds the reader with no authentication of its own. Use it
 // when the routes are authenticated outside the reader (your router's
-// middleware, a gateway) or are reachable only from a trusted network.
+// middleware, a gateway) or are reachable only from a trusted network. The
+// first request it serves on a non-loopback bind writes a
+// reader_no_auth_exposed warning to the sys stream and stderr.
 func WithoutAuth() ReaderOption {
 	return func(e *Engine) { e.readerNoAuth = true }
 }

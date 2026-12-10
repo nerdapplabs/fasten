@@ -81,7 +81,9 @@ jobs:
         env:
           CGO_ENABLED: "1"
           CGO_LDFLAGS: -L${{ github.workspace }}/fasten-core/target/release
-        run: go vet ./...
+        run: |
+          go vet ./...
+          go vet examples/server_with_reader.go
 
       - name: Unit + integration tests
         working-directory: go
