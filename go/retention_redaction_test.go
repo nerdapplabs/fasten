@@ -64,7 +64,7 @@ func agedForm2Row(t *testing.T, store *SQLiteStore, code Code, id string, detail
 		CanonicalFormID: "2",
 		DetailSalt:      salt,
 	}
-	sealed, err := store.AllocateAndInsertOriginated(context.Background(), row)
+	sealed, err := store.AllocateAndInsertOriginated(context.Background(), row, nil)
 	if err != nil {
 		t.Fatalf("seal %s: %v", id, err)
 	}
@@ -237,11 +237,11 @@ func TestRetention_CodeSetDerivedFromCatalog(t *testing.T) {
 // persisted.
 type rejectsRedactionEvents struct{ *SQLiteStore }
 
-func (s rejectsRedactionEvents) AllocateAndInsertOriginated(ctx context.Context, row Row) (Row, error) {
+func (s rejectsRedactionEvents) AllocateAndInsertOriginated(ctx context.Context, row Row, seal Sealer) (Row, error) {
 	if row.Code == CodeAuditRowRedacted {
 		return Row{}, errTestRejected
 	}
-	return s.SQLiteStore.AllocateAndInsertOriginated(ctx, row)
+	return s.SQLiteStore.AllocateAndInsertOriginated(ctx, row, seal)
 }
 
 var errTestRejected = errorString("store rejected the redaction event")

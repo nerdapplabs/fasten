@@ -357,7 +357,7 @@ func TestAuditDoctor_SamplesBySeqAfterAClockStepBack(t *testing.T) {
 		}
 		row := orderRow(int64(i), ts, "svc", "node")
 		row.MonotonicSeq = 0
-		if _, err := store.AllocateAndInsertOriginated(context.Background(), row); err != nil {
+		if _, err := store.AllocateAndInsertOriginated(context.Background(), row, nil); err != nil {
 			t.Fatalf("insert %d: %v", i, err)
 		}
 	}

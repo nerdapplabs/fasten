@@ -520,7 +520,7 @@ type ctxStore struct {
 	returned chan struct{}
 }
 
-func (s *ctxStore) AllocateAndInsertOriginated(ctx context.Context, row Row) (Row, error) {
+func (s *ctxStore) AllocateAndInsertOriginated(ctx context.Context, row Row, seal Sealer) (Row, error) {
 	close(s.entered)
 	<-ctx.Done()
 	close(s.returned)

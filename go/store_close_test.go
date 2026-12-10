@@ -58,7 +58,7 @@ func TestStoreClose_CallAfterCloseFails(t *testing.T) {
 	if _, err := a.Query(ctx, Filter{}); !errors.Is(err, errStoreClosed) {
 		t.Fatalf("audit Query after Close: %v", err)
 	}
-	if _, err := a.AllocateAndInsertOriginated(ctx, orderRow(1, time.Now().UTC(), "svc", "n1")); !errors.Is(err, errStoreClosed) {
+	if _, err := a.AllocateAndInsertOriginated(ctx, orderRow(1, time.Now().UTC(), "svc", "n1"), nil); !errors.Is(err, errStoreClosed) {
 		t.Fatalf("audit insert after Close: %v", err)
 	}
 	if _, err := a.ChainTips(ctx); !errors.Is(err, errStoreClosed) {

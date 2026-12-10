@@ -174,6 +174,13 @@ macro_rules! core_audit_store {
                 self.inner.chain_tips()
             }
 
+            /// Number, seal and store a row this node originated, in one
+            /// transaction (spec §2.1), and return it as stored. fasten-core
+            /// seals it inside the insert, so no [`crate::Sealer`] is needed.
+            pub fn allocate_and_insert_originated(&self, row: &$crate::Row) -> Result<$crate::Row, $crate::Error> {
+                self.inner.allocate_and_insert_originated(row)
+            }
+
             /// Store a row sealed elsewhere, as it was sealed.
             pub fn insert_sealed(&self, row: &fasten_core::chain::ChainRow, pii_in_detail: bool) -> Result<(), $crate::Error> {
                 self.inner.insert_sealed(row, pii_in_detail)
@@ -208,7 +215,7 @@ macro_rules! core_audit_store {
             fn seals(&self) -> bool {
                 true
             }
-            fn allocate_and_insert_originated(&self, row: &$crate::Row) -> Result<$crate::Row, $crate::Error> {
+            fn allocate_and_insert_originated(&self, row: &$crate::Row, _seal: &$crate::Sealer<'_>) -> Result<$crate::Row, $crate::Error> {
                 self.inner.allocate_and_insert_originated(row)
             }
             fn list_redaction_candidates(

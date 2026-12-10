@@ -28,7 +28,7 @@ type flakyStore struct {
 	attempts int
 }
 
-func (s *flakyStore) AllocateAndInsertOriginated(ctx context.Context, row Row) (Row, error) {
+func (s *flakyStore) AllocateAndInsertOriginated(ctx context.Context, row Row, seal Sealer) (Row, error) {
 	s.mu.Lock()
 	s.attempts++
 	failing := s.attempts <= s.fail || (s.failIf != nil && s.failIf(row))
@@ -53,7 +53,7 @@ func (s *flakyStore) AllocateAndInsertOriginated(ctx context.Context, row Row) (
 		}
 		return row, errors.New("store down")
 	}
-	return s.SQLiteStore.AllocateAndInsertOriginated(ctx, row)
+	return s.SQLiteStore.AllocateAndInsertOriginated(ctx, row, seal)
 }
 
 func (s *flakyStore) tries() int {
@@ -345,8 +345,8 @@ type valueStore struct {
 	tags []string
 }
 
-func (s valueStore) AllocateAndInsertOriginated(ctx context.Context, row Row) (Row, error) {
-	return s.flakyStore.AllocateAndInsertOriginated(ctx, row)
+func (s valueStore) AllocateAndInsertOriginated(ctx context.Context, row Row, seal Sealer) (Row, error) {
+	return s.flakyStore.AllocateAndInsertOriginated(ctx, row, seal)
 }
 
 func TestQueueNonComparableStoreUsesTheDrainerAndReportsLoss(t *testing.T) {
@@ -827,7 +827,7 @@ type hangingStore struct {
 	release chan struct{}
 }
 
-func (s hangingStore) AllocateAndInsertOriginated(ctx context.Context, row Row) (Row, error) {
+func (s hangingStore) AllocateAndInsertOriginated(ctx context.Context, row Row, seal Sealer) (Row, error) {
 	select {
 	case <-ctx.Done():
 		return row, ctx.Err()
@@ -870,7 +870,7 @@ type stuckStore struct {
 	err     error
 }
 
-func (s stuckStore) AllocateAndInsertOriginated(_ context.Context, row Row) (Row, error) {
+func (s stuckStore) AllocateAndInsertOriginated(_ context.Context, row Row, seal Sealer) (Row, error) {
 	<-s.release
 	if s.err != nil {
 		return row, s.err

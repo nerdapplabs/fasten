@@ -1228,7 +1228,7 @@ func (e *Engine) allocateAndStore(ctx context.Context, store AuditRepository, ou
 // the chain.
 func (e *Engine) storeUnwritten(ctx context.Context, store AuditRepository, out sysOut, row Row) (Row, func(), error) {
 	type allocator interface {
-		AllocateAndInsertOriginated(context.Context, Row) (Row, error)
+		AllocateAndInsertOriginated(context.Context, Row, Sealer) (Row, error)
 	}
 	a, ok := store.(allocator)
 	if !ok {
@@ -1244,7 +1244,12 @@ func (e *Engine) storeUnwritten(ctx context.Context, store AuditRepository, out 
 		}
 		return row, write, store.Insert(ctx, row)
 	}
-	sealed, err := a.AllocateAndInsertOriginated(ctx, row)
+	seal := func(prevHash string, monotonicSeq int64) (Row, error) {
+		r := row
+		r.MonotonicSeq = monotonicSeq
+		return sealRow(prevHash, r)
+	}
+	sealed, err := a.AllocateAndInsertOriginated(ctx, row, seal)
 	if err != nil {
 		return row, func() {}, err
 	}

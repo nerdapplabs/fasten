@@ -217,13 +217,15 @@ chain. It runs only when you call it, and on its own it does not show rows
 cut from the start or end of a chain, or a chain that was sealed again from
 its first row: that takes checkpoints (next section).
 
-A custom `AuditStore` seals rows only if it implements
-`allocate_and_insert_originated` and returns `true` from `seals()`; override
-both or neither. Inside its insert transaction it takes a per-node lock,
-reads the node's highest seq and the hash of its last sealed row
-(`fasten::GENESIS` when there is none) and stores what
-`fasten::seal_row(prev_hash, &row, seq)` returns. Its own failures go back
-as `fasten::Error::custom(e)`. Without a sealing store, or with no store at
+A custom `AuditStore` gets rows that fasten-core seals only if it implements
+`allocate_and_insert_originated(&self, row, seal)` and returns `true` from
+`seals()`; override both or neither. Inside its insert transaction it takes
+a per-node lock, returns the stored row when `row.id` is already stored,
+reads the node's highest seq (counting unsealed rows) and the hash of its
+last sealed row (`fasten::GENESIS` when there is none), and stores what
+`seal.seal(prev_hash, seq)` returns. The `fasten::Sealer` seals only the
+row the engine handed over. Its own failures go back as
+`fasten::Error::custom(e)`. Without a sealing store, or with no store at
 all, rows are unsealed and `init` logs `audit_chain_unavailable`. Rows
 written before sealing stay unsealed below the node's first sealed row and
 are not covered by the chain.

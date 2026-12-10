@@ -15,7 +15,7 @@ func TestMarkShippedKeepsTheChainVerifying(t *testing.T) {
 	store := fileSQLiteStore(t, filepath.Join(t.TempDir(), "audit.db"), "fasten_audit")
 	for _, r := range makeRemoteChain(3, "svc", "node-1") {
 		r.OriginID = r.ID
-		if _, err := store.AllocateAndInsertOriginated(ctx, r); err != nil {
+		if _, err := store.AllocateAndInsertOriginated(ctx, r, nil); err != nil {
 			t.Fatal(err)
 		}
 	}

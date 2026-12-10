@@ -107,7 +107,7 @@ func TestPostgresStoreWritesTheCanonicalFormToTextColumns(t *testing.T) {
 	ctx := context.Background()
 	row := nodeSeqRow("evt-b0000000000000000001")
 	row.Timestamp = time.Date(2026, 12, 1, 9, 30, 0, 250000000, time.UTC)
-	sealed, err := store.AllocateAndInsertOriginated(ctx, row)
+	sealed, err := store.AllocateAndInsertOriginated(ctx, row, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +211,7 @@ func TestPostgresStoreChainReadFromTextVerifies(t *testing.T) {
 	for i, ns := range []int{250000789, 999999999} {
 		row := nodeSeqRow(fmt.Sprintf("evt-c000000000000000000%d", i+1))
 		row.Timestamp = time.Date(2026, 12, 1, 9, 30, i, ns, time.UTC)
-		if _, err := store.AllocateAndInsertOriginated(ctx, row); err != nil {
+		if _, err := store.AllocateAndInsertOriginated(ctx, row, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -242,7 +242,7 @@ func TestPostgresStoreHandlesMixedTimestampColumnTypes(t *testing.T) {
 			ctx := context.Background()
 			row := nodeSeqRow("evt-d0000000000000000001")
 			row.Timestamp = time.Date(2026, 12, 1, 9, 30, 0, 0, time.UTC)
-			sealed, err := store.AllocateAndInsertOriginated(ctx, row)
+			sealed, err := store.AllocateAndInsertOriginated(ctx, row, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -308,7 +308,7 @@ func TestPostgresStoreRefusesATextTimestampPastYear9999(t *testing.T) {
 	} {
 		row := nodeSeqRow("evt-c0000000000000000001")
 		row.Timestamp = ts
-		_, err := store.AllocateAndInsertOriginated(ctx, row)
+		_, err := store.AllocateAndInsertOriginated(ctx, row, nil)
 		if !errors.Is(err, errTimestampOutOfRange) || settleResult(err)["rejected"] != true {
 			t.Fatalf("insert at %v = %v, want a refused errTimestampOutOfRange", ts, err)
 		}

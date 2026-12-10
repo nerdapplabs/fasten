@@ -44,11 +44,11 @@ func TestPGAlloc_SealsAndSequences(t *testing.T) {
 	store := pgAllocStore(t, "fasten_audit_alloc1")
 	ctx := context.Background()
 
-	a, err := store.AllocateAndInsertOriginated(ctx, allocRow("pa1", "svc-a"))
+	a, err := store.AllocateAndInsertOriginated(ctx, allocRow("pa1", "svc-a"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := store.AllocateAndInsertOriginated(ctx, allocRow("pa2", "svc-b"))
+	b, err := store.AllocateAndInsertOriginated(ctx, allocRow("pa2", "svc-b"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +87,7 @@ func TestPGAlloc_AdvisoryLockSerialisesWriters(t *testing.T) {
 			defer wg.Done()
 			<-start // release together, so the lock is genuinely contended
 			_, err := store.AllocateAndInsertOriginated(ctx,
-				allocRow(idFor(i), svcFor(i)))
+				allocRow(idFor(i), svcFor(i)), nil)
 			if err != nil {
 				mu.Lock()
 				errs = append(errs, err)
@@ -139,7 +139,7 @@ func TestPGAlloc_UnsealedRowsOccupyTheirSequence(t *testing.T) {
 	if err := store.Insert(ctx, unsealed); err != nil {
 		t.Fatalf("insert unsealed row: %v", err)
 	}
-	next, err := store.AllocateAndInsertOriginated(ctx, allocRow("pa-next", "svc-a"))
+	next, err := store.AllocateAndInsertOriginated(ctx, allocRow("pa-next", "svc-a"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,11 +156,11 @@ func TestPGAlloc_RetryIsIdempotent(t *testing.T) {
 	ctx := context.Background()
 
 	row := allocRow("pa-idem", "svc-a")
-	first, err := store.AllocateAndInsertOriginated(ctx, row)
+	first, err := store.AllocateAndInsertOriginated(ctx, row, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	again, err := store.AllocateAndInsertOriginated(ctx, row)
+	again, err := store.AllocateAndInsertOriginated(ctx, row, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

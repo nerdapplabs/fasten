@@ -9,8 +9,9 @@ import { join } from 'node:path';
 import {
     Checkpoint, FileCheckpointSink, HttpCheckpointSink, PartialLastLineError,
     checkpointsSince, loadCheckpoints, publishCheckpoints, takeCheckpoints,
-    seal, verifyChain, GENESIS,
+    verifyChain, GENESIS,
 } from '../src/index.js';
+import { sealRow as seal } from '../src/chain.js';
 
 const HASH = 'ab'.repeat(32);
 const AT = '2026-06-15T11:00:00.000000Z';

@@ -468,13 +468,14 @@ mod init_tests {
         let first = store_of(&e).expect("a store from the DSN");
         assert!(file.exists());
         assert!(first.seals());
-        let stored = first.allocate_and_insert_originated(&crate::row_from_replicated(&crate::ReplicatedRow::from(
+        let row = crate::row_from_replicated(&crate::ReplicatedRow::from(
             crate::ChainRow::from_json(
                 r#"{"id":"e1","origin_id":"e1","monotonic_seq":0,"timestamp":"2026-06-15T10:30:00Z","source_node_id":"node-1"}"#,
             )
             .unwrap(),
         ))
-        .unwrap());
+        .unwrap();
+        let stored = first.allocate_and_insert_originated(&row, &crate::Sealer::new(&row));
         assert_eq!(stored.unwrap().monotonic_seq, 1);
 
         // The same DSN: the same store.

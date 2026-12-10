@@ -12,7 +12,7 @@ import pytest
 
 from fasten import chain, core_ffi
 from fasten.attrs import AuditRow
-from fasten.chain import ChainInputError, seal, verify_chain
+from fasten.chain import ChainInputError, _seal as seal, verify_chain
 from fasten.checkpoints import Checkpoint
 from fasten.codes import AuditCatalogError
 from fasten.engine import _rejects_row

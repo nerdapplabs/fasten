@@ -4,7 +4,7 @@ import dataclasses
 from datetime import datetime, timezone
 
 from fasten.attrs import AuditRow
-from fasten.chain import seal, verify_chain
+from fasten.chain import _seal as seal, verify_chain
 
 
 def _row(seq: int, *, node: str = "node-1") -> AuditRow:

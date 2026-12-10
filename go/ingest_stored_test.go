@@ -156,7 +156,7 @@ func TestConcurrentIngestAndEmitDoNotFailBusy(t *testing.T) {
 				row := makeRemoteChain(1, "svc", "local")[0]
 				row.ID = "evt-local-" + itoa(n) + "-" + itoa(i)
 				row.OriginID = row.ID
-				if _, err := s.AllocateAndInsertOriginated(ctx, row); err != nil {
+				if _, err := s.AllocateAndInsertOriginated(ctx, row, nil); err != nil {
 					errs <- err
 				}
 			}

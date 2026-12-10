@@ -418,16 +418,11 @@ impl Error {
     }
 }
 
-/// A copy of `row` at `monotonic_seq`, sealed after `prev_hash`: the hash of
-/// the node's last sealed row, or [`GENESIS`] when it has none. Chain fields
-/// `row` came with are replaced, the salt included.
-///
-/// For a custom [`AuditStore`] that seals: call it inside the insert
-/// transaction, after taking the per-node lock and reading the node's
-/// highest seq and its tip, and store the row it returns. The hash covers
-/// the timestamp at microsecond precision and `detail` as `serde_json`
-/// renders it, so store both that way.
-pub fn seal_row(prev_hash: &str, row: &Row, monotonic_seq: u64) -> Result<Row, Error> {
+/// A copy of `row` at `monotonic_seq`, sealed by fasten-core after
+/// `prev_hash`. Chain fields `row` came with are replaced, the salt
+/// included. Not public: a store gets a [`Sealer`] bound to the row it
+/// stores, so no caller can seal content of its choosing.
+pub(crate) fn seal_row(prev_hash: &str, row: &Row, monotonic_seq: u64) -> Result<Row, Error> {
     let mut core = engine::sdk_row_to_core(row);
     core.monotonic_seq = monotonic_seq;
     core.detail_salt = None;
@@ -737,6 +732,34 @@ pub(crate) fn resolve_redaction(cfg: &mut Config) -> Result<(), Error> {
     Ok(())
 }
 
+/// Seals the row the engine handed to
+/// [`AuditStore::allocate_and_insert_originated`], in fasten-core. It seals
+/// only that row, so a store cannot mint a hash over content of its own.
+///
+/// ```compile_fail
+/// // Sealing is not public: there is no function that seals a row a caller hands it.
+/// let _ = fasten::seal_row;
+/// ```
+pub struct Sealer<'a> {
+    row: &'a Row,
+}
+
+impl<'a> Sealer<'a> {
+    pub(crate) fn new(row: &'a Row) -> Self {
+        Self { row }
+    }
+
+    /// The row at `monotonic_seq`, sealed after `prev_hash`: the hash of the
+    /// node's last sealed row, or [`GENESIS`] when it has none. It carries
+    /// the current `canonical_form_id`, `prev_hash`, a detail salt and
+    /// commitment, and its `hash`. The hash covers the timestamp at
+    /// microsecond precision and `detail` as `serde_json` renders it, so
+    /// store both that way.
+    pub fn seal(&self, prev_hash: &str, monotonic_seq: u64) -> Result<Row, Error> {
+        seal_row(prev_hash, self.row, monotonic_seq)
+    }
+}
+
 /// Adopter-supplied store. Sync trait so the core compiles without tokio.
 ///
 /// A store that only keeps rows implements `insert`. A store that seals
@@ -766,11 +789,13 @@ pub trait AuditStore: Send + Sync {
     /// is sealed.
     ///
     /// A store that seals does this for a row with `monotonic_seq` 0, in one
-    /// transaction (spec §2.1): takes the node's lock, allocates the seq,
-    /// reads the node's chain tip, seals the row (see [`seal_row`]) and
-    /// stores it. It returns the sealed row, which the engine then writes to
-    /// stdout as the row's second line. It must also return `true` from
-    /// `seals`.
+    /// transaction (spec §2.1): takes the node's lock, returns the stored row
+    /// when `row.id` is already stored, reads the node's highest seq
+    /// (counting unsealed rows) and the hash of its last sealed row
+    /// ([`GENESIS`] when there is none), calls `seal.seal(prev_hash, seq)`,
+    /// which fasten-core seals, and stores the row it returns. It returns
+    /// the sealed row, which the engine then writes to stdout as the row's
+    /// second line. It must also return `true` from `seals`.
     ///
     /// A row that arrives with a seq of its own is stored as given: unsealed
     /// unless it already carries a hash. An unsealed row at or above a
@@ -778,7 +803,7 @@ pub trait AuditStore: Send + Sync {
     /// mix the two on one node id.
     ///
     /// The default calls `insert` and returns the row unchanged.
-    fn allocate_and_insert_originated(&self, row: &Row) -> Result<Row, Error> {
+    fn allocate_and_insert_originated(&self, row: &Row, _seal: &Sealer<'_>) -> Result<Row, Error> {
         self.insert(row)?;
         Ok(row.clone())
     }
@@ -1718,19 +1743,19 @@ mod tests {
 
     impl AuditStore for SealingStore {
         fn insert(&self, row: &Row) -> Result<(), Error> {
-            self.allocate_and_insert_originated(row).map(|_| ())
+            self.allocate_and_insert_originated(row, &Sealer::new(row)).map(|_| ())
         }
         fn seals(&self) -> bool {
             true
         }
-        fn allocate_and_insert_originated(&self, row: &Row) -> Result<Row, Error> {
+        fn allocate_and_insert_originated(&self, row: &Row, seal: &Sealer<'_>) -> Result<Row, Error> {
             let mut rows = self.rows.lock().unwrap();
             if let Some(stored) = rows.iter().find(|r| r.id == row.id) {
                 return Ok(stored.clone());
             }
-            // What the crate exports is enough to seal.
+            // The sealer the engine hands over is enough to seal.
             let prev = rows.last().map_or(GENESIS.to_string(), |r| r.hash.clone());
-            let sealed = seal_row(&prev, row, rows.len() as u64 + 1)?;
+            let sealed = seal.seal(&prev, rows.len() as u64 + 1)?;
             rows.push(sealed.clone());
             Ok(sealed)
         }
@@ -1859,17 +1884,17 @@ mod tests {
 
     impl AuditStore for Flaky {
         fn insert(&self, row: &Row) -> Result<(), Error> {
-            self.allocate_and_insert_originated(row).map(|_| ())
+            self.allocate_and_insert_originated(row, &Sealer::new(row)).map(|_| ())
         }
         fn seals(&self) -> bool {
             true
         }
-        fn allocate_and_insert_originated(&self, row: &Row) -> Result<Row, Error> {
+        fn allocate_and_insert_originated(&self, row: &Row, seal: &Sealer<'_>) -> Result<Row, Error> {
             use std::sync::atomic::Ordering::SeqCst;
             if self.fail.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok() {
                 return Err(Error::AuditStoreInsert("down".into()));
             }
-            self.store.allocate_and_insert_originated(row)
+            self.store.allocate_and_insert_originated(row, seal)
         }
     }
 
@@ -1999,7 +2024,8 @@ mod tests {
         e.reset_for_tests();
     }
 
-    // What a custom sealing store and its errors need is exported.
+    // What a custom sealing store and its errors need is exported; sealing
+    // itself is crate-internal, reached through the Sealer.
     #[test]
     fn row_default_and_chain_errors() {
         let row = Row { id: "evt-1".into(), code: "X".into(), ..Default::default() };

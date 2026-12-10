@@ -4,7 +4,7 @@ import dataclasses
 import pytest
 
 import fasten
-from fasten.chain import seal
+from fasten.chain import _seal as seal
 from fasten.store import IngestResult
 from fasten.store.sqlite import SQLiteStore
 from ._sqlite_tool import sqlite_exec

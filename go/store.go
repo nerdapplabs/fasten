@@ -97,8 +97,9 @@ func (s *auditStore) Degraded() bool { return s.writeFailures.Load() > 0 }
 // AllocateAndInsertOriginated numbers, seals and stores a row this node
 // originated, in one transaction (spec §2.1), and returns it as stored. Any
 // seq the row carries is replaced. The same row again returns the stored
-// one; a different row under its id is refused.
-func (s *auditStore) AllocateAndInsertOriginated(ctx context.Context, row Row) (Row, error) {
+// one; a different row under its id is refused. fasten-core seals the row
+// inside the insert, so seal is not called and may be nil.
+func (s *auditStore) AllocateAndInsertOriginated(ctx context.Context, row Row, _ Sealer) (Row, error) {
 	if err := ctx.Err(); err != nil {
 		return Row{}, err
 	}

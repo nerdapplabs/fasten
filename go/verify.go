@@ -16,18 +16,20 @@ import (
 // same older encodings. The forms and encodings are in
 // ../spec/chain-replication.md and fasten_core.h.
 
-// Seal returns a copy of row sealed into the chain after prevHash: the
-// current CanonicalFormID, PrevHash, a detail salt and commitment, and Hash.
-// A DetailSalt the row already has is kept, so a row seals again to the same
-// hash; it must be 64 lowercase hex digits.
+// sealRow returns a copy of row sealed into the chain after prevHash by
+// fasten-core: the current CanonicalFormID, PrevHash, a detail salt and
+// commitment, and Hash. A DetailSalt the row already has is kept, so a row
+// seals again to the same hash. It is not exported: a store of your own
+// gets a Sealer bound to the row it stores, so no caller can seal content
+// of its choosing.
 //
-// Seal returns an error, and row unchanged, for a row fasten-core cannot
+// sealRow returns an error, and row unchanged, for a row fasten-core cannot
 // seal: an empty prevHash, a malformed DetailSalt, a negative MonotonicSeq,
 // a timestamp year outside 1 to 9999, or a Detail that does not encode as
 // JSON.
-func Seal(prevHash string, row Row) (Row, error) {
+func sealRow(prevHash string, row Row) (Row, error) {
 	refused := func(err error) (Row, error) {
-		return row, fmt.Errorf("fasten.Seal: row %s: %s", row.ID, strings.TrimPrefix(err.Error(), "fasten: "))
+		return row, fmt.Errorf("fasten: seal row %s: %s", row.ID, strings.TrimPrefix(err.Error(), "fasten: "))
 	}
 	if err := noNUL("the prev hash", prevHash); err != nil {
 		return refused(err)

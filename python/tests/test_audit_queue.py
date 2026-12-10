@@ -32,7 +32,7 @@ class FlakyStore:
         self.attempts = 0
         self.lock = threading.Lock()
 
-    def allocate_and_insert_originated(self, row):
+    def allocate_and_insert_originated(self, row, seal=None):
         with self.lock:
             self.attempts += 1
             failing = self.attempts <= self.fail
@@ -40,7 +40,7 @@ class FlakyStore:
             time.sleep(self.delay)
         if failing:
             raise OSError("store down")
-        return self.inner.allocate_and_insert_originated(row)
+        return self.inner.allocate_and_insert_originated(row, seal)
 
     def __getattr__(self, name):
         return getattr(self.inner, name)
@@ -65,12 +65,12 @@ def _hold_first_insert(store):
     gate.entered = threading.Event()
     first = [True]
 
-    def held(row):
+    def held(row, seal=None):
         if first[0]:
             first[0] = False
             gate.entered.set()
             assert gate.wait(30)
-        return insert(row)
+        return insert(row, seal)
     store.allocate_and_insert_originated = held
     return gate
 
@@ -224,10 +224,10 @@ def test_rows_failing_at_shutdown_mark_the_engine_degraded(tmp_path):
     store = FlakyStore(str(tmp_path / "a.db"), fail=1)
     good = store.allocate_and_insert_originated
 
-    def insert(row):
+    def insert(row, seal=None):
         if row.target.startswith("bad"):
             raise OSError("store down")
-        return good(row)
+        return good(row, seal)
     store.allocate_and_insert_originated = insert
     _init(store, queue_retry_initial_ms=10_000, queue_retry_max_ms=10_000)
     for target in ("good", "bad-1", "bad-2"):
@@ -248,11 +248,11 @@ def test_base_exception_from_the_store_is_a_failed_insert(tmp_path):
     store = FlakyStore(str(tmp_path / "a.db"))
     good, calls = store.allocate_and_insert_originated, []
 
-    def insert(row):
+    def insert(row, seal=None):
         calls.append(row.id)
         if len(calls) == 1:
             raise _StoreAborted()
-        return good(row)
+        return good(row, seal)
     store.allocate_and_insert_originated = insert
     _init(store)
     row = fasten.emit(code="USER_CREATED", target="u-1")
@@ -780,11 +780,11 @@ class RejectingStore(FlakyStore):
 
     rejects = 0
 
-    def allocate_and_insert_originated(self, row):
+    def allocate_and_insert_originated(self, row, seal=None):
         if row.target == "bad":
             self.rejects += 1
             raise sqlite3.IntegrityError("constraint failed")
-        return super().allocate_and_insert_originated(row)
+        return super().allocate_and_insert_originated(row, seal)
 
 
 def test_rejected_row_is_dead_lettered_without_holding_up_the_queue(tmp_path):
@@ -1084,14 +1084,14 @@ class HangingStore(FlakyStore):
         self.release = threading.Event()
         self.recovers = recovers
 
-    def allocate_and_insert_originated(self, row):
+    def allocate_and_insert_originated(self, row, seal=None):
         with self.lock:
             self.attempts += 1
         deadline = time.monotonic() + 10
         while not self.release.is_set() and time.monotonic() < deadline:
             time.sleep(0.01)
         if self.recovers:
-            return self.inner.allocate_and_insert_originated(row)
+            return self.inner.allocate_and_insert_originated(row, seal)
         raise OSError("store hung")
 
 
@@ -1298,10 +1298,10 @@ class SlowStopStore(FlakyStore):
         super().__init__(path, fail=1)
         self.release = threading.Event()
 
-    def allocate_and_insert_originated(self, row):
+    def allocate_and_insert_originated(self, row, seal=None):
         if self.attempts >= 1:
             assert self.release.wait(10)
-        return super().allocate_and_insert_originated(row)
+        return super().allocate_and_insert_originated(row, seal)
 
 
 def test_row_its_try_at_stop_stores_after_close_gave_up_is_reported_recovered(tmp_path):
@@ -1370,10 +1370,10 @@ def test_close_returns_false_when_a_racing_emit_fails_inline(tmp_path, monkeypat
     gate = _hold_first_insert(store)
     held = store.allocate_and_insert_originated
 
-    def insert(row):
+    def insert(row, seal=None):
         if row.target == "racing":
             raise OSError("store down")
-        return held(row)
+        return held(row, seal)
     store.allocate_and_insert_originated = insert
     _init(store, queue_capacity=1)
     blocked = _block_a_submit(monkeypatch, gate, "racing")
@@ -1575,11 +1575,11 @@ from fasten.store.sqlite import SQLiteStore
 atexit.register(print, "earlier hook ran")
 
 class Store(SQLiteStore):
-    def allocate_and_insert_originated(self, row):
+    def allocate_and_insert_originated(self, row, seal=None):
         until = time.monotonic() + {hang}
         while time.monotonic() < until:
             time.sleep(0.01)
-        return super().allocate_and_insert_originated(row)
+        return super().allocate_and_insert_originated(row, seal)
 
 register("t", {{"USER_CREATED": Meta(domain="t", category="auth", action="create",
     severity=Severity.INFO, description="x", emitter="t",
@@ -1779,11 +1779,11 @@ def test_a_failure_core_cannot_read_is_still_settled(tmp_path):
     store = FlakyStore(str(tmp_path / "a.db"))
     insert, failed = store.allocate_and_insert_originated, [False]
 
-    def once(row):
+    def once(row, seal=None):
         if not failed[0]:
             failed[0] = True
             raise _BadSqlstate("bad")
-        return insert(row)
+        return insert(row, seal)
     store.allocate_and_insert_originated = once
     _init(store)
     fasten.emit(code="USER_CREATED", target="u-1")
@@ -1800,10 +1800,10 @@ def test_flush_writes_its_rows_events_while_the_pump_is_in_a_later_store_call(
     store = FlakyStore(str(tmp_path / "a.db"), fail=1)
     gate, insert = threading.Event(), store.allocate_and_insert_originated
 
-    def held(row):
+    def held(row, seal=None):
         if row.target == "r1":
             assert gate.wait(10)
-        return insert(row)
+        return insert(row, seal)
     store.allocate_and_insert_originated = held
     _init(store, queue_retry_initial_ms=300, queue_retry_max_ms=300)
     settle = _default._settle

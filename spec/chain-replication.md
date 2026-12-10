@@ -271,9 +271,18 @@ nothing when the node has no rows yet.
 
 ### §2.2 Sealing
 
-`seal(prev_hash, row)` is the one sealing function. It stamps the current
-`canonical_form_id`, sets `prev_hash`, and computes `hash` as in §1. Emit MUST
-go through `seal`, so emit and verify cannot disagree.
+`seal(prev_hash, row)` is the one sealing function, and it is fasten-core's
+(`fasten_chain_seal`). It stamps the current `canonical_form_id`, sets
+`prev_hash`, and computes `hash` as in §1. Emit MUST go through `seal`, so
+emit and verify cannot disagree. No SDK computes a hash itself.
+
+An SDK MUST NOT export a function that seals a row its caller hands it:
+one would let a caller mint a hash over content of its choosing. A custom
+store gets rows sealed by fasten-core instead. The engine passes the store's
+allocating insert a seal bound to the row it stores; inside the §2.1
+transaction the store takes the lock, reads `seq` and `prev`, calls that
+seal with them and stores the row it returns. The seal seals only the
+engine's row.
 
 Because §2.1 puts allocation in the store transaction, **sealing happens at
 drain/insert time, not at `emit()`**, and `emit()` returns an unsealed row. §8
@@ -520,9 +529,10 @@ keep an in-memory sequence in this mode; that is exactly what §2.1 forbids.
 
 ### §8.2 Allocation without sealing
 
-A store MAY allocate `monotonic_seq` (§2.1) for a writer that cannot seal, for
-example a custom store that does not seal. Such rows have an empty `hash`;
-`verify_chain` treats them as unsealed (§2). The writer MUST log
+A store MAY allocate `monotonic_seq` (§2.1) without sealing, for example a
+custom store that does not call the seal it is handed (§2.2). Such rows have
+an empty `hash`; `verify_chain` treats them as unsealed (§2), so a node of
+only such rows does not verify. The writer MUST log
 `audit_chain_unavailable` once per init, as in §8.1.
 
 A node that writes unsealed rows MUST NOT share its `source_node_id` with a

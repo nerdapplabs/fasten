@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 import pytest
 
 from fasten.attrs import AuditRow
-from fasten.chain import seal
+from fasten.chain import _seal as seal
 from fasten.replication import ingest
 from fasten.store import IngestResult
 from fasten.store.sqlite import SQLiteStore

@@ -599,7 +599,26 @@ type SeqSeeder interface {
 	MaxMonotonicSeq(ctx context.Context, serviceID, sourceNodeID string) (int64, error)
 }
 
+// Sealer seals the row the engine handed to AllocateAndInsertOriginated, in
+// fasten-core: it returns that row at monotonicSeq, sealed after prevHash
+// (the Hash of the node's last sealed row, or "genesis" when it has none),
+// with CanonicalFormID, PrevHash, a detail salt and commitment, and Hash
+// set. It seals only that row, so a store cannot mint a hash over content
+// of its own.
+type Sealer func(prevHash string, monotonicSeq int64) (Row, error)
+
 // AuditRepository is the durable store contract.
+//
+// A store of your own seals rows by also implementing
+//
+//	AllocateAndInsertOriginated(ctx context.Context, row Row, seal Sealer) (Row, error)
+//
+// In one transaction per row it takes a lock per SourceNodeID that every
+// writer on the node shares, returns the stored row when row.ID is already
+// stored, reads the node's highest MonotonicSeq (counting unsealed rows) and
+// the Hash of its last sealed row, calls seal(prevHash, highest+1), stores
+// the row seal returns and returns it. A store without that method stores
+// rows unsealed, and Init logs audit_chain_unavailable.
 type AuditRepository interface {
 	Insert(ctx context.Context, row Row) error
 	Query(ctx context.Context, f Filter) ([]Row, error)

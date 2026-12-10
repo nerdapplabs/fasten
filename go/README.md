@@ -259,6 +259,17 @@ returns within about `timeout`, reports rows not stored by then as
 call still running then, such as a query to a server that stopped
 answering, is left to finish in the background.
 
+A store of your own gets rows that fasten-core seals by implementing
+`AllocateAndInsertOriginated(ctx, row, seal fasten.Sealer) (fasten.Row, error)`.
+In one transaction per row it takes a lock per `SourceNodeID` that every
+writer on the node shares, returns the stored row when `row.ID` is already
+stored, reads the node's highest `MonotonicSeq` (counting unsealed rows)
+and the `Hash` of its last sealed row (`"genesis"` when there is none),
+calls `seal(prevHash, highest+1)`, stores the row it returns and returns
+that row. `seal` seals only the row the engine handed over. A store
+without the method stores rows unsealed, and `Init` logs
+`audit_chain_unavailable`.
+
 ## Verifying the chain
 
 `fasten.VerifyChain` checks the hash chain over a set of rows and reports

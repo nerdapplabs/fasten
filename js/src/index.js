@@ -8,13 +8,11 @@ import {
 	bigintReviver,
 	ChainError,
 	CURRENT_CANONICAL_FORM_ID,
-	canonicalJSON,
-	detailCommitment,
 	detailText,
 	GENESIS,
 	JsonNumber,
 	parseJson,
-	seal,
+	sealRow,
 	toChainRow,
 	verifyChain,
 } from "./chain.js";
@@ -331,9 +329,7 @@ export {
 	Checkpoint,
 	CoreError,
 	CURRENT_CANONICAL_FORM_ID,
-	canonicalJSON,
 	checkpointsSince,
-	detailCommitment,
 	FileCheckpointSink,
 	GENESIS,
 	HttpCheckpointSink,
@@ -342,7 +338,6 @@ export {
 	PartialLastLineError,
 	parseJson,
 	publishCheckpoints,
-	seal,
 	takeCheckpoints,
 	toChainRow,
 	verifyChain,
@@ -824,7 +819,13 @@ export class Engine {
 			}
 			return out;
 		};
-		const p = store.insert(row);
+		// A store that seals is handed a seal bound to this row: fasten-core
+		// seals it at the seq the store allocated, after the tip it read.
+		// A copy, so a store that edits `row` cannot change what is sealed.
+		const bound = structuredClone(row);
+		const seal = (prevHash, monotonicSeq) =>
+			sealRow(prevHash, { ...bound, monotonic_seq: monotonicSeq });
+		const p = store.insert(row, seal);
 		return typeof p?.then === "function" ? p.then(done) : done(p);
 	}
 
@@ -1628,10 +1629,7 @@ export default {
 	CURRENT_CANONICAL_FORM_ID,
 	GENESIS,
 	JsonNumber,
-	canonicalJSON,
-	detailCommitment,
 	parseJson,
-	seal,
 	toChainRow,
 	verifyChain,
 	Checkpoint,

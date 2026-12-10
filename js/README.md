@@ -47,8 +47,9 @@ register('user', {
 });
 
 // Optional: a sync audit-store sink. Without one, rows print to stdout only.
-// A store of your own writes rows unsealed unless it seals them (see
-// "A store of your own" below); SqliteStore and PostgresStore seal them.
+// A store of your own writes rows unsealed unless it stores the rows
+// fasten-core seals (see "A store of your own" below); SqliteStore and
+// PostgresStore seal them.
 const auditStore = {
     insert(row) { /* persist row to your DB / queue / file */ },
 };
@@ -172,20 +173,23 @@ breaks `verifyChain` for that node, so do not write rows with their own
 seqs on a node id that a sealing store writes for. Use `insertSealed` for a
 row sealed elsewhere.
 
-**A store of your own.** A store seals only if it does so itself and has a
+**A store of your own.** The engine calls `insert(row, seal)`, where
+`seal(prevHash, monotonicSeq)` returns `row` sealed by fasten-core. It seals
+only the row the engine handed over. A store that stores sealed rows has a
 `seals()` method that returns true; otherwise `init()` logs
-`audit_chain_unavailable` and rows are stored unsealed. To seal, do what
-`PostgresStore.insert` does, in one transaction per row:
+`audit_chain_unavailable` and rows are stored unsealed. In one transaction
+per row it does what `PostgresStore.insert` does:
 
 1. Take a lock per `source_node_id` that every writer on the node shares.
 2. If the row's `id` is stored, return the stored row.
-3. Set `monotonic_seq` to the node's highest seq plus one, counting
-   unsealed rows.
-4. `seal(prev, row)`, with `prev` the hash of the node's latest sealed
-   row, or `GENESIS`.
-5. Store `detail` as the text `canonicalJSON(detail)`, and read it back
-   with `parseJson`, so the numbers stay the ones that were hashed.
-6. Return the sealed row from `insert()`.
+3. Read the node's highest seq, counting unsealed rows, and the hash of
+   its latest sealed row, or `GENESIS`.
+4. `const sealed = seal(prev, highest + 1)`.
+5. Store `sealed`, its `detail` as JSON text with each number as written
+   (`JSON.stringify(sealed.detail, (_, v) => typeof v === 'bigint' ?
+   JSON.rawJSON(String(v)) : v)`), and read it back with `parseJson`, so
+   the numbers stay the ones that were hashed.
+6. Return `sealed` from `insert()`.
 
 A store whose `seals()` returns true but whose `insert()` returns no row
 with a hash gets one `audit_chain_row_unsealed` error on stderr.

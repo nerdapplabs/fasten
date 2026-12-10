@@ -28,7 +28,7 @@ from typing import Any, Callable, Optional
 from . import core_ffi as _ffi
 from .attrs import AuditRow
 from .canonical_ts import canonical_now
-from .chain import ChainInputError, ChainVerifyResult, seal, verify_chain
+from .chain import ChainInputError, ChainVerifyResult, _seal, verify_chain
 from .codes import Severity, meta_of
 from .context import current_request_id
 from .errors import describe_error
@@ -42,7 +42,6 @@ __all__ = [
     "Engine",
     "FastenConfig",
     "verify_chain",
-    "seal",
 ]
 
 
@@ -1153,9 +1152,10 @@ class Engine:
             return row
 
     def _allocate_and_store(self, row: AuditRow, store: Any, stdout: Any) -> AuditRow:
-        """Insert through the store's allocating method and write the sealed
-        row to stdout. Stores without allocate_and_insert_originated get a
-        plain insert, unsealed."""
+        """Insert through the store's allocating method, handing it a seal
+        callable bound to ``row``, and write the sealed row to stdout.
+        Stores without allocate_and_insert_originated get a plain insert,
+        unsealed."""
         allocate = getattr(store, "allocate_and_insert_originated", None)
         if not callable(allocate):
             # This store does not allocate (spec §2.1), so rows go in
@@ -1171,7 +1171,10 @@ class Engine:
                 })
             store.insert(row)
             return row
-        sealed = allocate(row)
+        def seal(prev_hash: str, monotonic_seq: int) -> AuditRow:
+            return _seal(prev_hash, dataclasses.replace(row, monotonic_seq=monotonic_seq))
+
+        sealed = allocate(row, seal)
         self._write_sealed(sealed, stdout)
         return sealed
 

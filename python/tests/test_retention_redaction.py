@@ -449,10 +449,10 @@ class TestRecordBeforeDestroy:
         pii = aged(SQLiteStore(db), PII, {"email": "a@b.c"}, 40)
 
         class RejectsTheRecord(SQLiteStore):
-            def allocate_and_insert_originated(self, row):  # type: ignore[no-untyped-def]
+            def allocate_and_insert_originated(self, row, seal=None):  # type: ignore[no-untyped-def]
                 if row.code == REDACTION:
                     raise RuntimeError("store rejected the redaction event")
-                return super().allocate_and_insert_originated(row)
+                return super().allocate_and_insert_originated(row, seal)
 
         e = engine_with(db, store=RejectsTheRecord(db))   # default: queue
         try:

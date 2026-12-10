@@ -120,6 +120,11 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `error_type` `"panic"`, and `submit` returns.
 - Rust: `init` returns `Error::Io`, with the last init's queue and stores
   as they were, when the queue's pump thread cannot start.
+- **Breaking:** Rust: `seal_row` is removed. A custom `AuditStore` gets
+  rows fasten-core seals: `allocate_and_insert_originated` takes a
+  `&Sealer` bound to the row, and the store stores what
+  `seal.seal(prev_hash, seq)` returns. `SqliteStore` and `PostgresStore`
+  keep a one-argument `allocate_and_insert_originated`.
 - Rust: `verify_chain` reports a node with rows but no sealed row as a
   break, and `/audit/doctor` reports `chain.verified` as `false` and
   `breaks` as 1 when the sample holds no sealed row (`null` for no rows).
@@ -207,6 +212,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   resolve by their timeout. An insert it cannot read is dead-lettered.
 - JS: the queue's pump waits in fasten-core until it has work, instead of
   waking every 20 ms while rows are in flight.
+- **Breaking:** JS: `seal`, `canonicalJSON` and `detailCommitment` are
+  removed; fasten-core hashes and seals every row. A store of your own gets
+  rows fasten-core seals: the engine calls `insert(row, seal)`, and the
+  store stores what `seal(prevHash, monotonicSeq)` returns.
 - JS: `verifyChain` reports a node with rows but no sealed row as a break,
   unless `partial` is set, and `/audit/doctor` reports `chain.verified` as
   `false` and `breaks` as 1 when the sample holds no sealed row (`null` for
@@ -263,6 +272,11 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - Go: the queue's pump waits in fasten-core until it has work, instead of
   waking every 50 ms while rows are in flight, and logs a replaced queue's
   `audit_drain_install_incomplete` as soon as it is sent.
+- **Breaking:** Go: `Seal` is removed. A store of your own gets rows
+  fasten-core seals: `AllocateAndInsertOriginated(ctx, row, seal Sealer)`
+  is handed a `Sealer` bound to the row, and the store stores what
+  `seal(prevHash, seq)` returns. `SQLiteStore` and `PostgresStore` take the
+  argument and do not call it, so pass nil.
 - Go: `VerifyResult` has `SealedRows`, the rows the walk checked.
   `VerifyChain` reports a node with rows but no sealed row as a break,
   unless `CheckpointOptions.Partial` is set, so `/audit/doctor` reports
@@ -533,6 +547,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   as 1 when no row in the sample is sealed, as every SDK does, and both as
   `null` when the sample is empty. The chain block has `sealed_rows`, the
   number checked, and keeps `chain_unavailable` once the check has run.
+- **Breaking:** Python: `fasten.seal` (`fasten.chain.seal`) is removed. A
+  store of your own gets rows fasten-core seals: the engine calls
+  `allocate_and_insert_originated(row, seal)`, and the store stores what
+  `seal(prev_hash, monotonic_seq)` returns.
 - Python: `verify_chain` checks one node at a time, so it holds one node's
   rows as JSON rather than the whole list.
 

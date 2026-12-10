@@ -167,7 +167,7 @@ pub(crate) fn store_row(
     row: &crate::Row,
     output: Option<&crate::Output>,
 ) -> Result<crate::Row, Error> {
-    let stored = store.allocate_and_insert_originated(row)?;
+    let stored = store.allocate_and_insert_originated(row, &crate::Sealer::new(row))?;
     if !stored.hash.is_empty() {
         crate::EmitBuilder::write_audit_stdout(&stored, output);
     } else if row.monotonic_seq == 0 && store.seals() && !UNSEALED_REPORTED.swap(true, Ordering::Relaxed) {

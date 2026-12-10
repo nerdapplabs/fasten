@@ -1,7 +1,8 @@
 // Shared by the reader tests: an in-memory sealing audit store, an
 // in-memory stream store, and a server around a reader.
 import http from 'node:http';
-import { GENESIS, seal } from '../src/index.js';
+import { GENESIS } from '../src/index.js';
+import { sealRow } from '../src/chain.js';
 
 // Seals rows like PostgresStore and reads them like it: newest first,
 // filtered, with count, search, sources and chainTail.
@@ -14,9 +15,11 @@ export class MemoryAuditStore {
         return true;
     }
 
-    insert(row) {
+    // The engine hands insert() a seal; rows a test puts in itself are
+    // sealed the same way.
+    insert(row, seal = (prev, seq) => sealRow(prev, { ...row, monotonic_seq: seq })) {
         const mine = this.rows.filter((r) => r.source_node_id === row.source_node_id);
-        const sealed = seal(mine.at(-1)?.hash ?? GENESIS, { ...row, monotonic_seq: mine.length + 1 });
+        const sealed = seal(mine.at(-1)?.hash ?? GENESIS, mine.length + 1);
         this.rows.push(sealed);
         return sealed;
     }

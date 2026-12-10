@@ -1,5 +1,9 @@
 """Row sealing and chain verification, done by libfasten_core.
 
+Sealing is not public: the engine hands a store's
+``allocate_and_insert_originated`` a ``seal`` callable bound to the row it
+stores, so no caller can mint a hash over content of its choosing.
+
 The hash forms, the older encodings verification accepts and the chain rules
 are in spec/chain-replication.md and ``fasten_core.h``. This module hands
 rows to core and reads back what it returns, so every SDK seals and verifies
@@ -29,7 +33,7 @@ CURRENT_CANONICAL_FORM_ID = "2"
 _CHAIN_FIELDS = ("canonical_form_id", "prev_hash", "hash", "detail_salt", "detail_commitment")
 
 
-def seal(prev_hash: str, row: "AuditRow") -> "AuditRow":
+def _seal(prev_hash: str, row: "AuditRow") -> "AuditRow":
     """Return a copy of ``row`` with the current canonical_form_id,
     ``prev_hash``, a detail salt and commitment, and its ``hash`` set.
 

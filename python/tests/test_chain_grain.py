@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 import pytest
 
 from fasten.attrs import AuditRow
-from fasten.chain import seal, verify_chain
+from fasten.chain import _seal as seal, verify_chain
 
 
 def _row(service_id: str, seq: int, *, node: str = "node-1") -> AuditRow:

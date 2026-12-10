@@ -301,7 +301,7 @@ fn a_row_after_a_stored_unsealed_row_links_to_genesis() {
         // An unsealed row at seq 1, stored as another writer stores it.
         let mut plain = crate::row_from_replicated(&unsealed(1)).unwrap();
         plain.hash = String::new();
-        s.store.allocate_and_insert_originated(&plain).unwrap();
+        s.store.allocate_and_insert_originated(&plain, &crate::Sealer::new(&plain)).unwrap();
         let wrong = chain_with(&[2], "deadbeef", "node-1", "u/1", |n| format!("evt-{n}"));
         assert_eq!(s.ingest(&wrong).rejected_from_seq, Some(2), "{}", s.name);
         assert_eq!(got(&s.ingest(&chain(&[2]))), result(1, None), "{}", s.name);
@@ -493,7 +493,7 @@ fn ingest_and_allocate_concurrently(name: &str, stores: [Arc<dyn AuditStore>; 2]
                     r.monotonic_seq = 0;
                     r.hash = String::new();
                     r.prev_hash = String::new();
-                    let stored = store.allocate_and_insert_originated(&r).unwrap();
+                    let stored = store.allocate_and_insert_originated(&r, &crate::Sealer::new(&r)).unwrap();
                     assert!(!stored.hash.is_empty());
                 }
             }));
@@ -748,13 +748,15 @@ fn a_purged_chain_still_verifies() {
             r
         };
         for day in 1..=2 {
-            s.store.allocate_and_insert_originated(&at(day)).unwrap();
+            let r = at(day);
+            s.store.allocate_and_insert_originated(&r, &crate::Sealer::new(&r)).unwrap();
         }
         let sink = FileCheckpointSink::new(dir.join(format!("cp-{i}.jsonl")));
         let tips = TipsOf(&s.rows);
         publish_checkpoints(&tips, &sink).unwrap();
         for day in 3..=5 {
-            s.store.allocate_and_insert_originated(&at(day)).unwrap();
+            let r = at(day);
+            s.store.allocate_and_insert_originated(&r, &crate::Sealer::new(&r)).unwrap();
         }
 
         // Unshipped rows are kept with respect_unshipped.
@@ -778,7 +780,8 @@ fn a_purged_chain_still_verifies() {
         assert!(verify_chain_with_checkpoints(&left, &since, whole).ok, "{}", s.name);
 
         // A new row still extends the chain after the purge.
-        s.store.allocate_and_insert_originated(&at(6)).unwrap();
+        let r = at(6);
+        s.store.allocate_and_insert_originated(&r, &crate::Sealer::new(&r)).unwrap();
         assert!(verify_chain(&(s.rows)()).ok, "{}", s.name);
     }
     let _ = std::fs::remove_dir_all(dir);

@@ -42,12 +42,24 @@ class AuditRepository(Protocol):
         """Insert a row this node ORIGINATED (origin_id == id)."""
         ...
 
-    def allocate_and_insert_originated(self, row: AuditRow) -> AuditRow:
+    def allocate_and_insert_originated(
+        self, row: AuditRow, seal: Callable[[str, int], AuditRow] | None = None,
+    ) -> AuditRow:
         """Allocate monotonic_seq + prev_hash and insert atomically (spec §2.1).
 
         Returns the sealed row. Implementations must serialise concurrent
         allocations for the same source_node_id, so that N writers on one node
         produce ONE verifiable chain rather than N rows claiming seq 1.
+
+        A store of your own seals with ``seal``, which the engine binds to
+        ``row``: in one transaction it takes a lock per source_node_id that
+        every writer on the node shares, returns the stored row when
+        ``row.id`` is already stored, reads the node's highest monotonic_seq
+        (counting unsealed rows) and the hash of its last sealed row
+        ("genesis" when there is none), calls ``seal(prev_hash, highest + 1)``,
+        which fasten-core seals, stores the row it returns and returns that
+        row. ``seal`` seals only ``row``, so a store cannot mint a hash over
+        content of its own.
         """
         ...
 

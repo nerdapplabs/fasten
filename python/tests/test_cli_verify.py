@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from fasten.attrs import AuditRow
-from fasten.chain import seal
+from fasten.chain import _seal as seal
 from fasten.checkpoints import FileCheckpointSink, publish_checkpoints
 from fasten import core_ffi
 from fasten.cli import main as cli_main

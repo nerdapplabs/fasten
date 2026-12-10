@@ -1,19 +1,20 @@
-// Hashing, sealing and chain verification: the cross-SDK vectors in spec/
-// and go/, CPython's canonical JSON, and tamper detection.
+// Sealing and chain verification in fasten-core: the cross-SDK vectors in
+// spec/ and go/, the JSON text rows cross as, and tamper detection.
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import {
-    canonicalJSON, detailCommitment, detailText, JsonNumber, parseJson,
-    pyFloatRepr, rowHash, sameEvent, seal, toChainRow, verifyChain,
+    detailText, JsonNumber, parseJson,
+    pyFloatRepr, sameEvent, sealRow as seal, toChainRow, verifyChain,
     canonicalTimestamp, compareCodePoints, CURRENT_CANONICAL_FORM_ID, GENESIS, ChainError,
 } from '../src/chain.js';
 import { Checkpoint } from '../src/checkpoints.js';
 
 const ROOT = new URL('../../', import.meta.url);
 const load = (path) => parseJson(readFileSync(new URL(path, ROOT), 'utf8'));
+// Only to build rows hashed the way older Go releases did, below.
 const sha256 = (s) => createHash('sha256').update(s, 'utf8').digest('hex');
 
 function assertVerifies(label, rows) {
@@ -38,13 +39,6 @@ function assertSealed(label, row) {
     assert.match(row.hash, /^[0-9a-f]{64}$/, `${label}: hash`);
 }
 
-function assertCommitment(label, row) {
-    const r = toChainRow(row);
-    if (r.canonical_form_id === '2' && r.detail !== null) {
-        assert.equal(detailCommitment(r.detail_salt, r.detail), r.detail_commitment, `${label}: commitment`);
-    }
-}
-
 function baseRow(seq, extra = {}) {
     return {
         wire_version: '1', id: `evt-${seq}`, origin_id: `evt-${seq}`, monotonic_seq: seq,
@@ -65,31 +59,7 @@ function chain(n, node = 'node-1') {
     return out;
 }
 
-describe('canonical JSON', () => {
-    // Each expected value is json.dumps(json.loads(input), sort_keys=True,
-    // separators=(',', ':')) in CPython.
-    const cases = [
-        ['{"b": 1, "a": {"d": [1, 2 ,3], "c": null}, "B": true}', '{"B":true,"a":{"c":null,"d":[1,2,3]},"b":1}'],
-        ['{"a":0.00005,"b":"0.00005","c":-0,"d":[1e-7,7,{"e":1.0E+2}],"f":"x\\"0.1","g":-12.50,"h":12345678901234567890}',
-            '{"a":5e-05,"b":"0.00005","c":0,"d":[1e-07,7,{"e":100.0}],"f":"x\\"0.1","g":-12.5,"h":12345678901234567890}'],
-        ['{"a":1e400,"b":-1e400,"c":1e-400,"d":-1e-400}', '{"a":Infinity,"b":-Infinity,"c":0.0,"d":-0.0}'],
-        ['{"qty":3,"price":75.0,"rate":5e-05}', '{"price":75.0,"qty":3,"rate":5e-05}'],
-        ['{"n": 9007199254740993, "m": 123456789012345678901234567890}', '{"m":123456789012345678901234567890,"n":9007199254740993}'],
-        ['"café ✓ \u{1f600}"', '"caf\\u00e9 \\u2713 \\ud83d\\ude00"'],
-        ['"a\u007fb"', '"a\\u007fb"'],
-        ['"\\u0000\\u001f\\b\\f\\n\\r\\t\\"\\\\\\/<>&\'"', '"\\u0000\\u001f\\b\\f\\n\\r\\t\\"\\\\/<>&\'"'],
-        ['"\\ud83d\\ude00 \\u00e9"', '"\\ud83d\\ude00 \\u00e9"'],
-        ['{"é": 1, "z": 2, "\u{1f600}": 3, "Z": 4}', '{"Z":4,"z":2,"\\u00e9":1,"\\ud83d\\ude00":3}'],
-        ['{"a": 1, "a": 2}', '{"a":2}'],
-        ['[]', '[]'],
-        ['{}', '{}'],
-    ];
-    for (const [input, want] of cases) {
-        test(`matches CPython for ${input.slice(0, 40)}`, () => {
-            assert.equal(canonicalJSON(parseJson(input)), want);
-        });
-    }
-
+describe('JSON text', () => {
     const fixture = JSON.parse(readFileSync(new URL('fixtures/cpython-numbers.json', import.meta.url), 'utf8'));
 
     // python/tests/test_canonical_form_2.py checks the fixture against
@@ -99,9 +69,9 @@ describe('canonical JSON', () => {
         assert.equal(fixture.js_numbers.length, 222);
     });
 
-    test('number tokens render as CPython renders json.loads of them', () => {
-        for (const [tok, want] of fixture.tokens) {
-            assert.equal(canonicalJSON(new JsonNumber(tok)), want, `token ${tok}`);
+    test('a number token is written as it is', () => {
+        for (const [tok] of fixture.tokens) {
+            assert.equal(detailText(new JsonNumber(tok)), tok, `token ${tok}`);
         }
     });
 
@@ -109,8 +79,7 @@ describe('canonical JSON', () => {
         for (const [tok, want] of fixture.js_numbers) {
             const n = Number(tok);
             assert.equal(String(n), tok);
-            assert.equal(canonicalJSON(n), want, `number ${tok}`);
-            assert.equal(canonicalJSON(new JsonNumber(tok)), want);
+            assert.equal(detailText(n), want, `number ${tok}`);
         }
     });
 
@@ -127,23 +96,21 @@ describe('canonical JSON', () => {
             exact: 12345678901234567890n, nan: NaN, inf: -Infinity, s: 'café\x7f', u: undefined,
             f() {}, list: [undefined, 1, null], when: new Date('2026-06-15T10:30:45.123Z'),
         };
-        assert.equal(canonicalJSON(d),
+        assert.equal(detailText(d),
             '{"big":1152921504606847000,"exact":12345678901234567890,"half":75.5,"huge":1e+21,'
             + '"inf":-Infinity,"list":[null,1,null],"nan":NaN,"neg0":0,"s":"caf\\u00e9\\u007f",'
             + '"tiny":1e-07,"when":"2026-06-15T10:30:45.123Z","whole":75}');
         const cyc = { a: 1 };
         cyc.self = cyc;
-        assert.throws(() => canonicalJSON(cyc), /circular/);
+        assert.throws(() => detailText(cyc), /circular/);
     });
 
     test('the text a store writes keeps tokens and reads back the same', () => {
         const text = '{"n": 1.0E+2, "big": 123456789012345678901234567890, "z": -0, "f": 75.0}';
         const v = parseJson(text);
         assert.equal(detailText(v), '{"big":123456789012345678901234567890,"f":75.0,"n":1.0E+2,"z":-0}');
-        assert.equal(canonicalJSON(parseJson(detailText(v))), canonicalJSON(v));
-        // For JS values the stored text is the canonical text.
-        const js = { a: 1e-7, b: [75, 'x'] };
-        assert.equal(detailText(js), canonicalJSON(js));
+        assert.equal(detailText(parseJson(detailText(v))), detailText(v));
+        assert.equal(detailText({ a: 1e-7, b: [75, 'x'] }), '{"a":1e-07,"b":[75,"x"]}');
     });
 
     test('keys sort by code point', () => {
@@ -163,7 +130,7 @@ describe('canonical JSON', () => {
     test('a parsed object has no prototype, so __proto__ is a plain key', () => {
         const v = parseJson('{"__proto__": {"x": 1}, "a": 2}');
         assert.equal(Object.getPrototypeOf(v), null);
-        assert.equal(canonicalJSON(v), '{"__proto__":{"x":1},"a":2}');
+        assert.equal(detailText(v), '{"__proto__":{"x":1},"a":2}');
     });
 });
 
@@ -198,8 +165,8 @@ describe('strings and numbers Python stores that JSON.parse refuses or changes',
             [PY_SURROGATE_DETAIL, PY_SURROGATE_CANONICAL],
         ]) {
             const parsed = parseJson(text);
-            assert.equal(canonicalJSON(parsed), canonical, text);
-            assert.equal(canonicalJSON(parseJson(detailText(parsed))), canonical, text);
+            assert.equal(detailText(parsed), canonical, text);
+            assert.equal(detailText(parseJson(detailText(parsed))), canonical, text);
         }
     });
 
@@ -213,8 +180,8 @@ describe('strings and numbers Python stores that JSON.parse refuses or changes',
     });
 
     test('NaN and Infinity are numbers, as in Python', () => {
-        assert.equal(canonicalJSON(parseJson('[NaN, Infinity, -Infinity]')), '[NaN,Infinity,-Infinity]');
-        assert.equal(canonicalJSON(parseJson(PY_NAN_DETAIL)), PY_NAN_CANONICAL);
+        assert.equal(detailText(parseJson('[NaN, Infinity, -Infinity]')), '[NaN,Infinity,-Infinity]');
+        assert.equal(detailText(parseJson(PY_NAN_DETAIL)), PY_NAN_CANONICAL);
         const first = seal(GENESIS, pyRow(1, PY_SURROGATE_DETAIL, 'a0'.repeat(32)));
         const second = seal(first.hash, pyRow(2, PY_NAN_DETAIL, 'a1'.repeat(32)));
         assert.equal(second.detail_commitment, PY_NAN_COMMITMENT);
@@ -231,11 +198,6 @@ describe('vectors sealed by Python, Go and Rust', () => {
         for (const { label, row } of file.cases) {
             assertSealed(label, row);
             assertVerifies(label, [row]);
-            assertCommitment(label, row);
-            // Form "1" rows sealed over the "Z" timestamp match only through
-            // the verification fallback; the rest match their form's hash.
-            const fallback = label.includes('legacy_Z') || label === 'form1_real_prefix_release';
-            assert.equal(rowHash(row) === row.hash, !fallback, label);
         }
     });
 
@@ -246,8 +208,8 @@ describe('vectors sealed by Python, Go and Rust', () => {
             for (const row of rows) {
                 assertSealed(row.id, row);
                 assert.equal(row.canonical_form_id, '2');
-                assertCommitment(row.id, row);
-                assert.equal(rowHash(row), row.hash, row.id);
+                // Sealed again with its salt, fasten-core gives the same hash.
+                if (row.detail !== null) assert.equal(seal(row.prev_hash, row).hash, row.hash, row.id);
             }
             assert.equal(assertVerifies(path, rows).sealedRows, n);
         });
@@ -258,8 +220,6 @@ describe('vectors sealed by Python, Go and Rust', () => {
         assert.equal(cases.length, 4);
         for (const { label, row } of cases) {
             assertSealed(label, row);
-            assertCommitment(label, row);
-            assert.equal(rowHash(row), row.hash, label);
             assertVerifies(label, [row]);
             if (row.detail === null) continue;
             assertBreaksAt([{ ...row, detail: { qty: 999, sku: 'STOLEN' } }], 1, 'detail does not match its commitment');
@@ -276,12 +236,10 @@ describe('vectors sealed by Python, Go and Rust', () => {
             method: 'http', request_id: 'req-xyz', detail: { qty: 3, sku: 'WIDGET' }, prev_hash: 'genesis',
             hash: 'cbf5a1ee4bb7baeb0b433bedfa60434bdea42627b9671183895970bbff02f9ac',
         };
-        assert.equal(rowHash(row), row.hash);
         assertVerifies('pyVectorHash', [row]);
         assertBreaksAt([{ ...row, target: 'order/9999' }], 1, 'hash mismatch');
         assertBreaksAt([{ ...row, detail: { qty: 4, sku: 'WIDGET' } }], 1, 'hash mismatch');
         const float = '{"id": "evt-float-vec", "origin_id": "evt-float-vec", "monotonic_seq": 1, "timestamp": "2026-06-15T10:30:45+00:00", "code": "SETPOINT_WRITE", "action": "write", "severity": "info", "service_id": "event-engine", "source_node_id": "node-1", "tenant_id": "acme", "actor": "event-engine", "actor_kind": "service", "target": "connector-opcua-01/ns=2;s=Valve", "category": "actuation", "domain": "control", "method": "sdk", "request_id": "req-float-1", "detail": {"setpoint": 75.0, "tolerance": 12.5, "retries": 7}, "wire_version": "1", "shipped_at": null, "canonical_form_id": "1", "prev_hash": "genesis", "hash": "512021c690ddfd2077192cb6d75921ea36d35b3270a12fdf91888d5ffabcf54b"}';
-        assert.equal(rowHash(float), '512021c690ddfd2077192cb6d75921ea36d35b3270a12fdf91888d5ffabcf54b');
         assertVerifies('pyFloatVectorJSON', [float]);
         // JSON.parse turns 75.0 into 75, which is another detail.
         assert.equal(verifyChain([JSON.parse(float)]).ok, false);
@@ -309,7 +267,6 @@ describe('vectors sealed by Python, Go and Rust', () => {
             assert.equal(row.monotonic_seq.token, String((prev.get(node)?.seq ?? 0) + 1));
             assert.equal(row.prev_hash, prev.get(node)?.hash ?? GENESIS);
             prev.set(node, { seq: Number(row.monotonic_seq.token), hash: row.hash });
-            assert.equal(rowHash(row), row.hash, `${row.id}: hash drifted`);
             if (row.detail === null) {
                 assert.equal(row.detail_salt, null);
                 assert.equal(row.detail_commitment.length, 64);
@@ -381,13 +338,27 @@ describe('verifying in fasten-core', () => {
     });
 
     // In another process, so the addon it loads is its own.
-    test('verifyChain needs the addon; sealing and importing do not', () => {
+    test('sealing and verifying need the addon; importing does not', () => {
         const out = execFileSync(process.execPath, ['--input-type=module', '-e', `
-            const { seal, verifyChain, GENESIS } = await import(${JSON.stringify(new URL('../src/chain.js', import.meta.url).href)});
-            const row = seal(GENESIS, { id: 'a', monotonic_seq: 1, timestamp: '2026-06-15T10:30:41.000000Z' });
-            try { verifyChain([row]); process.stdout.write('verified'); } catch (err) { process.stdout.write('threw: ' + err.message); }
+            const { sealRow, verifyChain, GENESIS } = await import(${JSON.stringify(new URL('../src/chain.js', import.meta.url).href)});
+            const row = { id: 'a', monotonic_seq: 1, timestamp: '2026-06-15T10:30:41.000000Z' };
+            for (const f of [() => sealRow(GENESIS, row), () => verifyChain([row])]) {
+                try { f(); process.stdout.write('ran;'); } catch (err) { process.stdout.write('threw: ' + err.message + ';'); }
+            }
         `], { env: { ...process.env, FASTEN_NATIVE_ADDON: '/nonexistent/fasten.node' }, encoding: 'utf8' });
-        assert.match(out, /^threw: .*nonexistent/);
+        assert.equal(out.match(/threw: [^;]*nonexistent/g)?.length, 2, out);
+        assert.doesNotMatch(out, /ran;/);
+    });
+
+    // The rule is no SHA-256 above the C API: fasten-core hashes every row.
+    // The reader hashes only its bearer token, for a length-blind compare.
+    test('the JS source computes no row hash of its own', () => {
+        const src = new URL('../src/', import.meta.url);
+        const files = readdirSync(src, { recursive: true }).filter((f) => /\.(js|ts)$/.test(f) && f !== 'reader.js');
+        assert.ok(files.length > 10);
+        for (const f of files) {
+            assert.doesNotMatch(readFileSync(new URL(f, src), 'utf8'), /createHash|sha256|randomBytes/i, f);
+        }
     });
 
     test('a glibc older than the prebuild needs is named, not a dlopen error', { skip: process.platform !== 'linux' }, () => {
@@ -406,7 +377,7 @@ describe('checkpoint vectors', () => {
     test('there are cases', () => assert.ok(cases.length >= 19));
     for (const c of cases) {
         test(c.label, () => {
-            const checkpoints = c.checkpoints.map((cp) => Checkpoint.parse(canonicalJSON(cp)));
+            const checkpoints = c.checkpoints.map((cp) => Checkpoint.parse(detailText(cp)));
             const res = verifyChain(c.rows, { checkpoints, partial: c.partial });
             const want = c.expected;
             assert.equal(res.ok, want.ok);
@@ -425,7 +396,7 @@ describe('sealing', () => {
             assert.equal(row.canonical_form_id, '2');
             assert.equal(row.hash.length, 64);
             assert.equal(row.detail_salt.length, 64);
-            assertCommitment(row.id, row);
+            assert.equal(row.detail_commitment.length, 64);
         }
         assert.notEqual(rows[0].detail_salt, rows[1].detail_salt);
         assertVerifies('sealed chain', rows);
@@ -472,10 +443,11 @@ describe('sealing', () => {
         assertVerifies('minimal', [sealed]);
     });
 
-    test('seal refuses a prevHash that is not genesis or a row hash, and a row it cannot read', () => {
-        for (const bad of ['', 'GENESIS', 'ab', 'A'.repeat(64), `${'a'.repeat(63)}g`, undefined, null]) {
+    test('seal refuses an empty or missing prevHash, and a row it cannot read', () => {
+        for (const bad of ['', undefined, null]) {
             assert.throws(() => seal(bad, baseRow(1)), ChainError, String(bad));
         }
+        assert.throws(() => seal(GENESIS, baseRow(1, { detail_salt: 'ab' })), ChainError);
         assert.throws(() => seal(GENESIS, { ...baseRow(1), actor: 42 }), ChainError);
         assert.throws(() => seal(GENESIS, { ...baseRow(1), target: 'doc/\ud83d' }), /unpaired surrogate/);
     });
@@ -487,7 +459,6 @@ describe('sealing', () => {
         // The detail as a store writes it, read back.
         const back = { ...sealed, detail: parseJson(detailText(sealed.detail)) };
         assertVerifies('read back', [back]);
-        assert.equal(detailCommitment(sealed.detail_salt, back.detail), sealed.detail_commitment);
     });
 });
 
@@ -558,7 +529,6 @@ describe('tamper detection', () => {
         const rows = chain(2);
         rows[1].canonical_form_id = '3';
         assertBreaksAt(rows, 2, 'row evt-2: unknown canonical_form_id "3"');
-        assert.equal(rowHash(rows[1]), null);
     });
 
     test('chains are per node, and a break names its node', () => {
@@ -618,7 +588,7 @@ describe('tamper detection', () => {
         const row = toChainRow('{"monotonic_seq": 1, "detail_salt": "", "detail_commitment": ""}');
         assert.deepEqual([row.wire_version, row.prev_hash, row.hash, row.detail_salt, row.detail_commitment],
             ['1', 'genesis', '', null, null]);
-        assert.equal(canonicalJSON(row.detail), '{}');
+        assert.equal(detailText(row.detail), '{}');
         assert.throws(() => verifyChain([baseRow(1), { id: 'x' }]), /rows\[1\]: .*monotonic_seq/);
     });
 
@@ -637,9 +607,10 @@ describe('tamper detection', () => {
 // Rows sealed the way older Go releases did: numbers as stored rather than
 // as CPython renders them, and DEL written raw.
 describe('older Go encodings', () => {
-    // Whether the row verifies with the canonical encoding alone.
-    const matchesCanonical = (row) => rowHash(row) === row.hash
-        && (!row.detail_salt || detailCommitment(row.detail_salt, row.detail) === row.detail_commitment);
+    // Whether fasten-core seals the row to the same hash with its salt, so it
+    // verifies without the older encodings.
+    const matchesCanonical = (row) => row.canonical_form_id === '2'
+        && seal(toChainRow(row).prev_hash, row).hash === row.hash;
 
     function goSealed(row, { rawDel = false, form = '2' } = {}) {
         const r = toChainRow(row);
@@ -690,7 +661,7 @@ describe('older Go encodings', () => {
             assert.equal(verifyChain([{ ...inTarget, target: 'sensor/\x7fx' }]).ok, false);
         }
         // The six characters \u007f in a string are not DEL.
-        assert.equal(canonicalJSON(parseJson('{"k": "a\\\\u007fb"}')), '{"k":"a\\\\u007fb"}');
+        assert.equal(detailText(parseJson('{"k": "a\\\\u007fb"}')), '{"k":"a\\\\u007fb"}');
     });
 
     test('rows sealed with shipped_at set verify', () => {
@@ -702,8 +673,8 @@ describe('older Go encodings', () => {
         const r = toChainRow({ ...plain, shipped_at: shippedAt });
         const fields = Object.fromEntries(Object.entries(r).filter(([k]) =>
             !['detail', 'detail_salt', 'hash', 'pii_in_detail'].includes(k)));
-        const sealed = { ...plain, shipped_at: shippedAt, hash: sha256(canonicalJSON(fields)) };
-        assert.notEqual(rowHash(sealed), sealed.hash);
+        const sealed = { ...plain, shipped_at: shippedAt, hash: sha256(detailText(fields)) };
+        assert.notEqual(sealed.hash, plain.hash);
         assertVerifies('shipped', [sealed]);
         assert.equal(verifyChain([{ ...sealed, shipped_at: '2026-06-16T08:00:00.250001Z' }]).ok, false);
     });

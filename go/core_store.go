@@ -261,7 +261,7 @@ func (c *coreAudit) insertReturning(row Row) (Row, error) {
 		return Row{}, err
 	}
 	defer c.mu.RUnlock()
-	// Seal commits a nil Detail as {}; stored as null, the row would
+	// Sealing commits a nil Detail as {}; stored as null, the row would
 	// reseal to another hash, and form 2 reads null as a redacted detail.
 	if row.Detail == nil {
 		row.Detail = map[string]any{}

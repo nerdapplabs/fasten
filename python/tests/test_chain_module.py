@@ -1,9 +1,10 @@
-"""Public seal(), canonical_form_id dispatch, and replication.ingest without
-an Engine."""
+"""Sealing through core, canonical_form_id dispatch, and replication.ingest
+without an Engine."""
 import dataclasses
 
 import fasten
-from fasten import seal, verify_chain
+from fasten import verify_chain
+from fasten.chain import _seal as seal
 from fasten.attrs import AuditRow
 from fasten.chain import CURRENT_CANONICAL_FORM_ID
 from fasten.store.sqlite import SQLiteStore
@@ -22,10 +23,10 @@ def _bare_row(seq: int = 1) -> AuditRow:
     )
 
 
-# seal()
+# sealing
 
 def test_seal_round_trip_verifies():
-    """A seal()-sealed row verifies under verify_chain."""
+    """A row core sealed verifies under verify_chain."""
     row = seal("genesis", _bare_row())
     assert row.hash  # sealed
     assert row.prev_hash == "genesis"
@@ -40,8 +41,14 @@ def test_seal_two_row_chain_verifies():
     assert verify_chain([r1, r2]).ok is True
 
 
-def test_seal_is_public_surface():
-    assert fasten.seal is seal
+def test_sealing_is_not_public_surface():
+    """A public seal call would let a caller mint a hash over content of its
+    choosing; a store gets a seal bound to the row it stores instead."""
+    import fasten.chain
+    import fasten.engine
+    for module in (fasten, fasten.chain, fasten.engine):
+        assert not hasattr(module, "seal"), module.__name__
+        assert "seal" not in getattr(module, "__all__", ())
 
 
 # canonical_form_id

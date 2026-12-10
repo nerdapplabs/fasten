@@ -194,6 +194,16 @@ SQLSTATE class 22, 23 or 54 error. `emit()` returns the row before it is stored,
 `audit_store_failure_strategy="raise"` for synchronous writes that raise
 `AuditStoreError` and return the sealed row. `fasten.queue_stats()` and
 `fasten.flush()` complete the public surface.
+
+A store of your own gets rows that fasten-core seals through
+`allocate_and_insert_originated(row, seal)`. In one transaction per row it
+takes a lock per `source_node_id` that every writer on the node shares,
+returns the stored row when `row.id` is already stored, reads the node's
+highest `monotonic_seq` (counting unsealed rows) and the hash of its last
+sealed row (`"genesis"` when there is none), calls
+`seal(prev_hash, highest + 1)`, stores the row it returns and returns that
+row. `seal` seals only the row the engine handed over. A store without the
+method stores rows unsealed, and `init()` logs `audit_chain_unavailable`.
 `fasten.close(timeout=5.0)` stops the drainer on shutdown (the exit hook
 calls it): it flushes for half of `timeout`, then closes the queue, which
 gives each row still queued one more try. It returns within about `timeout`, reports rows not stored by then
