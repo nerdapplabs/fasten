@@ -42,6 +42,9 @@ func (s *flakyStore) AllocateAndInsertOriginated(ctx context.Context, row Row, s
 	s.mu.Unlock()
 	if gate != nil {
 		<-gate
+		// A held insert outlives the close that cancels its context, as a
+		// store call already past its own cancellation checks does.
+		ctx = context.WithoutCancel(ctx)
 	}
 	time.Sleep(delay)
 	if panicking {

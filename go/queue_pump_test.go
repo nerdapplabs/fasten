@@ -3,6 +3,7 @@ package fasten
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -138,6 +139,52 @@ func TestQueueCloseWhileAnInsertIsInFlight(t *testing.T) {
 	}
 	if ev := sysEvents(t, "audit_drain_lost_at_stop"); len(ev) != 0 {
 		t.Fatalf("lost events = %v", ev)
+	}
+}
+
+// An insert still running at the close deadline is reported lost. When it
+// then stores the row, fasten-core sends audit_drain_recovered_at_stop
+// naming it; when it fails, nothing follows the loss (spec
+// drainer-conformance §11, Close).
+func TestQueueInsertPastTheCloseDeadline(t *testing.T) {
+	for _, stores := range []bool{true, false} {
+		t.Run(fmt.Sprintf("stores=%v", stores), func(t *testing.T) {
+			registerTestCodes(t)
+			resetGlobals(t)
+			store := newFlakyStore(t, 0)
+			store.gate = make(chan struct{})
+			store.failIf = func(Row) bool { return !stores }
+			initQueue(t, store, Config{})
+			q := Default.activeDrainer()
+			r := emitN(t, 1)[0]
+			waitForTries(t, store, 1)
+			if Close(400 * time.Millisecond) {
+				t.Fatal("Close reported no loss for a row still being stored")
+			}
+			if ev := sysEvents(t, "audit_drain_lost_at_stop"); len(ev) != 1 || ev[0]["row_id"] != r.ID {
+				t.Fatalf("lost events = %v", ev)
+			}
+			close(store.gate)
+			select {
+			case <-q.done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the pump did not finish once the insert returned")
+			}
+			recovered := sysEvents(t, "audit_drain_recovered_at_stop")
+			rows := store.rows(t)
+			if !stores {
+				if len(recovered) != 0 || len(rows) != 0 {
+					t.Fatalf("a failed late insert: recovered = %v, rows = %d", recovered, len(rows))
+				}
+				return
+			}
+			if len(rows) != 1 || rows[0].ID != r.ID {
+				t.Fatalf("stored %+v, want %s", rows, r.ID)
+			}
+			if len(recovered) != 1 || fmt.Sprint(recovered[0]["row_ids"]) != fmt.Sprint([]any{r.ID}) {
+				t.Fatalf("recovered events = %v, want one naming %s", recovered, r.ID)
+			}
+		})
 	}
 }
 
