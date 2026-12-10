@@ -8,12 +8,14 @@ on:
       - 'fasten-core/**'
       - '.github/workflows/fasten-cpp.yml'
       - 'spec/**'
+      - 'go/xlang_form2.json'
   pull_request:
     paths:
       - 'cpp/**'
       - 'fasten-core/**'
       - '.github/workflows/fasten-cpp.yml'
       - 'spec/**'
+      - 'go/xlang_form2.json'
   workflow_call:
 
 permissions:
