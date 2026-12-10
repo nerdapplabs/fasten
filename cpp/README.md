@@ -252,7 +252,9 @@ fasten::set_allocating_audit_sink([&](const fasten::Row& row, const fasten::Seal
 ```
 
 The `Sealer` seals a copy of the row taken before the sink saw it, so an
-edit the sink makes is not sealed, and there is no other way to seal a row.
+edit the sink makes is not sealed. No fasten SDK API seals a row its caller
+hands it; fasten-core's C ABI exports `fasten_chain_seal`, and checkpoints
+are what detect a chain rebuilt with it.
 The engine writes the sealed row as the row's second audit line. A sink set
 with `fasten::set_audit_sink` stores rows unsealed, and `init()` logs
 `audit_chain_unavailable`, as it does with no sink.

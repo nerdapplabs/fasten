@@ -106,8 +106,6 @@ extern "C" {
         struct FastenStore* store, const char* row_json, char** out_row_json, char** out_err);
     int32_t fasten_store_chain_rows(
         struct FastenStore* store, const char* filter_json, char** out_rows_json, char** out_err);
-    int32_t fasten_chain_seal(
-        const char* prev_hash, const char* row_json, char** out_row_json, char** out_err);
     int32_t fasten_chain_verify(
         const char* rows_json, const char* checkpoints_json, int partial,
         char** out_result_json, char** out_err);
@@ -2284,12 +2282,18 @@ inline void set_audit_sink(AuditSink sink) {
 
 namespace detail_ {
 inline Row store_sealing_(const AllocatingAuditSink& sink, const Row& row);
+
+// Declared here, not with the C ABI above, so that only Sealer calls it.
+extern "C" int32_t fasten_chain_seal(
+    const char* prev_hash, const char* row_json, char** out_row_json, char** out_err);
 }  // namespace detail_
 
 // Seals the row the engine handed an AllocatingAuditSink, in fasten-core.
 // It holds a copy of that row taken before the sink saw it, so it seals
 // only that content: an edit the sink makes to the row, its detail
-// included, is not sealed. There is no other way to seal a row.
+// included, is not sealed. No fasten SDK API seals a row its caller hands
+// it; fasten-core's C ABI exports fasten_chain_seal, and checkpoints are
+// what detect a chain rebuilt with it.
 class Sealer {
 public:
     // The row at `monotonic_seq`, sealed after `prev_hash`: the hash of the
@@ -2308,7 +2312,7 @@ public:
         in.detail_commitment.clear();
         char* out = nullptr;
         char* err = nullptr;
-        const int32_t rc = fasten_chain_seal(prev_hash.c_str(), in.to_json().c_str(), &out, &err);
+        const int32_t rc = detail_::fasten_chain_seal(prev_hash.c_str(), in.to_json().c_str(), &out, &err);
         const std::string sealed = detail_::take_core_str_(out);
         const std::string msg = detail_::take_core_str_(err);
         if (rc == kErrBadJson) throw std::invalid_argument("fasten: seal: " + msg);

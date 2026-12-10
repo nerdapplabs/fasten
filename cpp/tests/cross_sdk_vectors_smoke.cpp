@@ -13,6 +13,10 @@
 #error "FASTEN_SPEC_DIR must point at the repo's spec/ directory"
 #endif
 
+// fasten.hpp keeps this to Sealer; the test seals vectors with it directly.
+extern "C" int32_t fasten_chain_seal(
+    const char* prev_hash, const char* row_json, char** out_row_json, char** out_err);
+
 namespace {
 
 using fasten::detail_::json_array_objects_;
