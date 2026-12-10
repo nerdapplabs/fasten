@@ -184,9 +184,9 @@ The runtime layout:
 
 ### 2.8 Ring buffer resource exhaustion
 
-**Description:** The in-memory sys and api rings have a fixed capacity. Under high throughput the oldest rows are overwritten first. This is a data-loss concern rather than a security concern, but worth noting:
+**Description:** The in-memory sys and api rings are bounded in rows and bytes. Under high throughput the oldest rows are overwritten first. This is a data-loss concern rather than a security concern, but worth noting:
 
-- The ring size is fixed when the transport is created (default 2000 rows per stream). An adversary who can generate high log volume can push older rows out of the ring before they are read.
+- Each ring holds at most 2000 rows and at most `FASTEN_RING_MAX_BYTES` of row JSON (default 64 MiB), dropping its oldest rows first (Python, Go, JS, Rust, C++; Swift keeps no ring). An adversary who can generate high log volume can push older rows out of the ring before they are read.
 - In JS and Rust at most 10,000 writes wait on one api or sys store; past that a row is not written to the store (stdout and the ring still get it) and the stream reads as degraded.
 - The audit queue (`queue_capacity`, default 100) blocks `emit()` callers when full, applying back-pressure rather than dropping rows silently, except in JS, where `queueCapacity` is a warning threshold and the queue does not block. An adversary who can saturate the audit store can make `emit()` block on the request path, but that requires controlling the store, which is outside the threat model.
 
