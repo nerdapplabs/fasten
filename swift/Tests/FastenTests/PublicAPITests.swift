@@ -19,6 +19,22 @@ private final class RefusingStore: AuditStore, @unchecked Sendable {
     var insertCalls: Int { lock.lock(); defer { lock.unlock() }; return calls }
 }
 
+private final class SealingStore: AuditStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private(set) var last: AuditRow?
+
+    var seals: Bool { true }
+    func insert(_ row: AuditRow) throws -> AuditRow { row }
+    func allocateAndInsertOriginated(_ row: AuditRow, seal: Sealer) throws -> AuditRow {
+        lock.lock(); defer { lock.unlock() }
+        let sealed = try seal.seal(prevHash: last?.hash ?? "genesis", monotonicSeq: (last?.monotonicSeq ?? 0) + 1)
+        last = sealed
+        return sealed
+    }
+    func ping() throws {}
+    func maxMonotonicSeq(sourceNodeID: String?) -> Int { last?.monotonicSeq ?? 0 }
+}
+
 private final class Lines: @unchecked Sendable {
     private let lock = NSLock()
     private var lines: [[String: Any]] = []
@@ -57,5 +73,23 @@ final class PublicAPITests: FastenTestCase {
         XCTAssertEqual(dead.count, 1)
         XCTAssertEqual(dead.first?["attempt_count"] as? Int, 1)
         XCTAssertEqual(dead.first?["last_error"] as? String, "RowRejectedError", "\(dead)")
+    }
+
+    func testACustomStoreSealsThroughTheSealer() throws {
+        Fasten.register("user", codes: [
+            "USER_CREATED": Meta(id: "USER_CREATED", domain: "user", category: "account",
+                                 action: "create", description: "Test", emitter: "test"),
+        ])
+        let store = SealingStore()
+        let lines = Lines()
+        try Fasten.configure(serviceID: "svc", nodeID: "node", store: store, strategy: .raise,
+                             output: { lines.add($0) })
+        try Fasten.emit("USER_CREATED", target: "a", actor: "x")
+        let row = try XCTUnwrap(store.last)
+        XCTAssertEqual(row.monotonicSeq, 1)
+        XCTAssertEqual(row.prevHash, "genesis")
+        XCTAssertEqual(row.hash.count, 64)
+        XCTAssertEqual(row.canonicalFormID, "2")
+        XCTAssertEqual(lines.named("audit_chain_unavailable").count, 0)
     }
 }

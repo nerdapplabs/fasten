@@ -198,6 +198,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   and `close` still return by their timeout.
 - Swift: the queue's pump waits in fasten-core until it has work, instead
   of waking every 50 ms.
+- Swift: a custom `AuditStore` seals its rows. The engine writes every row
+  through `allocateAndInsertOriginated(_:seal:)`, whose default calls
+  `insert`; its `Sealer`, bound to the row the engine built, seals that row
+  in fasten-core, so a change the store makes to the row is not sealed.
 
 ### Changed: JS redaction, catalog and audit queue run in fasten-core
 
@@ -976,6 +980,13 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `PostgresStore::insert` return the row as stored, with its seq and chain
   fields; `chain_rows()` reads a node's chain back; `verify_chain()` and
   `verify_chain_json()` verify rows any SDK sealed, in fasten-core.
+- C++: an audit store of your own seals its rows. `set_allocating_audit_sink()`
+  takes a sink that gets each row with a `Sealer` bound to it, which seals,
+  in fasten-core, a copy of the row taken before the sink saw it; the
+  sealed row the sink returns is written as the row's second audit line,
+  which `flush()` waits for. In raise mode, and when `emit` stores a row
+  with no queue running, `emit` writes that line and returns the row as
+  stored, with `SqliteStore::sink()` and `PostgresStore::sink()` too.
 
 ### Changed: Swift builds its rows and checks its catalog through fasten-core
 

@@ -229,6 +229,12 @@ struct Row {
     std::string to_cloud_event_json() const;
 };
 
+class Sealer;
+
+// A sink that stores a row this node originated and returns it as stored,
+// sealed with `seal` (see set_allocating_audit_sink()).
+using AllocatingAuditSink = std::function<Row(const Row& row, const Sealer& seal)>;
+
 struct AuditCatalogError : std::runtime_error {
     explicit AuditCatalogError(const std::string& msg)
         : std::runtime_error("fasten: " + msg) {}
@@ -1010,12 +1016,14 @@ inline void warn_sink_failure_(const std::string& row_id, const std::string& wha
 // A fasten-core queue (spec/drainer-conformance.md §11) and the pump thread
 // that takes its items. Over a fasten-core store core writes each row, and
 // the pump writes the sealed row as a second audit line (spec
-// chain-replication §8); in pull mode the pump hands each insert to the sink
-// and settles it. Sys events go to stderr and the sys ring.
+// chain-replication §8); in pull mode the pump hands each insert to the sink,
+// settles it, and writes the row the sink returns as that line when it is
+// sealed. Sys events go to stderr and the sys ring.
 class Queue {
   public:
-    // A null `store` opens a pull-mode queue whose rows go to `sink`.
-    Queue(std::function<void(const Row&)> sink, struct FastenStore* store,
+    // A null `store` opens a pull-mode queue whose rows go to `sink`, which
+    // returns each row as stored.
+    Queue(std::function<Row(const Row&)> sink, struct FastenStore* store,
           const std::string& config_json, uint64_t replaces_id)
         : st_(std::make_shared<State>()) {
         st_->sink = std::move(sink);
@@ -1056,12 +1064,13 @@ class Queue {
         const std::string token = json_member_(result, "insert_token");
         if (!token.empty()) {
             std::string outcome;
+            Row stored;
             {
                 sink_call_begin_();
                 struct End { ~End() { sink_call_end_(); } } end;
-                outcome = call_sink(*st_, row);
+                outcome = call_sink(*st_, row, &stored);
             }
-            settle(*st_, token, outcome);
+            settle_and_write_(*st_, token, outcome, stored);
             return true;
         }
         const std::string stored = json_member_(result, "row");
@@ -1107,7 +1116,8 @@ class Queue {
     // lines, and is false if it has not; on the pump thread it cannot wait,
     // and returns without them. A stored item the outbox drops is never
     // taken, so its sealed line is never written: a flush that sees the
-    // outbox drop one is false.
+    // outbox drop one is false. In pull mode it waits, within the same
+    // timeout, for the sealed lines of rows the sink sealed.
     bool flush(std::chrono::milliseconds timeout) {
         const auto deadline = std::chrono::steady_clock::now() + timeout;
         std::size_t dropped_before;
@@ -1124,7 +1134,12 @@ class Queue {
             return false;
         }
         if (drained == 0) return false;
-        if (!st_->sealed || std::this_thread::get_id() == pump_id_) return true;
+        if (std::this_thread::get_id() == pump_id_) return true;
+        if (!st_->sealed) {
+            // Pull mode: a row is settled before its sealed line is written.
+            std::unique_lock<std::mutex> lk(st_->mu);
+            return st_->cv.wait_until(lk, deadline, [&] { return st_->done || st_->lines_pending == 0; });
+        }
         const std::size_t want = stats().drained_total;
         std::unique_lock<std::mutex> lk(st_->mu);
         const bool settled = st_->cv.wait_until(lk, deadline, [&] {
@@ -1189,7 +1204,7 @@ class Queue {
     // Shared with the pump thread, which close() may leave running.
     struct State {
         uint64_t id = 0;
-        std::function<void(const Row&)> sink;
+        std::function<Row(const Row&)> sink;
         std::mutex mu;
         std::condition_variable cv;
         bool abandoned = false;  // set by close(): no sink call starts after
@@ -1198,6 +1213,7 @@ class Queue {
         bool sealed    = false;  // over a core store, with stored items
         std::size_t stored_seen = 0;     // stored items taken
         std::size_t stored_dropped = 0;  // stored items the outbox dropped
+        std::size_t lines_pending = 0;   // pull mode: settled rows whose sealed line is unwritten
         bool reported_pump_failure = false;
         std::chrono::steady_clock::time_point last_pump_report;
         std::atomic<std::size_t> dead_lettered{0};  // audit_drain_dead_letter items taken
@@ -1212,16 +1228,17 @@ class Queue {
         return st.abandoned;
     }
 
-    // The fasten_queue_settle result for storing `row` through the sink.
-    static std::string call_sink(State& st, const Row& row) {
-        std::function<void(const Row&)> sink;
+    // The fasten_queue_settle result for storing `row` through the sink,
+    // which sets `stored` to the row as stored.
+    static std::string call_sink(State& st, const Row& row, Row* stored) {
+        std::function<Row(const Row&)> sink;
         {
             std::lock_guard<std::mutex> lk(st.mu);
             if (st.abandoned || !st.sink) return "{\"ok\":false}";
             sink = st.sink;
         }
         try {
-            sink(row);
+            *stored = sink(row);
             return "{\"ok\":true}";
         } catch (const InsertRejected& e) {
             warn_sink_failure_(row.id, e.what());
@@ -1246,6 +1263,26 @@ class Queue {
 
     static void write_sealed_(const std::string& row_json) {
         if (row_json.size() > 2) write_stdout_line_("{\"shape\":\"audit\"," + row_json.substr(1));
+    }
+
+    // Settles the token, then writes the row the sink stored as its sealed
+    // line when the sink sealed it. Counted before the settle, so a flush
+    // that sees the row settled waits for its line.
+    static void settle_and_write_(State& st, const std::string& token, const std::string& outcome,
+                                  const Row& stored) {
+        const bool line = !stored.hash.empty();
+        if (line) {
+            std::lock_guard<std::mutex> lk(st.mu);
+            ++st.lines_pending;
+        }
+        settle(st, token, outcome);
+        if (!line) return;
+        if (!abandoned_(st)) write_sealed_(stored.to_json());
+        {
+            std::lock_guard<std::mutex> lk(st.mu);
+            --st.lines_pending;
+        }
+        st.cv.notify_all();
     }
 
     // The core's drainer events join the SDK's sys stream, redacted like
@@ -1303,7 +1340,9 @@ class Queue {
         if (kind == "timeout") return false;
         try {
             if (kind == "insert") {
-                settle(st, token, call_sink(st, row_from_json_(row)));
+                Row stored;
+                const std::string outcome = call_sink(st, row_from_json_(row), &stored);
+                settle_and_write_(st, token, outcome, stored);
             } else if (kind == "sys") {
                 if (json_value_text_(json_member_(line, "event")) == "audit_drain_dead_letter") {
                     ++st.dead_lettered;
@@ -1400,9 +1439,11 @@ struct Globals {
     std::function<void(const std::string&)> output;
 
     std::function<void(const Row&)> audit_sink;
+    // Set instead of audit_sink by set_allocating_audit_sink().
+    AllocatingAuditSink             audit_allocator;
     std::mutex                      sink_mu;
-    // emit() calls running a copy of audit_sink, and their end. Guarded by
-    // sink_mu; shutdown() waits for them.
+    // emit() calls running a copy of audit_sink or audit_allocator, and
+    // their end. Guarded by sink_mu; shutdown() waits for them.
     std::size_t                     sink_calls = 0;
     std::condition_variable         sink_idle;
 
@@ -1500,7 +1541,11 @@ struct Globals {
             boot_request_id.clear();
             output = nullptr;
         }
-        { std::lock_guard<std::mutex> lk(sink_mu); audit_sink = nullptr; }
+        {
+            std::lock_guard<std::mutex> lk(sink_mu);
+            audit_sink = nullptr;
+            audit_allocator = nullptr;
+        }
         syslog_ring.clear();
         api_ring.clear();
         boot_over = false;
@@ -2073,7 +2118,10 @@ inline void init(std::string service_id,
 // Called with every emitted Row, e.g. to write it to SQLite or PostgreSQL.
 // In queue mode the drainer thread calls the sink that was set when init()
 // ran; if none was, emit() calls the current sink directly and
-// reports its failures as sys events instead of throwing.
+// reports its failures as sys events instead of throwing. A sink of your
+// own stores rows unsealed; set_allocating_audit_sink() takes one that seals
+// them. With SqliteStore or PostgresStore::sink(), emit() in raise mode
+// returns the row as stored, sealed, and writes it as a second audit line.
 using AuditSink = std::function<void(const Row&)>;
 
 namespace detail_ {
@@ -2218,7 +2266,106 @@ inline void set_audit_sink(AuditSink sink) {
     auto& g = detail_::globals();
     std::lock_guard<std::mutex> lk(g.sink_mu);
     g.audit_sink = std::move(sink);
+    g.audit_allocator = nullptr;
 }
+
+namespace detail_ {
+inline Row store_sealing_(const AllocatingAuditSink& sink, const Row& row);
+}  // namespace detail_
+
+// Seals the row the engine handed an AllocatingAuditSink, in fasten-core.
+// It holds a copy of that row taken before the sink saw it, so it seals
+// only that content: an edit the sink makes to the row, its detail
+// included, is not sealed. There is no other way to seal a row.
+class Sealer {
+public:
+    // The row at `monotonic_seq`, sealed after `prev_hash`: the hash of the
+    // node's last sealed row, or "genesis" when it has none. It carries
+    // canonical_form_id "2", prev_hash, a new detail salt and commitment,
+    // and its hash. Throws std::invalid_argument for a prev_hash or seq
+    // fasten-core refuses (an empty prev_hash, a seq below 1),
+    // std::runtime_error when it cannot seal.
+    Row seal(const std::string& prev_hash, int64_t monotonic_seq) const {
+        Row in = row_;
+        in.monotonic_seq = monotonic_seq;
+        in.canonical_form_id.clear();
+        in.prev_hash.clear();
+        in.hash.clear();
+        in.detail_salt.clear();
+        in.detail_commitment.clear();
+        char* out = nullptr;
+        char* err = nullptr;
+        const int32_t rc = fasten_chain_seal(prev_hash.c_str(), in.to_json().c_str(), &out, &err);
+        const std::string sealed = detail_::take_core_str_(out);
+        const std::string msg = detail_::take_core_str_(err);
+        if (rc == kErrBadJson) throw std::invalid_argument("fasten: seal: " + msg);
+        if (rc != 0) throw std::runtime_error("fasten: seal: " + msg);
+        const Row chain = detail_::row_from_json_(sealed);
+        in.canonical_form_id = chain.canonical_form_id;
+        in.prev_hash         = chain.prev_hash;
+        in.hash              = chain.hash;
+        in.detail_salt       = chain.detail_salt;
+        in.detail_commitment = chain.detail_commitment;
+        return in;
+    }
+
+private:
+    explicit Sealer(Row row) : row_(std::move(row)) {}
+    Row row_;
+    friend Row detail_::store_sealing_(const AllocatingAuditSink&, const Row&);
+};
+
+// Stores rows through `sink`, which seals them into the node's hash chain:
+// the write path of an audit store of your own that seals (spec
+// chain-replication §2.1). It replaces any sink set_audit_sink() set.
+//
+// For a row with monotonic_seq 0, in one transaction: take the node's
+// lock; return the stored row when row.id is already stored; read the
+// node's highest seq (counting unsealed rows) and the hash of its last
+// sealed row ("genesis" when there is none); call seal.seal(prev_hash,
+// seq + 1); store the row it returns, and return it. A row with a seq of
+// its own is stored as given and returned. A sealed row the sink returns
+// is written to stdout as the row's second audit line (spec §8), and
+// flush() waits for that line. Throw InsertRejected for a row that can
+// never be stored. The sink runs on the queue's thread in queue mode, and
+// in emit() in raise mode, where emit() returns the row as stored.
+inline void set_allocating_audit_sink(AllocatingAuditSink sink) {
+    auto& g = detail_::globals();
+    std::lock_guard<std::mutex> lk(g.sink_mu);
+    g.audit_allocator = std::move(sink);
+    g.audit_sink = nullptr;
+}
+
+namespace detail_ {
+
+// The Sealer's copy is taken before the sink sees the row.
+inline Row store_sealing_(const AllocatingAuditSink& sink, const Row& row) {
+    const Sealer seal(row);
+    return sink(row, seal);
+}
+
+// How the engine stores a row through the sink set now, returning it as
+// stored; empty when no sink is set. A plain sink returns the row as given.
+inline std::function<Row(const Row&)> store_fn_(const AuditSink& sink, const AllocatingAuditSink& allocator) {
+    if (allocator) return [allocator](const Row& r) { return store_sealing_(allocator, r); };
+    if (!sink) return nullptr;
+    if (auto* cs = sink.target<CoreAuditStore::CoreSink>()) {
+        CoreAuditStore* store = cs->store;
+        return [store](const Row& r) { return store->insert(r); };
+    }
+    return [sink](const Row& r) {
+        sink(r);
+        return r;
+    };
+}
+
+// The row as stored, written to stdout as its second audit line when it
+// is sealed (spec chain-replication §8).
+inline void write_sealed_line_(const Row& stored) {
+    if (!stored.hash.empty()) write_stdout_line_("{\"shape\":\"audit\"," + stored.to_json().substr(1));
+}
+
+}  // namespace detail_
 
 namespace detail_ {
 
@@ -2337,14 +2484,14 @@ inline void install_drainer_(const Config& cfg) {
     auto& g = detail_::globals();
     std::shared_ptr<detail_::Queue> next;
     if (g.strategy() == "queue") {
-        std::function<void(const Row&)> sink_copy;
+        std::function<Row(const Row&)> sink_copy;
+        struct FastenStore* store = nullptr;
         {
             std::lock_guard<std::mutex> sk(g.sink_mu);
-            sink_copy = g.audit_sink;
+            sink_copy = detail_::store_fn_(g.audit_sink, g.audit_allocator);
+            if (auto* cs = g.audit_sink.target<detail_::CoreAuditStore::CoreSink>()) store = cs->store->handle();
         }
         if (sink_copy) {
-            struct FastenStore* store = nullptr;
-            if (auto* cs = sink_copy.target<detail_::CoreAuditStore::CoreSink>()) store = cs->store->handle();
             uint64_t replaces = 0;
             {
                 std::lock_guard<std::mutex> lk(g.drainer_mu);
@@ -2440,6 +2587,7 @@ inline bool shutdown(std::chrono::milliseconds timeout = std::chrono::millisecon
     const bool stopped = g.stop_queues(detail_::kQueueStopTimeout) && dead() == dead_before;
     std::unique_lock<std::mutex> lk(g.sink_mu);
     g.audit_sink = nullptr;
+    g.audit_allocator = nullptr;
     g.sink_idle.wait(lk, [&g] { return g.sink_calls == 0; });
     return drained && stopped;
 }
@@ -2614,10 +2762,10 @@ inline Row emit(const std::string& code, Opts&&... opts) {
         }
     }
     if (!queued) {
-        std::function<void(const Row&)> sink_copy;
+        std::function<Row(const Row&)> sink_copy;
         {
             std::lock_guard<std::mutex> lk(g.sink_mu);
-            sink_copy = g.audit_sink;
+            sink_copy = detail_::store_fn_(g.audit_sink, g.audit_allocator);
             if (sink_copy) ++g.sink_calls;
         }
         // Ends the counted call however the sink returns.
@@ -2633,12 +2781,13 @@ inline Row emit(const std::string& code, Opts&&... opts) {
         if (sink_copy) {
             if (strategy == "raise") {
                 try {
-                    sink_copy(row);
+                    row = sink_copy(row);
                 } catch (const std::exception& e) {
                     throw AuditStoreError(e.what());
                 } catch (...) {
                     throw AuditStoreError("unknown exception");
                 }
+                detail_::write_sealed_line_(row);
             } else {
                 // Queue mode with no queue (no sink at init(), or the
                 // queue stopped): there is no queue to report a failure,
@@ -2646,7 +2795,8 @@ inline Row emit(const std::string& code, Opts&&... opts) {
                 // with the error types the queue's events name: a store's
                 // message can quote row values.
                 try {
-                    sink_copy(row);
+                    row = sink_copy(row);
+                    detail_::write_sealed_line_(row);
                 } catch (const InsertRejected&) {
                     detail_::drainer_sys_log("error", "audit_sync_fallback_failed",
                         {{"error_type", "RowRejected"}, {"row_id", row.id}});

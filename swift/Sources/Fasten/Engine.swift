@@ -125,7 +125,7 @@ final class Engine: @unchecked Sendable {
                 // fasten-core sends the event for the outcome. Settled
                 // before the sealed line is written (spec §11).
                 do {
-                    let stored = try d.store.insert(row)
+                    let stored = try d.store.storeOriginated(row)
                     d.settle(token, nil)
                     writeSealed(stored)
                 } catch {
@@ -137,7 +137,7 @@ final class Engine: @unchecked Sendable {
             }
         } else if strategy == .raise, let s = store {
             transport.emit(row)
-            writeSealed(try s.insert(row))
+            writeSealed(try s.storeOriginated(row))
         } else if let s = store {
             // Queue mode after close().
             transport.emit(row)
@@ -174,7 +174,7 @@ final class Engine: @unchecked Sendable {
     // a closed queue refuses.
     private func storeInline(_ row: AuditRow, in store: any AuditStore) {
         do {
-            writeSealed(try store.insert(row))
+            writeSealed(try store.storeOriginated(row))
         } catch {
             // The event names the error's type; its message, which can
             // quote a row value, goes to stderr redacted, as a queued
@@ -261,7 +261,7 @@ final class Engine: @unchecked Sendable {
                 detail: ["redacted_seq": c.monotonicSeq, "reason": reason, "redacted_id": c.id],
                 method: .sdk, severity: nil)
             transport.emit(record)
-            writeSealed(try store.insert(record))
+            writeSealed(try store.storeOriginated(record))
             redacted += try store.redactRows(ids: [c.id])
         }
         return redacted

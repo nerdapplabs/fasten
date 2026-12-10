@@ -267,7 +267,7 @@ const char* kQueueConfig = "{\"capacity\":10,\"retry_initial_ms\":10,"
 void v12_abandoned_after_stop() {
     reset_state();
     fasten::init(cfg("raise"));
-    fasten::detail_::Queue d([](const fasten::Row&) {}, nullptr, kQueueConfig, 0);
+    fasten::detail_::Queue d([](const fasten::Row& r) { return r; }, nullptr, kQueueConfig, 0);
     d.close(milliseconds(1000));
     fasten::Row row;
     row.id = "evt-abandoned";
@@ -368,7 +368,7 @@ void within(milliseconds limit, Fn fn) {
 void shutdown_with_a_put_blocked_on_a_full_queue() {
     reset_state();
     fasten::init(cfg("raise"));
-    fasten::detail_::Queue d([](const fasten::Row&) {
+    fasten::detail_::Queue d([](const fasten::Row&) -> fasten::Row {
         throw std::runtime_error("down");
     }, nullptr, "{\"capacity\":1,\"retry_initial_ms\":10,\"retry_max_ms\":50,\"retry_jitter\":false}", 0);
     fasten::Row a; a.id = "evt-a";
@@ -398,6 +398,7 @@ void shutdown_with_a_sink_that_puts() {
         } else if (r.id == "evt-follow-up") {
             ++follow_ups;
         }
+        return r;
     }, nullptr, kQueueConfig, 0);
     self = &d;
     fasten::Row first; first.id = "evt-first";
@@ -667,9 +668,10 @@ void flush_during_shutdown_waits_for_close() {
     reset_state();
     fasten::init(cfg("raise"));
     std::atomic<bool> in_sink{false};
-    fasten::detail_::Queue d([&](const fasten::Row&) {
+    fasten::detail_::Queue d([&](const fasten::Row& r) {
         in_sink = true;
         std::this_thread::sleep_for(milliseconds(800));
+        return r;
     }, nullptr, kQueueConfig, 0);
     fasten::Row a; a.id = "evt-a";
     d.put(a);

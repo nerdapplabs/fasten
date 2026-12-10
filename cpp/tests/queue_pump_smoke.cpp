@@ -284,7 +284,7 @@ void reinit_replaces_the_queue() {
 void stale_handle_use() {
     reset_state();
     fasten::init(cfg());
-    fasten::detail_::Queue q([](const fasten::Row&) {}, nullptr, "{}", 0);
+    fasten::detail_::Queue q([](const fasten::Row& r) { return r; }, nullptr, "{}", 0);
     const uint64_t id = q.id();
     assert(q.close(milliseconds(1000)));
     assert(q.done());

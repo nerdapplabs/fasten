@@ -173,6 +173,13 @@ if(FASTEN_BUILD_TESTS)
     endif()
     add_test(NAME cross_sdk_vectors_smoke COMMAND cross_sdk_vectors_smoke)
 
+    add_executable(custom_store_smoke tests/custom_store_smoke.cpp)
+    target_link_libraries(custom_store_smoke PRIVATE fasten)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(custom_store_smoke PRIVATE pthread)
+    endif()
+    add_test(NAME custom_store_smoke COMMAND custom_store_smoke)
+
     # The store tests read the database files with sqlite3 themselves; the
     # stores are fasten-core's. FindSQLite3 names its target SQLite::SQLite3.
     find_package(SQLite3 QUIET)
