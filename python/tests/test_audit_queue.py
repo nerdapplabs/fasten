@@ -814,6 +814,21 @@ class RejectingStore(FlakyStore):
         return super().allocate_and_insert_originated(row, seal)
 
 
+def test_a_settle_core_cannot_read_keeps_rejected(tmp_path, monkeypatch, caplog):
+    # Core settles a token whose result it cannot read, keeping "rejected",
+    # so the row is dead-lettered at once rather than retried.
+    from fasten import engine
+    real = engine._settle_failure
+    monkeypatch.setattr(engine, "_settle_failure", lambda e: {**real(e), "sqlite_code": "x"})
+    store = RejectingStore(str(tmp_path / "a.db"))
+    _init(store, queue_retry_initial_ms=10_000, queue_retry_max_ms=10_000)
+    fasten.emit(code="USER_CREATED", target="bad")
+    assert fasten.flush(timeout=2.0)
+    assert store.rejects == 1
+    assert fasten.queue_stats()["dead_lettered_total"] == 1
+    assert any("audit queue settle failed" in r.getMessage() for r in caplog.records)
+
+
 def test_rejected_row_is_dead_lettered_without_holding_up_the_queue(tmp_path):
     store = RejectingStore(str(tmp_path / "a.db"))
     _init(store, queue_retry_initial_ms=10_000, queue_retry_max_ms=10_000)

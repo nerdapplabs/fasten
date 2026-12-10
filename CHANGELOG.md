@@ -72,8 +72,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   class 22, 23 or 54, a SQLite constraint or mismatch code, or
   `"rejected":true` dead-letters the row at once. A settle ignores keys it
   does not know, and one that cannot be read fails the insert so the row
-  is retried. `fasten_queue_submit` with a NULL result pointer fails with
-  `FASTEN_ERR_NULL_ARG`.
+  is retried, unless it is an object whose `rejected` is true, which
+  dead-letters it. `fasten_queue_submit` with a NULL result pointer fails
+  with `FASTEN_ERR_NULL_ARG`.
 - fasten-core: a full pull-mode queue in `block` mode refuses a submit, as
   it does on the pump thread, until some thread has called
   `fasten_queue_next`, so a thread that submits and pumps cannot hang

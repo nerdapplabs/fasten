@@ -308,13 +308,20 @@ func (q *auditQueue) waitSealed(deadline time.Time) bool {
 	return waitUntil(last, deadline)
 }
 
-// settle reports the outcome of an insert token.
+// settle reports the outcome of an insert token. A settle fasten-core
+// refuses is reported on stderr by kind.
 func (q *auditQueue) settle(token C.uint64_t, err error) {
-	b, _ := json.Marshal(settleResult(err))
+	if serr := q.settleJSON(token, settleResult(err)); serr != nil {
+		fmt.Fprintf(os.Stderr, "fasten: audit queue settle failed: %s\n", errKind(serr))
+	}
+}
+
+func (q *auditQueue) settleJSON(token C.uint64_t, res map[string]any) error {
+	b, _ := json.Marshal(res)
 	var cs cstrings
 	defer cs.free()
 	in := cs.of(string(b))
-	_ = errOut(func(cerr **C.char) C.FastenErrorCode {
+	return errOut(func(cerr **C.char) C.FastenErrorCode {
 		return C.fasten_queue_settle(q.id, token, in, cerr)
 	})
 }

@@ -1395,12 +1395,10 @@ class Engine:
         try:
             _ffi.queue_settle(q.id, token, result)
         except RuntimeError as e:
+            # Core settles a token whose result it cannot read, keeping
+            # "rejected", so there is nothing to settle again.
             self._stdlib_logger.error("audit queue settle failed: %s",
                                       describe_error(e, q.redactor))
-            # The drainer waits for this settle, so a field core refuses
-            # must not leave it unsettled.
-            if getattr(e, "rc", None) == _ffi.ERR_BAD_JSON and set(result) - {"ok", "rejected"}:
-                self._settle(q, token, {"ok": False, "rejected": bool(result.get("rejected"))})
 
     def _pump_sys(self, q: _Queue, line: dict[str, Any], background: bool) -> None:
         """Write one of the queue's sys events (spec §4) to its transport.

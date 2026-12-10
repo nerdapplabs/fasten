@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -186,6 +187,20 @@ func TestQueueInsertPastTheCloseDeadline(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A settle fasten-core refuses is reported on stderr by its code, not
+// dropped.
+func TestQueueSettleFailureIsReported(t *testing.T) {
+	registerTestCodes(t)
+	resetGlobals(t)
+	initQueue(t, newFlakyStore(t, 0), Config{})
+	q := Default.activeDrainer()
+	stderr := captureStderr(t, func() { q.settle(1<<40, nil) })
+	if !strings.Contains(stderr, "fasten: audit queue settle failed: fasten-core error 4") {
+		t.Fatalf("stderr = %q, want the refused settle reported", stderr)
+	}
+	Close(2 * time.Second)
 }
 
 func TestQueueStoreReturningErrorsDeadLettersAndCloseReportsIt(t *testing.T) {

@@ -145,9 +145,14 @@ pub struct Settle {
 
 impl Settle {
     /// The outcome recorded for a settle that could not be read: a store
-    /// error, so the drainer retries the row instead of waiting forever.
-    pub fn unreadable() -> Settle {
-        Settle { ok: false, error_type: Some("SettleUnreadable".into()), ..Settle::default() }
+    /// error, so the drainer retries the row instead of waiting forever,
+    /// or a rejection when `json` is an object that still says
+    /// `"rejected": true`, as the host meant.
+    pub fn unreadable(json: Option<&str>) -> Settle {
+        let rejected = json
+            .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+            .is_some_and(|v| v.get("rejected") == Some(&serde_json::Value::Bool(true)));
+        Settle { ok: false, error_type: Some("SettleUnreadable".into()), rejected, ..Settle::default() }
     }
 
     /// Whether retrying cannot store the row (spec §3).

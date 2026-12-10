@@ -427,6 +427,25 @@ fn pull_mode_refused_row_is_an_inline_token() {
     assert_eq!(fourth[1].1["error_type"], "Store");
 }
 
+/// A settle that cannot be read but still says `"rejected": true` is a
+/// rejection: the row is dead-lettered, not retried.
+#[test]
+fn unreadable_settle_keeps_rejected() {
+    let id = open_pull(FAST);
+    submit(id, &row("bad")).unwrap();
+    let mut skipped = Vec::new();
+    let item = next_insert(id, &mut skipped);
+    let bad = CString::new(r#"{"ok":false,"rejected":true,"sqlite_code":"x"}"#).unwrap();
+    let code = unsafe { fasten_queue_settle(id, item["token"].as_u64().unwrap(), bad.as_ptr(), null_mut()) };
+    assert_eq!(code, FastenErrorCode::ErrBadJson);
+    assert!(flush(id, 2000).unwrap(), "a rejected row is not retried");
+    let s = stats(id).unwrap();
+    assert_eq!((s["dead_lettered_total"].as_u64(), s["drained_total"].as_u64()), (Some(1), Some(0)), "{s}");
+    close(id, 1000).unwrap();
+    skipped.extend(drain_items(id));
+    assert!(!skipped.iter().any(|i| i["kind"] == "insert"), "the row came back: {skipped:?}");
+}
+
 /// A thread that submits and pumps cannot wait for a slot before its first
 /// `next`: until some thread has called `next`, a full `block` queue in pull
 /// mode refuses the row as it does on the pump thread.

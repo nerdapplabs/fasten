@@ -432,7 +432,10 @@ private final class Pump: @unchecked Sendable {
             jsonText(["ok": false, "error_type": "\(type(of: $0))", "rejected": $0 is RowRejectedError] as [String: Any])
         } ?? #"{"ok":true}"#
         var err: UnsafeMutablePointer<CChar>?
-        _ = fasten_queue_settle(id, token, result, &err)
+        let rc = fasten_queue_settle(id, token, result, &err)
         fasten_store_free_str(err)
+        if rc.rawValue != 0 {
+            fputs("fasten: audit queue settle failed: fasten-core error \(rc.rawValue)\n", stderr)
+        }
     }
 }

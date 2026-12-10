@@ -689,7 +689,8 @@ a rejection (§3), dead-lettered without retry, when `rejected` is true, its
 recorded, `RowRejected` or `Store` when it names none; its `message` is
 never recorded. Keys the settle does not know are ignored. A settle that
 cannot be read fails its token as a store error, `SettleUnreadable`, so
-the drainer retries the row, and the call still fails with
+the drainer retries the row, or as a rejection when it is a JSON object
+whose `rejected` is true, and the call still fails with
 `FASTEN_ERR_BAD_JSON`. A token settled twice, or never issued, is refused.
 The host settles before it writes the row's sealed line: until the settle
 the row holds its queue slot, and an output that emits from that line

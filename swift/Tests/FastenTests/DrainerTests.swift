@@ -495,6 +495,23 @@ final class DrainerStopTests: FastenTestCase {
         XCTAssertEqual(dead.first?["last_error"] as? String, "FastenError")
     }
 
+    // A settle fasten-core refuses is reported on stderr by its code.
+    func testSettleFailureIsReported() throws {
+        let drainer = try QueueDrainer(store: MemoryStore())
+        defer { drainer.close() }
+        fflush(stderr)
+        let pipe = Pipe()
+        let saved = dup(STDERR_FILENO)
+        dup2(pipe.fileHandleForWriting.fileDescriptor, STDERR_FILENO)
+        drainer.settle(1 << 40, nil)
+        fflush(stderr)
+        dup2(saved, STDERR_FILENO)
+        close(saved)
+        pipe.fileHandleForWriting.closeFile()
+        let err = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        XCTAssertTrue(err.contains("fasten: audit queue settle failed: fasten-core error 4"), err)
+    }
+
     func testDrainEventErrorsNameTheTypeNeverTheMessage() throws {
         let secret = "insert failed: bearer eyJhbGciOiJIUzI1NiJ9.c2VjcmV0"
         let log = SysLog()

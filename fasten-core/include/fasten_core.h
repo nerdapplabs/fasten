@@ -2060,7 +2060,8 @@ FastenErrorCode fasten_queue_wake(
  *
  * A result_json that is NULL or cannot be read is FASTEN_ERR_NULL_ARG or
  * FASTEN_ERR_BAD_JSON, and still settles the token as a store error
- * ("SettleUnreadable"), so the drainer retries the row.
+ * ("SettleUnreadable"), so the drainer retries the row, or as a rejection
+ * when it is a JSON object whose "rejected" is true.
  *
  * A token settled already, or never issued, is FASTEN_ERR_NULL_ARG. A
  * token whose insert a bounded close reported lost may still be settled:
