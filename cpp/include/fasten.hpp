@@ -2001,6 +2001,9 @@ inline ChainVerifyResult verify_chain_json(const std::string& rows_json, bool pa
 }
 
 // verify_chain_json() over rows such as a store's insert() returns them.
+// Row::detail holds strings, so a row whose detail has a number, bool or
+// nested value (one another SDK wrote) does not verify here: pass a
+// store's chain_rows_json() to verify_chain_json() instead.
 inline ChainVerifyResult verify_chain(const std::vector<Row>& rows, bool partial = false) {
     std::string json = "[";
     for (const auto& r : rows) {
@@ -2184,8 +2187,9 @@ public:
     struct FastenStore* handle() const { return store_; }
 
     /// The rows of `source_node_id`'s chain, or of every node when it is
-    /// empty, by node and seq, for verify_chain().
-    std::vector<Row> chain_rows(const std::string& source_node_id = "") {
+    /// empty, by node and seq, as fasten-core's JSON array, for
+    /// verify_chain_json(). Each detail keeps its JSON types.
+    std::string chain_rows_json(const std::string& source_node_id = "") {
         const std::string filter = source_node_id.empty()
             ? std::string() : "{\"source_node_id\":" + json_str(source_node_id) + "}";
         char* json = nullptr;
@@ -2193,8 +2197,15 @@ public:
         const int32_t rc = fasten_store_chain_rows(store_, filter.empty() ? nullptr : filter.c_str(), &json, &err);
         if (rc != 0)
             throw std::runtime_error(std::string("fasten ") + kind_ + " chain_rows: " + take_(err));
+        return take_(json);
+    }
+
+    /// chain_rows_json() as Rows. Row::detail holds strings, so
+    /// verify_chain() over these verifies only rows whose detail values are
+    /// all strings, such as rows C++ wrote.
+    std::vector<Row> chain_rows(const std::string& source_node_id = "") {
         std::vector<Row> rows;
-        for (const auto& obj : json_array_objects_(take_(json))) rows.push_back(row_from_json_(obj));
+        for (const auto& obj : json_array_objects_(chain_rows_json(source_node_id))) rows.push_back(row_from_json_(obj));
         return rows;
     }
 

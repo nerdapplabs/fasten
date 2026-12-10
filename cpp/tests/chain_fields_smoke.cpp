@@ -4,10 +4,16 @@
 #include "fasten_store_sqlite.hpp"
 
 #include <cassert>
+#include <fstream>
 #include <iostream>
+#include <sstream>
 #include <regex>
 #include <string>
 #include <vector>
+
+#ifndef FASTEN_SPEC_DIR
+#error "FASTEN_SPEC_DIR must point at the repo's spec/ directory"
+#endif
 
 namespace {
 
@@ -104,6 +110,34 @@ void verify_chain_json_refuses_text_that_is_not_rows() {
     std::cout << "verify_chain_json refuses non-rows: PASS\n";
 }
 
+// Go wrote these with numbers in their detail. Row::detail holds strings,
+// so the Rows chain_rows() returns hash differently; the JSON text does not.
+void rows_another_sdk_wrote_verify_through_chain_rows_json() {
+    std::ifstream in(std::string(FASTEN_SPEC_DIR) + "/go-sealed-form2.json", std::ios::binary);
+    std::stringstream text;
+    text << in.rdbuf();
+    fasten::SqliteStore store(":memory:");
+    const auto rows = fasten::detail_::json_array_objects_(text.str());
+    assert(rows.size() == 2);
+    for (const auto& row : rows) {
+        char* out = nullptr;
+        char* err = nullptr;
+        const int32_t rc = fasten_store_insert_returning(store.handle(), row.c_str(), &out, &err);
+        fasten_store_free_str(out);
+        fasten_store_free_str(err);
+        assert(rc == 0);
+    }
+    const auto v = fasten::verify_chain_json(store.chain_rows_json("node-1"));
+    assert(v.ok && v.sealed_rows == 2);
+
+    const auto as_rows = store.chain_rows("node-1");
+    assert(as_rows[0].detail.at("qty") == "3");
+    assert(as_rows[0].to_json().find("\"qty\":\"3\"") != std::string::npos);
+    const auto broken = fasten::verify_chain(as_rows);
+    assert(!broken.ok && broken.first_break_at == 1);
+    std::cout << "rows Go wrote verify through chain_rows_json, not as Rows: PASS\n";
+}
+
 }  // namespace
 
 int main() {
@@ -111,5 +145,6 @@ int main() {
     a_read_back_chain_verifies_and_an_edit_breaks_it();
     a_redacted_row_still_verifies();
     verify_chain_json_refuses_text_that_is_not_rows();
+    rows_another_sdk_wrote_verify_through_chain_rows_json();
     std::cout << "chain_fields_smoke: all PASS\n";
 }

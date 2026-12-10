@@ -158,6 +158,8 @@ if(FASTEN_BUILD_TESTS)
 
     add_executable(chain_fields_smoke tests/chain_fields_smoke.cpp)
     target_link_libraries(chain_fields_smoke PRIVATE fasten)
+    target_compile_definitions(chain_fields_smoke PRIVATE
+        FASTEN_SPEC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../spec")
     if(UNIX AND NOT APPLE)
         target_link_libraries(chain_fields_smoke PRIVATE pthread)
     endif()

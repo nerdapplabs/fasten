@@ -978,8 +978,11 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - C++: `Row` carries the chain fields `canonical_form_id`, `prev_hash`,
   `hash`, `detail_salt` and `detail_commitment`. `SqliteStore::insert` and
   `PostgresStore::insert` return the row as stored, with its seq and chain
-  fields; `chain_rows()` reads a node's chain back; `verify_chain()` and
-  `verify_chain_json()` verify rows any SDK sealed, in fasten-core.
+  fields; `chain_rows_json()` reads a node's chain back as JSON text, which
+  `verify_chain_json()` verifies in fasten-core whatever SDK sealed it.
+  `chain_rows()` and `verify_chain()` take `Row`s, whose detail holds
+  strings, so they verify rows whose detail values are all strings, such
+  as rows C++ wrote.
 - C++: an audit store of your own seals its rows. `set_allocating_audit_sink()`
   takes a sink that gets each row with a `Sealer` bound to it, which seals,
   in fasten-core, a copy of the row taken before the sink saw it; the

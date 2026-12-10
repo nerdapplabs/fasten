@@ -218,16 +218,21 @@ returns the row as stored and writes its sealed line itself.
 
 A `Row` carries the chain fields: `canonical_form_id`, `prev_hash`, `hash`,
 `detail_salt` and `detail_commitment`, empty until a store seals the row.
-`store.insert(row)` returns the row as stored, and `store.chain_rows(node)`
-reads a node's chain back. `fasten::verify_chain(rows)` verifies rows in
-fasten-core; `fasten::verify_chain_json(text)` takes a JSON array of rows as
-text, such as rows another SDK sealed, with each detail number as written:
+`store.insert(row)` returns the row as stored. `store.chain_rows_json(node)`
+reads a node's chain back as fasten-core's JSON text, and
+`fasten::verify_chain_json(text)` verifies it in fasten-core, whatever SDK
+sealed the rows, with each detail value as written:
 
 ```cpp
 fasten::SqliteStore store("audit.db");
-auto v = fasten::verify_chain(store.chain_rows("host-01"));
+auto v = fasten::verify_chain_json(store.chain_rows_json("host-01"));
 if (!v.ok) std::cerr << "break at seq " << v.first_break_at << ": " << v.reason << "\n";
 ```
+
+`store.chain_rows(node)` returns `Row`s, whose `detail` holds strings, so
+`fasten::verify_chain(rows)` verifies rows whose detail values are all
+strings, such as rows C++ wrote. A row another SDK wrote with a number, bool
+or nested value in its detail breaks there.
 
 A store of your own seals its rows through fasten-core with
 `fasten::set_allocating_audit_sink`. Its sink gets each row and a
