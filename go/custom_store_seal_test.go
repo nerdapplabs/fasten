@@ -129,6 +129,23 @@ func TestASealerIgnoresADetailTheStoreChanged(t *testing.T) {
 	}
 }
 
+// A store keeping AllocateAndInsertOriginated(ctx, Row) still compiles as
+// an AuditRepository; Init refuses it rather than store its rows unsealed.
+func TestInitRefusesAnAllocatorWithoutASealer(t *testing.T) {
+	registerTestCodes(t)
+	resetGlobals(t)
+	err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: &oldAllocator{}})
+	if err == nil || !strings.Contains(err.Error(), "func(context.Context, fasten.Row) (fasten.Row, error)") {
+		t.Fatalf("Init = %v, want a refusal naming the old signature", err)
+	}
+}
+
+type oldAllocator struct{ brokenQueryStore }
+
+func (*oldAllocator) AllocateAndInsertOriginated(_ context.Context, row Row) (Row, error) {
+	return row, nil
+}
+
 type sealerProbe struct {
 	brokenQueryStore
 	seal func(Row, Sealer) (Row, error)

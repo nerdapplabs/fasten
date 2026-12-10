@@ -151,6 +151,9 @@ func (e *Engine) Init(cfg Config) error {
 			"queue", "raise", strategy,
 		)
 	}
+	if err := checkAllocator(cfg.AuditStore); err != nil {
+		return err
+	}
 	// Stores not passed in Config are opened from FASTEN_AUDIT_DSN,
 	// FASTEN_API_DSN and FASTEN_SYSLOG_DSN.
 	slots, err := planEnvStores(cfg, e.envStores)
@@ -1257,6 +1260,27 @@ func (e *Engine) storeUnwritten(ctx context.Context, store AuditRepository, out 
 		return row, func() {}, err
 	}
 	return sealed, func() { e.writeSealed(out, sealed) }, nil
+}
+
+// checkAllocator refuses a store whose AllocateAndInsertOriginated does not
+// take a Sealer, such as one written for the (ctx, Row) form: it would
+// still compile as an AuditRepository and store every row unsealed.
+func checkAllocator(store AuditRepository) error {
+	if store == nil {
+		return nil
+	}
+	m := reflect.ValueOf(store).MethodByName("AllocateAndInsertOriginated")
+	if !m.IsValid() {
+		return nil
+	}
+	if _, ok := store.(interface {
+		AllocateAndInsertOriginated(context.Context, Row, Sealer) (Row, error)
+	}); ok {
+		return nil
+	}
+	return fmt.Errorf("fasten.Init: audit store %T has AllocateAndInsertOriginated as %s, "+
+		"want func(context.Context, fasten.Row, fasten.Sealer) (fasten.Row, error): "+
+		"store the row seal returns, or every row is stored unsealed", store, m.Type())
 }
 
 // cloneRow is row sharing nothing with it: Detail copied all the way down,

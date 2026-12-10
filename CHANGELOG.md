@@ -287,7 +287,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   fasten-core seals: `AllocateAndInsertOriginated(ctx, row, seal Sealer)`
   is handed a `Sealer` bound to the row, and the store stores what
   `seal(prevHash, seq)` returns. `SQLiteStore` and `PostgresStore` take the
-  argument and do not call it, so pass nil.
+  argument and do not call it, so pass nil. To migrate, add the `seal
+  Sealer` parameter and store what it returns: `Init` refuses a store whose
+  `AllocateAndInsertOriginated` still takes `(ctx, Row)`.
 - Go: `VerifyResult` has `SealedRows`, the rows the walk checked.
   `VerifyChain` reports a node with rows but no sealed row as a break,
   unless `CheckpointOptions.Partial` is set, so `/audit/doctor` reports
