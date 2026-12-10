@@ -163,6 +163,16 @@ if(FASTEN_BUILD_TESTS)
     endif()
     add_test(NAME chain_fields_smoke COMMAND chain_fields_smoke)
 
+    # Rows the other SDKs sealed, from spec/ and go/.
+    add_executable(cross_sdk_vectors_smoke tests/cross_sdk_vectors_smoke.cpp)
+    target_link_libraries(cross_sdk_vectors_smoke PRIVATE fasten)
+    target_compile_definitions(cross_sdk_vectors_smoke PRIVATE
+        FASTEN_SPEC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../spec")
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(cross_sdk_vectors_smoke PRIVATE pthread)
+    endif()
+    add_test(NAME cross_sdk_vectors_smoke COMMAND cross_sdk_vectors_smoke)
+
     # The store tests read the database files with sqlite3 themselves; the
     # stores are fasten-core's. FindSQLite3 names its target SQLite::SQLite3.
     find_package(SQLite3 QUIET)
