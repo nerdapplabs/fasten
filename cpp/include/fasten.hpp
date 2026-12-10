@@ -104,6 +104,13 @@ extern "C" {
         const char* options_json, struct FastenStore** out_store, char** out_err);
     int32_t fasten_store_insert_returning(
         struct FastenStore* store, const char* row_json, char** out_row_json, char** out_err);
+    int32_t fasten_store_chain_rows(
+        struct FastenStore* store, const char* filter_json, char** out_rows_json, char** out_err);
+    int32_t fasten_chain_seal(
+        const char* prev_hash, const char* row_json, char** out_row_json, char** out_err);
+    int32_t fasten_chain_verify(
+        const char* rows_json, const char* checkpoints_json, int partial,
+        char** out_result_json, char** out_err);
     int32_t fasten_store_list_redaction_candidates(
         struct FastenStore* store, const char* before_iso8601, const char* codes_json,
         char** out_json, uint64_t* out_skipped, char** out_err);
@@ -209,6 +216,14 @@ struct Row {
     Fields      detail;
     bool        pii_in_detail   = false;
     std::string shipped_at;          // empty = not shipped
+
+    // The hash chain (spec/chain-replication.md §1), set on a row a store
+    // sealed. Empty = null on the wire.
+    std::string canonical_form_id;
+    std::string prev_hash;
+    std::string hash;
+    std::string detail_salt;
+    std::string detail_commitment;
 
     std::string to_json() const;
     std::string to_cloud_event_json() const;
@@ -896,6 +911,11 @@ inline Row row_from_json_(const std::string& j) {
     r.detail         = parse_flat_json_fields(raw("detail"));
     r.pii_in_detail  = raw("pii_in_detail") == "true";
     r.shipped_at     = str("shipped_at");
+    r.canonical_form_id = str("canonical_form_id");
+    r.prev_hash         = str("prev_hash");
+    r.hash              = str("hash");
+    r.detail_salt       = str("detail_salt");
+    r.detail_commitment = str("detail_commitment");
     return r;
 }
 
@@ -1704,11 +1724,22 @@ inline std::string Row::to_json() const {
     js += ",\"domain\":"         + detail_::json_str(domain);
     js += ",\"method\":"         + detail_::json_str(method);
     js += ",\"request_id\":"     + detail_::json_str(request_id);
-    js += ",\"detail\":"         + detail_::fields_to_json(detail, code);
+    // A sealed form "2" row always keeps its salt until redaction clears
+    // it with the detail, so such a row without one held a null detail.
+    const bool redacted = detail.empty() && !hash.empty() && canonical_form_id == "2" &&
+                          detail_salt.empty();
+    js += ",\"detail\":"         + (redacted ? std::string("null") : detail_::fields_to_json(detail, code));
     js += ",\"pii_in_detail\":";
     js += (pii_in_detail ? "true" : "false");
     if (!shipped_at.empty()) {
         js += ",\"shipped_at\":" + detail_::json_str(shipped_at);
+    }
+    const std::pair<const char*, const std::string*> chain[] = {
+        {"canonical_form_id", &canonical_form_id}, {"prev_hash", &prev_hash}, {"hash", &hash},
+        {"detail_salt", &detail_salt}, {"detail_commitment", &detail_commitment},
+    };
+    for (const auto& f : chain) {
+        if (!f.second->empty()) js += std::string(",\"") + f.first + "\":" + detail_::json_str(*f.second);
     }
     js += "}";
     return js;
@@ -1878,6 +1909,62 @@ using Engine = detail_::Globals;
 
 inline Engine& default_engine() { return detail_::globals(); }
 
+// verify_chain()'s result. first_break_at is -1 when ok.
+struct ChainVerifyResult {
+    bool        ok          = false;
+    int64_t     total_rows  = 0;
+    int64_t     sealed_rows = 0;
+    int64_t     first_break_at = -1;
+    std::string first_break_node;
+    std::string reason;
+};
+
+namespace detail_ {
+
+inline ChainVerifyResult chain_verify_result_(const std::string& json) {
+    ChainVerifyResult r;
+    const auto num = [](const std::string& v, int64_t dflt) {
+        try { return static_cast<int64_t>(std::stoll(v)); } catch (...) { return dflt; }
+    };
+    for (const auto& kv : split_json_object_(json)) {
+        if      (kv.first == "ok")               r.ok = kv.second == "true";
+        else if (kv.first == "total_rows")       r.total_rows = num(kv.second, 0);
+        else if (kv.first == "sealed_rows")      r.sealed_rows = num(kv.second, 0);
+        else if (kv.first == "first_break_at")   r.first_break_at = num(kv.second, -1);
+        else if (kv.first == "first_break_node" && kv.second != "null") r.first_break_node = json_value_text_(kv.second);
+        else if (kv.first == "reason" && kv.second != "null") r.reason = json_value_text_(kv.second);
+    }
+    return r;
+}
+
+}  // namespace detail_
+
+// Verifies rows as one hash chain per source_node_id in fasten-core
+// (spec/chain-replication.md §3), whatever SDK sealed them. `rows_json` is
+// a JSON array of wire rows in any order; each detail's number tokens are
+// hashed as written. A break is reported in the result, not thrown. With
+// `partial` the rows are a page or a sample: a node with no sealed row is
+// skipped. Throws std::invalid_argument for text that is not rows.
+inline ChainVerifyResult verify_chain_json(const std::string& rows_json, bool partial = false) {
+    char* out = nullptr;
+    char* err = nullptr;
+    const int32_t rc = fasten_chain_verify(rows_json.c_str(), nullptr, partial ? 1 : 0, &out, &err);
+    const std::string result = detail_::take_core_str_(out);
+    const std::string msg = detail_::take_core_str_(err);
+    if (rc != 0) throw std::invalid_argument("fasten: verify_chain: " + msg);
+    return detail_::chain_verify_result_(result);
+}
+
+// verify_chain_json() over rows such as a store's insert() returns them.
+inline ChainVerifyResult verify_chain(const std::vector<Row>& rows, bool partial = false) {
+    std::string json = "[";
+    for (const auto& r : rows) {
+        if (json.size() > 1) json += ',';
+        json += r.to_json();
+    }
+    return verify_chain_json(json + "]", partial);
+}
+
 struct Config {
     std::string              service_id;
     std::string              node_id;
@@ -2017,16 +2104,18 @@ public:
     CoreAuditStore(const CoreAuditStore&)            = delete;
     CoreAuditStore& operator=(const CoreAuditStore&) = delete;
 
-    /// Insert one audit row. Thread-safe. The same row again is fine.
-    /// Throws InsertRejected for a row that can never be stored (a different
-    /// row under its id, data the database refuses), so the drainer
-    /// dead-letters it; std::runtime_error else.
-    void insert(const Row& row) {
+    /// Insert one audit row and return it as stored: a row with
+    /// monotonic_seq 0 comes back with its seq and chain fields. Thread-safe.
+    /// The same row again is fine, and returns the stored row. Throws
+    /// InsertRejected for a row that can never be stored (a different row
+    /// under its id, data the database refuses), so the drainer dead-letters
+    /// it; std::runtime_error else.
+    Row insert(const Row& row) {
         char* stored = nullptr;
         char* err = nullptr;
         const int32_t rc = fasten_store_insert_returning(store_, row.to_json().c_str(), &stored, &err);
-        take_(stored);
-        if (rc == 0) return;
+        const std::string text = take_(stored);
+        if (rc == 0) return row_from_json_(text);
         const std::string msg = take_(err);
         if (rc == kErrRowRejected) throw InsertRejected(std::string("fasten ") + kind_ + " insert: " + msg);
         throw std::runtime_error(std::string("fasten ") + kind_ + " insert: " + msg);
@@ -2045,6 +2134,21 @@ public:
     };
 
     struct FastenStore* handle() const { return store_; }
+
+    /// The rows of `source_node_id`'s chain, or of every node when it is
+    /// empty, by node and seq, for verify_chain().
+    std::vector<Row> chain_rows(const std::string& source_node_id = "") {
+        const std::string filter = source_node_id.empty()
+            ? std::string() : "{\"source_node_id\":" + json_str(source_node_id) + "}";
+        char* json = nullptr;
+        char* err = nullptr;
+        const int32_t rc = fasten_store_chain_rows(store_, filter.empty() ? nullptr : filter.c_str(), &json, &err);
+        if (rc != 0)
+            throw std::runtime_error(std::string("fasten ") + kind_ + " chain_rows: " + take_(err));
+        std::vector<Row> rows;
+        for (const auto& obj : json_array_objects_(take_(json))) rows.push_back(row_from_json_(obj));
+        return rows;
+    }
 
     /// (id, monotonic_seq) of rows with a code in `codes`, older than
     /// `before`, that redact_rows() would redact (spec §7.1), by seq. A

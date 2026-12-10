@@ -156,6 +156,13 @@ if(FASTEN_BUILD_TESTS)
     endif()
     add_test(NAME core_rows_smoke COMMAND core_rows_smoke)
 
+    add_executable(chain_fields_smoke tests/chain_fields_smoke.cpp)
+    target_link_libraries(chain_fields_smoke PRIVATE fasten)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(chain_fields_smoke PRIVATE pthread)
+    endif()
+    add_test(NAME chain_fields_smoke COMMAND chain_fields_smoke)
+
     # The store tests read the database files with sqlite3 themselves; the
     # stores are fasten-core's. FindSQLite3 names its target SQLite::SQLite3.
     find_package(SQLite3 QUIET)

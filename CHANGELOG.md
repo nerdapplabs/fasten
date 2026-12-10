@@ -971,6 +971,11 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   as is a key given twice, a file holding more than one document, or one
   nested deeper than 64 levels, over a million nodes or over 8 MiB of
   scalars and keys once its aliases are expanded.
+- C++: `Row` carries the chain fields `canonical_form_id`, `prev_hash`,
+  `hash`, `detail_salt` and `detail_commitment`. `SqliteStore::insert` and
+  `PostgresStore::insert` return the row as stored, with its seq and chain
+  fields; `chain_rows()` reads a node's chain back; `verify_chain()` and
+  `verify_chain_json()` verify rows any SDK sealed, in fasten-core.
 
 ### Changed: Swift builds its rows and checks its catalog through fasten-core
 
