@@ -1244,8 +1244,11 @@ func (e *Engine) storeUnwritten(ctx context.Context, store AuditRepository, out 
 		}
 		return row, write, store.Insert(ctx, row)
 	}
+	// A copy taken before the store sees the row, so a store that changes
+	// it, its Detail included, cannot have the change sealed.
+	own := cloneRow(row)
 	seal := func(prevHash string, monotonicSeq int64) (Row, error) {
-		r := row
+		r := cloneRow(own)
 		r.MonotonicSeq = monotonicSeq
 		return sealRow(prevHash, r)
 	}
@@ -1254,6 +1257,64 @@ func (e *Engine) storeUnwritten(ctx context.Context, store AuditRepository, out 
 		return row, func() {}, err
 	}
 	return sealed, func() { e.writeSealed(out, sealed) }, nil
+}
+
+// cloneRow is row sharing nothing with it: Detail copied all the way down,
+// and its pointers pointing to copies.
+func cloneRow(row Row) Row {
+	r := row
+	if row.Detail != nil {
+		r.Detail = cloneValue(reflect.ValueOf(row.Detail)).Interface().(map[string]any)
+	}
+	if row.TenantID != nil {
+		t := *row.TenantID
+		r.TenantID = &t
+	}
+	if row.ShippedAt != nil {
+		t := *row.ShippedAt
+		r.ShippedAt = &t
+	}
+	return r
+}
+
+// cloneValue copies v's maps, slices and pointers, at every depth.
+func cloneValue(v reflect.Value) reflect.Value {
+	switch v.Kind() {
+	case reflect.Interface:
+		if v.IsNil() {
+			return v
+		}
+		c := reflect.New(v.Type()).Elem()
+		c.Set(cloneValue(v.Elem()))
+		return c
+	case reflect.Map:
+		if v.IsNil() {
+			return v
+		}
+		c := reflect.MakeMapWithSize(v.Type(), v.Len())
+		for it := v.MapRange(); it.Next(); {
+			c.SetMapIndex(it.Key(), cloneValue(it.Value()))
+		}
+		return c
+	case reflect.Slice:
+		if v.IsNil() {
+			return v
+		}
+		c := reflect.MakeSlice(v.Type(), v.Len(), v.Len())
+		for i := range v.Len() {
+			c.Index(i).Set(cloneValue(v.Index(i)))
+		}
+		return c
+	case reflect.Pointer:
+		if v.IsNil() {
+			return v
+		}
+		c := reflect.New(v.Type().Elem())
+		c.Elem().Set(cloneValue(v.Elem()))
+		return c
+	default:
+		return v
+	}
 }
 
 // storeSettling is storeUnwritten for a row whose insert token is settled

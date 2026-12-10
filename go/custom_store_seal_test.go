@@ -2,6 +2,7 @@ package fasten
 
 import (
 	"context"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -97,6 +98,34 @@ func TestASealerSealsOnlyTheEnginesRow(t *testing.T) {
 	}
 	if got.Target != "u/real" || !VerifyChain([]Row{got}).OK {
 		t.Fatalf("want the engine's row sealed, got %+v", got)
+	}
+}
+
+// A store that changes the row's Detail in place, nested values included,
+// does not have the change sealed.
+func TestASealerIgnoresADetailTheStoreChanged(t *testing.T) {
+	registerTestCodes(t)
+	resetGlobals(t)
+	var got Row
+	store := &sealerProbe{seal: func(row Row, seal Sealer) (Row, error) {
+		row.Detail["amount"] = "forged"
+		if nested, ok := row.Detail["nested"].(map[string]any); ok {
+			nested["k"] = "forged"
+		}
+		sealed, err := seal("genesis", 1)
+		got = sealed
+		return sealed, err
+	}}
+	if err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: store,
+		AuditStoreFailureStrategy: "raise"}); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	detail := map[string]any{"amount": 10, "nested": map[string]any{"k": "v"}}
+	if _, err := Emit(context.Background(), "USER_CREATED", Target("u/real"), WithDetail(detail)); err != nil {
+		t.Fatalf("Emit: %v", err)
+	}
+	if fmt.Sprint(got.Detail) != "map[amount:10 nested:map[k:v]]" || !VerifyChain([]Row{got}).OK {
+		t.Fatalf("want the emitted detail sealed, got %+v", got.Detail)
 	}
 }
 
