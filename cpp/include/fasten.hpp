@@ -2046,6 +2046,7 @@ struct Config {
 };
 
 inline void install_drainer_(const Config& cfg);
+inline void log_chain_unavailable_();
 
 inline void init(Config cfg = {}) {
     using detail_::env_or;
@@ -2105,6 +2106,7 @@ inline void init(Config cfg = {}) {
     }
     g.boot_over = false;
     install_drainer_(cfg);
+    log_chain_unavailable_();
 }
 
 // Shorthand for init(Config{...}) with only the ids set.
@@ -2122,8 +2124,8 @@ inline void init(std::string service_id,
 // In queue mode the drainer thread calls the sink that was set when init()
 // ran; if none was, emit() calls the current sink directly and
 // reports its failures as sys events instead of throwing. A sink of your
-// own stores rows unsealed; set_allocating_audit_sink() takes one that seals
-// them. With SqliteStore or PostgresStore::sink(), emit() in raise mode
+// own stores rows unsealed, and init() logs audit_chain_unavailable;
+// set_allocating_audit_sink() takes one that seals them. With SqliteStore or PostgresStore::sink(), emit() in raise mode
 // returns the row as stored, sealed, and writes it as a second audit line.
 using AuditSink = std::function<void(const Row&)>;
 
@@ -2529,6 +2531,25 @@ inline void install_drainer_(const Config& cfg) {
         auto& r = g.retiring_drainers;
         r.erase(std::remove(r.begin(), r.end(), old), r.end());
     }
+}
+
+// Says once per init that rows are not chained (spec chain-replication
+// §8.1, §8.2): no sink is set, or a sink from set_audit_sink() that is not
+// a bundled store's.
+inline void log_chain_unavailable_() {
+    auto& g = detail_::globals();
+    bool none = false;
+    {
+        std::lock_guard<std::mutex> sk(g.sink_mu);
+        if (g.audit_allocator || g.audit_sink.target<detail_::CoreAuditStore::CoreSink>()) return;
+        none = !g.audit_sink;
+    }
+    detail_::drainer_sys_log("error", "audit_chain_unavailable", {
+        {"store", none ? "none" : "AuditSink"},
+        {"reason", none
+            ? "no audit sink; rows are written to stdout unsealed (spec 8.1)"
+            : "the sink does not seal rows (spec 2.1); rows are stored unsealed"},
+    });
 }
 
 // Drainer stats, or nullptr when no drainer is running (raise mode, or no

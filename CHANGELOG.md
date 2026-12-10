@@ -990,6 +990,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   which `flush()` waits for. In raise mode, and when `emit` stores a row
   with no queue running, `emit` writes that line and returns the row as
   stored, with `SqliteStore::sink()` and `PostgresStore::sink()` too.
+- C++: `init()` logs `audit_chain_unavailable` (error) when no audit sink
+  is set, or a sink from `set_audit_sink()` that is not a bundled store's,
+  since those rows are not sealed.
 
 ### Changed: Swift builds its rows and checks its catalog through fasten-core
 

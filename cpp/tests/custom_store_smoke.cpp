@@ -156,6 +156,37 @@ void a_core_store_sink_in_raise_mode_returns_the_stored_row() {
     std::cout << "a core store sink in raise mode returns the stored row: PASS\n";
 }
 
+std::vector<fasten::Fields> chain_unavailable() {
+    std::vector<fasten::Fields> out;
+    for (const auto& e : fasten::query_syslog(1000)) {
+        if (e.count("event") && e.at("event") == "audit_chain_unavailable") out.push_back(e);
+    }
+    return out;
+}
+
+// Spec chain-replication §8.1 and §8.2: init says so when rows go unsealed.
+void init_logs_audit_chain_unavailable_unless_the_sink_seals() {
+    Captured c;
+    init(c, "queue", [] {});
+    auto ev = chain_unavailable();
+    assert(ev.size() == 1 && ev[0].at("level") == "error" && ev[0].at("store") == "none");
+    assert(ev[0].at("reason").find("8.1") != std::string::npos);
+
+    init(c, "queue", [] { fasten::set_audit_sink([](const fasten::Row&) {}); });
+    ev = chain_unavailable();
+    assert(ev.size() == 1 && ev[0].at("store") == "AuditSink");
+    assert(ev[0].at("reason").find("2.1") != std::string::npos);
+
+    init(c, "queue", [&] { fasten::set_allocating_audit_sink(sealing_store(c)); });
+    assert(chain_unavailable().empty());
+
+    fasten::SqliteStore store(":memory:");
+    init(c, "raise", [&] { fasten::set_audit_sink(store.sink()); });
+    assert(chain_unavailable().empty());
+    fasten::detail_::globals().reset_for_tests();
+    std::cout << "init logs audit_chain_unavailable unless the sink seals: PASS\n";
+}
+
 }  // namespace
 
 int main() {
@@ -165,6 +196,7 @@ int main() {
     seal_refuses_an_empty_prev_hash();
     a_plain_sink_replaces_an_allocating_one();
     a_core_store_sink_in_raise_mode_returns_the_stored_row();
+    init_logs_audit_chain_unavailable_unless_the_sink_seals();
     fasten::detail_::globals().reset_for_tests();
     std::cout << "custom_store_smoke: all PASS\n";
 }

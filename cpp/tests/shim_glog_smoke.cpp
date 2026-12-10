@@ -67,11 +67,12 @@ void test_level_mapping() {
 void test_recursion_guard() {
     reset();
     fasten::init({"svc", "node"});
+    const auto before = fasten::detail_::globals().syslog_ring.size();
     fasten::shim::glog::detail_::sink_active = true;
     fasten::shim::glog::FastenLogSink sink;
     fire(sink, google::GLOG_INFO, "should-not-land");
     fasten::shim::glog::detail_::sink_active = false;
-    assert(fasten::detail_::globals().syslog_ring.size() == 0);
+    assert(fasten::detail_::globals().syslog_ring.size() == before);
     std::cout << "ok test_recursion_guard\n";
 }
 

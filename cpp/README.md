@@ -254,7 +254,8 @@ fasten::set_allocating_audit_sink([&](const fasten::Row& row, const fasten::Seal
 The `Sealer` seals a copy of the row taken before the sink saw it, so an
 edit the sink makes is not sealed, and there is no other way to seal a row.
 The engine writes the sealed row as the row's second audit line. A sink set
-with `fasten::set_audit_sink` stores rows unsealed.
+with `fasten::set_audit_sink` stores rows unsealed, and `init()` logs
+`audit_chain_unavailable`, as it does with no sink.
 
 A re-init that opens a new queue hands the old one to fasten-core, which
 flushes it for up to 5 s and then closes it; `flush()` waits for its rows
