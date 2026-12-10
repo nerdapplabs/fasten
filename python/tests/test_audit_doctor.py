@@ -7,6 +7,7 @@
   previous silent collapse to breaks: 0 that reads as green on a status
   page (finding #10 in the PR #59 review).
 """
+import dataclasses
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
@@ -113,21 +114,23 @@ def test_doctor_reports_breaks_null_when_no_rows_to_verify():
     assert chain["breaks"] is None
 
 
-def test_doctor_reports_null_when_no_sampled_row_is_sealed():
-    """verify_chain is ok over rows with no hash, having checked nothing.
-    That must not read as verified on a store that can chain."""
-    from fasten.chain import ChainVerifyResult
+def test_doctor_reports_a_break_when_no_sampled_row_is_sealed(monkeypatch):
+    """Rows with no hash are not covered by the chain, so a sample of only
+    such rows is a break, never verified."""
     _init()
     _emit_n(2)
-    unchecked = ChainVerifyResult(ok=True, total_rows=2, first_break_at=None,
-                                  reason=None, sealed_rows=0)
-    with patch("fasten.engine.verify_chain", return_value=unchecked):
-        chain = _client().get("/api/v1/logs/audit/doctor").json()["chain"]
+    sampled = SQLiteStore.chain_tail
+
+    def unsealed_tail(self, node, limit):
+        return [dataclasses.replace(r, hash="", prev_hash="") for r in sampled(self, node, limit)]
+
+    monkeypatch.setattr(SQLiteStore, "chain_tail", unsealed_tail)
+    chain = _client().get("/api/v1/logs/audit/doctor").json()["chain"]
     assert chain["chain_unavailable"] is False
-    assert chain["verified"] is None
-    assert chain["breaks"] is None
+    assert chain["verified"] is False
+    assert chain["breaks"] == 1
     assert chain["sealed_rows"] == 0
-    assert chain["reason"] == "no sealed rows in sample"
+    assert "no sealed row" in chain["reason"]
 
 
 # ── clock step back ────────────────────────────────────────────────────────

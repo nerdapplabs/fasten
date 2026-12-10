@@ -492,13 +492,16 @@ describe('sealing', () => {
 });
 
 describe('tamper detection', () => {
-    test('an empty chain verifies, with nothing sealed', () => {
+    test('an empty chain verifies; a node with rows but none sealed breaks', () => {
         assert.deepEqual(verifyChain([]), {
             ok: true, totalRows: 0, sealedRows: 0, checkpointsChecked: 0, firstBreakAt: null, firstBreakNode: null, reason: null,
         });
         const res = verifyChain([baseRow(1), baseRow(2)]);
-        assert.equal(res.ok, true);
+        assert.equal(res.ok, false);
         assert.equal(res.sealedRows, 0);
+        assert.equal(res.firstBreakAt, 1);
+        assert.match(res.reason, /no sealed row/);
+        assert.equal(verifyChain([baseRow(1), baseRow(2)], { partial: true }).ok, true);
     });
 
     test('every hashed field is covered', () => {

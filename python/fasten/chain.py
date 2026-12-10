@@ -85,8 +85,9 @@ def redact(row: "AuditRow") -> "AuditRow":
 class ChainVerifyResult:
     """Result of verify_chain().
 
-    ``ok`` is also true when nothing was sealed, so read it with
-    ``sealed_rows``: ok with ``sealed_rows == 0`` means nothing was checked.
+    A node with rows but no sealed row is a break at its lowest seq, unless
+    the verify is partial: ok with ``sealed_rows == 0`` then means nothing
+    was checked.
     """
     ok: bool
     total_rows: int
@@ -157,8 +158,10 @@ def verify_chain(
     only the checkpoints taken since the latest purge (``checkpoints_since``).
 
     A row with no ``hash`` below its node's first sealed seq is not covered by
-    the chain; one at or above it is a break. A row or checkpoint core cannot
-    read, such as a negative seq, raises ChainInputError.
+    the chain; one at or above it is a break. A node with rows but no sealed
+    row is a break at its lowest seq, unless ``partial`` is set, since a page
+    may sit below the node's first sealed row. A row or checkpoint core
+    cannot read, such as a negative seq, raises ChainInputError.
     """
     # One node at a time, each row rendered as it is reached, so memory holds
     # one node's text rather than the whole list as dicts and JSON. Chains are

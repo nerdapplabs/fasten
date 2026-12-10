@@ -400,8 +400,9 @@ if (!result.ok) {
 ```
 
 `ok` covers only what was checked: `sealedRows` rows, and with checkpoints
-`checkpointsChecked` of them that had a row at their seq. It is also true
-when nothing was checked. `verifyChain` runs in fasten-core. It throws
+`checkpointsChecked` of them that had a row at their seq. A node with rows
+but no sealed row is a break, unless `partial` is set; `ok` is also true for
+no rows. `verifyChain` runs in fasten-core. It throws
 `ChainError` for a row it cannot read. On its own it cannot tell that rows were deleted from the end
 of a chain, that the start of a chain was deleted (that looks like a
 purge), or that a whole chain was sealed again; checkpoints catch the
@@ -611,9 +612,9 @@ front of the reader sees the same path the reader matches.
   tail of `chainRows()`), which read the detail text as stored, so rows
   sealed by any SDK verify; it never verifies `query()` rows, whose numbers
   `JSON.parse` has changed. `chain.verified` is `true` when the sampled
-  sealed rows verify, `false` when they break or the store does not seal
-  (`chain_unavailable`), and `null` when nothing was checked: no rows, no
-  sealed rows in the sample (`reason` says so), no node id, a store with
+  sealed rows verify, `false` when they break, when the sample holds no
+  sealed row, or when the store does not seal (`chain_unavailable`), and
+  `null` when nothing was checked: no rows, no node id, a store with
   neither method, or a failed check (`error`). `sealed_rows` is how many
   were checked, and `breaks` is `null` whenever `verified` is not a
   verdict. `store.reachable` is true only after a call to the store

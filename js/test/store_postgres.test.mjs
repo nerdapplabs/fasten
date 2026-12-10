@@ -759,7 +759,10 @@ test('chain tips give checkpoints that the stored chain verifies against', { ski
         assert.deepEqual(tips.map((x) => [x.source_node_id, x.monotonic_seq]), [['n-a', 1], ['n-b', 2]]);
         const checkpoints = await takeCheckpoints(s);
         const rows = await s.allChainRows();
-        assert.ok(verifyChain(rows, { checkpoints }).ok);
+        // n-c holds no sealed row, so it is the one node that breaks.
+        const all = verifyChain(rows, { checkpoints });
+        assert.deepEqual([all.ok, all.firstBreakNode], [false, 'n-c']);
+        assert.ok(verifyChain(rows.filter((r) => r.source_node_id !== 'n-c'), { checkpoints }).ok);
         // Cut the tail of n-b: a whole-chain verify finds it.
         await admin.query(`DELETE FROM ${t} WHERE source_node_id = 'n-b' AND monotonic_seq = 2`);
         const res = verifyChain(await s.allChainRows(), { checkpoints });

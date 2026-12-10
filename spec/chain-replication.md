@@ -225,7 +225,10 @@ stamp it at seal time.
   stdout-only mode, §8) are skipped by `verify_chain`, not rejected, as long
   as their `monotonic_seq` is below the node's first sealed row. They are not
   covered by the chain. A conformant store never writes an unsealed row at or
-  above that seq (§2.1), so one there is a break. Only the node's first sealed
+  above that seq (§2.1), so one there is a break. A node with rows but no
+  sealed row has no first sealed row to exempt them: the chain covers none of
+  its rows, so it is a break at its lowest seq, unless the rows are verified
+  as partial (§3). Only the node's first sealed
   row is exempt from the `prev_hash` check against the row before it: directly
   after an unsealed row (seq + 1) it carries `prev_hash = "genesis"`, and after
   a gap below it, as left by a purged head, the chain is checked from that row
@@ -311,14 +314,20 @@ rows.
    Sort by `monotonic_seq`.
 2. For each hash-bearing row, recompute the §1 hash for its `canonical_form_id`
    and compare it with the stored `hash`. A row with an empty `hash` at or above
-   its node's first sealed seq is a break (§2).
+   its node's first sealed seq is a break (§2). A node with rows but no sealed
+   row is a break at its lowest `monotonic_seq`, with the reason
+   `node '<source_node_id>': no sealed row, so the chain covers none of its
+   rows`. A partial verify (rows that are a page, a sample or a replicated
+   batch, which may sit wholly below the node's first sealed row) skips this
+   rule.
 3. Compare each row's `prev_hash` with the previous row's `hash` on its node,
    or with `"genesis"` when the previous row is unsealed and directly before it.
    Only the node's first sealed row, after a gap, skips this check (§2).
 4. Report `first_break_at` = the lowest `monotonic_seq` at which any node's
    chain fails.
 
-The result carries `ok`, `total_rows`, `first_break_at` and `reason`.
+The result carries `ok`, `total_rows`, `sealed_rows` (the hash-bearing rows,
+once per node and `id`), `first_break_at` and `reason`.
 
 ---
 
@@ -336,8 +345,9 @@ deployment SHOULD accept a node's rows only from that node.
 
 - **Verified prefix, not all-or-nothing.** `ingest` verifies the incoming chain
   and inserts the longest verified prefix (the rows before the first break). It
-  MUST NOT raise on a break. An unsealed row below its node's first sealed
-  row, in the batch and in the store, is not inserted (§5) and is not a break.
+  MUST NOT raise on a break. It verifies the batch as partial (§3). An
+  unsealed row below its node's first sealed row, in the batch and in the
+  store, is not inserted (§5) and is not a break.
   If the store holds a sealed row for its node at a lower seq, it is a break at
   that row, with the reason `verify_chain` gives (§2).
 - **Unreadable rows.** A row ingest cannot read is a break at its
@@ -504,8 +514,8 @@ duplicates by `id`.
 
 With no audit store attached there is nothing to allocate against. In this mode
 an SDK MUST emit phase-1 lines only, with `hash = ""`, and MUST log once at init
-that chaining is disabled. `verify_chain` already skips rows with an empty hash
-(§2), so such a stream verifies trivially instead of failing. An SDK MUST NOT
+that chaining is disabled. Such a stream carries no tamper evidence:
+`verify_chain` reports each of its nodes as having no sealed row (§3). An SDK MUST NOT
 keep an in-memory sequence in this mode; that is exactly what §2.1 forbids.
 
 ### §8.2 Allocation without sealing

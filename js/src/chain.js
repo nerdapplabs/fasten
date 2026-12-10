@@ -848,12 +848,14 @@ function _checkpointsChecked(list, checkpoints) {
  * - An unsealed row (empty `hash`) is skipped below its node's first sealed
  *   seq and breaks the chain at or above it. A sealed row right after an
  *   unsealed one must link to "genesis".
+ * - A node with rows but no sealed row breaks at its lowest seq, unless
+ *   `partial` is set: a page may sit below its first sealed row.
  * - A row with an unknown `canonical_form_id` breaks the chain.
  * - `firstBreakAt` is the lowest seq at which any node breaks, and
  *   `firstBreakNode` the node it is on.
  * - `ok` says no break was found in what was checked: `sealedRows` rows,
  *   and `checkpointsChecked` checkpoints that had a row at their seq. It
- *   is also true when nothing was checked.
+ *   is also true for no rows.
  *
  * With `checkpoints` (spec 9.3), each checkpoint within a node's rows must
  * match the row at its seq. Unless `partial` is set, `rows` are taken as the

@@ -111,7 +111,7 @@ def test_unsealed_rows_skipped_not_duplicated():
     at seq 0 must not trip the duplicate check."""
     a, b = _row("svc-a", 0), _row("svc-b", 0)
     assert a.hash == "" and b.hash == ""
-    assert verify_chain([a, b]).ok
+    assert verify_chain([a, b, *_chain(("svc-a", 1))]).ok
 
 
 def test_empty_and_single():

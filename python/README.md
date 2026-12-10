@@ -215,8 +215,10 @@ retired, `fasten.flush()` and `fasten.close()` wait for its rows too.
 first break: an edited, inserted, deleted or reordered row
 ([spec §3](https://github.com/nerdapplabs/fasten/blob/main/spec/chain-replication.md#3-verification)). Sealing and
 verification run in libfasten_core, so a chain verifies the same in every
-SDK. `ok` is also true when no row was sealed, so read it with
-`sealed_rows`.
+SDK. A node with rows but no sealed row is a break, since the chain covers
+none of its rows; with `partial=True`, for a page that may sit below a
+node's first sealed row, it is not, and `ok` with `sealed_rows == 0` means
+nothing was checked.
 
 ```python
 from fasten import verify_chain
@@ -224,8 +226,6 @@ from fasten import verify_chain
 result = verify_chain(store.query(limit=10_000))
 if not result.ok:
     print(result.first_break_node, result.first_break_at, result.reason)
-elif result.sealed_rows == 0:
-    print("nothing sealed, nothing checked")
 ```
 
 ### Verify a table from the command line
@@ -265,9 +265,9 @@ nothing but the database: no other host, no service of ours.
    ```
 
 4. Check the exit code: `0` every node clean with sealed rows, `1` a break
-   found, `2` the table, or a node in it, could not be verified: no DSN, an
-   unreachable store, a missing table, no rows, a node with rows but none
-   sealed, a node with unsealed rows below its first sealed one (the chain
+   found (a node with rows but none sealed is one), `2` the table, or a node
+   in it, could not be verified: no DSN, an unreachable store, a missing
+   table, no rows, a node with unsealed rows below its first sealed one (the chain
    does not cover them), a node whose chain does not start at genesis
    unless `--purged-at` is given, or, with `--checkpoints`, a node no
    checkpoint covers. An empty option value, such as `--checkpoints ""` from an unset

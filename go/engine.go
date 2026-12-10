@@ -527,8 +527,8 @@ func (e *Engine) emitRow(ctx context.Context, code Code, durable bool, opts ...E
 	// §2.1), so several engines on one node still produce one chain.
 	//
 	// With no audit store there is nothing to allocate against, so the row goes
-	// out unsealed (hash "") per spec §8.1. VerifyChain skips hashless rows, so
-	// such a stream verifies vacuously rather than failing. Fabricating an
+	// out unsealed (hash "") per spec §8.1, and VerifyChain reports such a
+	// node as having no sealed row. Fabricating an
 	// in-memory sequence here would be the exact non-conformance §2.1 forbids:
 	// it cannot survive a restart or a second process, so it is a chain in
 	// appearance only.
@@ -1223,9 +1223,9 @@ func (e *Engine) allocateAndStore(ctx context.Context, store AuditRepository, ou
 // insert before writing: an Output that emits must not wait on the slot
 // its own row still holds.
 //
-// Falls back to the legacy unallocated Insert for adopter stores that predate
-// the interface, and says so once, because VerifyChain SKIPS hashless rows and
-// would otherwise report verified over a fully unchained table.
+// Falls back to the plain Insert for adopter stores without the interface,
+// and says so once: their rows are unsealed, so none of them is covered by
+// the chain.
 func (e *Engine) storeUnwritten(ctx context.Context, store AuditRepository, out sysOut, row Row) (Row, func(), error) {
 	type allocator interface {
 		AllocateAndInsertOriginated(context.Context, Row) (Row, error)

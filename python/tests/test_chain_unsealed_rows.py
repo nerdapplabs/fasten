@@ -37,8 +37,16 @@ def test_unsealed_rows_before_the_chain_starts_are_skipped():
     assert verify_chain(legacy + _chain([3, 4])).ok
 
 
-def test_an_all_unsealed_stream_verifies():
-    assert verify_chain([_unsealed(_row(1)), _unsealed(_row(2))]).ok
+def test_a_node_with_no_sealed_row_is_a_break():
+    """Rows planted with an empty hash under a node of their own are not
+    covered by the chain, so they must not verify clean."""
+    planted = [_unsealed(_row(1, node="planted")), _unsealed(_row(2, node="planted"))]
+    result = verify_chain(planted)
+    assert not result.ok
+    assert (result.first_break_at, result.first_break_node, result.sealed_rows) == (1, "planted", 0)
+    assert result.reason == "node 'planted': no sealed row, so the chain covers none of its rows"
+    # A page may sit below the node's first sealed row.
+    assert verify_chain(planted, partial=True).ok
 
 
 def test_an_edited_row_with_its_hash_cleared_breaks_the_chain():
@@ -69,7 +77,9 @@ def test_a_window_that_starts_mid_chain_still_verifies():
 
 def test_unsealed_rows_on_another_node_do_not_affect_this_one():
     other = [_unsealed(_row(5, node="node-2"))]
-    assert verify_chain(_chain([1, 2]) + other).ok
+    result = verify_chain(_chain([1, 2]) + other)
+    assert (result.first_break_at, result.first_break_node) == (5, "node-2")
+    assert verify_chain(_chain([1, 2]) + other, partial=True).ok
 
 
 def test_a_purged_head_with_unsealed_rows_kept_verifies():

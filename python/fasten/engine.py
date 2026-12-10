@@ -1158,10 +1158,9 @@ class Engine:
         plain insert, unsealed."""
         allocate = getattr(store, "allocate_and_insert_originated", None)
         if not callable(allocate):
-            # This store predates spec §2.1, so rows go in UNSEALED: no seq, no
-            # hash. verify_chain SKIPS hashless rows, so /audit/doctor would
-            # otherwise report verified=true over a completely unchained table.
-            # Say it once, loudly, and set the degrade flag.
+            # This store does not allocate (spec §2.1), so rows go in
+            # unsealed: no seq, no hash, and none of them is covered by the
+            # chain. Say it once, loudly, and set the degrade flag.
             if not self._unchained_store_logged:
                 self._unchained_store_logged = True
                 self._audit_chain_unavailable = True

@@ -203,7 +203,7 @@ let rows = store.chain_rows("node-1")?;
 let result = fasten::verify_chain(&rows);
 assert!(result.ok, "node {:?} broken at seq {:?}: {:?}",
         result.first_break_node, result.first_break_at, result.reason);
-// `ok` alone is also true for no rows, and for rows that were never sealed.
+// `ok` is also true for no rows; a node with rows but none sealed breaks.
 println!("{} of {} rows are sealed and verify", result.sealed_rows, result.total_rows);
 ```
 
@@ -523,7 +523,8 @@ let res = reader.handle(&Request::new("GET", "/api/v1/logs/audit?limit=10")
   included, and a scoped doctor reports only the caller's row count and
   chain verdict.
 - `/audit/doctor` verifies the newest 50 rows of the node's chain, read
-  exactly as stored; `verified` is `null` when no sealed row was checked.
+  exactly as stored; `verified` is `null` when there are no rows, and
+  `false` when none of them is sealed.
 - Audit reads go through `AuditStore::query`, `count`, `search`, `sources`
   and `chain_tail`, which `SqliteStore` and `PostgresStore` implement. A
   custom store without them gets `Unsupported`, which the reader reports.

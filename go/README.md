@@ -264,7 +264,9 @@ answering, is left to finish in the background.
 `fasten.VerifyChain` checks the hash chain over a set of rows and reports
 the first break: an edited, inserted, deleted or reordered row
 ([spec §3](../spec/chain-replication.md#3-verification)). A chain sealed by
-any SDK verifies here.
+any SDK verifies here. `SealedRows` counts the rows checked. A node with
+rows but no sealed row is a break, since the chain covers none of them,
+unless `CheckpointOptions{Partial: true}` marks the rows as a page.
 
 ```go
 rows, err := store.Query(ctx, fasten.Filter{Limit: 10000})

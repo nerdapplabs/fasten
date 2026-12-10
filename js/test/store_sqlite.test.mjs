@@ -778,7 +778,10 @@ test('chain tips give checkpoints that the stored chain verifies against', async
     const tips = await s.chainTips();
     assert.deepEqual(tips.map((x) => [x.source_node_id, x.monotonic_seq]), [['n-a', 1], ['n-b', 2]]);
     const checkpoints = await takeCheckpoints(s);
-    assert.ok(verifyChain(await s.allChainRows(), { checkpoints }).ok);
+    // n-c holds no sealed row, so it is the one node that breaks.
+    const all = verifyChain(await s.allChainRows(), { checkpoints });
+    assert.deepEqual([all.ok, all.firstBreakNode], [false, 'n-c']);
+    assert.ok(verifyChain((await s.allChainRows()).filter((r) => r.source_node_id !== 'n-c'), { checkpoints }).ok);
     sqliteExec(path, `DELETE FROM audit_log WHERE source_node_id = 'n-b' AND monotonic_seq = 2`);
     const res = verifyChain(await s.allChainRows(), { checkpoints });
     assert.equal(res.reason, "node 'n-b': chain ends at seq 1 before checkpoint at seq 2");

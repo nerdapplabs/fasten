@@ -77,9 +77,12 @@ func chainRowJSON(row Row, sealing bool) ([]byte, error) {
 // OK is true when every hash-bearing row's recomputed hash matches its stored
 // hash AND each row's PrevHash matches the preceding row's Hash. FirstBreakAt
 // is the MonotonicSeq of the first row that fails either check (0 when OK).
+// SealedRows counts the rows with a hash, once per node and id: the rows
+// the walk checked.
 type VerifyResult struct {
 	OK           bool   `json:"ok"`
 	TotalRows    int    `json:"total_rows"`
+	SealedRows   int    `json:"sealed_rows"`
 	FirstBreakAt int64  `json:"first_break_at"`
 	Reason       string `json:"reason"`
 }
@@ -94,6 +97,8 @@ type VerifyResult struct {
 //   - Rows with an empty Hash (written before hash-chain support, or in
 //     stdout-only mode) are skipped below their node's first sealed seq; one
 //     at or above it breaks the chain.
+//   - A node with rows but no sealed row breaks at its lowest seq: the chain
+//     covers none of its rows.
 //   - For each hash-bearing row the canonical row hash is recomputed and
 //     compared to the stored Hash.
 //   - Each row's PrevHash is compared to the preceding row's Hash on its
@@ -113,8 +118,8 @@ func VerifyChain(rows []Row) VerifyResult {
 type CheckpointOptions struct {
 	// Partial marks rows as a page, one node or a sample rather than the
 	// whole chain: a checkpoint below a node's oldest row or above its newest,
-	// or for a node with no rows, is then skipped. Only a whole-chain verify
-	// detects a cut-off tail.
+	// or for a node with no rows, is then skipped, as is a node with no
+	// sealed row. Only a whole-chain verify detects a cut-off tail.
 	Partial bool
 }
 
@@ -126,7 +131,9 @@ type CheckpointOptions struct {
 // node's oldest row or above its newest. Rows after a node's newest checkpoint are not covered
 // by it. Under retention, pass only the checkpoints taken since the latest
 // purge (CheckpointsSince): an older one below the purged rows fails.
-// FirstBreakAt is the lowest seq of any break.
+// With opts.Partial, a node with no sealed row among rows is not a break:
+// they may be a page below its first sealed row. FirstBreakAt is the lowest
+// seq of any break.
 func VerifyChainWithCheckpoints(rows []Row, checkpoints []Checkpoint, opts CheckpointOptions) VerifyResult {
 	total := len(rows)
 	// VerifyResult has no error, so input core refuses is a break at the
@@ -174,13 +181,14 @@ func VerifyChainWithCheckpoints(rows []Row, checkpoints []Checkpoint, opts Check
 	}
 	var r struct {
 		OK           bool    `json:"ok"`
+		SealedRows   int     `json:"sealed_rows"`
 		FirstBreakAt *int64  `json:"first_break_at"`
 		Reason       *string `json:"reason"`
 	}
 	if err := json.Unmarshal([]byte(out), &r); err != nil {
 		return refused(lowest, err)
 	}
-	res := VerifyResult{OK: r.OK, TotalRows: total}
+	res := VerifyResult{OK: r.OK, TotalRows: total, SealedRows: r.SealedRows}
 	if r.FirstBreakAt != nil {
 		res.FirstBreakAt = *r.FirstBreakAt
 	}

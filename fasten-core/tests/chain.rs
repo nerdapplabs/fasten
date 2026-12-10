@@ -5,9 +5,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use fasten_core::chain::{
-    canonical_json, detail_commitment, row_hash, seal, seal_row, verify_chain, ChainRow, Json, JsonString,
-    CURRENT_CANONICAL_FORM_ID,
+    canonical_json, detail_commitment, row_hash, seal, seal_row, verify_chain, verify_chain_with_checkpoints, ChainRow,
+    Json, JsonString, CURRENT_CANONICAL_FORM_ID,
 };
+use fasten_core::checkpoint::CheckpointOptions;
 use fasten_core::row::Row;
 
 fn load(path: &str) -> Json {
@@ -774,20 +775,35 @@ fn nan_and_infinity_are_numbers_as_in_python() {
 
 // --- what the result says ---
 
+/// Rows planted with an empty hash under a node that has no sealed row are
+/// not covered by the chain, so they do not verify clean.
 #[test]
-fn an_all_unsealed_stream_verifies_with_no_sealed_rows() {
+fn a_node_with_no_sealed_row_does_not_verify() {
     let rows = vec![base_row(1), base_row(2)];
     let res = verify_chain(&rows);
-    assert!(res.ok);
+    assert!(!res.ok);
     assert_eq!((res.total_rows, res.sealed_rows), (2, 0));
+    assert_eq!((res.first_break_at, res.first_break_node.as_deref()), (Some(1), Some("node-1")));
+    assert_eq!(res.reason.as_deref(), Some("node 'node-1': no sealed row, so the chain covers none of its rows"));
     let res = verify_chain(&[]);
     assert!(res.ok);
     assert_eq!((res.total_rows, res.sealed_rows), (0, 0));
+    // A page or window may sit below the node's first sealed row.
+    let res = verify_chain_with_checkpoints(&[base_row(1), base_row(2)], &[], CheckpointOptions::partial());
+    assert!(res.ok, "{res:?}");
+
+    // Beside a sealed node, the unsealed node is the one that breaks.
+    let mut planted = base_row(9);
+    planted.source_node_id = "node-2".into();
+    let mut rows = chain(3);
+    rows.push(planted);
+    let res = verify_chain(&rows);
+    assert_eq!((res.first_break_at, res.first_break_node.as_deref()), (Some(9), Some("node-2")));
 
     // Copies of a row count once; unsealed rows not at all.
     let mut rows = chain(3);
     rows.push(rows[0].clone());
-    rows.insert(0, { let mut r = base_row(9); r.source_node_id = "node-2".into(); r });
+    rows.insert(0, base_row(0));
     let res = verify_chain(&rows);
     assert!(res.ok, "{res:?}");
     assert_eq!((res.total_rows, res.sealed_rows), (5, 3));

@@ -801,15 +801,17 @@ export function reader(opts = {}) {
 					// step back and reads as a break.
 					const recent = await tail();
 					storeBlock.reachable = true;
+					// The latest rows of a node that seals hold a sealed row,
+					// so a sample with none is a break.
 					const result = verifyChain(recent);
-					const sealed = result.sealedRows;
+					const checked = recent.length > 0;
 					chainBlock = {
-						verified: chainUnavailable ? false : sealed ? result.ok : null,
-						breaks: chainUnavailable || !sealed ? null : result.ok ? 0 : 1,
-						sealed_rows: sealed,
+						verified: chainUnavailable ? false : checked ? result.ok : null,
+						breaks: chainUnavailable || !checked ? null : result.ok ? 0 : 1,
+						sealed_rows: result.sealedRows,
 						first_break_at: result.firstBreakAt,
-						reason: sealed ? result.reason : "no sealed rows in sample",
-						last_verified_at: sealed ? canonicalTS() : null,
+						reason: checked ? result.reason : "no rows in sample",
+						last_verified_at: checked ? canonicalTS() : null,
 						chain_unavailable: chainUnavailable,
 					};
 					// The sample is this node's chain, which can hold other

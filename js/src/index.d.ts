@@ -698,7 +698,8 @@ export type ChainRowInput = Partial<ChainRow> | Row | string;
 export interface ChainVerifyResult {
 	/**
 	 * No break found in what was checked: sealedRows rows and
-	 * checkpointsChecked checkpoints. Also true when nothing was checked.
+	 * checkpointsChecked checkpoints. A node with rows but no sealed row is
+	 * a break unless `partial` is set. Also true for no rows.
 	 */
 	ok: boolean;
 	/** Rows passed in, repeats and unsealed rows included. */

@@ -83,7 +83,7 @@ def test_result_says_how_many_rows_were_checked():
     r = verify_chain(rows)
     assert (r.ok, r.total_rows, r.sealed_rows, r.first_break_node) == (True, 3, 3, None)
     unsealed = [dataclasses.replace(row, hash="") for row in rows]
-    r = verify_chain(unsealed)
+    r = verify_chain(unsealed, partial=True)
     assert (r.ok, r.total_rows, r.sealed_rows) == (True, 3, 0)
 
 

@@ -120,6 +120,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `error_type` `"panic"`, and `submit` returns.
 - Rust: `init` returns `Error::Io`, with the last init's queue and stores
   as they were, when the queue's pump thread cannot start.
+- Rust: `verify_chain` reports a node with rows but no sealed row as a
+  break, and `/audit/doctor` reports `chain.verified` as `false` and
+  `breaks` as 1 when the sample holds no sealed row (`null` for no rows).
 - Rust: when fasten-core fails to hand the queue's pump an item, the pump
   keeps taking while the queue is open, trying again after 100 ms, and
   writes fasten-core's error code to stderr at most once every 10 seconds,
@@ -204,6 +207,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   resolve by their timeout. An insert it cannot read is dead-lettered.
 - JS: the queue's pump waits in fasten-core until it has work, instead of
   waking every 20 ms while rows are in flight.
+- JS: `verifyChain` reports a node with rows but no sealed row as a break,
+  unless `partial` is set, and `/audit/doctor` reports `chain.verified` as
+  `false` and `breaks` as 1 when the sample holds no sealed row (`null` for
+  no rows).
 
 ### Changed: Go redaction, catalog and queue run in fasten-core
 
@@ -256,6 +263,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - Go: the queue's pump waits in fasten-core until it has work, instead of
   waking every 50 ms while rows are in flight, and logs a replaced queue's
   `audit_drain_install_incomplete` as soon as it is sent.
+- Go: `VerifyResult` has `SealedRows`, the rows the walk checked.
+  `VerifyChain` reports a node with rows but no sealed row as a break,
+  unless `CheckpointOptions.Partial` is set, so `/audit/doctor` reports
+  `verified: false` for a sample with no sealed row.
 
 ### Changed: Python's redaction, code catalog and audit queue run in fasten-core
 
@@ -416,10 +427,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - Python CLI: `fasten verify --dsn <dsn>` reads an audit table read-only and
   verifies each node's chain, printing rows, sealed rows and the first break
   per node, never a bare "ok". It exits `0` when every node is clean with
-  sealed rows, `1` on a break, and `2` when the table, or a node in it,
-  could not be verified (an unreachable store, a missing table, no rows, a
-  node with rows but none sealed, a node with unsealed rows the chain does
-  not cover, a chain that does not start at genesis without `--purged-at`
+  sealed rows, `1` on a break (a node with rows but none sealed is one),
+  and `2` when the table, or a node in it, could not be verified (an
+  unreachable store, a missing table, no rows, a node with unsealed rows
+  the chain does not cover, a chain that does not start at genesis without `--purged-at`
   or, with `--checkpoints`, a node no checkpoint covers). The report gives
   each node's first seq, and escapes control characters in stored names.
 - `--checkpoints FILE` also catches a cut-off tail or a chain re-sealed
@@ -456,6 +467,13 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   verifies rows and checkpoints, returning `sealed_rows` with the verdict so
   a chain with nothing sealed is not read as verified. The header lists the
   older encodings verify accepts.
+- fasten-core: `fasten_chain_verify`, `fasten_store_verify_node` and the
+  chain verifier report a node with rows but no sealed row as a break at
+  its lowest seq, with the reason `node '<id>': no sealed row, so the chain
+  covers none of its rows`, so rows planted with an empty hash under a node
+  of their own do not verify. A partial verify and an ingested batch skip
+  that check, since their rows may all sit below the node's first sealed
+  row.
 - fasten-core: the store's sealed-row methods are exported:
   `fasten_store_insert_sealed`, `fasten_store_insert_replicated`,
   `fasten_store_ingest_replicated`, `fasten_store_chain_rows`,
@@ -497,8 +515,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   with an empty `prev_hash` or `wire_version`, which fasten-core reads as
   "genesis" and "1".
 - Python: `ChainVerifyResult` has `sealed_rows`, the number of rows with a
-  hash, and `first_break_node`, the node the first break is on. `ok` is also
-  true when nothing was sealed, so read it with `sealed_rows`.
+  hash, and `first_break_node`, the node the first break is on. A node with
+  rows but none sealed is a break, unless `partial=True`.
 - Python: `seal` and `verify_chain` raise `ChainInputError`, a `ValueError`,
   for a row fasten-core cannot take as it is: a field of the wrong type, a
   negative `monotonic_seq`, a `detail_salt` that is not 64 lowercase hex
@@ -511,10 +529,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   text), as JS does for `target`, in every mode and before anything is
   written. Before, such a value was stored as given: on SQLite an integer
   then read back as a hash mismatch.
-- Python: `/audit/doctor` reports `chain.verified` and `breaks` as `null`
-  when no row in the sample is sealed, as JS does, instead of `true` over rows
-  nothing checked. The chain block has `sealed_rows`, the number checked,
-  and keeps `chain_unavailable` once the check has run.
+- Python: `/audit/doctor` reports `chain.verified` as `false` and `breaks`
+  as 1 when no row in the sample is sealed, as every SDK does, and both as
+  `null` when the sample is empty. The chain block has `sealed_rows`, the
+  number checked, and keeps `chain_unavailable` once the check has run.
 - Python: `verify_chain` checks one node at a time, so it holds one node's
   rows as JSON rather than the whole list.
 

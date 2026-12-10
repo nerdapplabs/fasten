@@ -128,17 +128,21 @@ def test_a_tampered_row_exits_1_naming_node_and_seq(sqlite_dsn, tmp_path):
     assert out.splitlines()[-1] == "result: break on 1 of 2 nodes"
 
 
-def test_a_node_with_nothing_sealed_cannot_be_verified(sqlite_dsn):
+def test_a_node_with_rows_but_nothing_sealed_is_a_break(sqlite_dsn):
+    """Rows planted with an empty hash under a node of their own are not
+    covered by the chain, so they are a break, not clean or unverified."""
     store, dsn = sqlite_dsn
     _fill(store, _chain([1, 2]))
-    store.insert_originated(dataclasses.replace(_row(1, node="legacy"), hash="", prev_hash=""))
+    for seq in (1, 2):
+        store.insert_originated(dataclasses.replace(_row(seq, node="planted"), hash="", prev_hash=""))
     code, r = report("--dsn", dsn)
-    assert (code, r["result"]) == (2, "unverified")
-    got = [(n["node"], n["rows"], n["sealed"]) for n in r["nodes"]]
-    assert got == [("legacy", 1, 0), ("node-1", 2, 2)]
+    assert (code, r["result"]) == (1, "break")
+    got = [(n["node"], n["rows"], n["sealed"], n["first_break_at"]) for n in r["nodes"]]
+    assert got == [("node-1", 2, 2, None), ("planted", 2, 0, 1)]
+    assert r["nodes"][1]["reason"] == "node 'planted': no sealed row, so the chain covers none of its rows"
     _, out, _ = run("--dsn", dsn)
-    assert "nothing sealed" in out
-    assert out.splitlines()[-1] == "result: unverified on 1 of 2 nodes"
+    assert "no sealed row" in out
+    assert out.splitlines()[-1] == "result: break on 1 of 2 nodes"
 
 
 def test_an_empty_table_cannot_be_verified(sqlite_dsn):
@@ -348,7 +352,7 @@ def test_sqlite_dsn_forms_name_the_same_table(tmp_path, monkeypatch):
 
 def test_a_break_wins_over_a_node_that_cannot_be_verified(sqlite_dsn, tmp_path):
     store, dsn = sqlite_dsn
-    _fill(store, _chain([1, 2]) + _chain([1, 2], node="node-2"))
+    _fill(store, _chain([1, 2]) + _chain([1, 2], node="node-2") + _chain([2], node="legacy"))
     store.insert_originated(dataclasses.replace(_row(1, node="legacy"), hash="", prev_hash=""))
     sqlite_exec(tmp_path / "audit.db", "UPDATE audit_log SET actor = 'mallory' WHERE id = 'evt-node-2-1'")
     code, r = report("--dsn", dsn)
@@ -356,7 +360,7 @@ def test_a_break_wins_over_a_node_that_cannot_be_verified(sqlite_dsn, tmp_path):
     _, out, _ = run("--dsn", dsn)
     lines = out.splitlines()
     assert lines[-1] == "result: break on 1 of 3 nodes"
-    assert lines[2].split() == ["legacy", "1", "0", "-", "nothing", "sealed"]
+    assert lines[2].split() == ["legacy", "2", "1", "-", "1", "unsealed", "row", "not", "covered", "by", "the", "chain"]
     assert lines[4].split() == ["node-2", "2", "2", "1", "row", "evt-node-2-1:", "hash", "mismatch"]
 
 

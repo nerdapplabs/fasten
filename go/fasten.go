@@ -135,7 +135,8 @@ type Row struct {
 	// PrevHash is the Hash of the preceding row from the same
 	// source_node_id, or "genesis" for the first row. Hash is the
 	// SHA-256 of the row's canonical form. Rows written before the hash chain
-	// existed have both empty, and VerifyChain skips them.
+	// existed have both empty; VerifyChain skips them below the node's
+	// first sealed row.
 	PrevHash string `json:"prev_hash,omitempty"`
 	Hash     string `json:"hash,omitempty"`
 

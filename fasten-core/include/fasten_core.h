@@ -533,18 +533,21 @@ FastenErrorCode fasten_chain_seal(
  * object: {"ok", "total_rows", "sealed_rows", "first_break_at",
  * "first_break_node", "reason"}. A row's detail may be nested up to 128
  * levels, one more than fasten_chain_seal() takes, as a row sealed by an
- * older writer or another node holds it. "ok" is also true when nothing was sealed,
- * so read it with "sealed_rows": ok with sealed_rows 0 means nothing was
- * checked. "first_break_at" is the lowest seq of any break, null when ok.
+ * older writer or another node holds it. A node with rows but no sealed
+ * row is a break at its lowest seq, with the reason "node '<id>': no
+ * sealed row, ...", unless partial is set: ok with sealed_rows 0 then means
+ * nothing was checked. "first_break_at" is the lowest seq of any break,
+ * null when ok.
  *
  * @param rows_json         JSON array of rows, in any order.
  * @param checkpoints_json  JSON array of checkpoint objects,
  *                          {"source_node_id", "monotonic_seq", "hash",
  *                          "anchored_at"}, or NULL for none.
  * @param partial           Non-zero when the rows are a page, one node or a
- *                          sample: a checkpoint outside them is skipped.
- *                          Zero takes the rows as the whole chain, so a
- *                          cut-off tail is a break.
+ *                          sample: a checkpoint outside them, and a node
+ *                          with no sealed row, are skipped. Zero takes the
+ *                          rows as the whole chain, so a cut-off tail is a
+ *                          break.
  * @param out_result_json   On success: the result. Free with
  *                          fasten_store_free_str().
  * @param out_err           Set on error; may be NULL.
