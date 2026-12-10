@@ -208,6 +208,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ### Changed: JS redaction, catalog and audit queue run in fasten-core
 
+- JS: the sys and api rings drop their oldest rows while they hold more
+  than `FASTEN_RING_MAX_BYTES` of row JSON (64 MiB unset), as well as past
+  2000 rows.
 - JS: `close()` resolves false when a row is dead-lettered while it runs,
   as for a row lost at stop.
 - JS: a failed store insert in queue mode writes `fasten: audit row <id>

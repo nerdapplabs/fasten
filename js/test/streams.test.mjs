@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Engine, apiLogger, currentRequestID, isSentinel, mintSentinel, withRequestID } from '../src/index.js';
 import { SqliteStreamStore } from '../src/store/stream_sqlite.js';
-import { MAX_PENDING, REPORT_EVERY_MS, Ring } from '../src/streams.js';
+import { MAX_PENDING, REPORT_EVERY_MS, Ring, Stream } from '../src/streams.js';
 import { MemoryStreamStore, captureLines } from './reader_fixtures.mjs';
 import { sqliteExec } from './_sqlite_tool.mjs';
 
@@ -574,6 +574,27 @@ describe('sentinels and the ring', () => {
         assert.deepEqual(r.query().map((x) => x.event), ['e4', 'e3', 'e2']);
         assert.deepEqual(r.query({ level: 'info' }).map((x) => x.event), ['e3']);
         assert.equal(r.countMatching({ status: '204' }), 1);
+    });
+
+    test('a stream ring keeps the newest rows within 64 MiB', () => {
+        delete process.env.FASTEN_RING_MAX_BYTES;
+        const { ring } = new Stream('sys', null);
+        const big = 'x'.repeat(10_000_000);
+        for (let n = 0; n < 10; n++) ring.push({ n, event: big });
+        const rows = ring.query({ limit: 100 });
+        assert.deepEqual(rows.map((r) => r.n), [9, 8, 7, 6, 5, 4]);
+        assert.ok(rows.reduce((t, r) => t + Buffer.byteLength(JSON.stringify(r)), 0) <= 64 * 2 ** 20);
+    });
+
+    test('the ring byte cap reads FASTEN_RING_MAX_BYTES', () => {
+        process.env.FASTEN_RING_MAX_BYTES = '100';
+        try {
+            const r = new Ring();
+            for (let n = 0; n < 10; n++) r.push({ n, event: 'x'.repeat(30) });
+            assert.deepEqual(r.query().map((x) => x.n), [9, 8]);
+        } finally {
+            delete process.env.FASTEN_RING_MAX_BYTES;
+        }
     });
 });
 

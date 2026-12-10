@@ -2,7 +2,7 @@
 // what the stream stores share (spec persistent-streams.md).
 import { errorType } from "./audit_queue.js";
 import { bigintReplacer, bigintReviver } from "./chain.js";
-import { mintSentinelId } from "./core.js";
+import { mintSentinelId, ringMaxBytes } from "./core.js";
 
 export const SENTINEL_KINDS = Object.freeze([
 	"boot",
@@ -84,17 +84,42 @@ function _statusEquals(v, want) {
 	return _status(v) === want;
 }
 
-/** The rows of one stream kept in memory, newest first. */
+// A row's size in a ring: its JSON's UTF-8 bytes.
+function rowBytes(row) {
+	try {
+		return Buffer.byteLength(payloadText(row) ?? "");
+	} catch {
+		return 0;
+	}
+}
+
+/**
+ * The rows of one stream kept in memory, newest first: at most `maxlen`,
+ * and at most `maxBytes` of their JSON (FASTEN_RING_MAX_BYTES, 64 MiB
+ * unset). The oldest go first.
+ */
 export class Ring {
-	constructor(maxlen = 2000) {
+	constructor(maxlen = 2000, maxBytes = ringMaxBytes()) {
 		this._max = maxlen;
+		this._maxBytes = maxBytes;
 		this._buf = [];
+		this._sizes = [];
+		this._bytes = 0;
 	}
 
 	push(row) {
 		if (this._max <= 0) return;
+		const size = rowBytes(row);
 		this._buf.unshift(row);
-		if (this._buf.length > this._max) this._buf.length = this._max;
+		this._sizes.unshift(size);
+		this._bytes += size;
+		while (
+			this._buf.length > 0 &&
+			(this._buf.length > this._max || this._bytes > this._maxBytes)
+		) {
+			this._buf.pop();
+			this._bytes -= this._sizes.pop();
+		}
 	}
 
 	get length() {

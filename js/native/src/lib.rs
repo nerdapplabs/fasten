@@ -503,6 +503,14 @@ pub fn redact_config(env: Env, overrides: String, vars: JsObject) -> napi::Resul
     pair(env, outcome)
 }
 
+/// The byte cap for the sys and api rings: `FASTEN_RING_MAX_BYTES` in
+/// `vars` (the isolate's `process.env`), read as fasten-core reads it.
+#[napi]
+pub fn ring_max_bytes(vars: JsObject) -> f64 {
+    let raw = vars.get::<_, String>("FASTEN_RING_MAX_BYTES").ok().flatten().map(OsString::from);
+    fasten_core::redact::ring_max_bytes_from(raw.as_deref()) as f64
+}
+
 #[napi]
 pub fn redact_marker(env: Env, kind: String) -> napi::Result<JsUnknown> {
     let outcome = cs(&kind).and_then(|k| text(|out, e| unsafe { fasten_redact_marker(k.as_ptr(), out, e) }));
