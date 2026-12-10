@@ -105,6 +105,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ### Changed: the Rust SDK runs on fasten-core's redaction, catalog and queues
 
+- Rust: the sys and api rings drop their oldest rows while they hold more
+  than `FASTEN_RING_MAX_BYTES` of row JSON (64 MiB unset), as well as past
+  2000 rows.
 - Rust: `close()` returns false when a row is dead-lettered while it runs,
   by its queue or one a re-init still retires, as for a row lost at stop.
 - Rust: a `detail` over `FASTEN_MAX_DETAIL_BYTES` (64 KiB by default)
