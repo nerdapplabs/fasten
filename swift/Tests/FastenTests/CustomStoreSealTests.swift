@@ -13,12 +13,14 @@ final class CustomStoreSealTests: FastenTestCase {
     private final class SealingStore: AuditStore, @unchecked Sendable {
         private let lock = Lock()
         private var held: [AuditRow] = []
+        private var editedRows: [AuditRow] = []
         private let edit: ((AuditRow) -> AuditRow)?
 
         init(edit: ((AuditRow) -> AuditRow)? = nil) { self.edit = edit }
 
         var seals: Bool { true }
         var rows: [AuditRow] { lock.withLock { held } }
+        var edited: [AuditRow] { lock.withLock { editedRows } }
 
         func insert(_ row: AuditRow) throws -> AuditRow {
             lock.withLock { held.append(row) }
@@ -28,7 +30,7 @@ final class CustomStoreSealTests: FastenTestCase {
         func allocateAndInsertOriginated(_ row: AuditRow, seal: Sealer) throws -> AuditRow {
             try lock.withLock {
                 if let stored = held.first(where: { $0.id == row.id }) { return stored }
-                _ = edit?(row)
+                if let edit { editedRows.append(edit(row)) }
                 let sealed = try seal.seal(prevHash: held.last?.hash ?? "genesis",
                                            monotonicSeq: held.count + 1)
                 held.append(sealed)
@@ -91,7 +93,10 @@ final class CustomStoreSealTests: FastenTestCase {
         })
         _ = try configure(store, .raise)
         try Fasten.emit("USER_CREATED", target: "u-1", actor: "a", detail: ["n": 1, "nested": ["l": [1, 2.5]]])
+        let edited = try XCTUnwrap(store.edited.first)
+        XCTAssertEqual(edited.detail["n"]?.value as? Int, 99)
         let sealed = try XCTUnwrap(store.rows.first)
+        XCTAssertEqual(sealed.id, edited.id)
         XCTAssertEqual(sealed.storedDetailJSON, #"{"n":1,"nested":{"l":[1.0,2.5]}}"#)
         XCTAssertEqual(try verify([sealed])["ok"] as? Bool, true)
         let changed = sealed.withDetail(["n": AnyCodable(1), "nested": AnyCodable(["l": [AnyCodable(0)]])])
