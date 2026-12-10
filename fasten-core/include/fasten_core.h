@@ -1403,6 +1403,15 @@ FastenErrorCode fasten_register_codes_ex(
  * ignored. Entries are then checked as fasten_register_codes() checks them
  * for the file's domain.
  *
+ * A document may carry YAML merge keys at any level: a "<<" member holding
+ * a mapping or a list of mappings, as a YAML parser gives `<<: *defaults`
+ * once it resolves the alias. Core expands them first, as YAML 1.1 does:
+ * the mapping's own members win over merged ones, an earlier mapping in a
+ * list wins over a later one, and merged mappings expand their own merge
+ * keys. A member both merged and given is one member, not a duplicate. So
+ * a codes yaml file loads the same whether or not the SDK's parser applies
+ * merge keys itself.
+ *
  * Every code has one source: a register call or one document. A code is
  * never moved between sources: a document declaring a code a register call
  * or another document holds is refused (FASTEN_ERR_DUPLICATE_CODE), on load
@@ -1415,6 +1424,9 @@ FastenErrorCode fasten_register_codes_ex(
  *   <src>: top-level 'domain' is required (string)          BAD_JSON
  *   <src>: top-level 'emitter' must be a string             BAD_JSON
  *   <src>: 'codes' must be a mapping                        BAD_JSON
+ *   <src>: <where>: merge key '<<' must be a mapping or a list of mappings,
+ *     got <type>                 BAD_JSON; <where> is top-level or a dotted
+ *                                path such as codes.<CODE>
  *   <src>:<CODE>: entry must be a mapping, got <type>       BAD_JSON
  *   <src>:<CODE>: <field> must be a string|bool|list of strings  BAD_JSON
  *   <src>: <fasten_register_codes() message>                its code

@@ -202,6 +202,22 @@ codes:
         assert_eq!(m.detail_passthrough_keys, vec!["tenant".to_string(), "region".to_string()]);
     }
 
+    /// A merge key takes the aliased defaults, and the entry's own fields win.
+    #[test]
+    fn load_merge_key() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_yaml_state();
+        let f = write_yaml(
+            "domain: billing\ndefaults: &defaults\n  severity: warn\n  category: billing\ncodes:\n  \
+             BILLING_CHARGED:\n    <<: *defaults\n    action: charged\n  \
+             BILLING_REFUNDED:\n    <<: *defaults\n    severity: error\n",
+        );
+        load(f.path()).expect("load");
+        let m = super::super::meta_of("BILLING_CHARGED").unwrap();
+        assert_eq!((m.severity, m.category.as_str()), (Severity::Warn, "billing"));
+        assert_eq!(super::super::meta_of("BILLING_REFUNDED").unwrap().severity, Severity::Error);
+    }
+
     #[test]
     fn load_invalid_severity() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());

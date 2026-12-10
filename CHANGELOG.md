@@ -34,6 +34,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   another file in one reload.
   A reload swaps every file code in one step, keeps register codes, drops
   codes no longer in any file, and on error keeps the catalog it had.
+- fasten-core: a catalog document's YAML merge keys (`<<: *defaults`) are
+  expanded at every level as YAML 1.1 has them, so a codes yaml file loads
+  the same in every SDK; a `<<` that is not a mapping or a list of mappings
+  is an error.
 - fasten-core: `fasten_register_codes_ex` registers and returns the codes as
   stored with a warning for each code whose `pii_in_detail` forces its
   retention class to `short`; `fasten_registry_pii_codes` lists the codes

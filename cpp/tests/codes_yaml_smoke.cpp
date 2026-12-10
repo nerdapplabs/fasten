@@ -357,6 +357,21 @@ void test_yaml_core_schema() {
     std::cout << "yaml_core_schema: PASS\n";
 }
 
+// A merge key takes the aliased defaults, and the entry's own fields win.
+void test_load_merge_key() {
+    reset_state();
+    fasten::codes::load(write_yaml(
+        "domain: billing\ndefaults: &defaults\n  severity: warn\n  category: billing\ncodes:\n"
+        "  BILLING_CHARGED:\n    <<: *defaults\n    action: charged\n"
+        "  BILLING_REFUNDED:\n    <<: *defaults\n    severity: error\n",
+        "merge.yaml"));
+    auto reg = fasten::registry();
+    assert(reg["BILLING_CHARGED"].severity == fasten::Sev::Warn);
+    assert(reg["BILLING_CHARGED"].category == "billing");
+    assert(reg["BILLING_REFUNDED"].severity == fasten::Sev::Error);
+    std::cout << "load_merge_key: PASS\n";
+}
+
 // A register_codes() racing a load of the same code: fasten-core checks and
 // installs each under one lock, so exactly one wins and the catalog holds
 // the winner's Meta.
@@ -399,6 +414,7 @@ int main() {
     test_load_checked_by_core();
     test_one_source_per_code();
     test_yaml_core_schema();
+    test_load_merge_key();
     test_register_racing_load_has_one_winner();
     std::cout << "\nALL CPP CODES_YAML TESTS PASSED\n";
     return 0;

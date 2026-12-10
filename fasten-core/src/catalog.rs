@@ -319,7 +319,62 @@ pub struct Outcome {
     pub removed:  Vec<String>,
 }
 
+/// `v` with every YAML merge key expanded, as YAML 1.1 has it: a `"<<"`
+/// member holds a mapping or a list of mappings whose members the mapping
+/// takes where it has no member of that name, earlier mappings in a list
+/// winning over later ones. A merged mapping's own merge keys expand first.
+/// `at` names `v` in error messages.
+fn expand_merges(source: &str, at: &str, v: Value) -> Result<Value, Error> {
+    let child = |key: &str| if at.is_empty() { key.to_owned() } else { format!("{at}.{key}") };
+    match v {
+        Value::Array(items) => Ok(Value::Array(
+            items
+                .into_iter()
+                .enumerate()
+                .map(|(i, item)| expand_merges(source, &child(&i.to_string()), item))
+                .collect::<Result<_, _>>()?,
+        )),
+        Value::Object(mut obj) => {
+            let merged = obj.remove("<<");
+            let mut out = serde_json::Map::with_capacity(obj.len());
+            for (key, value) in obj {
+                let value = expand_merges(source, &child(&key), value)?;
+                out.insert(key, value);
+            }
+            let from = match merged {
+                None => Vec::new(),
+                Some(Value::Object(m)) => vec![Value::Object(m)],
+                Some(Value::Array(list)) if list.iter().all(Value::is_object) => list,
+                Some(other) => {
+                    let place = if at.is_empty() { "top-level" } else { at };
+                    let got = match &other {
+                        Value::Array(list) => {
+                            let item = list.iter().find(|v| !v.is_object()).map_or("null", json_type);
+                            format!("a list with a {item} item")
+                        }
+                        v => json_type(v).to_owned(),
+                    };
+                    return Err(Error::CatalogDoc(format!(
+                        "{source}: {place}: merge key '<<' must be a mapping or a list of mappings, got {got}"
+                    )));
+                }
+            };
+            for m in from {
+                if let Value::Object(m) = expand_merges(source, &child("<<"), m)? {
+                    for (key, value) in m {
+                        out.entry(key).or_insert(value);
+                    }
+                }
+            }
+            Ok(Value::Object(out))
+        }
+        other => Ok(other),
+    }
+}
+
 /// A catalog document: a JSON object, as an SDK parses a codes yaml file.
+/// YAML merge keys (`"<<"`) are expanded at every level first (see
+/// [`expand_merges`]), so a member a merge supplies counts once.
 ///
 /// - `domain`: required, a non-empty string
 /// - `emitter`: optional string, the default for each entry (default `""`)
@@ -332,6 +387,7 @@ pub struct Outcome {
 /// `"medium"`, the bools `false` and `detail_passthrough_keys` `[]`. `id` is always the key. The codes are
 /// then checked as [`check_codes`] checks them for the file's domain.
 fn parse_doc(source: &str, doc: &Value) -> Result<(BTreeMap<String, Meta>, Vec<Warning>), Error> {
+    let doc = &expand_merges(source, "", doc.clone())?;
     let empty = serde_json::Map::new();
     let doc = match doc {
         Value::Null => &empty,

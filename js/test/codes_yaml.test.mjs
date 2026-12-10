@@ -111,6 +111,17 @@ describe('codes_yaml', () => {
         assert.deepEqual(metaOf('USER_B').detailPassthroughKeys, ['tenant', 'region']);
     });
 
+    test('a merge key takes the aliased defaults; own fields win', async () => {
+        const p = await writeFile('merge.yaml',
+            'domain: billing\ndefaults: &defaults\n  severity: warn\n  category: billing\ncodes:\n'
+            + '  BILLING_CHARGED:\n    <<: *defaults\n    action: charged\n'
+            + '  BILLING_REFUNDED:\n    <<: *defaults\n    severity: error\n');
+        await codes.load(p);
+        assert.equal(metaOf('BILLING_CHARGED').severity, 'warn');
+        assert.equal(metaOf('BILLING_CHARGED').category, 'billing');
+        assert.equal(metaOf('BILLING_REFUNDED').severity, 'error');
+    });
+
     test('detail_passthrough_keys must be a list of strings', async () => {
         const p = await writeFile('badpass.yaml',
             `domain: x\ncodes:\n  BAD_PASS:\n    detail_passthrough_keys: tenant\n`);
