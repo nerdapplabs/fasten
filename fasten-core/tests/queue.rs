@@ -247,8 +247,8 @@ fn v3_v6_no_queue_and_empty_flush() {
     }
     let id = open_pull(FAST);
     let t0 = Instant::now();
-    assert!(flush(id, 100).unwrap());
-    assert!(t0.elapsed() < Duration::from_millis(50));
+    assert!(flush(id, 10_000).unwrap());
+    assert!(t0.elapsed() < Duration::from_secs(2), "flush of an empty queue waited for its timeout");
     close(id, 1000).unwrap();
     assert!(drain_items(id).is_empty());
 }
@@ -632,14 +632,14 @@ fn close_with_zero_deadline_returns_at_once() {
     let t = Arc::clone(&taken);
     let pump = Pump::spawn(id, move |_, _| {
         t.store(true, Ordering::SeqCst);
-        thread::sleep(Duration::from_millis(200));
+        thread::sleep(Duration::from_secs(3));
         ok()
     });
     submit(id, &row("a")).unwrap();
     wait_until("the pump to take the insert", || taken.load(Ordering::SeqCst));
     let t0 = Instant::now();
     let report = close(id, 0).unwrap();
-    assert!(t0.elapsed() < Duration::from_millis(100));
+    assert!(t0.elapsed() < Duration::from_secs(1), "close(0) waited for the insert: {:?}", t0.elapsed());
     assert_eq!(report["stopped"], false);
     let seen = pump.finish(id);
     assert_eq!(seen.count("audit_drain_lost_at_stop"), 1);

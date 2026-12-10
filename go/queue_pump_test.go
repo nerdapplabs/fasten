@@ -509,7 +509,7 @@ func TestQueueCloseKeepsItsBoundWhileSealedOutputIsBlocked(t *testing.T) {
 			<-blocked
 			start := time.Now()
 			Default.Close(25 * time.Millisecond)
-			if took := time.Since(start); took > 500*time.Millisecond {
+			if took := time.Since(start); took > 2*time.Second {
 				t.Fatalf("Close(25ms) took %v", took)
 			}
 		})

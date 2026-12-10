@@ -132,10 +132,14 @@ fn happy_path_drains_within_one_second() {
 
 #[test]
 fn emit_returns_immediately_under_slow_store() {
-    struct SlowStore(RecordingStore);
+    // Inserts wait until the test lets them go, so an enqueue that waited
+    // on one would take the whole wait.
+    struct SlowStore(RecordingStore, Arc<std::sync::atomic::AtomicBool>);
     impl Store for SlowStore {
         fn insert(&self, row: &Row) -> Result<(), Error> {
-            thread::sleep(Duration::from_millis(30));
+            while !self.1.load(std::sync::atomic::Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(5));
+            }
             self.0.insert(row)
         }
         fn ping(&self) -> Result<(), Error> { Ok(()) }
@@ -146,12 +150,15 @@ fn emit_returns_immediately_under_slow_store() {
         fn purge(&self, b: &str, r: bool) -> Result<u64, Error> { self.0.purge(b, r) }
         fn max_monotonic_seq(&self) -> Result<u64, Error> { self.0.max_monotonic_seq() }
     }
-    let d = Drainer::new(Box::new(SlowStore(RecordingStore::default())), fast_cfg());
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let d = Drainer::new(Box::new(SlowStore(RecordingStore::default(), Arc::clone(&release))), fast_cfg());
     let t0 = std::time::Instant::now();
     for i in 0..10 {
         d.enqueue(make_row(&format!("r-{i}")));
     }
-    assert!(t0.elapsed() < Duration::from_millis(100), "enqueues must be fast");
+    let took = t0.elapsed();
+    release.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(took < Duration::from_secs(2), "enqueues waited on the store: {took:?}");
     assert!(d.flush(Duration::from_secs(5)));
 }
 

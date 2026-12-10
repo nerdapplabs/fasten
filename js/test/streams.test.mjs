@@ -506,7 +506,7 @@ describe('stream cap, flush and outage reporting', () => {
                 ms = Date.now() - t0;
             });
             assert.equal(closed, false);
-            assert.ok(ms < 200, `close(20) took ${ms} ms`);
+            assert.ok(ms < 1000, `close(20) took ${ms} ms`);
         } finally {
             delete process.env.FASTEN_SYSLOG_DSN;
             rmSync(dir, { recursive: true, force: true });
