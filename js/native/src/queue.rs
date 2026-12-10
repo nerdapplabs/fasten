@@ -8,11 +8,16 @@
 //! waits on the queue. An insert reaches JS as an item with a token, which
 //! JS settles with `queueSettle` once the store's `insert()` settles.
 //!
+//! The pump waits long in `fasten_queue_next`: fasten-core returns early
+//! for every item, as each row finishes and when `fasten_queue_wake` is
+//! called (spec §11, Wakes), so the pump keeps no timer of its own.
+//!
 //! A flush or close runs on the addon's pool and resolves through the
 //! pump's threadsafe function once the pump has found the outbox empty
 //! after the call returned, so the promise settles after the sys events
-//! the call caused. While a result waits, the pump polls without waiting,
-//! so a moment the outbox is empty releases it under steady traffic too.
+//! the call caused. The pool thread wakes the pump once the result waits,
+//! and while one waits the pump polls without waiting, so a moment the
+//! outbox is empty releases it under steady traffic too.
 //! While `fasten_queue_next` keeps failing the pump cannot find the outbox
 //! empty, so a result is released once the call's deadline has passed.
 
@@ -36,15 +41,11 @@ extern "C" {
     fn fasten_queue_flush(id: u64, timeout_ms: u64, drained: *mut c_int, err: Out) -> Code;
     fn fasten_queue_stats_json(id: u64, out: Out, err: Out) -> Code;
     fn fasten_queue_close(id: u64, timeout_ms: u64, out: Out, err: Out) -> Code;
+    fn fasten_queue_wake(id: u64, err: Out) -> Code;
 }
 
-/// How long the pump waits in `fasten_queue_next`: briefly while a flush or
-/// close runs, so it soon sees the result, a little longer while rows are
-/// in flight, so it sees them finish without an item to wake it, and long
-/// when idle.
-const WAIT_JOB_MS: u64 = 2;
-const WAIT_BUSY_MS: u64 = 20;
-const WAIT_IDLE_MS: u64 = 60_000;
+/// How long the pump waits in `fasten_queue_next` with no result waiting.
+const WAIT_MS: u64 = 60_000;
 /// How long the queues of an env torn down get to close.
 const GONE_CLOSE_MS: u64 = 1000;
 /// The settle of an insert JS can no longer answer: its env is torn down,
@@ -87,9 +88,6 @@ struct State {
     tokens: HashSet<u64>,
     /// `fasten_queue_next` calls the pump has started.
     seq: u64,
-    /// The pump found the outbox empty with no row in flight and no flush
-    /// or close running, and waits long for an item.
-    idle: bool,
     /// The pump got "closed" and is handing over the last results.
     closed: bool,
     /// Flush and close calls whose result is not handed over yet.
@@ -151,24 +149,26 @@ impl Pump {
     }
 
     /// A result for JS, posted once the pump next finds the outbox empty.
-    /// `wakes` is false for a call that leaves the pump nothing to take, a
-    /// flush: an idle pump would not wake for it, so it is posted now.
-    /// A close always wakes the pump, which takes "closed" at the latest,
-    /// and an event core pushes just before the close returns can find
-    /// the pump still idle.
-    fn hand(&self, d: Deferred, done: Done, wakes: bool, deadline: Option<Instant>) {
+    fn hand(&self, d: Deferred, done: Done, deadline: Option<Instant>) {
         let mut st = self.lock();
         st.jobs -= 1;
+        let mut waits = false;
         if !st.gone {
-            if st.closed || (st.idle && !wakes) {
+            if st.closed {
                 post(&st, Msg::Done(d, done));
             } else {
                 let seq = st.seq;
                 st.dones.push((seq, deadline, d, done));
+                waits = true;
             }
         }
         drop(st);
         self.cv.notify_all();
+        if waits {
+            let mut err = null_mut();
+            unsafe { fasten_queue_wake(self.id, &mut err) };
+            drop(unsafe { take(err) });
+        }
     }
 
     fn settle(&self, token: u64, result: &CStr) -> Code {
@@ -213,7 +213,6 @@ struct Item {
 
 #[derive(serde::Deserialize)]
 struct Stats {
-    depth: u64,
     drained_total: u64,
     dead_lettered_total: u64,
     lost_total: u64,
@@ -227,13 +226,10 @@ fn stats(id: u64) -> Option<String> {
 }
 
 fn run(p: &Arc<Pump>) {
-    // The last `fasten_queue_next` found the outbox empty, started after a
-    // check that no row was in flight.
-    let mut quiet = false;
     let mut reports = Reports { last: None, unreported: 0 };
     loop {
         let s = stats(p.id).and_then(|t| serde_json::from_str::<Stats>(&t).ok());
-        let (seq, wait, busy, fail) = {
+        let (seq, wait, fail) = {
             let mut st = p.lock();
             if let Some(s) = &s {
                 let n = s.drained_total + s.dead_lettered_total + s.lost_total;
@@ -242,25 +238,13 @@ fn run(p: &Arc<Pump>) {
                     post(&st, Msg::Item(format!(r#"{{"kind":"finished","rows":{n}}}"#)));
                 }
             }
-            let busy = !st.tokens.is_empty() || s.as_ref().is_some_and(|s| s.depth > 0);
             st.seq += 1;
-            st.idle = !busy && quiet && st.dones.is_empty() && st.jobs == 0;
-            let wait = if !st.dones.is_empty() {
-                0
-            } else if st.jobs > 0 {
-                WAIT_JOB_MS
-            } else if busy {
-                WAIT_BUSY_MS
-            } else if quiet {
-                WAIT_IDLE_MS
-            } else {
-                0
-            };
+            let wait = if st.dones.is_empty() { WAIT_MS } else { 0 };
             let fail = matches!(st.faults.first(), Some(Fault::Error));
             if fail {
                 st.faults.remove(0);
             }
-            (st.seq, wait, busy, fail)
+            (st.seq, wait, fail)
         };
         let (mut out, mut err) = (null_mut(), null_mut());
         let out_arg = if fail { null_mut() } else { &raw mut out };
@@ -268,7 +252,6 @@ fn run(p: &Arc<Pump>) {
         let mut text = unsafe { take(out) };
         let why = unsafe { take(err) };
         let mut st = p.lock();
-        st.idle = false;
         if let (Some(Fault::Garble), Some(t)) = (st.faults.first(), text.as_mut()) {
             if t.starts_with(r#"{"kind":"insert""#) {
                 *t = t.replacen("\"kind\"", "\"kind_\"", 1);
@@ -292,7 +275,6 @@ fn run(p: &Arc<Pump>) {
             continue;
         }
         if rc == 0 && item.is_none() {
-            quiet = false;
             let token = text
                 .as_deref()
                 .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
@@ -307,7 +289,6 @@ fn run(p: &Arc<Pump>) {
         }
         match (rc, item, text) {
             (0, Some(Item { kind, .. }), _) if kind == "timeout" => {
-                quiet = !busy;
                 let (ready, waiting): (Vec<_>, Vec<_>) =
                     std::mem::take(&mut st.dones).into_iter().partition(|(at, _, _, _)| *at < seq);
                 st.dones = waiting;
@@ -316,7 +297,6 @@ fn run(p: &Arc<Pump>) {
                 }
             }
             (0, Some(Item { kind, token: Some(token) }), Some(text)) if kind == "insert" => {
-                quiet = false;
                 st.tokens.insert(token);
                 if st.gone || !post(&st, Msg::Insert(text, token)) {
                     drop(st);
@@ -328,7 +308,6 @@ fn run(p: &Arc<Pump>) {
                 reports.report("an insert item without a token");
             }
             (0, Some(Item { kind, .. }), Some(text)) if kind != "closed" => {
-                quiet = false;
                 post(&st, Msg::Item(text));
             }
             // Stopped, or "closed".
@@ -543,6 +522,14 @@ pub fn queue_fault(h: BigInt, faults: Vec<String>) {
     }));
 }
 
+/// For tests: the `fasten_queue_next` calls the pump has started, or null
+/// once the queue is closed.
+#[napi]
+#[allow(clippy::cast_precision_loss)]
+pub fn queue_next_calls(h: BigInt) -> Option<f64> {
+    pump_of(&h).map(|p| p.lock().seq as f64)
+}
+
 /// Whether the queue keeps the event loop alive.
 #[napi]
 pub fn queue_ref(env: Env, h: BigInt, on: bool) {
@@ -594,7 +581,6 @@ fn job(
     env: &Env,
     h: &BigInt,
     closed: Done,
-    wakes: bool,
     timeout: u64,
     call: impl FnOnce(u64) -> Done + Send + 'static,
 ) -> napi::Result<JsUnknown> {
@@ -614,7 +600,7 @@ fn job(
     };
     pool::submit(Box::new(move |_| {
         let done = call(p.id);
-        p.hand(d, done, wakes, deadline);
+        p.hand(d, done, deadline);
     }));
     Ok(promise)
 }
@@ -624,7 +610,7 @@ fn job(
 #[napi]
 pub fn queue_flush(env: Env, h: BigInt, timeout_ms: f64) -> napi::Result<JsUnknown> {
     let timeout = ms(timeout_ms);
-    job(&env, &h, Done::Flag(true), false, timeout, move |id| {
+    job(&env, &h, Done::Flag(true), timeout, move |id| {
         let (mut drained, mut err) = (0, null_mut());
         unsafe { fasten_queue_flush(id, timeout, &mut drained, &mut err) };
         drop(unsafe { take(err) });
@@ -637,7 +623,7 @@ pub fn queue_flush(env: Env, h: BigInt, timeout_ms: f64) -> napi::Result<JsUnkno
 #[napi]
 pub fn queue_close(env: Env, h: BigInt, timeout_ms: f64) -> napi::Result<JsUnknown> {
     let timeout = ms(timeout_ms);
-    job(&env, &h, Done::Text(CLOSED_REPORT.into()), true, timeout, move |id| {
+    job(&env, &h, Done::Text(CLOSED_REPORT.into()), timeout, move |id| {
         let (mut out, mut err) = (null_mut(), null_mut());
         unsafe { fasten_queue_close(id, timeout, &mut out, &mut err) };
         drop(unsafe { take(err) });

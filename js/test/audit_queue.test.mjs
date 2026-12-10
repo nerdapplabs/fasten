@@ -201,6 +201,27 @@ test('flush and close stay bounded while fasten_queue_next keeps failing', async
     await within(close(100), 1000);
 });
 
+// A row waiting out its backoff gives the pump nothing to do: it waits in
+// fasten-core, which wakes it when the row finishes, instead of polling,
+// and flush resolves as soon as the row is stored.
+test('the pump waits in fasten-core while a row is in flight', async () => {
+    const store = new FlakyStore(1);
+    _initQueue(store, { queueRetryInitialMs: 1000, queueRetryMaxMs: 1000, queueRetryJitter: false });
+    const h = defaultEngine._drainer._h;
+    const start = Date.now();
+    emit({ code: 'USER_CREATED', target: 'u-1' });
+    await new Promise(r => setTimeout(r, 200));
+    assert.equal(queueStats().depth, 1, 'the row is still queued');
+    const before = native().queueNextCalls(h);
+    await new Promise(r => setTimeout(r, 500));
+    const calls = native().queueNextCalls(h) - before;
+    assert.ok(calls <= 1, `the pump called fasten_queue_next ${calls} times in 500 ms while the row waited`);
+    assert.equal(await flush(3000), true);
+    const took = Date.now() - start;
+    assert.ok(took < 1500, `flush resolved ${took} ms after the emit; want soon after the retry at 1 s`);
+    assert.equal(store.success, 1);
+});
+
 // An insert item the pump cannot read is settled as refused, so the queue
 // dead-letters it and takes the next row.
 test('an insert item the pump cannot read is dead-lettered and the pump goes on', async () => {

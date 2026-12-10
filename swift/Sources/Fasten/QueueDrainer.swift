@@ -206,18 +206,21 @@ final class QueueDrainer: @unchecked Sendable {
     }
 }
 
-/// Takes a queue's items. The pump thread waits on fasten_queue_next; a
-/// flush or close takes the items already waiting on its own thread, so
-/// the events it waited for are written before it returns. The gate lets
-/// one thread take items at a time, as fasten-core refuses a second
-/// concurrent next. Inserts go to their own serial queue, one at a time as
-/// fasten-core hands them out, so no thread taking items waits on the
-/// store; the pump waits for nothing but the gate, which a flush or close
-/// holds while it writes the events already waiting. While the queue is
-/// open a failed take is retried after 100 ms (spec §11, Pump).
+/// Takes a queue's items. The pump thread waits long on
+/// fasten_queue_next, which returns early for every item (spec §11,
+/// Wakes); a flush or close wakes it to take the gate and takes the items
+/// already waiting on its own thread, so the events it waited for are
+/// written before it returns. The gate lets one thread take items at a
+/// time, as fasten-core refuses a second concurrent next. Inserts go to
+/// their own serial queue, one at a time as fasten-core hands them out, so
+/// no thread taking items waits on the store; the pump waits for nothing
+/// but the gate, which a flush or close holds while it writes the events
+/// already waiting. While the queue is open a failed take is retried after
+/// 100 ms (spec §11, Pump).
 private final class Pump: @unchecked Sendable {
     static let retryWait: TimeInterval = 0.1
     static let reportEvery: TimeInterval = 10
+    static let waitMs: UInt64 = 60_000
 
     let id: UInt64
     private let store: any AuditStore
@@ -266,7 +269,7 @@ private final class Pump: @unchecked Sendable {
         while true {
             // The pump gives way to a flush or close waiting for the gate.
             guard acquire(until: .distantFuture, yielding: true) else { continue }
-            let item = take(waitMs: 50)
+            let item = take(waitMs: Self.waitMs)
             let more = handle(item)
             release()
             if !more { return }
@@ -304,7 +307,10 @@ private final class Pump: @unchecked Sendable {
     private func acquire(until deadline: Date, yielding: Bool) -> Bool {
         cond.lock()
         defer { cond.unlock() }
-        if !yielding { waiting += 1 }
+        if !yielding {
+            waiting += 1
+            if holder != nil { _ = fasten_queue_wake(id, nil) }
+        }
         defer { if !yielding { waiting -= 1 } }
         while holder != nil || (yielding && waiting > 0) {
             if Date() >= deadline { return false }

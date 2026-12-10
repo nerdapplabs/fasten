@@ -1998,12 +1998,31 @@ FastenErrorCode fasten_queue_submit(
  * queue: a call while another thread is in fasten_queue_next() on the same
  * queue is FASTEN_ERR_NULL_ARG.
  *
+ * "timeout" comes before timeout_ms on a wake: a row is stored,
+ * dead-lettered or lost (after its events, if any), fasten_queue_flush()
+ * returns drained, fasten_queue_close() finishes, a queue this one
+ * replaced finishes retiring, or fasten_queue_wake() is called. A wake
+ * while no call is waiting makes the next call that finds no item return
+ * "timeout" at once, so a pump that checks its own state before each call
+ * can wait long without missing a change.
+ *
  * @param out_item_json  Non-null.
  */
 FastenErrorCode fasten_queue_next(
     uint64_t id,
     uint64_t timeout_ms,
     char**   out_item_json,
+    char**   out_err
+);
+
+/**
+ * Wake the queue's pump: the fasten_queue_next() call waiting, or the next
+ * one, returns {"kind":"timeout"} once it has no item to hand out. A host
+ * calls it after changing state its pump checks between calls, such as a
+ * flush waiting for the pump to find the outbox empty.
+ */
+FastenErrorCode fasten_queue_wake(
+    uint64_t id,
     char**   out_err
 );
 

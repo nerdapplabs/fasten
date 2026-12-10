@@ -240,9 +240,9 @@ class _Queue:
 
 _LOST_LINE_REPORT_INTERVAL_S = 60.0
 
-# The longest the pump waits in fasten_queue_next before looking again; core
-# wakes it for every item.
-_PUMP_WAIT_MS = 1000
+# How long the pump waits in fasten_queue_next. Core returns early for every
+# item and as each row finishes (spec drainer-conformance §11, Wakes).
+_PUMP_WAIT_MS = 60_000
 
 # How long the pump waits after a failure before it takes again, and how
 # often it logs a run of failures.
@@ -1290,10 +1290,12 @@ class Engine:
                     if item is None:
                         continue
                     if item["kind"] == "timeout":
-                        # Each empty take notes the rows whose events are all
-                        # taken, which a flush waits on, so they come often
-                        # after an item and rarely when idle.
-                        wait_ms = min(_PUMP_WAIT_MS, max(1, wait_ms * 2))
+                        # An empty take notes the rows whose events are all
+                        # taken, counted before it began, which a flush waits
+                        # on: after a row finished during the take, one more
+                        # notes that row too.
+                        settled = self._done_count(q) == q.empty_done
+                        wait_ms = _PUMP_WAIT_MS if settled else 0
                         continue
                     wait_ms = 0
                     if item["kind"] == "closed":

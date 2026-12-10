@@ -320,6 +320,38 @@ func TestQueueIdlePumpDoesNotPollAndFlushStillGetsTheEvents(t *testing.T) {
 	Close(2 * time.Second)
 }
 
+// A row waiting out its backoff gives the pump nothing to do: it waits in
+// fasten-core, which wakes it when the row finishes, instead of polling,
+// and Flush returns as soon as the row is stored.
+func TestQueuePumpWaitsInCoreWhileARowIsInFlight(t *testing.T) {
+	registerTestCodes(t)
+	resetGlobals(t)
+	store := newFlakyStore(t, 1)
+	initQueue(t, store, Config{QueueRetryInitial: time.Second, QueueRetryMax: time.Second})
+	q := Default.activeDrainer()
+	start := time.Now()
+	emitN(t, 1)
+	time.Sleep(200 * time.Millisecond)
+	if s := q.stats(); s == nil || s.Depth != 1 {
+		t.Fatalf("stats %+v; want the row still queued", s)
+	}
+	before := q.nexts.Load()
+	time.Sleep(500 * time.Millisecond)
+	if n := q.nexts.Load() - before; n > 1 {
+		t.Fatalf("the pump called fasten_queue_next %d times in 500 ms while the row waited", n)
+	}
+	if !Flush(3 * time.Second) {
+		t.Fatal("Flush timed out")
+	}
+	if d := time.Since(start); d > 1500*time.Millisecond {
+		t.Fatalf("Flush returned %v after the emit; want soon after the retry at 1s", d)
+	}
+	if got := len(store.rows(t)); got != 1 {
+		t.Fatalf("rows = %d, want 1", got)
+	}
+	Close(2 * time.Second)
+}
+
 // Flush waits for the sealed line of a row whose insert is settled.
 func TestQueueFlushWaitsForTheSealedLineOfASettledRow(t *testing.T) {
 	registerTestCodes(t)

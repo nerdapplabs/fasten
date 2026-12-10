@@ -38,6 +38,7 @@ extern "C" {
     fn fasten_queue_flush(id: u64, timeout_ms: u64, out_fully_drained: *mut c_int, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_queue_stats_json(id: u64, out_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_queue_close(id: u64, timeout_ms: u64, out_report_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_queue_wake(id: u64, out_err: *mut *mut c_char) -> FastenErrorCode;
 }
 
 type Fail = (FastenErrorCode, String);
@@ -196,11 +197,13 @@ fn drain_items(id: u64) -> Vec<Value> {
 
 /// The next insert, keeping the items taken before it in `skipped`.
 fn next_insert(id: u64, skipped: &mut Vec<Value>) -> Value {
+    let t0 = Instant::now();
     loop {
         let item = next(id, 1000).unwrap();
         match item["kind"].as_str().unwrap() {
             "insert" => return item,
-            "timeout" => panic!("no insert"),
+            // A wake, such as the row before finishing, returns early.
+            "timeout" => assert!(t0.elapsed() < Duration::from_secs(10), "no insert"),
             _ => skipped.push(item),
         }
     }
@@ -1102,4 +1105,103 @@ fn stress_close_races_submit_and_pump() {
         assert_eq!(seen.count("audit_drain_recovered_at_stop"), recovered.len(), "round {round}: a row recovered twice");
         assert!(lost.is_subset(&queued), "round {round}");
     }
+}
+
+// --- Wakes --------------------------------------------------------------------
+
+/// Well under the 20 to 50 ms a pump that polls would take to notice.
+const WAKE_WITHIN: Duration = Duration::from_millis(25);
+
+/// A pump thread in one long `next`: the item, and when it came back.
+fn waiting_pump(id: u64) -> JoinHandle<(Value, Instant)> {
+    let pump = thread::spawn(move || {
+        let item = next(id, 10_000).unwrap();
+        (item, Instant::now())
+    });
+    thread::sleep(Duration::from_millis(100));
+    assert!(!pump.is_finished(), "the pump did not wait");
+    pump
+}
+
+fn woken_by(pump: JoinHandle<(Value, Instant)>, at: Instant) {
+    let (item, back) = pump.join().unwrap();
+    assert_eq!(item, json!({ "kind": "timeout" }));
+    let after = back.saturating_duration_since(at);
+    assert!(after < WAKE_WITHIN, "the pump came back {after:?} after the change");
+}
+
+#[test]
+fn a_waiting_pump_wakes_when_a_row_finishes_without_an_item() {
+    let gate = Arc::new(Gate::default());
+    let store = Arc::new(GateStore { gate: Arc::clone(&gate), fail: false, stored: Mutex::default() });
+    let q = core_queue(store.clone());
+    submit(q.id(), &row("hang")).unwrap();
+    gate.wait_for_waiter();
+    let q2 = Arc::clone(&q);
+    let pump = thread::spawn(move || {
+        let item = q2.next(Duration::from_secs(10)).unwrap();
+        (serde_json::from_str(&item.to_json()).unwrap(), Instant::now())
+    });
+    thread::sleep(Duration::from_millis(100));
+    assert!(!pump.is_finished(), "the pump did not wait");
+    let at = Instant::now();
+    gate.open();
+    woken_by(pump, at);
+    assert_eq!(*store.stored.lock().unwrap(), ["hang"]);
+    close(q.id(), 1000).unwrap();
+    drain_items(q.id());
+}
+
+#[test]
+fn a_waiting_pump_wakes_when_a_flush_returns_drained() {
+    let id = open_pull(FAST);
+    let pump = waiting_pump(id);
+    assert!(flush(id, 1000).unwrap());
+    woken_by(pump, Instant::now());
+    close(id, 1000).unwrap();
+    drain_items(id);
+}
+
+/// The close leaves an insert the pump holds, so the pump cannot have
+/// `Closed` yet, and the close's last event is taken before it finishes.
+#[test]
+fn a_waiting_pump_wakes_when_a_close_finishes() {
+    let id = open_pull(FAST);
+    submit(id, &row("held")).unwrap();
+    let insert = next_insert(id, &mut Vec::new());
+    let closer = thread::spawn(move || {
+        let report = close(id, 100).unwrap();
+        (report, Instant::now())
+    });
+    let mut items = Vec::new();
+    let back = loop {
+        let item = next(id, 10_000).unwrap();
+        if item["kind"] == "timeout" {
+            break Instant::now();
+        }
+        items.push(item);
+    };
+    let (report, closed_at) = closer.join().unwrap();
+    assert_eq!(report["lost_row_ids"], json!(["held"]));
+    assert_eq!(sys_events(&items)[0].0, "audit_drain_lost_at_stop", "{items:?}");
+    let after = back.saturating_duration_since(closed_at);
+    assert!(after < WAKE_WITHIN, "the pump came back {after:?} after the close finished");
+    settle(id, insert["token"].as_u64().unwrap(), &store_down()).unwrap();
+    drain_items(id);
+}
+
+#[test]
+fn wake_ends_the_waiting_next_or_the_next_one() {
+    let id = open_pull(FAST);
+    let pump = waiting_pump(id);
+    let at = Instant::now();
+    out(|_, e| unsafe { fasten_queue_wake(id, e) }).unwrap();
+    woken_by(pump, at);
+    out(|_, e| unsafe { fasten_queue_wake(id, e) }).unwrap();
+    let t0 = Instant::now();
+    assert_eq!(next(id, 10_000).unwrap(), json!({ "kind": "timeout" }));
+    assert!(t0.elapsed() < WAKE_WITHIN);
+    close(id, 1000).unwrap();
+    drain_items(id);
+    assert_eq!(out(|_, e| unsafe { fasten_queue_wake(id, e) }).unwrap_err().0, FastenErrorCode::ErrDrainerStopped);
 }

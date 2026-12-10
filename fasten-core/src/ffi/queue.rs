@@ -136,6 +136,16 @@ pub unsafe extern "C" fn fasten_queue_next(
     finish(r, out_err, |json| set_error(out_item_json, &json))
 }
 
+/// Wake the queue's pump. See `fasten_core.h`.
+#[no_mangle]
+pub unsafe extern "C" fn fasten_queue_wake(id: u64, out_err: *mut *mut c_char) -> FastenErrorCode {
+    let r = guarded(|| {
+        lookup(id)?.wake();
+        Ok(())
+    });
+    finish(r, out_err, |()| ())
+}
+
 /// Settle an insert token. See `fasten_core.h`.
 #[no_mangle]
 pub unsafe extern "C" fn fasten_queue_settle(

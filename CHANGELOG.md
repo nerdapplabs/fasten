@@ -82,6 +82,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   any it drops: stored rows in `stored_row_ids`, the others in `row_ids`,
   at most 100 of each, with `row_ids_omitted` and `stored_row_ids_omitted`
   counting the rest.
+- fasten-core: `fasten_queue_next` returns `{"kind":"timeout"}` early when
+  a row is stored, dead-lettered or lost, a flush returns drained, a close
+  finishes, a replaced queue finishes retiring, or the host calls
+  `fasten_queue_wake`, so a pump waits there with no timer of its own.
 - Rust: `queue_stats()` also reports `lost_total` and `unstored_total`.
 
 ### Changed: the Rust SDK runs on fasten-core's redaction, catalog and queues
@@ -161,6 +165,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   writes the redacted reason to stderr at most once every 10 seconds, so
   the rows behind it are still stored and `flush` waits for them; `flush`
   and `close` still return by their timeout.
+- Swift: the queue's pump waits in fasten-core until it has work, instead
+  of waking every 50 ms.
 
 ### Changed: JS redaction, catalog and audit queue run in fasten-core
 
@@ -195,6 +201,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   writes the redacted reason to stderr, at most once every 10 seconds, and
   tries again after 100 ms while the queue is open, and `flush` and `close` still
   resolve by their timeout. An insert it cannot read is dead-lettered.
+- JS: the queue's pump waits in fasten-core until it has work, instead of
+  waking every 20 ms while rows are in flight.
 
 ### Changed: Go redaction, catalog and queue run in fasten-core
 
@@ -244,6 +252,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   line is written once its insert is settled, so an emit from it never
   waits on its own row's slot.
 - Go: `QueueStats` adds `LostTotal`, `UnstoredTotal` and `EventsDropped`.
+- Go: the queue's pump waits in fasten-core until it has work, instead of
+  waking every 50 ms while rows are in flight, and logs a replaced queue's
+  `audit_drain_install_incomplete` as soon as it is sent.
 
 ### Changed: Python's redaction, code catalog and audit queue run in fasten-core
 
@@ -289,6 +300,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   after 100 ms, and logs the redacted reason to the `fasten` logger at
   most once every 10 seconds, so the rows behind it are still stored and
   `flush()` waits for them.
+- Python: the `fasten-queue` thread waits in fasten-core until it has
+  work, instead of waking at least once a second.
 
 ### Added: an option to send fasten's output lines somewhere other than stdout
 

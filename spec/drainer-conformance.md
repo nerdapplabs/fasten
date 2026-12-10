@@ -634,6 +634,17 @@ inline, a queue this one replaced has finished retiring, and the drain
 thread has exited. Every call on an id that names no queue fails with
 `FASTEN_ERR_DRAINER_STOPPED`.
 
+**Wakes.** `fasten_queue_next` returns `timeout` before its timeout when
+something a pump may wait on changes without an item: a row is stored,
+dead-lettered or lost (after its events), a flush returns drained, a
+close finishes, a replaced queue finishes retiring, or the host calls
+`fasten_queue_wake`. A wake while no call is waiting makes the next call
+that finds no item return `timeout` at once. A pump therefore waits long
+in `fasten_queue_next` and keeps no timer of its own: it checks its own
+state before each call, and an SDK that changes that state from another
+thread, such as a flush that waits for the pump to find the outbox empty,
+calls `fasten_queue_wake`.
+
 **Pump.** While the queue is open, a pump keeps taking after a failed
 `fasten_queue_next`: it takes again after 100 ms and reports the failure
 on stderr at most once every 10 s, redacted, with the number of failures
