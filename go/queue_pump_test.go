@@ -217,6 +217,23 @@ func TestQueueStoreReturningErrorsDeadLettersAndCloseReportsIt(t *testing.T) {
 	}
 }
 
+// A row a retiring queue dead-letters while Close runs is not stored
+// either, so Close is false.
+func TestQueueCloseIsFalseForARowARetiringQueueDeadLetters(t *testing.T) {
+	registerTestCodes(t)
+	resetGlobals(t)
+	old := newFlakyStore(t, 1)
+	old.gate = make(chan struct{})
+	initQueue(t, old, Config{QueueDrainMaxAttempts: 1})
+	emitN(t, 1)
+	waitForTries(t, old, 1)
+	initQueue(t, newFlakyStore(t, 0), Config{})
+	time.AfterFunc(100*time.Millisecond, func() { close(old.gate) })
+	if Close(2 * time.Second) {
+		t.Fatal("Close reported no loss, but the retiring queue dead-lettered its row")
+	}
+}
+
 func TestQueueStaleHandleIsRefused(t *testing.T) {
 	registerTestCodes(t)
 	resetGlobals(t)

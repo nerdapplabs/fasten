@@ -938,10 +938,14 @@ func (e *Engine) close(timeout time.Duration) bool {
 	earlier := e.pendingClose
 	e.drainerMu.Unlock()
 	q := e.activeDrainer()
-	var unstored int64
+	// A row dead-lettered from here on is not stored either, also by a
+	// queue q is retiring. Counted over the queues read now, so an Init
+	// meanwhile adds none.
+	var counted []*auditQueue
 	if q != nil {
-		unstored = q.unstoredTotal()
+		counted = append(q.retiring(), q)
 	}
+	unstored := unstoredTotal(counted)
 	e.closed.Store(true)
 	e.Flush(timeout / 2)
 	// From here an emit does not wait on a store opened from the
@@ -1011,7 +1015,16 @@ func (e *Engine) close(timeout time.Duration) bool {
 	if earlier != nil && !waitUntil(earlier, deadline) {
 		return false
 	}
-	return !lost && (q == nil || q != old || q.unstored.Load() == unstored) && closed
+	return !lost && unstoredTotal(counted) == unstored && closed
+}
+
+// unstoredTotal is the rows dead-lettered or lost by the queues qs.
+func unstoredTotal(qs []*auditQueue) int64 {
+	var n int64
+	for _, q := range qs {
+		n += q.unstoredTotal()
+	}
+	return n
 }
 
 // waitUntil waits for done to be closed until deadline, and reports whether

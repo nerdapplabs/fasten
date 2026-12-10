@@ -103,7 +103,7 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 ### Changed: the Rust SDK runs on fasten-core's redaction, catalog and queues
 
 - Rust: `close()` returns false when a row is dead-lettered while it runs,
-  as for a row lost at stop.
+  by its queue or one a re-init still retires, as for a row lost at stop.
 - Rust: a `detail` over `FASTEN_MAX_DETAIL_BYTES` (64 KiB by default)
   becomes the truncation marker, and a sys or api line over it keeps its
   envelope beside the marker.
@@ -252,6 +252,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ### Changed: Go redaction, catalog and queue run in fasten-core
 
+- Go: `Close` returns false when a queue a re-init still retires
+  dead-letters a row while it runs.
 - Go: `Register`, `Load` and `Reload` hand codes to fasten-core, which
   applies the defaults and checks for every SDK. A code declared in two
   catalog files, or in a file and a `Register` call, is refused by `Load`

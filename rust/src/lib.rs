@@ -2516,6 +2516,50 @@ mod tests {
         e.reset_for_tests();
     }
 
+    // A row a retiring queue dead-letters while close runs is not stored
+    // either, so close is false.
+    #[test]
+    fn close_is_false_for_a_row_a_retiring_queue_dead_letters() {
+        // Holds the first insert until opened, then fails it.
+        #[derive(Default)]
+        struct HeldFailure {
+            open: std::sync::Mutex<bool>,
+            open_cv: std::sync::Condvar,
+            started: std::sync::atomic::AtomicBool,
+        }
+        impl AuditStore for HeldFailure {
+            fn insert(&self, _row: &Row) -> Result<(), Error> {
+                self.started.store(true, std::sync::atomic::Ordering::SeqCst);
+                let mut open = self.open.lock().unwrap();
+                while !*open {
+                    open = self.open_cv.wait(open).unwrap();
+                }
+                Err(Error::AuditStoreInsert("down".into()))
+            }
+        }
+        register("retire_dead".into(), [("RETIRE_DEAD".into(), plain_meta("retire_dead"))]).unwrap();
+        let held = Arc::new(HeldFailure::default());
+        let e = Engine::new();
+        e.init(Config { queue_drain_max_attempts: Some(1), ..queue_config("svc-retire-dead", held.clone()) })
+            .unwrap();
+        EmitBuilder::new("RETIRE_DEAD", "t").submit_to(&e).expect("submit");
+        while !held.started.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        e.init(queue_config("svc-retire-dead", Arc::new(IdStore::default()))).unwrap();
+        let opener = {
+            let held = Arc::clone(&held);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                *held.open.lock().unwrap() = true;
+                held.open_cv.notify_all();
+            })
+        };
+        assert!(!e.close(Duration::from_secs(2)));
+        opener.join().unwrap();
+        e.reset_for_tests();
+    }
+
     // Raise mode returns the insert error.
     #[test]
     fn submit_errors_in_raise_mode_when_insert_fails() {
