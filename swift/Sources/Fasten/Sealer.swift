@@ -4,8 +4,9 @@ import CFastenCore
 /// Seals the row the engine handed a store's `allocateAndInsertOriginated`,
 /// in fasten-core. It holds its own copy of that row, taken before the store
 /// saw it, so it seals only that content: a row the store changes, its
-/// detail included, is not what gets sealed. There is no other way to seal
-/// a row.
+/// detail included, is not what gets sealed. No fasten SDK API seals a row
+/// its caller hands it; checkpoints are what detect a chain rebuilt through
+/// fasten-core's C ABI.
 public struct Sealer: Sendable {
     private let row: AuditRow
 

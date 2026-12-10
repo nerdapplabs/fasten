@@ -17,8 +17,10 @@ the node's lock, reads its highest seq and its last sealed row's hash
 (`"genesis"` when there is none), calls
 `seal.seal(prevHash:monotonicSeq:)` with the next seq, stores the row it
 returns and returns it (spec chain-replication §2.1). The `Sealer` holds
-its own copy of the row, so a change the store makes is not sealed, and
-there is no other way to seal a row. The default
+its own copy of the row, so a change the store makes is not sealed. No
+fasten SDK API seals a row its caller hands it; fasten-core's C ABI
+exports `fasten_chain_seal`, and checkpoints are what detect a chain
+rebuilt with it. The default
 `allocateAndInsertOriginated` calls `insert`, which stores rows unsealed.
 
 ## Requirements
