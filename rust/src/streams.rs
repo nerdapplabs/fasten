@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 
-pub use fasten_core::store::stream::{StreamFilter, StreamRow};
+pub use fasten_core::store::stream::{Stream as StreamKind, StreamFilter, StreamRow};
 
 use crate::Error;
 
@@ -534,27 +534,33 @@ impl Drop for StreamPurger {
 
 /// A stream store for `dsn`, in the forms of [`crate::parse_dsn`]: a
 /// [`crate::PostgresStreamStore`] or a [`crate::SqliteStreamStore`], on
-/// `default_table` (`api_log` or `syslog`) unless the DSN names one. Every
+/// `default_table` (`api_log` or `syslog`) unless the DSN names one, with
+/// the columns of `stream`. Every
 /// error is [`Error::InvalidConfig`] and names the scheme at most: a DSN
 /// that does not parse, a scheme whose store feature is not built in, or a
 /// store that cannot be opened.
-pub fn stream_store_from_dsn(dsn: &str, default_table: &str) -> Result<Arc<dyn StreamStore>, Error> {
-    open_stream_store("stream DSN", dsn, default_table)
+pub fn stream_store_from_dsn(dsn: &str, default_table: &str, stream: StreamKind) -> Result<Arc<dyn StreamStore>, Error> {
+    open_stream_store("stream DSN", dsn, default_table, stream)
 }
 
 /// [`stream_store_from_dsn`], with errors starting with `label`, such as
 /// the variable the DSN came from.
-pub(crate) fn open_stream_store(label: &str, dsn: &str, default_table: &str) -> Result<Arc<dyn StreamStore>, Error> {
+pub(crate) fn open_stream_store(
+    label: &str,
+    dsn: &str,
+    default_table: &str,
+    stream: StreamKind,
+) -> Result<Arc<dyn StreamStore>, Error> {
     let parsed = crate::parse_dsn(dsn, default_table).map_err(|e| Error::InvalidConfig(format!("{label}: {e}")))?;
     crate::dsn::check_openable(label, &parsed)?;
     #[cfg(any(feature = "store-postgres", feature = "store-sqlite"))]
     let failed = |e: Error| crate::dsn::open_failed(label, &parsed, &e);
     match &parsed {
         #[cfg(feature = "store-postgres")]
-        crate::Dsn::Postgres { url, table } => Ok(Arc::new(crate::PostgresStreamStore::new(url, table).map_err(failed)?)),
+        crate::Dsn::Postgres { url, table } => Ok(Arc::new(crate::PostgresStreamStore::new(url, table, stream).map_err(failed)?)),
         #[cfg(feature = "store-sqlite")]
         crate::Dsn::Sqlite { path, table, wal } => {
-            Ok(Arc::new(crate::SqliteStreamStore::open_with(path, table, *wal).map_err(failed)?))
+            Ok(Arc::new(crate::SqliteStreamStore::open_with(path, table, stream, *wal).map_err(failed)?))
         }
         #[allow(unreachable_patterns)]
         other => Err(crate::dsn::feature_missing(label, other)),
@@ -579,7 +585,7 @@ mod tests {
     #[cfg(feature = "store-sqlite")]
     #[test]
     fn a_push_after_close_does_not_mark_the_store() {
-        let store: Arc<dyn StreamStore> = Arc::new(crate::SqliteStreamStore::open(":memory:", "syslog").unwrap());
+        let store: Arc<dyn StreamStore> = Arc::new(crate::SqliteStreamStore::open(":memory:", "syslog", crate::StreamKind::Sys).unwrap());
         let stream = Stream::new("sys", Some(store.clone()));
         assert!(stream.close(Instant::now() + Duration::from_secs(5)));
         stream.push(StreamRow::new());
@@ -590,9 +596,9 @@ mod tests {
 
     #[test]
     fn unsupported_scheme_is_refused_without_quoting_the_dsn() {
-        let err = stream_store_from_dsn("mysql://user:secret@h/db", "syslog").err().unwrap().to_string();
+        let err = stream_store_from_dsn("mysql://user:secret@h/db", "syslog", crate::StreamKind::Sys).err().unwrap().to_string();
         assert!(err.contains("'mysql'") && !err.contains("secret"), "{err}");
-        let err = stream_store_from_dsn("sqlite://", "syslog").err().unwrap().to_string();
+        let err = stream_store_from_dsn("sqlite://", "syslog", crate::StreamKind::Sys).err().unwrap().to_string();
         assert!(err.contains("no path"), "{err}");
     }
 }

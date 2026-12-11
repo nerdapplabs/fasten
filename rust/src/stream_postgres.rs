@@ -25,8 +25,8 @@ type Core = fasten_core::store::stream_postgres::PostgresStreamStore;
 /// use fasten::{Config, PostgresStreamStore};
 ///
 /// let dsn = "host=localhost user=app dbname=logs";
-/// let api = PostgresStreamStore::new(dsn, "api_log").expect("connect");
-/// let syslog = PostgresStreamStore::new(dsn, "syslog").expect("connect");
+/// let api = PostgresStreamStore::new(dsn, "api_log", fasten::StreamKind::Api).expect("connect");
+/// let syslog = PostgresStreamStore::new(dsn, "syslog", fasten::StreamKind::Sys).expect("connect");
 /// fasten::init(Config {
 ///     service_id: "my-service".into(),
 ///     node_id: "node-1".into(),
@@ -50,15 +50,17 @@ impl PostgresStreamStore {
     /// Connect to `dsn` and create the schema, table and indexes if absent.
     /// `table` may be schema-qualified (`"logs.syslog"`); it is required, so
     /// api rows cannot land in the syslog table. Use `"api_log"` or
-    /// `"syslog"` to share tables with the other SDKs. `sslmode` is handled
-    /// as in [`crate::PostgresStore`].
-    pub fn new(dsn: &str, table: &str) -> Result<Self, Error> {
+    /// `"syslog"` to share tables with the other SDKs. `stream` decides the
+    /// columns: a sys table has no `method`, `path` or `status`, and a read
+    /// filtering on one fails. `sslmode` is handled as in
+    /// [`crate::PostgresStore`].
+    pub fn new(dsn: &str, table: &str, stream: crate::StreamKind) -> Result<Self, Error> {
         if table.is_empty() {
             return Err(Error::InvalidConfig(
                 "fasten PostgresStreamStore: table name is required (no default: pass \"api_log\" or \"syslog\")".into(),
             ));
         }
-        let inner = off_runtime(|| Core::connect(dsn, table)).map_err(|e| match e {
+        let inner = off_runtime(|| Core::connect(dsn, table, stream)).map_err(|e| match e {
             fasten_core::Error::InvalidTableName(_) => Error::InvalidConfig(format!(
                 "fasten PostgresStreamStore: table name {table:?} is not a valid SQL identifier. Use only letters, digits, underscores, and an optional 'schema.' prefix."
             )),

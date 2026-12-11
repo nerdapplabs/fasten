@@ -437,14 +437,14 @@ SDK can read what another wrote:
 
 ```rust
 use std::sync::Arc;
-use fasten::{Config, PostgresStreamStore, SqliteStreamStore};
+use fasten::{Config, PostgresStreamStore, SqliteStreamStore, StreamKind};
 
 let dsn = "host=localhost user=app dbname=logs sslmode=verify-full";
 fasten::init(Config {
     service_id: "orders".into(),
     node_id: "host-01".into(),
-    api_store: Some(Arc::new(PostgresStreamStore::new(dsn, "api_log")?)),
-    syslog_store: Some(Arc::new(SqliteStreamStore::open("streams.db", "syslog")?)),
+    api_store: Some(Arc::new(PostgresStreamStore::new(dsn, "api_log", StreamKind::Api)?)),
+    syslog_store: Some(Arc::new(SqliteStreamStore::open("streams.db", "syslog", StreamKind::Sys)?)),
     persist_streams: Some(vec!["api".into(), "sys".into()]),
     retention_api: Some("7d".into()),
     retention_syslog: Some("30d".into()),

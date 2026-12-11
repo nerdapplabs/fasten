@@ -73,11 +73,13 @@ impl Backend {
         }
     }
 
+    /// The stream is api for a table named for it, else sys.
     pub(crate) fn stream(&self, table: &str) -> Arc<dyn StreamStore> {
+        let kind = if table.contains("api") { crate::StreamKind::Api } else { crate::StreamKind::Sys };
         match self {
-            Backend::Sqlite(path) => Arc::new(crate::SqliteStreamStore::open(path.to_str().unwrap(), table).unwrap()),
+            Backend::Sqlite(path) => Arc::new(crate::SqliteStreamStore::open(path.to_str().unwrap(), table, kind).unwrap()),
             #[cfg(feature = "store-postgres")]
-            Backend::Postgres(dsn) => Arc::new(crate::PostgresStreamStore::new(dsn, table).unwrap()),
+            Backend::Postgres(dsn) => Arc::new(crate::PostgresStreamStore::new(dsn, table, kind).unwrap()),
         }
     }
 }

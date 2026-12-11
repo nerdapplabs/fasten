@@ -150,6 +150,11 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   keeps taking while the queue is open, trying again after 100 ms, and
   writes fasten-core's error code to stderr at most once every 10 seconds,
   so the queue's events still reach the sys stream.
+- **Breaking:** Rust: `SqliteStreamStore::open` and `open_with`,
+  `PostgresStreamStore::new` and `stream_store_from_dsn` take the
+  `StreamKind` the store holds, `Api` or `Sys`, after the table. A sys table
+  has no `method`, `path` or `status` columns, and a read filtering on one
+  fails.
 
 ### Changed: Swift redaction, codes and queue run in fasten-core
 

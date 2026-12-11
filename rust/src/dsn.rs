@@ -539,7 +539,7 @@ mod init_tests {
         }
         for dsn in ["admin:s3cret@db.internal:5432/app", "db.internal:5432/app", "user:pw@host/db"] {
             assert!(crate::audit_store_from_dsn(dsn).is_err());
-            assert!(crate::stream_store_from_dsn(dsn, "syslog").is_err());
+            assert!(crate::stream_store_from_dsn(dsn, "syslog", crate::StreamKind::Sys).is_err());
         }
         for path in ["admin:s3cret@db.internal:5432", "s3cret@db.internal:5432", "db.internal:5432", "5432", "user:pw@host", "pw@host", "app"] {
             assert!(!std::path::Path::new(path).exists(), "{path}");
@@ -560,7 +560,7 @@ mod init_tests {
         let first_audit = cfg.audit_store.unwrap();
         e.log_api(serde_json::json!({ "path": "/x" }));
         assert!(e.flush(std::time::Duration::from_secs(5)));
-        let again = crate::SqliteStreamStore::open(dir.0.join("s.db").to_str().unwrap(), "env_api").unwrap();
+        let again = crate::SqliteStreamStore::open(dir.0.join("s.db").to_str().unwrap(), "env_api", crate::StreamKind::Api).unwrap();
         assert_eq!(crate::StreamStore::count(&again).unwrap(), 1);
 
         // The same DSNs: the same stores.
@@ -598,7 +598,7 @@ mod init_tests {
         drop(cfg);
 
         // A store in the config wins; no DSN opens none.
-        let mine: Arc<dyn crate::StreamStore> = Arc::new(crate::SqliteStreamStore::open(":memory:", "syslog").unwrap());
+        let mine: Arc<dyn crate::StreamStore> = Arc::new(crate::SqliteStreamStore::open(":memory:", "syslog", crate::StreamKind::Sys).unwrap());
         let cfg = Config { syslog_store: Some(mine.clone()), ..config("dsn-s") };
         e.init_with_env(cfg, &env(&[("FASTEN_SYSLOG_DSN", &other)])).unwrap();
         let cfg = e.current_config().unwrap();

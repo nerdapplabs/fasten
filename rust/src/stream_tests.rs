@@ -287,7 +287,7 @@ fn the_ring_is_exact_and_newest_first() {
 #[test]
 fn stream_stores_on_every_backend() {
     for b in backends() {
-        let table = uniq("syslog");
+        let table = uniq("api_log");
         let s = b.stream(&table);
         let rows = [
             json!({ "event": "a", "level": "info", "request_id": "r1", "service_id": "svc", "timestamp": "2026-01-01T00:00:00.000000Z", "note": "100% sure" }),
@@ -326,6 +326,25 @@ fn stream_stores_on_every_backend() {
     }
 }
 
+/// A sys store's table has no method, path or status: the payload keeps
+/// them, and a read filtering on one fails.
+#[test]
+fn a_sys_store_refuses_an_api_filter() {
+    for b in backends() {
+        let s = b.stream(&uniq("syslog"));
+        s.insert(&row(json!({ "event": "e", "method": "GET", "status": 200 }))).unwrap();
+        assert_eq!(s.query(&StreamFilter::default(), 1).unwrap()[0]["status"], 200, "{}", b.label());
+        for f in [
+            StreamFilter { status: Some(200), ..Default::default() },
+            StreamFilter { method: Some("GET".into()), ..Default::default() },
+            StreamFilter { path: Some("/".into()), ..Default::default() },
+        ] {
+            let err = s.count_matching(&f).unwrap_err().to_string();
+            assert!(err.contains(" column to filter on"), "{}: {err}", b.label());
+        }
+    }
+}
+
 #[test]
 fn the_engine_writes_both_streams_to_every_backend() {
     for b in backends() {
@@ -351,29 +370,29 @@ fn stream_dsns() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("streams.db");
     let dsn = format!("sqlite:///{}?table=my_api&wal=false", path.display());
-    let s = crate::stream_store_from_dsn(&dsn, "api_log").unwrap();
+    let s = crate::stream_store_from_dsn(&dsn, "api_log", crate::StreamKind::Api).unwrap();
     s.insert(&row(json!({ "path": "/x" }))).unwrap();
-    let again = crate::SqliteStreamStore::open(path.to_str().unwrap(), "my_api").unwrap();
+    let again = crate::SqliteStreamStore::open(path.to_str().unwrap(), "my_api", crate::StreamKind::Api).unwrap();
     assert_eq!(again.count().unwrap(), 1);
-    let bare = crate::stream_store_from_dsn(path.to_str().unwrap(), "syslog").unwrap();
+    let bare = crate::stream_store_from_dsn(path.to_str().unwrap(), "syslog", crate::StreamKind::Sys).unwrap();
     assert_eq!(bare.count().unwrap(), 0);
-    let err = crate::stream_store_from_dsn(&format!("{}?table=bad-name", path.display()), "syslog").err().unwrap();
+    let err = crate::stream_store_from_dsn(&format!("{}?table=bad-name", path.display()), "syslog", crate::StreamKind::Sys).err().unwrap();
     assert!(err.to_string().contains("invalid table name \"bad-name\""), "{err}");
-    let err = crate::stream_store_from_dsn(&format!("sqlite:///{}?table=bad-name", path.display()), "syslog").err().unwrap();
+    let err = crate::stream_store_from_dsn(&format!("sqlite:///{}?table=bad-name", path.display()), "syslog", crate::StreamKind::Sys).err().unwrap();
     assert!(err.to_string().contains("invalid table name \"bad-name\""), "{err}");
     // A schema the SQLite stream store does not take.
-    let err = crate::stream_store_from_dsn(&format!("{}?table=main.x", path.display()), "syslog").err().unwrap();
+    let err = crate::stream_store_from_dsn(&format!("{}?table=main.x", path.display()), "syslog", crate::StreamKind::Sys).err().unwrap();
     assert!(err.to_string().contains("not a valid SQL identifier"), "{err}");
     #[cfg(feature = "store-postgres")]
     if let Some(dsn) = crate::test_support::pg_dsn() {
         if let Some(url) = pg_url(&dsn) {
             let table = uniq("api_dsn");
             let sep = if url.contains('?') { '&' } else { '?' };
-            let s = crate::stream_store_from_dsn(&format!("{url}{sep}table={table}"), "api_log").unwrap();
+            let s = crate::stream_store_from_dsn(&format!("{url}{sep}table={table}"), "api_log", crate::StreamKind::Api).unwrap();
             s.insert(&row(json!({ "path": "/pg" }))).unwrap();
-            assert_eq!(crate::PostgresStreamStore::new(&dsn, &table).unwrap().count().unwrap(), 1);
+            assert_eq!(crate::PostgresStreamStore::new(&dsn, &table, crate::StreamKind::Sys).unwrap().count().unwrap(), 1);
         }
-        let err = crate::stream_store_from_dsn("postgres://u:hunter2@127.0.0.1:1/db", "api_log").err().unwrap().to_string();
+        let err = crate::stream_store_from_dsn("postgres://u:hunter2@127.0.0.1:1/db", "api_log", crate::StreamKind::Api).err().unwrap().to_string();
         assert!(!err.contains("hunter2"), "{err}");
     }
     let _ = std::fs::remove_dir_all(dir);
@@ -415,7 +434,7 @@ fn backends_include_postgres_when_required() {
 async fn postgres_stream_store_works_from_a_tokio_runtime() {
     let Some(dsn) = crate::test_support::pg_dsn() else { return };
     let table = uniq("tokio");
-    let s = crate::PostgresStreamStore::new(&dsn, &table).expect("open on a runtime thread");
+    let s = crate::PostgresStreamStore::new(&dsn, &table, crate::StreamKind::Sys).expect("open on a runtime thread");
     s.insert(&row(json!({ "request_id": "r-tokio" }))).expect("insert on a runtime thread");
     assert_eq!(s.count().expect("read on a runtime thread"), 1);
     s.purge(chrono::Utc::now() - chrono::Duration::days(1)).expect("purge on a runtime thread");
@@ -434,7 +453,7 @@ async fn postgres_stream_store_works_from_a_tokio_runtime() {
 fn real_stream_stores_count_failed_writes_as_degraded() {
     let dir = std::env::temp_dir().join(uniq("fasten_degraded"));
     std::fs::create_dir_all(&dir).unwrap();
-    let sqlite = crate::SqliteStreamStore::open(dir.join("s.db").to_str().unwrap(), "syslog").unwrap();
+    let sqlite = crate::SqliteStreamStore::open(dir.join("s.db").to_str().unwrap(), "syslog", crate::StreamKind::Sys).unwrap();
     let check = |d: &dyn StreamStore, failures: &dyn Fn() -> u64| {
         assert!(!d.degraded());
         assert_eq!(failures(), 0);
@@ -445,7 +464,7 @@ fn real_stream_stores_count_failed_writes_as_degraded() {
     check(&sqlite, &|| sqlite.write_failures());
     #[cfg(feature = "store-postgres")]
     if let Some(dsn) = crate::test_support::pg_dsn() {
-        let pg = crate::PostgresStreamStore::new(&dsn, &uniq("degraded")).unwrap();
+        let pg = crate::PostgresStreamStore::new(&dsn, &uniq("degraded"), crate::StreamKind::Sys).unwrap();
         check(&pg, &|| pg.write_failures());
     }
     let _ = std::fs::remove_dir_all(dir);
