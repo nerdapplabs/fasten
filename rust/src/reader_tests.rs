@@ -590,6 +590,128 @@ fn rows_from_a_store_that_ignores_the_tenant_are_still_scoped() {
     }
 }
 
+/// The /audit total, the /correlate audit total and truncated at limit 1,
+/// and the doctor's rows, for request id rid-l.
+fn audit_totals(r: &Reader) -> [Value; 4] {
+    let a = get_ok(r, "/audit?request_id=rid-l");
+    let c = get_ok(r, "/correlate?request_id=rid-l&limit=1");
+    let d = get_ok(r, "/audit/doctor");
+    [a["total"].clone(), c["totals"]["audit"].clone(), c["truncated"]["audit"].clone(), d["store"]["rows"].clone()]
+}
+
+/// An audit store of the app's own may count every tenant's rows, so under
+/// a scope the /audit and /correlate audit totals, their truncated and the
+/// doctor's rows are null; the rows stay scoped. Unscoped totals are the
+/// store's counts.
+#[test]
+fn audit_totals_from_an_app_store_are_null_under_a_scope() {
+    let b = &backends()[0];
+    let env = setup(b, Some("t1"));
+    let rows = sealed_rows(&env);
+    let store: Arc<dyn AuditStore> = Arc::new(Loose { rows, tamper: false, fail: None });
+    let r = env.builder().audit_store(Some(Arc::clone(&store))).tenant_scope(|_| Some("t1".into())).build().unwrap();
+    assert_eq!(audit_totals(&r), [Value::Null, Value::Null, Value::Null, Value::Null]);
+    let a = get_ok(&r, "/audit?request_id=rid-l");
+    assert_eq!(a["rows"].as_array().unwrap().len(), 3);
+    assert!(!a.to_string().contains("t2"), "{a}");
+    let r = env.builder().audit_store(Some(store)).build().unwrap();
+    assert_eq!(audit_totals(&r), [json!(4), json!(4), json!(false), json!(4)]);
+}
+
+/// fasten's own audit stores count by tenant, so the scoped totals are
+/// exact.
+#[test]
+fn audit_totals_from_fastens_own_store_are_exact() {
+    let b = &backends()[0];
+    let env = setup(b, Some("t1"));
+    sealed_rows(&env);
+    let r = env.builder().tenant_scope(|_| Some("t1".into())).build().unwrap();
+    assert_eq!(audit_totals(&r), [json!(3), json!(3), json!(true), json!(3)]);
+}
+
+/// fasten's own audit store behind an app's own that ignores the tenant in
+/// `query`, `count` and `search`.
+struct Untenanted(Arc<dyn AuditStore>);
+
+impl AuditStore for Untenanted {
+    fn insert(&self, row: &crate::Row) -> Result<(), Error> {
+        self.0.insert(row)
+    }
+    fn query(&self, q: &AuditQuery) -> Result<Vec<ChainRow>, Error> {
+        self.0.query(&AuditQuery { tenant_id: None, ..q.clone() })
+    }
+    fn count(&self, q: &AuditQuery) -> Result<u64, Error> {
+        self.0.count(&AuditQuery { tenant_id: None, ..q.clone() })
+    }
+    fn search(&self, s: &AuditSearch) -> Result<Vec<ChainRow>, Error> {
+        self.0.search(&AuditSearch { tenant_id: None, ..s.clone() })
+    }
+}
+
+/// `a` audit rows of t1, then `b` newer ones of t2, all with request id
+/// shared; a t1-scoped reader on an [`Untenanted`] view of the store.
+fn untenanted_reader(a: usize, b: usize) -> Reader {
+    let env = setup(&backends()[0], Some("t1"));
+    for i in 0..a {
+        emit(env.engine, &format!("mine{i}"), "shared", json!({ "note": "shared" }));
+    }
+    let other = env.tenant_engine("t2");
+    for i in 0..b {
+        emit(other, &format!("theirs{i}"), "shared", json!({ "note": "shared" }));
+    }
+    let store: Arc<dyn AuditStore> = Arc::new(Untenanted(Arc::clone(&env.store)));
+    env.builder().audit_store(Some(store)).tenant_scope(|_| Some("t1".into())).build().unwrap()
+}
+
+/// A store of the app's own that ignores the tenant hands back pages of
+/// other tenants' rows; the scoped reader drops them but keeps the cursor,
+/// so a caller walking next_after gets each of its rows once, through
+/// empty pages.
+#[test]
+fn a_scoped_audit_cursor_walks_past_other_tenants_pages() {
+    let r = untenanted_reader(3, 10);
+    for limit in [1, 2, 5, 20] {
+        let mut seqs = Vec::new();
+        let mut target = format!("/audit?request_id=shared&limit={limit}");
+        for page in 0.. {
+            assert!(page < 100, "limit {limit}: next_after never null");
+            let body = get(&r, &target).body;
+            assert!(!body.contains("theirs") && !body.contains("\"t2\""), "limit {limit}: {body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["total"], Value::Null);
+            seqs.extend(v["rows"].as_array().unwrap().iter().map(|x| x["monotonic_seq"].as_i64().unwrap()));
+            match v["next_after"].as_i64() {
+                Some(n) => target = format!("/audit?request_id=shared&limit={limit}&after={n}"),
+                None => break,
+            }
+        }
+        let distinct: std::collections::HashSet<_> = seqs.iter().collect();
+        assert!(seqs.len() == 3 && distinct.len() == 3, "limit {limit}: {seqs:?}");
+    }
+}
+
+/// A store of the app's own whose `search` and `query` ignore the tenant
+/// still gives a scoped caller only its own audit rows on /search and
+/// /correlate.
+#[test]
+fn search_and_correlate_from_an_untenanted_store_are_scoped() {
+    let r = untenanted_reader(3, 10);
+    for limit in [1, 2, 5, 20] {
+        let s = get_ok(&r, &format!("/search?q=shared&since=2000-01-01T00:00:00Z&streams=audit&limit={limit}"));
+        let c = get_ok(&r, &format!("/correlate?request_id=shared&limit={limit}"));
+        for v in [&s, &c] {
+            let body = v.to_string();
+            assert!(!body.contains("theirs") && !body.contains("\"t2\""), "limit {limit}: {body}");
+        }
+        let matches = s["matches"].as_array().unwrap().len();
+        assert_eq!(s["counts"]["audit"], json!(matches));
+        assert_eq!([&c["totals"]["audit"], &c["truncated"]["audit"]], [&Value::Null, &Value::Null]);
+        if limit == 20 {
+            assert_eq!([matches, c["audit"].as_array().unwrap().len()], [3, 3]);
+        }
+    }
+}
+
 #[test]
 fn doctor_reports_a_break_and_hides_it_from_a_scoped_caller() {
     for b in backends() {

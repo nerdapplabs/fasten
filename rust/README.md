@@ -528,7 +528,9 @@ let res = reader.handle(&Request::new("GET", "/api/v1/logs/audit?limit=10")
   tenant, then 422 for bad parameters.
 - With a tenant scope every row returned is the caller's, audit rows
   included, and a scoped doctor reports only the caller's row count and
-  chain verdict.
+  chain verdict. Scoped counts come from fasten's own stores only: with an
+  `AuditStore` of your own, the scoped `/audit` `total`, the `/correlate`
+  audit total and its `truncated`, and the doctor's store `rows` are null.
 - `/audit/doctor` verifies the newest 50 rows of the node's chain, read
   exactly as stored; `verified` is `null` when there are no rows, and
   `false` when none of them is sealed.

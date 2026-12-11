@@ -386,3 +386,126 @@ def test_ring_only_correlate_totals_count_the_callers_rows():
     for k in ("api", "sys"):
         assert body["counts"][k] == 1 and body["totals"][k] == 2, body
         assert body["truncated"][k] is True, body
+
+
+class _LooseAuditStore(SQLiteStore):
+    """An audit store of the app's own that takes ``tenant_id`` and ignores
+    it."""
+
+    def query(self, **kw):
+        kw.pop("tenant_id", None)
+        return super().query(**kw)
+
+    def count(self, **kw):
+        kw.pop("tenant_id", None)
+        return super().count(**kw)
+
+    def search(self, **kw):
+        kw.pop("tenant_id", None)
+        return super().search(**kw)
+
+
+def _init_audit_shared(audit, na: int = 2, nb: int = 3) -> None:
+    """``na`` audit rows of tenant-a, then ``nb`` newer ones of tenant-b,
+    all with request_id shared and detail note shared."""
+    for tid, n in (("tenant-a", na), ("tenant-b", nb)):
+        fasten.init(service_id="svc", node_id="n", tenant_id=tid, audit_store=audit,
+                    audit_store_failure_strategy="raise")
+        with with_request_id("shared"):
+            for _ in range(n):
+                fasten.emit(code="USER_CREATED", target="u", actor="op",
+                            detail={"note": "shared"})
+    fasten.init(service_id="svc", node_id="n", audit_store=audit,
+                audit_store_failure_strategy="raise", search_enabled=True)
+
+
+def _audit_reads(client):
+    """/audit, /correlate (limit 1) and /audit/doctor for request_id shared."""
+    audit = client.get("/api/v1/logs/audit?request_id=shared&limit=10").json()
+    corr = client.get("/api/v1/logs/correlate?request_id=shared&limit=1").json()
+    doctor = client.get("/api/v1/logs/audit/doctor").json()
+    tenants = {r["tenant_id"] for r in audit["rows"] + corr["audit"]}
+    if audit["rows"]:
+        assert audit["next_after"] == audit["rows"][-1]["monotonic_seq"], audit
+    totals = {"audit": audit["total"], "correlate": corr["totals"]["audit"],
+              "truncated": corr["truncated"]["audit"], "doctor": doctor["store"]["rows"]}
+    return audit["rows"], corr["audit"], tenants, totals
+
+
+def test_audit_totals_from_an_app_store_are_null_under_a_scope():
+    """An audit store of the app's own may count every tenant's rows, so
+    under a scope its rows are scoped here and the /audit, /correlate and
+    doctor totals are None. Unscoped totals are the store's counts."""
+    _init_audit_shared(_LooseAuditStore(":memory:"))
+    rows, _, tenants, totals = _audit_reads(_client(tenant_scope=lambda _r: "tenant-a"))
+    assert len(rows) == 2 and tenants == {"tenant-a"}, (rows, tenants)
+    assert totals == {"audit": None, "correlate": None, "truncated": None, "doctor": None}
+    _, _, _, totals = _audit_reads(_client())
+    assert (totals["audit"], totals["correlate"], totals["doctor"]) == (5, 5, 5), totals
+
+
+def test_audit_totals_from_fasten_stores_are_exact():
+    """fasten's own audit stores count by tenant, so the scoped totals are
+    exact."""
+    _init_audit_shared(SQLiteStore(":memory:"))
+    rows, corr, tenants, totals = _audit_reads(_client(tenant_scope=lambda _r: "tenant-a"))
+    assert len(rows) == 2 and len(corr) == 1 and tenants == {"tenant-a"}, (rows, corr)
+    assert totals == {"audit": 2, "correlate": 2, "truncated": True, "doctor": 2}
+
+
+def _walk_audit(client, limit: int) -> list[int]:
+    """Follow /audit next_after until it is None; every row's seq."""
+    seqs: list[int] = []
+    params: dict = {"request_id": "shared", "limit": limit}
+    for _ in range(100):
+        resp = client.get("/api/v1/logs/audit", params=params)
+        assert "tenant-b" not in resp.text, (limit, resp.text)
+        body = resp.json()
+        assert body["total"] is None, body
+        seqs += [r["monotonic_seq"] for r in body["rows"]]
+        if body["next_after"] is None:
+            return seqs
+        params["after"] = body["next_after"]
+    raise AssertionError(f"limit {limit}: next_after never None")
+
+
+@pytest.mark.parametrize("limit", [1, 2, 5, 20])
+def test_audit_cursor_walks_past_other_tenants_pages(limit):
+    """A store of the app's own that ignores tenant_id hands back pages of
+    other tenants' rows; the scoped reader drops them but keeps the cursor,
+    so a caller walking next_after gets each of its rows once, through
+    empty pages."""
+    _init_audit_shared(_LooseAuditStore(":memory:"), na=3, nb=10)
+    seqs = _walk_audit(_client(tenant_scope=lambda _r: "tenant-a"), limit)
+    assert len(seqs) == 3 and len(set(seqs)) == 3, seqs
+
+
+def test_audit_totals_from_a_store_whose_instance_count_is_replaced_are_null():
+    """A count replaced on one of fasten's own stores' instance may span
+    every tenant, so under a scope the totals are None."""
+    store = SQLiteStore(":memory:")
+    _init_audit_shared(store)
+    store.count = lambda **kw: SQLiteStore.count(store, **{**kw, "tenant_id": None})
+    _, _, tenants, totals = _audit_reads(_client(tenant_scope=lambda _r: "tenant-a"))
+    assert tenants == {"tenant-a"}
+    assert totals == {"audit": None, "correlate": None, "truncated": None, "doctor": None}
+
+
+@pytest.mark.parametrize("limit", [1, 2, 5, 20])
+def test_search_and_correlate_from_a_store_that_ignores_the_tenant_are_scoped(limit):
+    """A store of the app's own whose search and query ignore tenant_id
+    still gives a scoped caller only its own audit rows."""
+    _init_audit_shared(_LooseAuditStore(":memory:"), na=3, nb=10)
+    c = _client(tenant_scope=lambda _r: "tenant-a")
+    search = c.get("/api/v1/logs/search", params={
+        "q": "shared", "since": "2000-01-01T00:00:00Z", "streams": "audit", "limit": limit})
+    corr = c.get("/api/v1/logs/correlate", params={"request_id": "shared", "limit": limit})
+    for resp in (search, corr):
+        assert "tenant-b" not in resp.text, resp.text
+    search_rows = [m["row"] for m in search.json()["matches"]]
+    corr_rows = corr.json()["audit"]
+    assert search.json()["counts"]["audit"] == len(search_rows)
+    assert {r["tenant_id"] for r in search_rows + corr_rows} <= {"tenant-a"}
+    assert corr.json()["totals"]["audit"] is None and corr.json()["truncated"]["audit"] is None
+    if limit == 20:
+        assert len(search_rows) == len(corr_rows) == 3, (search_rows, corr_rows)

@@ -514,3 +514,140 @@ describe('/sys and /api agree across the ring and the stream stores', () => {
         await sqlite.sys.close();
     });
 });
+
+// An audit store of the app's own that takes tenantId and ignores it.
+class LooseAuditStore extends SqliteStore {
+    query({ tenantId: _t, ...f } = {}) {
+        return super.query(f);
+    }
+    count({ tenantId: _t, ...f } = {}) {
+        return super.count(f);
+    }
+    search({ tenantId: _t, ...o }) {
+        return super.search(o);
+    }
+}
+
+// na audit rows of tenant-a, then nb newer ones of tenant-b, all with
+// request id shared and detail note shared; one engine per tenant on one
+// node, so the seq cursor orders them.
+async function fillShared(store, na, nb, engines) {
+    await captureLines(async () => {
+        for (const [tenantId, n] of [['tenant-a', na], ['tenant-b', nb]]) {
+            const e = new Engine();
+            engines.push(e);
+            e.init({ serviceId: 'svc', nodeId: 'n', tenantId, auditStore: store, auditStoreFailureStrategy: 'raise' });
+            for (let i = 0; i < n; i++) {
+                await withRequestID('shared', () => e.emit({ code: 'PGR_EVENT', target: 't', detail: { note: 'shared' } }));
+            }
+            await e.flush();
+        }
+    });
+}
+
+describe('scoped audit totals', () => {
+    // 2 audit rows of tenant-a, then 3 of tenant-b, all with request id
+    // shared; then /audit, /correlate (limit 1) and /audit/doctor for it.
+    async function reads(store, tenantScope) {
+        const engines = [];
+        try {
+            await fillShared(store, 2, 3, engines);
+            const out = {};
+            const read = async (opts) => serve(reader({ auth: 'none', engine: engines[0], ...opts }), async (get) => {
+                const a = (await get('/audit?request_id=shared&limit=10')).body;
+                const c = (await get('/correlate?request_id=shared&limit=1')).body;
+                const d = (await get('/audit/doctor')).body;
+                if (a.rows.length) assert.equal(a.next_after, a.rows.at(-1).monotonic_seq);
+                Object.assign(out, {
+                    rows: a.rows.length,
+                    tenants: [...new Set([...a.rows, ...c.audit].map((r) => r.tenant_id))],
+                    totals: { audit: a.total, correlate: c.totals.audit, truncated: c.truncated.audit, doctor: d.store.rows },
+                });
+            });
+            await read({ tenantScope });
+            const scoped = { ...out };
+            await read({});
+            return { scoped, unscoped: out };
+        } finally {
+            for (const e of engines) await e.resetForTests();
+            await store.close();
+        }
+    }
+
+    test('from an audit store of the app\'s own are null', async () => {
+        const { scoped, unscoped } = await reads(new LooseAuditStore(':memory:'), () => 'tenant-a');
+        assert.deepEqual([scoped.rows, scoped.tenants], [2, ['tenant-a']]);
+        assert.deepEqual(scoped.totals, { audit: null, correlate: null, truncated: null, doctor: null });
+        assert.deepEqual([unscoped.totals.audit, unscoped.totals.correlate, unscoped.totals.doctor], [5, 5, 5]);
+    });
+
+    test('from fasten\'s own audit store are exact', async () => {
+        const { scoped } = await reads(new SqliteStore(':memory:'), () => 'tenant-a');
+        assert.deepEqual([scoped.rows, scoped.tenants], [2, ['tenant-a']]);
+        assert.deepEqual(scoped.totals, { audit: 2, correlate: 2, truncated: true, doctor: 2 });
+    });
+});
+
+describe('a scoped /audit cursor over a store that ignores the tenant', () => {
+    // A store of the app's own that ignores tenantId hands back pages of
+    // other tenants' rows; the scoped reader drops them but keeps the
+    // cursor, so a caller walking next_after gets each of its rows once,
+    // through empty pages.
+    test('walks past other tenants\' pages to every caller row', async () => {
+        const store = new LooseAuditStore(':memory:');
+        const engines = [];
+        try {
+            await fillShared(store, 3, 10, engines);
+            const h = reader({ auth: 'none', engine: engines[0], tenantScope: () => 'tenant-a' });
+            await serve(h, async (get) => {
+                for (const limit of [1, 2, 5, 20]) {
+                    const seqs = [];
+                    let path = `/audit?request_id=shared&limit=${limit}`;
+                    for (let page = 0; ; page++) {
+                        assert.ok(page < 100, `limit ${limit}: next_after never null`);
+                        const r = await get(path);
+                        assert.ok(!r.text.includes('tenant-b'), r.text);
+                        assert.equal(r.body.total, null);
+                        seqs.push(...r.body.rows.map((x) => x.monotonic_seq));
+                        if (r.body.next_after === null) break;
+                        path = `/audit?request_id=shared&limit=${limit}&after=${r.body.next_after}`;
+                    }
+                    assert.equal(seqs.length, 3, `limit ${limit}: ${seqs}`);
+                    assert.equal(new Set(seqs).size, 3, `limit ${limit}: ${seqs}`);
+                }
+            });
+        } finally {
+            for (const e of engines) await e.resetForTests();
+            await store.close();
+        }
+    });
+});
+
+describe('/search and /correlate over a store that ignores the tenant', () => {
+    test('give a scoped caller only its own audit rows', async () => {
+        const store = new LooseAuditStore(':memory:');
+        const engines = [];
+        try {
+            await fillShared(store, 3, 10, engines);
+            const h = reader({ auth: 'none', engine: engines[0], searchEnabled: true, tenantScope: () => 'tenant-a' });
+            await serve(h, async (get) => {
+                for (const limit of [1, 2, 5, 20]) {
+                    const s = await get(`/search?q=shared&since=2000-01-01T00:00:00Z&streams=audit&limit=${limit}`);
+                    const c = await get(`/correlate?request_id=shared&limit=${limit}`);
+                    for (const r of [s, c]) {
+                        assert.equal(r.status, 200, r.text);
+                        assert.ok(!r.text.includes('tenant-b'), r.text);
+                    }
+                    const rows = s.body.matches.map((m) => m.row);
+                    assert.equal(s.body.counts.audit, rows.length);
+                    assert.deepEqual(c.body.totals.audit, null);
+                    assert.deepEqual(c.body.truncated.audit, null);
+                    if (limit === 20) assert.deepEqual([rows.length, c.body.audit.length], [3, 3]);
+                }
+            });
+        } finally {
+            for (const e of engines) await e.resetForTests();
+            await store.close();
+        }
+    });
+});

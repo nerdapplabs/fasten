@@ -432,7 +432,10 @@ describe('tenant scope', () => {
     test('/audit sees only its tenant and ignores ?tenant_id=', async () => {
         await serve(h, async (get) => {
             const r = await get('/audit?tenant_id=tenant-b', A);
-            assert.equal(r.body.total, 2);
+            // The test's audit store is the app's own, so its scoped total is
+            // null.
+            assert.equal(r.body.total, null);
+            assert.equal(r.body.rows.length, 2);
             assert.ok(r.body.rows.every((x) => x.tenant_id === 'tenant-a'));
         });
     });
@@ -441,9 +444,9 @@ describe('tenant scope', () => {
         await serve(h, async (get) => {
             const r = await get('/correlate?request_id=req-b', A);
             assert.deepEqual(r.body.counts, { audit: 0, api: 0, sys: 0 });
-            // The test's stream stores are the app's own, so their scoped
-            // totals are null.
-            assert.deepEqual(r.body.totals, { audit: 0, api: null, sys: null });
+            // The test's stores are the app's own, so their scoped totals
+            // are null.
+            assert.deepEqual(r.body.totals, { audit: null, api: null, sys: null });
             const own = await get('/correlate?request_id=req-a', A);
             assert.deepEqual(own.body.counts, { audit: 2, api: 1, sys: 1 });
         });
@@ -472,10 +475,12 @@ describe('tenant scope', () => {
         });
     });
 
-    test('the doctor counts its rows and hides the host tenant', async () => {
+    test('the doctor hides the host tenant and the count of a store of the app\'s own', async () => {
         await serve(h, async (get) => {
             const r = await get('/audit/doctor', A);
-            assert.equal(r.body.store.rows, 2);
+            // The test's audit store is the app's own, so a scoped caller
+            // does not get its count.
+            assert.equal(r.body.store.rows, null);
             assert.equal(r.body.init.tenant_id, null);
             assert.equal(r.body.chain.verified, true);
         });
@@ -706,7 +711,7 @@ describe('request order and methods', () => {
         });
         await serve(scoped, async (get) => {
             const a = await get('/audit?tenant_id=tenant-b&tenant_id=tenant-a&tenant_id=tenant-b');
-            assert.equal(a.body.total, 2);
+            assert.equal(a.body.rows.length, 2);
             assert.ok(a.body.rows.every((r) => r.tenant_id === 'tenant-a'));
             const c = await get('/correlate?request_id=req-a&request_id=req-b');
             assert.equal(c.body.request_id, 'req-b');
@@ -766,9 +771,10 @@ describe('the reader applies the tenant scope to every row it returns', () => {
         for (const r of (await ctx.api.query({ limit: 100 })).reverse()) await api.insert(r);
         const h = reader({ auth: 'none', engine: ctx.engine, streams: { sys, api }, tenantScope: () => 'tenant-a' });
         await serve(h, async (get) => {
+            // The audit store is the app's own, so its scoped total is null.
             const all = await get('/correlate?request_id=req-a');
-            assert.deepEqual(all.body.totals, { audit: 2, api: 1, sys: 1 });
-            assert.deepEqual(all.body.truncated, { audit: false, api: false, sys: false });
+            assert.deepEqual(all.body.totals, { audit: null, api: 1, sys: 1 });
+            assert.deepEqual(all.body.truncated, { audit: null, api: false, sys: false });
             // Two sys rows carry req-a, the newest without a tenant: the
             // tenant filter runs before the limit, so a limit of 1 fetches
             // the caller's own row.
@@ -776,7 +782,7 @@ describe('the reader applies the tenant scope to every row it returns', () => {
             assert.equal(one.body.counts.sys, 1);
             assert.equal(one.body.totals.sys, 1);
             assert.equal(one.body.truncated.sys, false);
-            assert.equal(one.body.truncated.audit, true);
+            assert.equal(one.body.counts.audit, 1);
             // The stream fields are the same for a request id with rows
             // only under another tenant as for one with no rows, at any
             // limit.
@@ -805,7 +811,7 @@ describe('a scoped doctor reports only the caller\'s data', () => {
                 assert.equal(r.transport, null);
                 assert.deepEqual(r.init, { service_id: null, node_id: null, tenant_id: null, failure_strategy: 'queue', worker_pid: null });
                 assert.equal(r.store.kind, null);
-                assert.equal(r.store.rows, 1);
+                assert.equal(r.store.rows, null);
                 assert.equal(r.store.reachable, true);
                 assert.equal(r.chain.verified, true);
             });

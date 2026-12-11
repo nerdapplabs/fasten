@@ -15,7 +15,7 @@ import { errorType } from "./audit_queue.js";
 import { canonicalTS } from "./canonical_ts.js";
 import { bigintReplacer, canonicalTimestamp, verifyChain } from "./chain.js";
 import { currentRequestID, defaultEngine } from "./index.js";
-import { countsByTenant } from "./store/core.js";
+import { auditCountsByTenant, countsByTenant } from "./store/core.js";
 
 const NOT_INITIALISED = "transport not initialised — call fasten.init() first";
 const NO_AUDIT_STORE = "audit store not initialised — call fasten.init() first";
@@ -381,9 +381,12 @@ export function reader(opts = {}) {
 	};
 
 	// The store's count of rows matching `filters`, or null when it has no
-	// count() or it fails: the rows are still worth returning.
-	async function countOrNull(store, filters) {
+	// count() or it fails, or under a scope it is not one of fasten's own,
+	// so its count may span every tenant: the rows are still worth
+	// returning.
+	async function countOrNull(store, filters, tenant) {
 		if (typeof store.count !== "function") return null;
+		if (tenant !== null && !auditCountsByTenant(store)) return null;
 		try {
 			return await store.count(filters);
 		} catch (err) {
@@ -546,23 +549,22 @@ export function reader(opts = {}) {
 				since,
 				until,
 			};
-			const rows = scope(
-				await s.query({
-					...filters,
-					limit,
-					offset,
-					afterSeq: after ?? 0,
-				}),
-				tenant,
-			);
-			const total = await countOrNull(s, filters);
-			// Rows are newest first, so next_after is the smallest seq.
+			const page = await s.query({
+				...filters,
+				limit,
+				offset,
+				afterSeq: after ?? 0,
+			});
+			const total = await countOrNull(s, filters, tenant);
+			// Rows are newest first, so next_after is the smallest seq. It
+			// comes from the store's page before the scope filter: a page of
+			// only other tenants' rows is empty but not the end.
 			return {
-				rows,
+				rows: scope(page, tenant),
 				total,
 				limit,
 				offset,
-				next_after: rows.length ? rows.at(-1).monotonic_seq : null,
+				next_after: page.length ? page.at(-1).monotonic_seq : null,
 				completeness,
 			};
 		};
@@ -584,7 +586,7 @@ export function reader(opts = {}) {
 					)
 				: [];
 			const auditTotal = s
-				? await countOrNull(s, { requestId: rid, tenantId: tenant })
+				? await countOrNull(s, { requestId: rid, tenantId: tenant }, tenant)
 				: null;
 			const counts = { audit: audit.length };
 			const totals = { audit: auditTotal };
@@ -768,9 +770,12 @@ export function reader(opts = {}) {
 			};
 			if (s && typeof s.count === "function") {
 				try {
-					storeBlock.rows = scoped
+					const n = scoped
 						? await s.count({ tenantId: tenant })
 						: await s.count();
+					// A store of the app's own may count every tenant's rows: it is
+					// probed, but a scoped caller does not get its number.
+					if (!scoped || auditCountsByTenant(s)) storeBlock.rows = n;
 					storeBlock.reachable = true;
 				} catch (err) {
 					storeBlock.last_error = checkFailed("store", err);

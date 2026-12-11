@@ -2,7 +2,9 @@ package fasten
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -405,6 +407,208 @@ func TestTenantScope_RingOnlyCorrelateTotalsCountTheCallersRows(t *testing.T) {
 	for _, s := range []string{"api", "sys"} {
 		if counts[s] != float64(1) || totals[s] != float64(2) {
 			t.Errorf("%s: counts %v totals %v", s, counts, totals)
+		}
+	}
+}
+
+// looseAudit is an audit store of the app's own that ignores TenantID.
+type looseAudit struct{ *SQLiteStore }
+
+func (l looseAudit) Query(ctx context.Context, f Filter) ([]Row, error) {
+	f.TenantID = ""
+	return l.SQLiteStore.Query(ctx, f)
+}
+
+func (l looseAudit) CountFiltered(ctx context.Context, f Filter) (int, error) {
+	f.TenantID = ""
+	return l.SQLiteStore.CountFiltered(ctx, f)
+}
+
+func (l looseAudit) Search(ctx context.Context, q, since, until, _ string, limit int) ([]Row, error) {
+	return l.SQLiteStore.Search(ctx, q, since, until, "", limit)
+}
+
+// initAuditShared stores 2 audit rows of tenant-a, then 3 of tenant-b, all
+// with request_id shared, in store.
+func initAuditShared(t *testing.T, store AuditRepository) {
+	t.Helper()
+	initAuditTenants(t, store, 2, 3)
+}
+
+// initAuditTenants stores na audit rows of tenant-a, then nb newer ones of
+// tenant-b, all with request_id shared and detail note shared, in store.
+func initAuditTenants(t *testing.T, store AuditRepository, na, nb int) {
+	t.Helper()
+	resetGlobals(t)
+	registerTestCodes(t)
+	for _, p := range []struct {
+		tenant string
+		n      int
+	}{{"tenant-a", na}, {"tenant-b", nb}} {
+		must(t, Init(Config{ServiceID: "svc", NodeID: "node", TenantID: p.tenant,
+			AuditStore: store, AuditStoreFailureStrategy: "raise"}))
+		for i := 0; i < p.n; i++ {
+			if _, err := Emit(WithRequestID(context.Background(), "shared"), "USER_CREATED",
+				Target("u"), Actor("op", "user"), WithDetail(map[string]any{"note": "shared"})); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	must(t, Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: store,
+		AuditStoreFailureStrategy: "raise", SearchEnabled: true}))
+}
+
+// walkAudit follows /audit next_after from the first page until it is null
+// and returns every row's seq, failing on any page that names tenant-b.
+func walkAudit(t *testing.T, h http.Handler, limit int) []int64 {
+	t.Helper()
+	var seqs []int64
+	path := "/audit?request_id=shared&limit=" + strconv.Itoa(limit)
+	for page := 0; page < 100; page++ {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if strings.Contains(rec.Body.String(), "tenant-b") {
+			t.Fatalf("limit %d page %d names tenant-b: %s", limit, page, rec.Body)
+		}
+		var body struct {
+			Rows []struct {
+				Seq int64 `json:"monotonic_seq"`
+			} `json:"rows"`
+			Total     *int   `json:"total"`
+			NextAfter *int64 `json:"next_after"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode: %v: %s", err, rec.Body)
+		}
+		if body.Total != nil {
+			t.Errorf("limit %d page %d total %d, want null", limit, page, *body.Total)
+		}
+		for _, r := range body.Rows {
+			seqs = append(seqs, r.Seq)
+		}
+		if body.NextAfter == nil {
+			return seqs
+		}
+		path = "/audit?request_id=shared&limit=" + strconv.Itoa(limit) + "&after=" + strconv.FormatInt(*body.NextAfter, 10)
+	}
+	t.Fatalf("limit %d: next_after never null", limit)
+	return nil
+}
+
+// A store of the app's own that ignores TenantID hands back pages of other
+// tenants' rows; the scoped reader drops them but keeps the cursor, so a
+// caller walking next_after gets each of its rows once, through empty pages.
+func TestTenantScope_AuditCursorWalksPastOtherTenantsPages(t *testing.T) {
+	initAuditTenants(t, looseAudit{fileSQLiteStore(t, filepath.Join(t.TempDir(), "a.db"), "audit_walk")}, 3, 10)
+	h := NewReader(WithoutAuth(), WithTenantScope(func(*http.Request) (string, bool) { return "tenant-a", true }))
+	for _, limit := range []int{1, 2, 5, 20} {
+		seqs := walkAudit(t, h, limit)
+		seen := map[int64]bool{}
+		for _, s := range seqs {
+			seen[s] = true
+		}
+		if len(seqs) != 3 || len(seen) != 3 {
+			t.Errorf("limit %d: rows %v, want tenant-a's 3 once each", limit, seqs)
+		}
+	}
+}
+
+// auditTotals reads /audit, /correlate and /audit/doctor for request_id
+// shared: the audit rows each returned, their tenants, and the totals.
+func auditTotals(t *testing.T, h http.Handler) (rows map[string]int, tenants map[string]bool, totals map[string]any) {
+	t.Helper()
+	rows, tenants, totals = map[string]int{}, map[string]bool{}, map[string]any{}
+	body, _ := getJSON(t, h, "/audit?request_id=shared&limit=10")
+	list, _ := body["rows"].([]any)
+	rows["audit"], totals["audit"] = len(list), body["total"]
+	for _, r := range list {
+		tid, _ := r.(map[string]any)["tenant_id"].(string)
+		tenants[tid] = true
+	}
+	if len(list) > 0 && body["next_after"] != list[len(list)-1].(map[string]any)["monotonic_seq"] {
+		t.Errorf("next_after %v is not the last row's seq", body["next_after"])
+	}
+	body, _ = getJSON(t, h, "/correlate?request_id=shared&limit=1")
+	list, _ = body["audit"].([]any)
+	rows["correlate"] = len(list)
+	totals["correlate"] = body["totals"].(map[string]any)["audit"]
+	totals["truncated"] = body["truncated"].(map[string]any)["audit"]
+	for _, r := range list {
+		tid, _ := r.(map[string]any)["tenant_id"].(string)
+		tenants[tid] = true
+	}
+	body, _ = getJSON(t, h, "/audit/doctor")
+	totals["doctor"] = body["store"].(map[string]any)["rows"]
+	return rows, tenants, totals
+}
+
+// An audit store of the app's own may count every tenant's rows, so under a
+// scope its rows are scoped here and the /audit, /correlate and doctor
+// totals are null. Unscoped totals are the store's counts.
+func TestTenantScope_AuditTotalsFromAnAppStoreAreNull(t *testing.T) {
+	initAuditShared(t, looseAudit{fileSQLiteStore(t, filepath.Join(t.TempDir(), "a.db"), "audit_loose")})
+	h := NewReader(WithoutAuth(), WithTenantScope(func(*http.Request) (string, bool) { return "tenant-a", true }))
+	rows, tenants, totals := auditTotals(t, h)
+	if rows["audit"] != 2 || len(tenants) != 1 || !tenants["tenant-a"] {
+		t.Errorf("scoped rows %v tenants %v", rows, tenants)
+	}
+	for k, v := range totals {
+		if v != nil {
+			t.Errorf("scoped %s %v, want null", k, v)
+		}
+	}
+	_, _, totals = auditTotals(t, NewReader(WithoutAuth()))
+	if totals["audit"] != float64(5) || totals["correlate"] != float64(5) || totals["doctor"] != float64(5) {
+		t.Errorf("unscoped totals %v", totals)
+	}
+}
+
+// fasten's own audit stores count by tenant, so the scoped totals are
+// exact.
+func TestTenantScope_AuditTotalsFromFastenStoresAreExact(t *testing.T) {
+	initAuditShared(t, fileSQLiteStore(t, filepath.Join(t.TempDir(), "a.db"), "audit_exact"))
+	h := NewReader(WithoutAuth(), WithTenantScope(func(*http.Request) (string, bool) { return "tenant-a", true }))
+	rows, tenants, totals := auditTotals(t, h)
+	if rows["audit"] != 2 || rows["correlate"] != 1 || len(tenants) != 1 || !tenants["tenant-a"] {
+		t.Errorf("scoped rows %v tenants %v", rows, tenants)
+	}
+	want := map[string]any{"audit": float64(2), "correlate": float64(2), "truncated": true, "doctor": float64(2)}
+	for k, v := range want {
+		if totals[k] != v {
+			t.Errorf("scoped %s %v, want %v", k, totals[k], v)
+		}
+	}
+}
+
+// A store of the app's own whose Search and Query ignore TenantID still
+// gives a scoped caller only its own audit rows on /search and /correlate.
+func TestTenantScope_SearchAndCorrelateFromALooseStoreAreScoped(t *testing.T) {
+	initAuditTenants(t, looseAudit{fileSQLiteStore(t, filepath.Join(t.TempDir(), "a.db"), "audit_search")}, 3, 10)
+	h := NewReader(WithoutAuth(), WithTenantScope(func(*http.Request) (string, bool) { return "tenant-a", true }))
+	for _, limit := range []int{1, 2, 5, 20} {
+		n := strconv.Itoa(limit)
+		for _, path := range []string{
+			"/search?q=shared&since=2000-01-01T00:00:00Z&streams=audit&limit=" + n,
+			"/correlate?request_id=shared&limit=" + n,
+		} {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+			if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "tenant-b") {
+				t.Fatalf("%s: %d %s", path, rec.Code, rec.Body)
+			}
+		}
+		search, _ := getJSON(t, h, "/search?q=shared&since=2000-01-01T00:00:00Z&streams=audit&limit="+n)
+		corr, _ := getJSON(t, h, "/correlate?request_id=shared&limit="+n)
+		matches, _ := search["matches"].([]any)
+		audit, _ := corr["audit"].([]any)
+		if got := search["counts"].(map[string]any)["audit"]; got != float64(len(matches)) {
+			t.Errorf("limit %d: search counts.audit %v, matches %d", limit, got, len(matches))
+		}
+		if corr["totals"].(map[string]any)["audit"] != nil || corr["truncated"].(map[string]any)["audit"] != nil {
+			t.Errorf("limit %d: correlate totals %v truncated %v", limit, corr["totals"], corr["truncated"])
+		}
+		if limit == 20 && (len(matches) != 3 || len(audit) != 3) {
+			t.Errorf("limit 20: search %d correlate %d rows, want 3 each", len(matches), len(audit))
 		}
 	}
 }

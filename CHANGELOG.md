@@ -182,6 +182,11 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   caller's rows. Under a scope, `/correlate` totals come from the ring and
   fasten's own stores only: with a `StreamStore` of your own, the api and
   sys totals and their `truncated` are null.
+- Rust: under a tenant scope the reader takes audit counts from fasten's
+  own stores only: with an `AuditStore` of your own, the scoped `/audit`
+  `total`, the `/correlate` audit total and its `truncated`, and the
+  `/audit/doctor` store `rows` are null. The scoped `/audit` `next_after`
+  pages on past a page that holds none of the caller's rows.
 - **Breaking:** Rust: api and sys rows stored before a table had
   `tenant_id` match no tenant scope until
   `upgrade_tenant_column()` runs on its `PostgresStreamStore` or
@@ -313,6 +318,12 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   ring and fasten's own stores only: with a stream store of your own, or
   one whose `countMatching` you override, the api and sys totals and their
   `truncated` are null.
+- JS: under a tenant scope the reader takes audit counts from fasten's own
+  stores only: with an audit store of your own, or one whose `count` you
+  override, the scoped `/audit` `total`, the `/correlate` audit total and
+  its `truncated`, and the `/audit/doctor` store `rows` are null. The
+  scoped `/audit` `next_after` pages on past a page that holds none of the
+  caller's rows.
 - **Breaking:** JS: api and sys rows stored before a table had
   `tenant_id` match no tenant scope until `upgradeTenantColumn()` runs on
   its `SqliteStreamStore` or `PostgresStreamStore`. Opening the table adds
@@ -405,6 +416,13 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   must match it. Under a scope, `/correlate` totals come from the ring
   and fasten's own stores only: with a repository of your own, the api and
   sys totals and their `truncated` are null.
+- Go: a reader with a tenant scope returns only the caller's audit rows,
+  even from an `AuditRepository` of your own that ignores `TenantID`, and
+  takes audit counts from fasten's own stores only: with a repository of
+  your own, the scoped `/audit` `total`, the `/correlate` audit total and
+  its `truncated`, and the `/audit/doctor` store `rows` are null. The
+  scoped `/audit` `next_after` pages on past a page that holds none of the
+  caller's rows.
 - **Breaking:** Go: api and sys rows stored before a table had
   `tenant_id` match no tenant scope until `UpgradeTenantColumn()` runs on
   its `StreamStore` or `PostgresStreamStore`. Opening the table adds the
@@ -483,6 +501,13 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   come from the ring and fasten's own stores only: with a store of your
   own, or one whose `count_matching` you override, the api and sys totals
   and their `truncated` are null.
+- Python: a router with a tenant scope returns only the caller's audit
+  rows, even from an audit store of your own that ignores `tenant_id`, and
+  takes audit counts from fasten's own stores only: with a store of your
+  own, or one whose `count` you override, the scoped `/audit` `total`, the
+  `/correlate` audit total and its `truncated`, and the `/audit/doctor`
+  store `rows` are null. The scoped `/audit` `next_after` pages on past a
+  page that holds none of the caller's rows.
 - **Breaking:** Python: api and sys rows stored before a table had
   `tenant_id` match no tenant scope until the table is upgraded. Opening
   the table adds the column, empty. To upgrade: first upgrade every writer

@@ -231,12 +231,21 @@ truncated. This is the per-response signal and is independent of the
 durability class (§6).
 
 Under a tenant scope the totals count the caller's rows only, and a reader
-takes them only from the ring and from fasten's own stream stores, which
-filter counts on the `tenant_id` column. For a stream store of the app's
-own, whose count may span every tenant, the scoped api and sys `totals`
-and their `truncated` are `null`, as for an audit store without a count,
-so they never disclose another tenant's count. Unscoped totals are the
-store's counts.
+takes them only from the ring and from fasten's own stream and audit
+stores, which filter counts on the `tenant_id` column. For a store of the
+app's own, whose count may span every tenant, the scoped `totals` and
+their `truncated` are `null`, as for an audit store without a count, so
+they never disclose another tenant's count. The same holds for the audit
+`total` of `/audit` and the store `rows` of `/audit/doctor`. Unscoped
+totals are the store's counts.
+
+Under a tenant scope a reader keeps only the caller's rows of what an
+audit store returns, as a store of the app's own may ignore `tenant_id`.
+The `/audit` cursor `next_after` is the `monotonic_seq` of the last row
+the store returned for the page, kept or not, and is `null` only when the
+store returned none. A page may hold none of the caller's rows and still
+not be the last, so a client follows `next_after` until it is `null` and
+sees each of its rows once.
 
 ### §4.3 Canonical UTC timestamp form (writer obligation)
 

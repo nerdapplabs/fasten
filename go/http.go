@@ -641,12 +641,15 @@ func (e *Engine) handleSearch(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			// Tenant scope pushed into the store (SQL WHERE tenant_id=?)
-			// when resolveTenant returned a scope; "" is single-tenant.
+			// when resolveTenant returned a scope, and applied to its rows
+			// too, for a store of the app's own that ignores it; "" is
+			// single-tenant.
 			rows, err := searcher.Search(r.Context(), qtext, since, until, tenant, limit)
 			if err != nil {
 				e.serverError(w, r, err)
 				return
 			}
+			rows = scopeAuditRows(rows, tenant)
 			counts["audit"] = len(rows)
 			for _, row := range rows {
 				ts := ""
@@ -726,6 +729,46 @@ type filterCounter interface {
 	CountFiltered(ctx context.Context, f Filter) (int, error)
 }
 
+// fastenAudit reports whether r is one of fasten's own audit stores, whose
+// counts honour TenantID. A repository of the app's own may not.
+func fastenAudit(r AuditRepository) bool {
+	switch r.(type) {
+	case *SQLiteStore, *PostgresStore:
+		return true
+	}
+	return false
+}
+
+// scopedAuditTotal is how many rows match f, or nil when that is unknown: the
+// store cannot count, or under a tenant scope it is not one of fasten's
+// own, so its count may span every tenant.
+func scopedAuditTotal(ctx context.Context, store AuditRepository, f Filter, scope string) *int {
+	counter, ok := store.(filterCounter)
+	if !ok || (scope != "" && !fastenAudit(store)) {
+		return nil
+	}
+	n, err := counter.CountFiltered(ctx, f)
+	if err != nil {
+		return nil
+	}
+	return &n
+}
+
+// scopeAuditRows keeps the rows of tenant scope, for an audit store of the
+// app's own that ignores the tenant filter. scope="" is single-tenant mode.
+func scopeAuditRows(rows []Row, scope string) []Row {
+	if scope == "" {
+		return rows
+	}
+	out := make([]Row, 0, len(rows))
+	for _, r := range rows {
+		if r.TenantID != nil && *r.TenantID == scope {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 // fastenStream reports whether r is one of fasten's own stream stores,
 // whose counts honour tenant_id. A repository of the app's own may not.
 func fastenStream(r StreamRepository) bool {
@@ -782,14 +825,10 @@ func (e *Engine) handleCorrelate(w http.ResponseWriter, r *http.Request) {
 			e.serverError(w, r, err)
 			return
 		}
-		for _, row := range rows {
+		for _, row := range scopeAuditRows(rows, tenant) {
 			audit = append(audit, rowToMap(row))
 		}
-		if counter, ok := store.(filterCounter); ok {
-			if n, err := counter.CountFiltered(r.Context(), Filter{RequestID: rid, TenantID: tenant}); err == nil {
-				auditTotal = &n
-			}
-		}
+		auditTotal = scopedAuditTotal(r.Context(), store, Filter{RequestID: rid, TenantID: tenant}, tenant)
 	}
 
 	api := []APIRow{}
@@ -918,26 +957,23 @@ func (e *Engine) handleAudit(w http.ResponseWriter, r *http.Request) {
 		e.serverError(w, r, err)
 		return
 	}
-	out := make([]map[string]any, 0, len(rows))
-	for _, row := range rows {
-		out = append(out, rowToMap(row))
-	}
 	// Both offset paging (total, limit, offset) and cursor paging
 	// (next_after, the smallest seq on this page, passed back as ?after=)
 	// are reported. total is null when it can't be counted, meaning "may
-	// have more"; len(rows) would be capped at limit.
-	var total *int
-	if counter, ok := store.(filterCounter); ok {
-		// CountFiltered ignores Limit, Offset and AfterSeq.
-		if n, cerr := counter.CountFiltered(r.Context(), f); cerr == nil {
-			total = &n
-		}
-	}
+	// have more"; len(rows) would be capped at limit. next_after comes from
+	// the store's page before the scope filter: a page of only other
+	// tenants' rows is empty but not the end.
 	var nextAfter *int64
 	if len(rows) > 0 {
 		v := rows[len(rows)-1].MonotonicSeq
 		nextAfter = &v
 	}
+	rows = scopeAuditRows(rows, tenant)
+	out := make([]map[string]any, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, rowToMap(row))
+	}
+	total := scopedAuditTotal(r.Context(), store, f, tenant)
 	writeJSON(w, map[string]any{
 		"rows":         out,
 		"total":        total,
@@ -1046,14 +1082,16 @@ func (e *Engine) handleAuditDoctor(w http.ResponseWriter, r *http.Request) {
 			}()
 			// tenant is "" without isolation, which CountFiltered reads as
 			// no filter.
-			// A store with only an unscoped Count still probes the store, but
-			// a scoped caller doesn't get its number.
+			// A store with only an unscoped Count, or a CountFiltered of the
+			// app's own, still probes the store, but a scoped caller doesn't
+			// get its number.
 			var count func() (int, error)
 			showRows := true
 			if c, ok := store.(interface {
 				CountFiltered(context.Context, Filter) (int, error)
 			}); ok {
 				count = func() (int, error) { return c.CountFiltered(r.Context(), Filter{TenantID: tenant}) }
+				showRows = tenant == "" || fastenAudit(store)
 			} else if c, ok := store.(interface {
 				Count(context.Context) (int, error)
 			}); ok {
