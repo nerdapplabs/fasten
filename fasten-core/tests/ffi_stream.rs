@@ -602,7 +602,7 @@ fn upgrade_fills_tenant_id_and_reports_it() {
         );
         exec(backend, &connstr, &format!("INSERT INTO {table} (seq, payload) VALUES (1, '{{\"tenant_id\": \"t1\"}}')"));
         let s = open(backend, &connstr, &table, None).unwrap();
-        assert_eq!(s.count(Some(r#"{"tenant_id": "t1"}"#)).unwrap_err().0, FastenErrorCode::ErrBadJson, "{backend}");
+        assert_eq!(s.count(Some(r#"{"tenant_id": "t1"}"#)).unwrap_err().0, FastenErrorCode::ErrTenantUpgradePending, "{backend}");
         assert_eq!(upgrade(backend, &connstr, &table).unwrap(), json!({"filled": 1, "skipped": 0, "index_built": true}), "{backend}");
         assert_eq!(s.count(Some(r#"{"tenant_id": "t1"}"#)).unwrap(), 1, "{backend}");
         let missing = uniq("upgrade_api");
