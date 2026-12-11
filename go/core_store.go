@@ -746,19 +746,23 @@ func (c *coreStream) insert(payload []byte) error {
 	})
 }
 
-// streamFilter is the stream filter JSON for eq and [since, until]. Keys
-// that are not indexed columns of stream are left out; match is false for
-// a status that is not an integer, which no row has.
-func streamFilter(stream Stream, eq map[string]string, since, until string) (f string, match bool) {
+// streamFilter is the stream filter JSON for eq and [since, until]. A key
+// with a value that is not a filterable column of stream is an error, as
+// in fasten-core; match is false for a status that is not an integer,
+// which no row has.
+func streamFilter(stream Stream, eq map[string]string, since, until string) (f string, match bool, err error) {
 	m := map[string]any{}
 	for k, v := range eq {
-		if v == "" || !slices.Contains(stream.indexedFields(), k) || k == "timestamp" {
+		if v == "" {
 			continue
+		}
+		if !slices.Contains(stream.indexedFields(), k) || k == "timestamp" {
+			return "", false, fmt.Errorf("fasten: the %s stream has no %s column to filter on", stream, k)
 		}
 		if k == "status" {
 			n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 32)
 			if err != nil {
-				return "", false
+				return "", false, nil
 			}
 			m[k] = n
 			continue
@@ -772,7 +776,7 @@ func streamFilter(stream Stream, eq map[string]string, since, until string) (f s
 		m["until"] = until
 	}
 	b, _ := json.Marshal(m)
-	return string(b), true
+	return string(b), true, nil
 }
 
 func payloads(text string) ([]map[string]any, error) {
@@ -789,7 +793,10 @@ func (c *coreStream) query(limit int, eq map[string]string, since, until string)
 		return nil, err
 	}
 	defer c.mu.RUnlock()
-	f, match := streamFilter(c.stream, eq, since, until)
+	f, match, err := streamFilter(c.stream, eq, since, until)
+	if err != nil {
+		return nil, err
+	}
 	if !match || limit <= 0 {
 		return []map[string]any{}, nil
 	}
@@ -811,9 +818,9 @@ func (c *coreStream) count(eq map[string]string, since, until string) (int64, er
 		return 0, err
 	}
 	defer c.mu.RUnlock()
-	f, match := streamFilter(c.stream, eq, since, until)
-	if !match {
-		return 0, nil
+	f, match, err := streamFilter(c.stream, eq, since, until)
+	if err != nil || !match {
+		return 0, err
 	}
 	var cs cstrings
 	defer cs.free()

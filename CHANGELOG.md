@@ -343,7 +343,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - **Breaking:** Go: `NewStreamStore`, `OpenStreamStore` and
   `NewPostgresStreamStore` take the `Stream` the store holds, `StreamAPI` or
   `StreamSys`, after the table name. A sys table has no `method`, `path` or
-  `status` columns, and a sys store leaves those filter keys out.
+  `status` columns, and a query or count filtering on one, or on any key
+  that is not a column of the store's stream, returns an error.
 - Go: a reader with a tenant scope filters api and sys reads on the
   `tenant_id` column before the limit, so another tenant's newer rows do
   not crowd out the caller's, and `/correlate` totals count the caller's

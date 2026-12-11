@@ -215,7 +215,7 @@ func TestParseStreamDSN_ErrorQuotesNoPartOfTheDSN(t *testing.T) {
 }
 
 // A sys store's table has no method, path or status, and a filter on one
-// is left out, as for any key that is not one of the stream's columns.
+// is an error, as for any key that is not one of the stream's columns.
 func TestStreamStore_SysTableHasNoAPIColumns(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "s.db")
 	s := fileStreamStore(t, path, "syslog")
@@ -228,9 +228,20 @@ func TestStreamStore_SysTableHasNoAPIColumns(t *testing.T) {
 	if want := "seq,request_id,timestamp,level,service_id,event,tenant_id,payload"; strings.Join(cols, ",") != want {
 		t.Fatalf("columns %v, want %s", cols, want)
 	}
-	got, err := s.Query(10, map[string]string{"status": "404"}, "", "")
+	got, err := s.Query(10, nil, "", "")
 	must(t, err)
 	if len(got) != 1 || got[0]["method"] != "GET" {
 		t.Fatalf("rows %v", got)
+	}
+	for _, k := range []string{"status", "method", "timestamp", "nope"} {
+		if _, err := s.Query(10, map[string]string{k: "404"}, "", ""); err == nil || !strings.Contains(err.Error(), "no "+k+" column") {
+			t.Errorf("Query on %s: %v", k, err)
+		}
+		if _, err := s.CountMatching(map[string]string{k: "404"}, "", ""); err == nil {
+			t.Errorf("CountMatching on %s: no error", k)
+		}
+	}
+	if n, err := s.CountMatching(map[string]string{"status": ""}, "", ""); err != nil || n != 1 {
+		t.Errorf("an empty value is no filter: %d, %v", n, err)
 	}
 }

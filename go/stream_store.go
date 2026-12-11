@@ -187,8 +187,9 @@ func (s *streamStore) WriteFailures() int64 { return s.writeFailures.Load() }
 func (s *streamStore) Degraded() bool { return s.writeFailures.Load() > 0 }
 
 // Query returns up to limit rows (none for limit <= 0) newest-first: each
-// key of eq that is an indexed field of the store's stream must equal its
-// value ("" is no filter), within [since, until].
+// key of eq must equal its value ("" is no filter), within [since, until].
+// A key that is not an indexed field of the store's stream, or is
+// timestamp, is an error.
 func (s *streamStore) Query(limit int, eq map[string]string, since, until string) ([]map[string]any, error) {
 	return s.c.query(limit, eq, since, until)
 }
