@@ -2244,7 +2244,8 @@ public:
         throw std::runtime_error(std::string("fasten ") + kind_ + " insert: " + msg);
     }
 
-    /// An AuditSink that calls insert(). The store must outlive it. Set as
+    /// An AuditSink that calls insert(). The store must outlive it and any
+    /// reader server, whose routes read the audit sink's store. Set as
     /// the audit sink, the queue hands rows to the store inside fasten-core
     /// and writes each sealed row as a second audit line.
     AuditSink sink() {
@@ -2348,6 +2349,8 @@ private:
 
 }  // namespace detail_
 
+// A SqliteStore or PostgresStore set here through its sink() is also the
+// store the reader routes read, so it must outlive the reader server too.
 inline void set_audit_sink(AuditSink sink) {
     auto& g = detail_::globals();
     std::lock_guard<std::mutex> lk(g.sink_mu);

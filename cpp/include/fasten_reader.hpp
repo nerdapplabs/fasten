@@ -14,9 +14,11 @@
  * For Simple-Web-Server: include fasten_reader_simplehttp.hpp instead.
  * For Crow / Drogon / Pistache / custom server: call handle_* directly.
  *
- * /audit reads the audit store set with set_audit_sink(store.sink()) for a
- * SqliteStore or PostgresStore. For a store of your own, set a query
- * callback, which /audit and /correlate read instead:
+ * The routes read the audit store set with set_audit_sink(store.sink()) for
+ * a SqliteStore or PostgresStore, which must outlive the reader server. For
+ * a store of your own, set a query callback, which /audit and /correlate
+ * read instead; /search, /topology and the doctor still read the sink's
+ * store:
  *   fasten::reader::set_audit_query([](auto rid, auto code, auto dom, int lim) {
  *       return my_store.query(rid, code, dom, lim);
  *   });
@@ -56,7 +58,8 @@ struct Response {
     std::string body;          // always JSON; Content-Type: application/json
 };
 
-// Audit store query used by handle_audit(). An empty filter matches all.
+// Audit store query used by handle_audit() and handle_correlate(). An
+// empty filter matches all.
 using AuditQueryFn = std::function<
     std::vector<fasten::Row>(
         const std::string& request_id,
@@ -73,16 +76,17 @@ using ScopedAuditQueryFn = std::function<
         const std::string& tenant_id,
         int                limit)>;
 
-// Set once at startup. Without one, /audit reads the SqliteStore or
-// PostgresStore set as the audit sink, and with neither returns no rows and
-// a "warning".
+// Set once at startup. Without one, /audit and /correlate read the
+// SqliteStore or PostgresStore set as the audit sink, and with neither /audit
+// returns no rows and a "warning".
 inline void set_audit_query(AuditQueryFn fn);
 inline void set_scoped_audit_query(ScopedAuditQueryFn fn);
 
 // Make the handlers without a tenant answer 401.
 inline void enforce_tenant_isolation(bool on = true);
 
-// Safe to call from several threads once set_audit_query() has run.
+// Set the query callbacks and isolation before serving; the handlers are
+// then safe to call from several threads.
 // Params (limit defaults to 100, clamped to 1..1000):
 //   /sys:   level, request_id, limit
 //   /api:   method, path, request_id, limit
@@ -93,14 +97,16 @@ inline void enforce_tenant_isolation(bool on = true);
 //   the in-process rings; totals.audit is null when the audit rows come
 //   from a query callback, which cannot count.
 // /search: q, since (both required), until, streams (audit, api, sys;
-//   default sys), limit (1..200, default 50). Needs Config::search_enabled.
+//   default sys), limit (1..200, default 50). Needs Config::search_enabled
+//   or FASTEN_SEARCH_ENABLED.
 //   Audit matches come from the store set as the audit sink; api and sys
 //   have no store in C++, so each gets an entry in "errors".
 // /sys?q= answers as /search does for sys; /api refuses q= with a 400.
 // /topology: since, until (RFC 3339). Sources from the store set as the
 //   audit sink.
 // /audit/doctor: audit pipeline health (store, queue, rings, init, and a
-//   verify of this node's latest 50 rows in the store set as the audit sink).
+//   verify of this node's latest 50 rows by seq in the store set as the
+//   audit sink; skipped before init(), which sets the node id).
 
 inline Response handle_sys      (const Params& p);
 inline Response handle_api      (const Params& p);
@@ -433,7 +439,7 @@ inline std::string search_guard(const std::string& q, const std::string& since) 
         auto& g = fasten::detail_::globals();
         std::lock_guard<std::mutex> lk(g.cfg_mu);
         if (!g.search_enabled) {
-            return "search disabled: set search.enabled (FASTEN_SEARCH_ENABLED=true) "
+            return "search disabled: set Config::search_enabled or FASTEN_SEARCH_ENABLED "
                    "to enable free-text q=";
         }
     }
@@ -488,7 +494,7 @@ inline Response sys_rows(const Params& p, const std::string* tenant) {
 inline Response api_rows(const Params& p, const std::string* tenant) {
     if (p.count("q")) {
         return error_response(400, "free-text q= not accepted on /api; use /search?streams=api "
-                                   "(or /logs/sys?q= for syslog only)");
+                                   "(or /sys?q= for syslog only)");
     }
     auto meth  = param(p, "method");
     auto path  = param(p, "path");
@@ -706,7 +712,7 @@ inline Response search_rows(const Params& p, const std::string* tenant) {
         if (!store) {
             add(counts, "audit", "0");
             add(errors, "audit", foreign_sink() ? fasten::detail_::json_str(kForeignSink)
-                                                : "\"requires an audit store with a Search method\"");
+                                                : "\"requires a SqliteStore or PostgresStore sink() as the audit sink\"");
         } else {
             std::string query = "{\"q\":" + fasten::detail_::json_str(q) +
                                 ",\"since\":" + fasten::detail_::json_str(since) +
@@ -823,7 +829,7 @@ inline long worker_pid() {
 }
 
 // Audit pipeline health: the store (reachable, row count), the queue, the
-// rings, init settings, and a verify of this node's latest 50 rows. A
+// rings, init settings, and a verify of this node's latest 50 rows by seq. A
 // scoped caller gets its own row count, no host tenant_id, and a chain
 // verdict without the row a break is on. Store errors go to the service
 // log, not the response.

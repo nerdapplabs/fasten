@@ -131,6 +131,8 @@ inline AuthFn no_auth() {
 // `auth` decides each request; a request it refuses gets 401. It is
 // required: an empty function throws std::invalid_argument (see no_auth()).
 // With `tenant`, each request is scoped to the tenant it returns.
+// A throw from `auth`, `tenant` or a handler answers 500
+// {"error":"internal error"} and is logged as reader_query_failed.
 // Call this before server.start().
 inline void mount(HttpServer& server,
                   const std::string& prefix,
@@ -152,8 +154,8 @@ inline void mount(HttpServer& server,
     // One warning for the routes of this mount, when they take no_auth().
     std::shared_ptr<std::atomic<bool>> warned;
     if (auth.target<detail_::NoAuth>()) warned = std::make_shared<std::atomic<bool>>(false);
-    // A throw from auth, tenant, the query parsing or the handler answers
-    // 500 and is logged, rather than escaping into the server.
+    // A throw must not reach Simple-Web-Server, which sends no response
+    // for it.
     auto handler = [auth, tenant, warned, &prefix](const std::string& name, Unscoped unscoped,
                                                     Scoped scoped) {
         const std::string path = prefix + name;

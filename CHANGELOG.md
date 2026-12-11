@@ -1031,6 +1031,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - C++: `init()` logs `audit_chain_unavailable` (error) when no audit sink
   is set, or a sink from `set_audit_sink()` that is not a bundled store's,
   since those rows are not sealed.
+
+### Added: the C++ reader serves every reader route
+
 - C++: the reader serves `/correlate` (`handle_correlate`): the audit, api
   and sys rows of one `request_id` with `counts`, `totals`, `truncated` and
   `completeness`, as the other readers do. `/audit` reads the `SqliteStore`
@@ -1045,7 +1048,17 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   services and tenants writing to the store set as the audit sink.
 - C++: the reader serves `/audit/doctor` (`handle_audit_doctor`): the
   audit store's reachability and row count, the queue, the rings, the init
-  settings and a verify of this node's latest 50 rows.
+  settings and a verify of this node's latest 50 rows by seq. A query
+  callback reports `reachable: null`, and before `init()` the chain check
+  is skipped (`no node id to check`).
+- C++: when the audit sink is not a `SqliteStore` or `PostgresStore`
+  `sink()` (a sink of your own, a wrapper, or `set_allocating_audit_sink()`),
+  `/audit`, `/search`, `/topology` and the doctor say the reader routes
+  cannot read it.
+- C++: a store error answers 500 `{"error":"internal error"}` and logs
+  `reader_query_failed` with the fasten-core call and its `rc`, never the
+  store's message. On the Simple-Web-Server adapter, a throw from the auth
+  function, the tenant function or a handler answers the same 500.
 
 ### Changed: Swift builds its rows and checks its catalog through fasten-core
 

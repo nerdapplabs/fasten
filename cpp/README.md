@@ -292,24 +292,38 @@ another SDK is left alone and counted on the sys stream.
 
 `fasten::reader::simplehttp::start()` and `mount()` serve these routes under
 the prefix, each through a `fasten::reader::handle_*` function that any
-other server can call. Responses are JSON; a bad parameter answers 400 or
-422 with `{"error": "..."}`.
+other server can call. Responses are JSON, `{"error": "..."}` on a 4xx or
+5xx.
 
-| Route | Handler | Serves |
-|---|---|---|
-| `/sys` | `handle_sys` | sys rows from the ring (`level`, `request_id`, `limit`) |
-| `/api` | `handle_api` | api rows from the ring (`method`, `path`, `request_id`, `limit`) |
-| `/audit` | `handle_audit` | audit rows (`request_id`, `code`, `domain`, `limit`) |
-| `/audit/doctor` | `handle_audit_doctor` | audit store, queue, rings, init settings, and a verify of this node's latest 50 rows |
-| `/correlate` | `handle_correlate` | the audit, api and sys rows of one `request_id`, with `counts`, `totals` and `truncated` |
-| `/search` | `handle_search` | free-text search (`q`, `since`, `until`, `streams`, `limit`) |
-| `/topology` | `handle_topology` | the nodes, services and tenants writing audit rows (`since`, `until`) |
+| Route | Handler | Serves | Errors |
+|---|---|---|---|
+| `/sys` | `handle_sys` | sys rows from the ring (`level`, `request_id`, `limit`) | with `q=`: 400 beside a structured filter, 422 for a bad `limit`, `since` or `until` |
+| `/api` | `handle_api` | api rows from the ring (`method`, `path`, `request_id`, `limit`) | 400 for `q=` |
+| `/audit` | `handle_audit` | audit rows (`request_id`, `code`, `domain`, `limit`) | 500 when the store or callback fails |
+| `/audit/doctor` | `handle_audit_doctor` | audit store, queue, rings, init settings, and a verify of this node's latest 50 rows by seq | none: a failed check is reported in the body |
+| `/correlate` | `handle_correlate` | the audit, api and sys rows of one `request_id`, with `counts`, `totals` and `truncated` | 400 without `request_id`, 422 for a bad `limit`, 500 when the store or callback fails |
+| `/search` | `handle_search` | free-text search (`q`, `since`, `until`, `streams`, `limit`) | 400 for an unknown stream, 422 for a bad `limit`, `since` or `until`, 500 when the store fails |
+| `/topology` | `handle_topology` | the nodes, services and tenants writing audit rows (`since`, `until`) | 422 for a bad `since` or `until`, 500 when the store fails |
 
-Audit rows come from the query callback set with `set_audit_query()` or
-`set_scoped_audit_query()`, else from the `SqliteStore` or `PostgresStore`
-set as the audit sink. `/search`, `/topology`, `/audit/doctor`'s count and
-chain check, and `/correlate`'s audit total read that store; a query
-callback has none of them. C++ keeps api and sys rows in memory only (the
+`limit` on `/sys`, `/api` and `/audit` is clamped to 1..1000 rather than
+refused. `/search` without `q=` or `since=`, or with search off, and
+`/topology` with no store answer 200 with an `"error"` member. Every route
+answers 401 when the auth function refuses the caller or the tenant is
+empty. On the Simple-Web-Server adapter a throw from the auth function, the
+tenant function or a handler answers 500 `{"error":"internal error"}` and is
+logged as `reader_query_failed`, as a store error is: with the fasten-core
+call and its `rc`, never the store's message.
+
+`/audit` and `/correlate` read the query callback set with
+`set_audit_query()` or `set_scoped_audit_query()`, else the `SqliteStore` or
+`PostgresStore` set as the audit sink. `/search`, `/topology` and the
+doctor read that store even when a callback is set, and `/correlate`'s audit
+total comes from it only when no callback is set; a callback cannot be
+counted, searched or probed, so the doctor reports it as `reachable: null`.
+When the audit sink is a sink of your own, a wrapper around a store's
+`sink()`, or one from `set_allocating_audit_sink()`, the routes that read the
+store say they cannot read it. The store must outlive the reader server, as
+it must outlive the sink. C++ keeps api and sys rows in memory only (the
 rings behind `query_api()` and `query_syslog()`), so their `completeness` is
 `"ring"`, `/correlate` reads them from the rings, and `/search` lists them in
 `errors`, as the other readers do for a stream with no store. `/search` and
@@ -367,8 +381,9 @@ ctest suites: `pii_in_detail_smoke`, `queue_row_columns_smoke`,
 `redact_substring_smoke`, `redact_env_keys_smoke`,
 `redact_invalid_utf8_smoke`, `redact_conformance_smoke`,
 `shim_spdlog_smoke`, `shim_glog_smoke`, and, when their dependencies are
-found, `sqlite_store_smoke`, `pii_redaction_smoke`, `postgres_store_smoke`,
-`codes_yaml_smoke` and `shim_boost_log_smoke`.
+found, `sqlite_store_smoke`, `pii_redaction_smoke`,
+`reader_store_errors_smoke`, `postgres_store_smoke`, `codes_yaml_smoke`
+and `shim_boost_log_smoke`.
 
 ## Docs and design
 
