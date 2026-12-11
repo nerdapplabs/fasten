@@ -17,15 +17,21 @@ Without auth, on a trusted network only:
 
     app.include_router(router(dependencies=[]), prefix="/api/v1/logs")
 
+A router mounted with ``dependencies=[]`` writes a ``reader_no_auth_exposed``
+warning to the sys stream and stderr the first time it serves a request on
+a non-loopback address (the ASGI ``server`` address), naming the address.
+
 The store and transport come from the default Engine at request time unless
 ``store=`` or ``transport=`` is passed. The router has no auth of its own.
 """
 from __future__ import annotations
 
 import dataclasses
+import ipaddress
 import os
+import threading
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
 from .. import audit_store as _active_audit_store
 from .. import persisted_streams as _active_persisted_streams
@@ -42,6 +48,53 @@ except ImportError:  # pragma: no cover  fastapi missing; router() raises anyway
 from .. import transport as _active_transport
 
 _UNSET: Any = object()
+
+
+def _served_on(scope: Mapping[str, Any]) -> tuple[str, bool]:
+    """The address an ASGI request was served on (``scope["server"]``) and
+    whether it is not loopback. ASGI servers give the socket's address; a
+    host name (a test client's placeholder), a Unix socket or no address is
+    not judged."""
+    server = scope.get("server")
+    if not server or len(server) < 2 or server[1] is None:
+        return "", False
+    host, port = str(server[0]), server[1]
+    addr = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return addr, False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return addr, not ip.is_loopback
+
+
+def _warn_no_auth_exposed() -> Any:
+    """A dependency that writes reader_no_auth_exposed once, on the first
+    request a router mounted with ``dependencies=[]`` serves on a
+    non-loopback address."""
+    lock = threading.Lock()
+    warned = False
+
+    def check(request: Request) -> None:
+        nonlocal warned
+        if warned:
+            return
+        addr, exposed = _served_on(request.scope)
+        if not exposed:
+            return
+        with lock:
+            if warned:
+                return
+            warned = True
+        from ..emitter import _default as _default_engine
+        _default_engine._drainer_sys_log("warn", "reader_no_auth_exposed", {
+            "addr": addr,
+            "reason": "the router was mounted with dependencies=[] and serves a non-loopback "
+                      "address; any caller that reaches it reads the audit trail",
+        })
+
+    return check
 
 
 def router(
@@ -82,7 +135,7 @@ def router(
             reader can't ship without tenant enforcement.
     """
     try:
-        from fastapi import APIRouter, HTTPException, Query
+        from fastapi import APIRouter, Depends, HTTPException, Query
     except ImportError as e:
         raise RuntimeError(
             "fasten.reader.router() requires fastapi; install fasten-sdk[fastapi]"
@@ -114,7 +167,7 @@ def router(
             "single-tenant deployment."
         )
 
-    r = APIRouter(dependencies=dependencies or [])
+    r = APIRouter(dependencies=list(dependencies) or [Depends(_warn_no_auth_exposed())])
 
     def _resolve_tenant(request: "Request") -> Optional[str]:
         """Return the tenant scope for this request, or raise 401 when a
