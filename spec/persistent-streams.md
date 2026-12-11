@@ -204,12 +204,13 @@ truncated. This is the per-response signal and is independent of the
 durability class (§6).
 
 Under a tenant scope the totals count the caller's rows only, and a reader
-takes them only from the ring and from fasten's own stream stores, which
-filter counts on the `tenant_id` column. For a stream store of the app's
-own, whose count may span every tenant, the scoped api and sys `totals`
-and their `truncated` are `null`, as for an audit store without a count,
-so they never disclose another tenant's count. Unscoped totals are the
-store's counts.
+takes them only from the ring and from fasten's own stream and audit
+stores, which filter counts on the `tenant_id` column. For a store of the
+app's own, whose count may span every tenant, the scoped `totals` and
+their `truncated` are `null`, as for an audit store without a count, so
+they never disclose another tenant's count. The same holds for the audit
+`total` of `/audit` and the store `rows` of `/audit/doctor`. Unscoped
+totals are the store's counts.
 
 ### §4.3 Canonical UTC timestamp form (writer obligation)
 
