@@ -172,6 +172,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   caller's rows. Under a scope, `/correlate` totals come from the ring and
   fasten's own stores only: with a `StreamStore` of your own, the api and
   sys totals and their `truncated` are null.
+- Rust: under a tenant scope the reader takes audit counts from fasten's
+  own stores only: with an `AuditStore` of your own, the scoped `/audit`
+  `total`, the `/correlate` audit total and its `truncated`, and the
+  `/audit/doctor` store `rows` are null.
 
 ### Changed: Swift redaction, codes and queue run in fasten-core
 
