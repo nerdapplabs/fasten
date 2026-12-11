@@ -345,11 +345,14 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `StreamSys`, after the table name. A sys table has no `method`, `path` or
   `status` columns, and a query or count filtering on one, or on any key
   that is not a column of the store's stream, returns an error.
-- Go: a reader with a tenant scope filters api and sys reads on the
-  `tenant_id` column before the limit, so another tenant's newer rows do
-  not crowd out the caller's, and `/correlate` totals count the caller's
-  rows.
-  `StreamQuery` has `TenantID`.
+- **Breaking:** Go: a reader with a tenant scope filters api and sys reads
+  on the `tenant_id` column before the limit, so another tenant's newer
+  rows do not crowd out the caller's, and `/correlate` totals count the
+  caller's rows. `StreamQuery` has `TenantID`, which the reader passes to
+  a `StreamRepository` as the `tenant_id` key; a repository of your own
+  must match it. For one that ignores it, which the reader finds by
+  counting a tenant no row has, `/correlate` totals are the caller's rows
+  in the response, never another tenant's count.
 - Go: `Meta` has `DeclaredUnused`, the catalog's `declared_unused`, as
   in Python and JS.
 

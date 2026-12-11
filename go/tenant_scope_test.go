@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -298,6 +299,87 @@ func TestTenantScope_StreamReadsFilterBeforeTheLimit(t *testing.T) {
 		rows := body[s].([]any)
 		if len(rows) != 1 || rows[0].(map[string]any)["tenant_id"] != "tenant-a" {
 			t.Fatalf("%s: %v", s, body[s])
+		}
+	}
+}
+
+// looseRepo is a stream store of the app's own that ignores tenant_id.
+type looseRepo struct{ StreamRepository }
+
+func withoutTenant(eq map[string]string) map[string]string {
+	out := map[string]string{}
+	for k, v := range eq {
+		if k != "tenant_id" {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func (l looseRepo) Query(limit int, eq map[string]string, since, until string) ([]map[string]any, error) {
+	return l.StreamRepository.Query(limit, withoutTenant(eq), since, until)
+}
+
+func (l looseRepo) CountMatching(eq map[string]string, since, until string) (int, error) {
+	return l.StreamRepository.CountMatching(withoutTenant(eq), since, until)
+}
+
+// pushShared pushes a api and sys rows of tenant-a, then b of tenant-b,
+// all with request_id shared.
+func pushShared(tr *Transport, a, b int) {
+	for _, p := range []struct {
+		tenant string
+		n      int
+	}{{"tenant-a", a}, {"tenant-b", b}} {
+		for i := 0; i < p.n; i++ {
+			tr.PushSyslog(SyslogRow{"event": "e", "tenant_id": p.tenant, "request_id": "shared"})
+			tr.PushAPI(APIRow{"method": "GET", "path": "/", "tenant_id": p.tenant, "request_id": "shared"})
+		}
+	}
+}
+
+func correlateCounts(t *testing.T, h http.Handler, limit int) (counts, totals map[string]any) {
+	t.Helper()
+	body, code := getJSON(t, h, "/correlate?request_id=shared&limit="+strconv.Itoa(limit))
+	if code != http.StatusOK {
+		t.Fatalf("limit %d: %d %v", limit, code, body)
+	}
+	return body["counts"].(map[string]any), body["totals"].(map[string]any)
+}
+
+// A store that ignores tenant_id counts every tenant's rows; the scoped
+// /correlate totals are the caller's rows it returned, never that count.
+func TestTenantScope_CorrelateTotalsFromALooseStoreDoNotLeak(t *testing.T) {
+	resetGlobals(t)
+	must(t, Init(Config{ServiceID: "svc", NodeID: "node",
+		APIStore:    looseRepo{newStreamStore(t, "api_loose")},
+		SyslogStore: looseRepo{newStreamStore(t, "sys_loose")}}))
+	pushShared(GetTransport(), 2, 3)
+	h := NewReader(WithoutAuth(), WithTenantScope(func(*http.Request) (string, bool) { return "tenant-a", true }))
+	for _, c := range []struct{ limit, kept int }{{1, 0}, {4, 1}, {10, 2}} {
+		counts, totals := correlateCounts(t, h, c.limit)
+		for _, s := range []string{"api", "sys"} {
+			if counts[s] != float64(c.kept) || totals[s] != float64(c.kept) {
+				t.Errorf("limit %d %s: counts %v totals %v", c.limit, s, counts, totals)
+			}
+		}
+	}
+	if _, totals := correlateCounts(t, NewReader(WithoutAuth()), 1); totals["api"] != float64(5) {
+		t.Errorf("unscoped totals %v", totals)
+	}
+}
+
+// With no store, the ring applies the tenant filter, so the scoped totals
+// count the caller's rows past the limit.
+func TestTenantScope_RingOnlyCorrelateTotalsCountTheCallersRows(t *testing.T) {
+	resetGlobals(t)
+	must(t, Init(Config{ServiceID: "svc", NodeID: "node"}))
+	pushShared(GetTransport(), 2, 3)
+	h := NewReader(WithoutAuth(), WithTenantScope(func(*http.Request) (string, bool) { return "tenant-a", true }))
+	counts, totals := correlateCounts(t, h, 1)
+	for _, s := range []string{"api", "sys"} {
+		if counts[s] != float64(1) || totals[s] != float64(2) {
+			t.Errorf("%s: counts %v totals %v", s, counts, totals)
 		}
 	}
 }

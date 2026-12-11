@@ -694,6 +694,29 @@ type filterCounter interface {
 	CountFiltered(ctx context.Context, f Filter) (int, error)
 }
 
+// noTenant is a tenant id no row has, to find a stream store that ignores
+// the tenant filter. Were a real tenant to have it, its totals would only
+// stop at the limit.
+const noTenant = "fasten.no-such-tenant"
+
+// scopedTotal is how many rows matching q the caller may see. A store that
+// counts a row for a tenant no row has ignores the tenant filter, so its
+// counts span every tenant: the total is then the kept rows scoped here,
+// which never tells the caller of another tenant's rows but does not show
+// rows past the limit.
+func scopedTotal(count func(StreamQuery) (int, error), q StreamQuery, kept int) (int, error) {
+	if q.TenantID == "" {
+		return count(q)
+	}
+	probe := q
+	probe.TenantID = noTenant
+	if n, err := count(probe); err != nil || n > 0 {
+		return kept, err
+	}
+	n, err := count(q)
+	return max(n, kept), err
+}
+
 // handleCorrelate returns the audit, api and sys rows for one request_id,
 // using the same queries as the per-stream endpoints. counts is what this
 // response holds and totals is what the source holds, so counts < totals
@@ -752,11 +775,11 @@ func (e *Engine) handleCorrelate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		sys = scopeSyslogRows(s, tenant)
-		if apiTotal, err = e.xport.Load().CountAPI(scoped); err != nil {
+		if apiTotal, err = scopedTotal(e.xport.Load().CountAPI, scoped, len(api)); err != nil {
 			e.serverError(w, r, err)
 			return
 		}
-		if sysTotal, err = e.xport.Load().CountSyslog(scoped); err != nil {
+		if sysTotal, err = scopedTotal(e.xport.Load().CountSyslog, scoped, len(sys)); err != nil {
 			e.serverError(w, r, err)
 			return
 		}
