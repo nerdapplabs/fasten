@@ -354,6 +354,18 @@ void doctor() {
     r = get(scoped, "/audit/doctor", {}, "k", "tenant-b");
     assert(has(r.body, "\"first_break_at\":null,\"reason\":\"chain break in this node's recent rows\""));
 
+    // A query callback cannot be probed, so whether it reaches its store is
+    // unknown.
+    fasten::detail_::globals().reset_for_tests();
+    fasten::reader::set_audit_query([](const std::string&, const std::string&,
+                                       const std::string&, int) {
+        return std::vector<fasten::Row>{};
+    });
+    r = get(server, "/audit/doctor", {});
+    assert(has(r.body, "\"store\":{\"kind\":\"audit_query\",\"reachable\":null,\"rows\":null,"
+                       "\"last_insert_at\":null,\"last_error\":null,"
+                       "\"reason\":\"an audit query callback cannot be probed\"}"));
+
     fasten::detail_::globals().reset_for_tests();
     std::cout << "doctor: PASS\n";
 }

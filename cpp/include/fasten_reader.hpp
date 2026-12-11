@@ -841,9 +841,9 @@ inline Response doctor(const std::string* tenant) {
             last_error = json_str(doctor_error("store", e));
         }
     } else if (callback) {
-        // A query callback has no count, so only its presence is known.
         kind = "\"audit_query\"";
-        reachable = "true";
+        reachable = "null";
+        why = "an audit query callback cannot be probed";
     } else if (foreign) {
         reachable = "null";
         why = kForeignSink;
