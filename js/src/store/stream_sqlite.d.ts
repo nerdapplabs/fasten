@@ -4,6 +4,16 @@ import type { StreamFilter, StreamRow, StreamStore } from "../index.js";
 export { CoreError } from "./sqlite.js";
 
 /**
+ * The store refusing a tenant-scoped read of `table` before the table's
+ * tenant upgrade has finished, as rows it has not filled would be missed.
+ * The reader answers it with a 503.
+ */
+export class TenantUpgradePendingError extends Error {
+	constructor(table: string);
+	readonly table: string;
+}
+
+/**
  * Store for the api or sys stream on SQLite: fasten-core's, through the
  * native addon, on the table Python's and Go's SQLite stream stores use.
  * Calls run off the event loop. As for SqliteStore, don't open the file

@@ -172,7 +172,9 @@ UPDATE suffice. An error names the privilege it lacked.
 
 The valid tenant index marks the upgrade done. Until a table has it, a
 store refuses a `tenant_id` filter on the table (it would miss the rows
-not yet filled), saying to run the tenant upgrade; a store checks at open
+not yet filled) with an error of its own kind
+(`FASTEN_ERR_TENANT_UPGRADE_PENDING` over the C ABI) that names the table
+and says to run the tenant upgrade; a store checks at open
 and again on a refused read, so one opened before the upgrade serves
 tenant reads once it is done. A table created with the column gets the
 index with it.
@@ -268,11 +270,13 @@ sees each of its rows once.
 
 A tenant-scoped `/api`, `/sys` or `/correlate` on a stream table whose
 tenant upgrade (§2.1) has not finished MUST answer 503, not 500 and not
-rows that miss the unfilled ones. The response body (a plain-text body in
-Go, `detail` elsewhere) carries the store's refusal, which names only the
-table and says to run the tenant upgrade; the reader also writes it as a
-`reader_tenant_upgrade_pending` sys line at `error`, with `path` and
-`error`. An unscoped read of the table is served as before.
+rows that miss the unfilled ones. The reader tells the refusal from any
+other store error by its kind, never by its text. The response body (a
+plain-text body in Go, `detail` elsewhere) carries the refusal's fixed
+message, which names only the table and says to run the tenant upgrade;
+the reader also writes it as a `reader_tenant_upgrade_pending` sys line at
+`error`, with `path` and `error`. Any other store error stays a 500 with a
+fixed body. An unscoped read of the table is served as before.
 
 ### §4.3 Canonical UTC timestamp form (writer obligation)
 

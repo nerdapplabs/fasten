@@ -385,7 +385,8 @@ def gen_cpp(spec: dict) -> str:
 # reaching Python as a bare RuntimeError.
 CATALOG_ERRORS = ("ErrInvalidKey", "ErrIdMismatch", "ErrDomainMismatch", "ErrDuplicateCode")
 OTHER_ERRORS = ("Ok", "ErrBackend", "ErrBadTable", "ErrBadJson", "ErrNullArg",
-                "ErrBadBackend", "ErrDrainerStopped", "ErrRowRejected", "ErrUnknown")
+                "ErrBadBackend", "ErrDrainerStopped", "ErrRowRejected", "ErrTenantUpgradePending",
+                "ErrUnknown")
 
 
 def snake_upper(name: str) -> str:

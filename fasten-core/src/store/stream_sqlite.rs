@@ -429,7 +429,7 @@ mod tests {
         let path = temp_db("tenant-open");
         let c = old_table_with_rows(&path, 3);
         let t1 = StreamFilter { tenant_id: Some("t1".into()), ..Default::default() };
-        let refused = |r: Result<u64, Error>| matches!(r, Err(Error::BadFilter(m)) if m.contains("has not finished its tenant upgrade"));
+        let refused = |r: Result<u64, Error>| matches!(r, Err(Error::TenantUpgradePending(t)) if t == "api_log");
         let ro = SqliteStreamStore::open_readonly(&path, "api_log", Stream::Api).unwrap();
         assert!(refused(ro.count_matching(&t1)));
         let s = SqliteStreamStore::open(&path, "api_log", Stream::Api, true).unwrap();

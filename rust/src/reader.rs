@@ -356,13 +356,10 @@ fn bad_request(detail: impl Into<String>) -> HttpError {
 
 impl From<Error> for HttpError {
     fn from(e: Error) -> Self {
-        // A stream store refusing a tenant-scoped read before its table's
-        // tenant upgrade: the message names only the table and says to run
-        // the upgrade.
-        if let Error::StreamStore(m) = &e {
-            if m.contains("run the tenant upgrade") {
-                return HttpError { status: 503, detail: m.clone(), error_type: None };
-            }
+        // A fasten stream store refusing a tenant-scoped read before its
+        // table's tenant upgrade: the fixed message names only the table.
+        if let Error::TenantUpgradePending(_) = &e {
+            return HttpError { status: 503, detail: e.to_string(), error_type: None };
         }
         HttpError { status: 500, detail: "internal error".into(), error_type: Some(crate::retention::error_type(&e)) }
     }

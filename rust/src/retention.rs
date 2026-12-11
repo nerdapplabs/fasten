@@ -155,6 +155,7 @@ pub(crate) fn error_type(e: &Error) -> &'static str {
         Error::Json(_) => "Json",
         Error::Custom(_) => "Custom",
         Error::StreamStore(_) => "StreamStore",
+        Error::TenantUpgradePending(_) => "TenantUpgradePending",
         Error::InvalidConfig(_) => "InvalidConfig",
         _ => "Error",
     }

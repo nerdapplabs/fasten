@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { Engine, register } from '../src/index.js';
 import { reader, requireBearer } from '../src/reader.js';
 import { MemoryAuditStore, MemoryStreamStore, captureLines, serve } from './reader_fixtures.mjs';
-import { SqliteStreamStore } from '../src/store/stream_sqlite.js';
+import { SqliteStreamStore, TenantUpgradePendingError } from '../src/store/stream_sqlite.js';
 import { sqliteExec } from './_sqlite_tool.mjs';
 
 delete process.env.FASTEN_SEARCH_ENABLED;
@@ -504,6 +504,20 @@ describe('tenant scope', () => {
         });
     });
 
+    test('only a fasten store\'s TenantUpgradePendingError is a 503: an error that reads like it is a 500 and its text is not sent or logged', async () => {
+        class Lookalike extends MemoryStreamStore {
+            async query() { throw new Error('password=hunter2: run the tenant upgrade'); }
+            async countMatching() { throw new Error('password=hunter2: run the tenant upgrade'); }
+        }
+        const h = reader({ auth: 'none', engine: ctx.engine, streams: { api: new Lookalike(), sys: new MemoryStreamStore() }, tenantScope: () => 'tenant-a' });
+        const { err } = await captureLines(() => serve(h, async (get) => {
+            const r = await get('/api');
+            assert.equal(r.status, 500);
+            assert.ok(!JSON.stringify(r.body).includes('hunter2'));
+        }));
+        assert.ok(!err.some((l) => l.includes('hunter2') || l.includes('reader_tenant_upgrade_pending')), JSON.stringify(err));
+    });
+
     test('a tenant-scoped stream read before the tenant upgrade is a 503 naming the table and saying to run it', async () => {
         const dir = mkdtempSync(join(tmpdir(), 'fasten-reader-'));
         const path = join(dir, 'old.db');
@@ -517,8 +531,8 @@ describe('tenant scope', () => {
                 for (const p of ['/api', '/sys', '/correlate?request_id=req-a']) {
                     const r = await get(p);
                     assert.equal(r.status, 503, p);
-                    assert.match(r.body.detail, /run the tenant upgrade/);
-                    assert.match(r.body.detail, /(api|sys)_old/);
+                    const tables = { '/api': ['api_old'], '/sys': ['sys_old'] }[p] ?? ['api_old', 'sys_old'];
+                    assert.ok(tables.map((t) => new TenantUpgradePendingError(t).message).includes(r.body.detail), r.body.detail);
                 }
             }));
             const logged = err.filter((l) => l.includes('reader_tenant_upgrade_pending'));

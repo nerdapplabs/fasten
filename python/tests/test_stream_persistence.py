@@ -7,6 +7,7 @@ stream is ring-only.
 import pytest
 
 import fasten
+from fasten.store import TenantUpgradePendingError
 from fasten.store.sqlite import SQLiteStore
 from fasten.store.stream import StreamStore
 
@@ -138,8 +139,11 @@ def test_upgrade_tenant_column_fills_an_old_table(tmp_path):
     sqlite_script(path, _OLD_API)
     store = StreamStore(path, "api_log", "api")
     try:
-        with pytest.raises(RuntimeError, match="run the tenant upgrade"):
+        with pytest.raises(TenantUpgradePendingError) as refused:
             store.count_matching(tenant_id="t1")
+        assert refused.value.table == "api_log"
+        with pytest.raises(TenantUpgradePendingError):
+            store.query(tenant_id="t1")
         got = fasten.upgrade_tenant_column(f"sqlite:///{path}", None, "api")
         assert got == {"filled": 1, "skipped": 0, "index_built": True}
         assert store.count_matching(tenant_id="t1") == 1

@@ -2263,11 +2263,13 @@ FastenErrorCode fasten_stream_insert(
  *                       integer), "since" and "until" (timestamp text,
  *                       inclusive; a row without a timestamp compares as
  *                       ""). An empty string is no filter; any other key,
- *                       "method", "path" or "status" on a sys table, or
+ *                       or "method", "path" or "status" on a sys table,
+ *                       is FASTEN_ERR_BAD_JSON;
  *                       "tenant_id" on a table whose tenant upgrade has
- *                       not finished, is FASTEN_ERR_BAD_JSON. On PostgreSQL
- *                       a value holding
- *                       a NUL matches no row.
+ *                       not finished is
+ *                       FASTEN_ERR_TENANT_UPGRADE_PENDING, its message
+ *                       naming the table. On PostgreSQL a value holding a
+ *                       NUL matches no row.
  * @param limit          0 for no limit.
  * @param out_rows_json  Non-null; set to a JSON array of the rows as stored.
  *                       A stored payload that is not a JSON object comes
@@ -2408,6 +2410,7 @@ FastenErrorCode fasten_stream_upgrade(
 #define FASTEN_ERR_DUPLICATE_CODE  9  /**< Code already registered.                 */
 #define FASTEN_ERR_DRAINER_STOPPED 10 /**< Drainer stopping; row was not queued.    */
 #define FASTEN_ERR_ROW_REJECTED    11 /**< Store refused the row; do not retry it.  */
+#define FASTEN_ERR_TENANT_UPGRADE_PENDING 12 /**< Tenant-scoped read before the tenant upgrade. */
 
 /*
  * FASTEN_ERR_ROW_REJECTED is returned only when the row can never be

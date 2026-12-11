@@ -3,6 +3,7 @@ package fasten
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -260,8 +261,12 @@ func TestStreamStore_UpgradeTenantColumnFillsAnOldTable(t *testing.T) {
 	must(t, db.Close())
 	s := fileStreamStore(t, path, "api_log")
 	t1 := map[string]string{"tenant_id": "t1"}
-	if _, err := s.CountMatching(t1, "", ""); err == nil || !strings.Contains(err.Error(), "run the tenant upgrade") {
-		t.Fatalf("before the upgrade: %v; want the tenant upgrade error", err)
+	var pending *TenantUpgradePendingError
+	if _, err := s.CountMatching(t1, "", ""); !errors.As(err, &pending) || pending.Table != "api_log" {
+		t.Fatalf("before the upgrade: %v; want a TenantUpgradePendingError for api_log", err)
+	}
+	if _, err := s.Query(10, t1, "", ""); !errors.As(err, &pending) {
+		t.Fatalf("a query before the upgrade: %v; want a TenantUpgradePendingError", err)
 	}
 	got, err := UpgradeTenantColumn("sqlite:///"+path, "", StreamAPI)
 	must(t, err)

@@ -486,10 +486,7 @@ pub(crate) fn check_filter(lifted: &[&str], table: &str, filter: &StreamFilter) 
 /// not finished.
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) fn not_upgraded(table: &str) -> Error {
-    Error::BadFilter(format!(
-        "{table} has not finished its tenant upgrade (no valid tenant_id index): run the tenant upgrade on it \
-         before a tenant-scoped read"
-    ))
+    Error::TenantUpgradePending(table.to_owned())
 }
 
 /// The error for a write to a store opened read-only.

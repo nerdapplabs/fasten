@@ -28,6 +28,23 @@ const DEFAULT_POOL_SIZE = 4;
 // FastenErrorCode values the stores act on.
 const ERR_ROW_REJECTED = 11;
 const ERR_BAD_JSON = 3;
+const ERR_TENANT_UPGRADE_PENDING = 12;
+
+/**
+ * A fasten stream store refusing a tenant-scoped read of `table` before the
+ * table's tenant upgrade has finished, as rows it has not filled would be
+ * missed. The reader answers it with a 503.
+ */
+export class TenantUpgradePendingError extends Error {
+	/** @param {string} table */
+	constructor(table) {
+		super(
+			`${table} has not finished its tenant upgrade (no valid tenant_id index): run the tenant upgrade on it before a tenant-scoped read`,
+		);
+		this.name = "TenantUpgradePendingError";
+		this.table = table;
+	}
+}
 
 // Await a native call's [code, value]: the value, or an error with the code.
 // A row the store can never take is AuditRowRejectedError, which the drainer
@@ -596,14 +613,28 @@ export class CoreStreamStore extends CoreHandle {
 	async query({ limit = 100, ...filters } = {}) {
 		const max = streamLimit(limit);
 		const f = streamFilter(filters);
-		const text = await this._use((h, n) => call(n.streamQuery, h, f, max));
+		const text = await this._use((h, n) =>
+			call(n.streamQuery, h, f, max),
+		).catch((err) => this._refused(err));
 		return parsePayload(text);
 	}
 
 	/** @param {Record<string, any>} [filters] @returns {Promise<number>} */
 	async countMatching(filters = {}) {
 		const f = streamFilter(filters);
-		return this._use((h, n) => call(n.streamCount, h, f));
+		return this._use((h, n) => call(n.streamCount, h, f)).catch((err) =>
+			this._refused(err),
+		);
+	}
+
+	// A read's error, with fasten-core's FASTEN_ERR_TENANT_UPGRADE_PENDING as
+	// TenantUpgradePendingError for this table.
+	/** @param {unknown} err @returns {never} */
+	_refused(err) {
+		if (err instanceof CoreError && err.code === ERR_TENANT_UPGRADE_PENDING) {
+			throw new TenantUpgradePendingError(this._args[2]);
+		}
+		throw err;
 	}
 
 	/** @returns {Promise<number>} */

@@ -6,7 +6,7 @@
 import { SAFE_STREAM_TABLE } from "../streams.js";
 import { CoreStreamStore } from "./core.js";
 
-export { CoreError } from "./core.js";
+export { CoreError, TenantUpgradePendingError } from "./core.js";
 
 export class PostgresStreamStore extends CoreStreamStore {
 	/**

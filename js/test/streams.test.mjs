@@ -6,7 +6,7 @@ import { mkdtempSync, statSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Engine, apiLogger, currentRequestID, isSentinel, mintSentinel, upgradeTenantColumn, withRequestID } from '../src/index.js';
-import { SqliteStreamStore } from '../src/store/stream_sqlite.js';
+import { SqliteStreamStore, TenantUpgradePendingError } from '../src/store/stream_sqlite.js';
 import { MAX_PENDING, REPORT_EVERY_MS, Ring, Stream } from '../src/streams.js';
 import { MemoryStreamStore, captureLines } from './reader_fixtures.mjs';
 import { sqliteExec } from './_sqlite_tool.mjs';
@@ -683,7 +683,8 @@ describe('SqliteStreamStore', () => {
         const path = join(dir, 'old.db');
         sqliteExec(path, `${OLD_API} INSERT INTO api_log (payload) VALUES ('{"tenant_id": "t1"}');`);
         const s = new SqliteStreamStore(path, { stream: 'api', table: 'api_log' });
-        await assert.rejects(s.countMatching({ tenantId: 't1' }), /run the tenant upgrade/);
+        await assert.rejects(s.countMatching({ tenantId: 't1' }), (e) => e instanceof TenantUpgradePendingError && e.table === 'api_log');
+        await assert.rejects(s.query({ tenantId: 't1' }), TenantUpgradePendingError);
         assert.deepEqual(await upgradeTenantColumn({ dsn: `sqlite:///${path}`, stream: 'api' }), { filled: 1, skipped: 0, indexBuilt: true });
         assert.equal(await s.countMatching({ tenantId: 't1' }), 1);
         assert.deepEqual(await upgradeTenantColumn({ dsn: path, table: 'api_log', stream: 'api' }), { filled: 0, skipped: 0, indexBuilt: false });

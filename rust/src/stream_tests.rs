@@ -344,8 +344,8 @@ fn upgrade_tenant_column_fills_an_old_table() {
         .unwrap();
     let s = crate::PostgresStreamStore::new(&dsn, &table, crate::StreamKind::Api).unwrap();
     let t1 = StreamFilter { tenant_id: Some("t1".into()), ..Default::default() };
-    let err = s.count_matching(&t1).unwrap_err().to_string();
-    assert!(err.contains("run the tenant upgrade"), "{err}");
+    assert!(matches!(s.count_matching(&t1), Err(crate::Error::TenantUpgradePending(t)) if t == table));
+    assert!(matches!(s.query(&t1, 10), Err(crate::Error::TenantUpgradePending(_))));
     // The table from the DSN, as FASTEN_API_DSN names it.
     let got = crate::upgrade_tenant_column(&format!("{dsn}{}table={table}", if dsn.contains('?') { '&' } else { '?' }), "", crate::StreamKind::Api).unwrap();
     assert_eq!((got.filled, got.skipped, got.index_built), (1, 0, true));

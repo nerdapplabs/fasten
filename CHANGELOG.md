@@ -189,15 +189,16 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   pages on past a page that holds none of the caller's rows.
 - **Breaking:** Rust: opening a table created before `tenant_id` for writing
   adds the column, empty, and a tenant-scoped query or count of the table
-  fails ("run the tenant upgrade") until `fasten::upgrade_tenant_column(dsn,
-  table, stream)` has run on it. To upgrade: first upgrade every writer of
+  fails with `Error::TenantUpgradePending`, naming the table, until
+  `fasten::upgrade_tenant_column(dsn, table, stream)` has run on it. To upgrade: first upgrade every writer of
   the table, then run it once; on a connection of its own it fills the
   column from each payload, builds the index and returns a `TenantUpgrade`
   with the rows filled, the rows skipped (left without a tenant) and whether
   it built the index. Running it again is safe. Under a tenant scope the
-  reader answers `/api`, `/sys` and `/correlate` on such a table with a 503
-  whose body carries that message (it names only the table), logged as a
-  `reader_tenant_upgrade_pending` sys line.
+  reader answers that error on `/api`, `/sys` and `/correlate` with a 503
+  whose body carries its message (it names only the table), logged as a
+  `reader_tenant_upgrade_pending` sys line; any other store error stays a
+  500 with a fixed body.
 
 ### Changed: Swift redaction, codes and queue run in fasten-core
 
@@ -329,15 +330,16 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   caller's rows.
 - **Breaking:** JS: opening a table created before `tenant_id` for writing
   adds the column, empty, and a tenant-scoped query or count of the table
-  rejects ("run the tenant upgrade") until `upgradeTenantColumn({ dsn,
-  table, stream })` has run on it. To upgrade: first upgrade every writer of
+  rejects with `TenantUpgradePendingError` (its `table` names the table)
+  until `upgradeTenantColumn({ dsn, table, stream })` has run on it. To upgrade: first upgrade every writer of
   the table, then call it once; on a connection of its own it fills the
   column from each payload, builds the index and resolves to `{ filled,
   skipped, indexBuilt }`, `skipped` being the rows left without a tenant.
-  Running it again is safe. Under a tenant scope the reader answers `/api`,
-  `/sys` and `/correlate` on such a table with a 503 whose body carries that
+  Running it again is safe. Under a tenant scope the reader answers that
+  error on `/api`, `/sys` and `/correlate` with a 503 whose body carries its
   message (it names only the table), logged as a
-  `reader_tenant_upgrade_pending` sys line.
+  `reader_tenant_upgrade_pending` sys line; any other store error stays a
+  500 with a fixed body.
 
 ### Changed: Go redaction, catalog and queue run in fasten-core
 
@@ -432,16 +434,16 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   caller's rows.
 - **Breaking:** Go: opening a table created before `tenant_id` for writing
   adds the column, empty, and a tenant-scoped query or count of the table
-  returns an error ("run the tenant upgrade") until
+  returns a `*TenantUpgradePendingError` naming the table until
   `fasten.UpgradeTenantColumn(dsn, table, stream)` has run on it. To
   upgrade: first upgrade every writer of the table, then call it once; on a
   connection of its own it fills the column from each payload, builds the
   index and returns a `TenantUpgrade` with the rows filled, the rows skipped
   (left without a tenant) and whether it built the index. Running it again
-  is safe. Under a tenant scope the reader answers `/api`, `/sys` and
-  `/correlate` on such a table with a 503 whose body carries that message
-  (it names only the table), logged as a `reader_tenant_upgrade_pending` sys
-  line.
+  is safe. Under a tenant scope the reader answers that error on `/api`,
+  `/sys` and `/correlate` with a 503 whose body carries its message (it
+  names only the table), logged as a `reader_tenant_upgrade_pending` sys
+  line; any other store error stays a 500 with a fixed body.
 - Go: `Meta` has `DeclaredUnused`, the catalog's `declared_unused`, as
   in the other SDKs.
 
@@ -522,7 +524,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   page that holds none of the caller's rows.
 - **Breaking:** Python: opening a table created before `tenant_id` for
   writing adds the column, empty, and a tenant-scoped query or count of the
-  table raises ("run the tenant upgrade") until the table is upgraded. To
+  table raises `fasten.store.TenantUpgradePendingError` (a `RuntimeError`
+  whose `table` names the table) until the table is upgraded. To
   upgrade: first upgrade every writer of the table, then run `fasten
   upgrade-tenant-column --stream api` (and `sys`; the DSN comes from
   `--dsn`, `FASTEN_API_DSN` or `FASTEN_SYSLOG_DSN`, the table from its
@@ -531,9 +534,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   own it fills the column from each payload, builds the index and reports
   the rows filled, the rows skipped (left without a tenant) and whether it
   built the index. Running it again is safe. Under a tenant scope the reader
-  answers `/api`, `/sys` and `/correlate` on such a table with a 503 whose
-  body carries that message (it names only the table), logged as a
-  `reader_tenant_upgrade_pending` sys line.
+  answers that error on `/api`, `/sys` and `/correlate` with a 503 whose
+  body carries its message (it names only the table), logged as a
+  `reader_tenant_upgrade_pending` sys line; any other store error stays a
+  500 with a fixed body.
 
 ### Added: an option to send fasten's output lines somewhere other than stdout
 
@@ -1572,8 +1576,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   by `fasten_stream_upgrade(backend, connstr, table, stream, ...)`, which
   takes the table, not a store, and opens a connection of its own. Until it
   has built the table's `tenant_id` index, a store refuses a `tenant_id`
-  filter on the table (`FASTEN_ERR_BAD_JSON`, "run the tenant upgrade")
-  rather than miss the rows it has not filled; a store opened before the
+  filter on the table with `FASTEN_ERR_TENANT_UPGRADE_PENDING` (12), its
+  message naming the table, rather than miss the rows it has not filled; a store opened before the
   upgrade serves such reads once it is done. Each SDK's reader answers a
   tenant-scoped `/api`, `/sys` or `/correlate` on such a table with a 503
   that carries this message. To upgrade a table: first upgrade every writer

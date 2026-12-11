@@ -42,6 +42,7 @@ from .. import redactor as _active_redactor
 from .. import search_enabled as _active_search_enabled
 from ..canonical_ts import canonical_now, canonical_ts
 from ..context import current_request_id
+from ..core_ffi import TenantUpgradePendingError
 from ..store.core import CoreAuditStore
 
 # Imported at module level so FastAPI can resolve the string annotation
@@ -261,15 +262,13 @@ def router(
 
     @contextlib.contextmanager
     def _tenant_upgrade_pending(request: "Request") -> Iterator[None]:
-        """Turn a stream store's refusal of a tenant-scoped read, before its
-        table's tenant upgrade, into a 503 whose detail, and the
-        reader_tenant_upgrade_pending sys line, carry its message: it names
-        only the table and says to run the upgrade."""
+        """Turn a fasten stream store's refusal of a tenant-scoped read,
+        before its table's tenant upgrade (TenantUpgradePendingError), into
+        a 503 whose detail, and the reader_tenant_upgrade_pending sys line,
+        carry its fixed message, which names only the table."""
         try:
             yield
-        except RuntimeError as e:
-            if "run the tenant upgrade" not in str(e):
-                raise
+        except TenantUpgradePendingError as e:
             from ..emitter import _default as _default_engine
             _default_engine._drainer_sys_log("error", "reader_tenant_upgrade_pending", {
                 "path": request.url.path, "error": str(e),

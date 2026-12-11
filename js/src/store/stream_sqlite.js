@@ -9,7 +9,7 @@
 import { resolve } from "node:path";
 import { CoreStreamStore } from "./core.js";
 
-export { CoreError } from "./core.js";
+export { CoreError, TenantUpgradePendingError } from "./core.js";
 
 const _SAFE_TABLE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 

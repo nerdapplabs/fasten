@@ -59,7 +59,10 @@ impl<S: CoreStore + 'static, R: Runner> Drop for CoreStream<S, R> {
 }
 
 fn err(e: fasten_core::Error) -> Error {
-    Error::StreamStore(e.to_string())
+    match e {
+        fasten_core::Error::TenantUpgradePending(table) => Error::TenantUpgradePending(table),
+        e => Error::StreamStore(e.to_string()),
+    }
 }
 
 impl<S: CoreStore + 'static, R: Runner> CoreStream<S, R> {

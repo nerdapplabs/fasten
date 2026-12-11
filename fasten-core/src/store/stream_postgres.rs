@@ -872,7 +872,7 @@ mod tests {
         let mut admin = connect_client(&dsn).unwrap();
         old_table_with_rows(&mut admin, &table, 3);
         let t1 = StreamFilter { tenant_id: Some("t1".into()), ..Default::default() };
-        let refused = |r: Result<u64, Error>| matches!(r, Err(Error::BadFilter(m)) if m.contains("has not finished its tenant upgrade"));
+        let refused = |r: Result<u64, Error>| matches!(r, Err(Error::TenantUpgradePending(t)) if t == table);
         let ro = PostgresStreamStore::connect_readonly(&dsn, &table, Stream::Api).unwrap();
         assert!(refused(ro.count_matching(&t1)));
         let s = PostgresStreamStore::connect(&dsn, &table, Stream::Api).unwrap();
@@ -880,7 +880,7 @@ mod tests {
         assert_eq!(tenants(&mut admin, &table), [("a".to_owned(), "t1".to_owned())]);
         assert_eq!(tenant_indexes(&mut admin, &table), 0);
         assert!(refused(s.count_matching(&t1)));
-        assert!(matches!(s.query(&t1, 10), Err(Error::BadFilter(_))));
+        assert!(matches!(s.query(&t1, 10), Err(Error::TenantUpgradePending(_))));
         assert_eq!(s.count_matching(&StreamFilter::default()).unwrap(), 4);
         upgrade_tenant_column(&dsn, &table, Stream::Api).unwrap();
         assert_eq!(s.count_matching(&t1).unwrap(), 2);
@@ -1198,7 +1198,7 @@ mod tests {
         assert_eq!(tenant_indexes(&mut admin, &table), 1);
         assert!(!valid_tenant_index(&mut admin, &table));
         let dup = StreamFilter { tenant_id: Some("dup".into()), ..Default::default() };
-        assert!(matches!(s.count_matching(&dup), Err(Error::BadFilter(_))));
+        assert!(matches!(s.count_matching(&dup), Err(Error::TenantUpgradePending(_))));
         assert_eq!(upgrade_tenant_column(&dsn, &table, Stream::Api).unwrap(), TenantUpgrade { filled: 0, skipped: 0, index_built: true });
         assert!(valid_tenant_index(&mut admin, &table));
         assert_eq!(tenant_indexes(&mut admin, &table), 1);

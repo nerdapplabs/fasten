@@ -206,6 +206,14 @@ pub enum Error {
     #[error("{0}")]
     BadFilter(String),
 
+    /// A tenant-scoped log read of a table, named here, whose tenant
+    /// upgrade has not finished, so rows it has not filled would be missed.
+    #[error(
+        "{0} has not finished its tenant upgrade (no valid tenant_id index): run the tenant upgrade on it before \
+         a tenant-scoped read"
+    )]
+    TenantUpgradePending(String),
+
     /// `fasten_redact_config` refused its overrides or the environment:
     /// the message names the field or variable.
     #[error("redact config: {0}")]
@@ -255,6 +263,7 @@ pub enum FastenErrorCode {
     ErrDuplicateCode  = 9, // duplicate code already registered
     ErrDrainerStopped = 10, // drainer is stopping; the row was not queued
     ErrRowRejected  = 11,  // the store refused the row itself; retrying cannot help
+    ErrTenantUpgradePending = 12, // a tenant-scoped read before the table's tenant upgrade
     ErrUnknown      = 99,  // internal panic or unexpected error
 }
 
@@ -302,6 +311,7 @@ impl From<&Error> for FastenErrorCode {
             Error::BadRow(_)           => FastenErrorCode::ErrBadJson,
             Error::BadOption(_)        => FastenErrorCode::ErrBadJson,
             Error::BadFilter(_)        => FastenErrorCode::ErrBadJson,
+            Error::TenantUpgradePending(_) => FastenErrorCode::ErrTenantUpgradePending,
             // An invalid argument, like a NULL or non-UTF-8 one.
             Error::UnknownStream(_)    => FastenErrorCode::ErrNullArg,
             Error::Random(_)           => FastenErrorCode::ErrBackend,
@@ -354,6 +364,17 @@ mod tests {
         assert_eq!(code(Error::CallbackFailed(-7)), FastenErrorCode::ErrRowRejected);
         assert_eq!(code(Error::CallbackFailed(1)), FastenErrorCode::ErrBackend);
         assert_eq!(code(Error::SeqClash("s".into())), FastenErrorCode::ErrBackend);
+    }
+
+    /// A tenant-scoped read before the table's tenant upgrade has a code of
+    /// its own, so a reader can tell it from any other failed read without
+    /// reading the text.
+    #[test]
+    fn a_read_before_the_tenant_upgrade_has_its_own_code() {
+        let code = FastenErrorCode::from(&Error::TenantUpgradePending("api_log".into()));
+        assert_eq!(code, FastenErrorCode::ErrTenantUpgradePending);
+        assert_eq!(code as i32, 12);
+        assert_eq!(FastenErrorCode::from(&Error::BadFilter("run the tenant upgrade".into())), FastenErrorCode::ErrBadJson);
     }
 }
 

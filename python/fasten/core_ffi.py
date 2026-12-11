@@ -223,19 +223,20 @@ def _call_no_out(fn: Any, *args: Any) -> None:
 
 # ── FASTEN GENERATED ─ source: fasten-core/src/error.rs ─ run: python spec/codegen.py ──
 # FastenErrorCode in fasten-core/src/error.rs.
-OK                  = 0
-ERR_BACKEND         = 1
-ERR_BAD_TABLE       = 2
-ERR_BAD_JSON        = 3
-ERR_NULL_ARG        = 4
-ERR_BAD_BACKEND     = 5
-ERR_INVALID_KEY     = 6
-ERR_ID_MISMATCH     = 7
-ERR_DOMAIN_MISMATCH = 8
-ERR_DUPLICATE_CODE  = 9
-ERR_DRAINER_STOPPED = 10
-ERR_ROW_REJECTED    = 11
-ERR_UNKNOWN         = 99
+OK                         = 0
+ERR_BACKEND                = 1
+ERR_BAD_TABLE              = 2
+ERR_BAD_JSON               = 3
+ERR_NULL_ARG               = 4
+ERR_BAD_BACKEND            = 5
+ERR_INVALID_KEY            = 6
+ERR_ID_MISMATCH            = 7
+ERR_DOMAIN_MISMATCH        = 8
+ERR_DUPLICATE_CODE         = 9
+ERR_DRAINER_STOPPED        = 10
+ERR_ROW_REJECTED           = 11
+ERR_TENANT_UPGRADE_PENDING = 12
+ERR_UNKNOWN                = 99
 # Raised by fasten_register_codes; they map to AuditCatalogError.
 _CATALOG_CODES = frozenset({
     ERR_INVALID_KEY,
@@ -249,6 +250,19 @@ _CATALOG_CODES = frozenset({
 class RowRejectedError(ValueError):
     """The store refused the row itself (ERR_ROW_REJECTED): sending it again
     cannot succeed."""
+
+
+class TenantUpgradePendingError(RuntimeError):
+    """A fasten stream store refused a tenant-scoped read of ``table``
+    before the table's tenant upgrade finished, as rows it has not filled
+    would be missed (ERR_TENANT_UPGRADE_PENDING). The reader answers it
+    with a 503."""
+
+    def __init__(self, table: str) -> None:
+        super().__init__(f"{table} has not finished its tenant upgrade (no valid tenant_id index): "
+                         "run the tenant upgrade on it before a tenant-scoped read")
+        self.table = table
+        self.rc = ERR_TENANT_UPGRADE_PENDING
 
 
 def _rc_to_error(rc: int, msg: str) -> Exception:

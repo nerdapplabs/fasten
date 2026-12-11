@@ -3,6 +3,7 @@ package fasten
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -1212,11 +1213,12 @@ func (e *Engine) handleAuditDoctor(w http.ResponseWriter, r *http.Request) {
 // serverError logs the error type as a sys line and answers 500 with a fixed
 // body. Type-only like the other store-error sys lines: driver errors can quote
 // SQL, row values and the database host and user, and sys is readable from
-// /sys. A stream store's refusal of a tenant-scoped read before its table's
-// tenant upgrade is a 503 whose body and sys line carry its message, which
-// names only the table and says to run the upgrade.
+// /sys. A fasten stream store's refusal of a tenant-scoped read before its
+// table's tenant upgrade (TenantUpgradePendingError) is a 503 whose body and
+// sys line carry its fixed message, which names only the table.
 func (e *Engine) serverError(w http.ResponseWriter, r *http.Request, err error) {
-	if msg := err.Error(); strings.Contains(msg, "run the tenant upgrade") {
+	if pending := (*TenantUpgradePendingError)(nil); errors.As(err, &pending) {
+		msg := pending.Error()
 		e.drainerSysLog("error", "reader_tenant_upgrade_pending", map[string]any{
 			"request_id": RequestIDFromContext(r.Context()),
 			"path":       r.URL.Path,

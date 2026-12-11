@@ -19,12 +19,13 @@ import pytest
 
 import fasten
 from fasten.context import with_request_id
+from fasten.store import TenantUpgradePendingError
 from fasten.store.sqlite import SQLiteStore
 from fasten.store.stream import StreamStore
 from ._sqlite_tool import sqlite_exec
 
 
-def _client(*, tenant_scope=None, enforce=False):
+def _client(*, tenant_scope=None, enforce=False, raise_server_exceptions=True):
     pytest.importorskip("fastapi")
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -36,7 +37,7 @@ def _client(*, tenant_scope=None, enforce=False):
                      enforce_tenant_isolation=enforce),
         prefix="/api/v1/logs",
     )
-    return TestClient(app)
+    return TestClient(app, raise_server_exceptions=raise_server_exceptions)
 
 
 def _init_shared_store(path: str = ":memory:"):
@@ -533,8 +534,8 @@ def test_stream_reads_before_the_tenant_upgrade_are_503(tmp_path):
             for p, params in (("api", {}), ("sys", {}), ("correlate", {"request_id": "r1"})):
                 resp = c.get(f"/api/v1/logs/{p}", params=params)
                 assert resp.status_code == 503, (p, resp.text)
-                assert "run the tenant upgrade" in resp.json()["detail"]
-                assert "_old" in resp.text
+                tables = {"api": ["api_old"], "sys": ["sys_old"]}.get(p, ["api_old", "sys_old"])
+                assert resp.json()["detail"] in [str(TenantUpgradePendingError(t)) for t in tables]
         logged = [a for a in (call.args for call in log.call_args_list)
                   if a[1] == "reader_tenant_upgrade_pending"]
         assert len(logged) == 3, logged
@@ -543,3 +544,34 @@ def test_stream_reads_before_the_tenant_upgrade_are_503(tmp_path):
     finally:
         api_s.close()
         sys_s.close()
+
+
+class _LookalikeStore(StreamStore):
+    """A stream store of the app's own whose reads fail with text that reads
+    like the tenant upgrade refusal."""
+
+    def query(self, **kw):
+        raise RuntimeError("password=hunter2: run the tenant upgrade")
+
+    def count_matching(self, **kw):
+        raise RuntimeError("password=hunter2: run the tenant upgrade")
+
+
+def test_only_the_store_refusal_is_503():
+    """Only a fasten store's TenantUpgradePendingError is a 503: another
+    error whose text reads like it is a 500, and its text is in neither the
+    body nor a reader_tenant_upgrade_pending sys line."""
+    from unittest.mock import patch
+
+    store = _LookalikeStore(":memory:", table="api_lookalike", stream="api")
+    try:
+        fasten.init(service_id="svc", node_id="n", api_store=store)
+        c = _client(tenant_scope=lambda _r: "tenant-a", raise_server_exceptions=False)
+        with patch.object(fasten.emitter._default, "_drainer_sys_log") as log:
+            resp = c.get("/api/v1/logs/api")
+        assert resp.status_code == 500, resp.text
+        assert "hunter2" not in resp.text
+        assert not [a for a in (call.args for call in log.call_args_list)
+                    if a[1] == "reader_tenant_upgrade_pending" or "hunter2" in str(a)]
+    finally:
+        store.close()

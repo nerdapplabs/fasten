@@ -387,6 +387,14 @@ pub enum Error {
     /// A stream store write or read failed.
     #[error("stream store: {0}")]
     StreamStore(String),
+    /// A fasten stream store refused a tenant-scoped read of the table,
+    /// named here, before its tenant upgrade finished, as rows it has not
+    /// filled would be missed. The reader answers it with a 503.
+    #[error(
+        "{0} has not finished its tenant upgrade (no valid tenant_id index): run the tenant upgrade on it before a \
+         tenant-scoped read"
+    )]
+    TenantUpgradePending(String),
     #[error(transparent)]
     Checkpoint(#[from] CheckpointError),
     /// A checkpoint file could not be read or written. Names the path.

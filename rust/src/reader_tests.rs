@@ -1115,11 +1115,66 @@ fn stream_reads_before_the_tenant_upgrade_are_503() {
     for path in ["/api", "/sys", "/correlate?request_id=r1"] {
         let res = r.handle(&Request::new("GET", path));
         assert_eq!(res.status, 503, "{path}: {}", res.body);
-        assert!(res.body.contains("run the tenant upgrade") && res.body.contains("_old_"), "{}", res.body);
+        let tables = if path == "/sys" { vec![&sys] } else if path == "/api" { vec![&api] } else { vec![&api, &sys] };
+        let detail: Value = serde_json::from_str(&res.body).unwrap();
+        assert!(
+            tables.iter().any(|t| detail["detail"] == Error::TenantUpgradePending((*t).clone()).to_string()),
+            "{}",
+            res.body
+        );
     }
     let logged: Vec<Value> =
         sys_events("reader_tenant_upgrade_pending").into_iter().filter(|l| l["service_id"] == service.as_str()).collect();
     assert_eq!(logged.len(), 3, "{logged:?}");
     assert!(logged[0]["error"].as_str().unwrap().contains("run the tenant upgrade"));
     assert_eq!(builder().build().unwrap().handle(&Request::new("GET", "/api")).status, 200);
+}
+
+/// A stream store of the app's own whose reads fail with text that reads
+/// like the tenant upgrade refusal.
+struct Lookalike;
+
+impl StreamStore for Lookalike {
+    fn insert(&self, _: &StreamRow) -> Result<(), Error> {
+        Ok(())
+    }
+    fn query(&self, _: &StreamFilter, _: u32) -> Result<Vec<StreamRow>, Error> {
+        Err(Error::StreamStore("password=hunter2: run the tenant upgrade".into()))
+    }
+    fn count_matching(&self, _: &StreamFilter) -> Result<u64, Error> {
+        Err(Error::StreamStore("password=hunter2: run the tenant upgrade".into()))
+    }
+    fn search(&self, _: &str, _: &str, _: Option<&str>, _: u32) -> Result<Vec<StreamRow>, Error> {
+        Ok(Vec::new())
+    }
+    fn purge(&self, _: chrono::DateTime<chrono::Utc>) -> Result<u64, Error> {
+        Ok(0)
+    }
+}
+
+/// Only a fasten store's `Error::TenantUpgradePending` is a 503: another
+/// error whose text reads like it is a 500 with the fixed body, and its
+/// text is in neither the body nor a sys line.
+#[test]
+fn only_the_store_refusal_is_503() {
+    let service = uniq("svc");
+    let engine = leak(Engine::new());
+    engine.init(crate::Config { service_id: service.clone(), node_id: "n".into(), ..Default::default() }).unwrap();
+    let r = Reader::builder()
+        .auth(Auth::None)
+        .engine(engine)
+        .api_store(Some(Arc::new(Lookalike)))
+        .tenant_scope(|_| Some("t1".into()))
+        .build()
+        .unwrap();
+    let res = r.handle(&Request::new("GET", "/api"));
+    assert_eq!(res.status, 500, "{}", res.body);
+    assert!(!res.body.contains("hunter2"), "{}", res.body);
+    let leaked: Vec<Value> = sys_events("reader_tenant_upgrade_pending")
+        .into_iter()
+        .chain(sys_events("reader_query_failed"))
+        .filter(|l| l["service_id"] == service.as_str())
+        .filter(|l| l["event"] == "reader_tenant_upgrade_pending" || l.to_string().contains("hunter2"))
+        .collect();
+    assert!(leaked.is_empty(), "{leaked:?}");
 }

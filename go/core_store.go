@@ -691,6 +691,28 @@ type coreStream struct {
 	mu     sync.RWMutex
 	p      *C.FastenStreamStore
 	stream Stream
+	table  string
+}
+
+// TenantUpgradePendingError is a fasten stream store refusing a
+// tenant-scoped read of Table before the table's tenant upgrade has
+// finished, since rows it has not filled would be missed. The reader
+// answers it with a 503.
+type TenantUpgradePendingError struct{ Table string }
+
+func (e *TenantUpgradePendingError) Error() string {
+	return e.Table + " has not finished its tenant upgrade (no valid tenant_id index): " +
+		"run the tenant upgrade on it before a tenant-scoped read"
+}
+
+// read is a read's error, with fasten-core's
+// FASTEN_ERR_TENANT_UPGRADE_PENDING as a TenantUpgradePendingError.
+func (c *coreStream) read(err error) error {
+	var ce *coreError
+	if errors.As(err, &ce) && ce.code == C.FASTEN_ERR_TENANT_UPGRADE_PENDING {
+		return &TenantUpgradePendingError{Table: c.table}
+	}
+	return err
 }
 
 func openCoreStream(backend, connstr, table string, stream Stream, opts []StoreOption) (*coreStream, error) {
@@ -709,7 +731,7 @@ func openCoreStream(backend, connstr, table string, stream Stream, opts []StoreO
 	if err := coreResult(rc, cerr); err != nil {
 		return nil, err
 	}
-	return &coreStream{p: p, stream: stream}, nil
+	return &coreStream{p: p, stream: stream, table: table}, nil
 }
 
 func (c *coreStream) close() {
@@ -807,7 +829,7 @@ func (c *coreStream) query(limit int, eq map[string]string, since, until string)
 		return C.fasten_stream_query(p, in, C.uint32_t(clampU32(limit)), out, cerr)
 	})
 	if err != nil {
-		return nil, err
+		return nil, c.read(err)
 	}
 	return payloads(text)
 }
@@ -825,9 +847,10 @@ func (c *coreStream) count(eq map[string]string, since, until string) (int64, er
 	var cs cstrings
 	defer cs.free()
 	in := cs.of(f)
-	return countOut(func(n *C.uint64_t, cerr **C.char) C.FastenErrorCode {
+	n, err := countOut(func(n *C.uint64_t, cerr **C.char) C.FastenErrorCode {
 		return C.fasten_stream_count(p, in, n, cerr)
 	})
+	return n, c.read(err)
 }
 
 func (c *coreStream) search(q, since, until string, limit int) ([]map[string]any, error) {

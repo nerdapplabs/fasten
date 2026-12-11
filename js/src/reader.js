@@ -15,7 +15,11 @@ import { errorType } from "./audit_queue.js";
 import { canonicalTS } from "./canonical_ts.js";
 import { bigintReplacer, canonicalTimestamp, verifyChain } from "./chain.js";
 import { currentRequestID, defaultEngine } from "./index.js";
-import { auditCountsByTenant, countsByTenant } from "./store/core.js";
+import {
+	auditCountsByTenant,
+	countsByTenant,
+	TenantUpgradePendingError,
+} from "./store/core.js";
 
 const NOT_INITIALISED = "transport not initialised — call fasten.init() first";
 const NO_AUDIT_STORE = "audit store not initialised — call fasten.init() first";
@@ -375,13 +379,11 @@ export function reader(opts = {}) {
 			if (err instanceof HttpError) {
 				return send(res, err.status, { detail: err.message });
 			}
-			// A stream store refusing a tenant-scoped read before its table's
-			// tenant upgrade: the message names only the table and says to
-			// run the upgrade.
-			const message = String(err?.message);
-			if (message.includes("run the tenant upgrade")) {
-				log("reader_tenant_upgrade_pending", { path, error: message });
-				return send(res, 503, { detail: message });
+			// A fasten stream store refusing a tenant-scoped read before its
+			// table's tenant upgrade: the fixed message names only the table.
+			if (err instanceof TenantUpgradePendingError) {
+				log("reader_tenant_upgrade_pending", { path, error: err.message });
+				return send(res, 503, { detail: err.message });
 			}
 			// Type only: driver errors can quote SQL, row values and the host.
 			log("reader_query_failed", { path, error_type: errorType(err) });

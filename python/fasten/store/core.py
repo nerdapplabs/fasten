@@ -392,8 +392,18 @@ class CoreStreamStore(_CoreHandle):
         f = self._filter(dict(level=level, request_id=request_id, service_id=service_id,
                               method=method, path=path, event=event, status=status,
                               tenant_id=tenant_id, since=since, until=until))
-        out: list[dict[str, Any]] = json.loads(self._call("query", f, limit))
+        out: list[dict[str, Any]] = json.loads(self._read(lambda: self._call("query", f, limit)))
         return out
+
+    def _read(self, run: Callable[[], _T]) -> _T:
+        """``run()``, with core's ERR_TENANT_UPGRADE_PENDING raised as
+        TenantUpgradePendingError for this table."""
+        try:
+            return run()
+        except RuntimeError as e:
+            if getattr(e, "rc", None) == _ffi.ERR_TENANT_UPGRADE_PENDING:
+                raise _ffi.TenantUpgradePendingError(self._table) from None
+            raise
 
     def count_matching(
         self, *, level: str | None = None, request_id: str | None = None,
@@ -402,10 +412,11 @@ class CoreStreamStore(_CoreHandle):
         since: str | None = None, until: str | None = None,
     ) -> int:
         """Number of rows matching the same filters as query(), with no limit."""
-        return self._count("count", self._filter(dict(
+        f = self._filter(dict(
             level=level, request_id=request_id, service_id=service_id, method=method,
             path=path, event=event, status=status, tenant_id=tenant_id, since=since,
-            until=until)))
+            until=until))
+        return self._read(lambda: self._count("count", f))
 
     def count(self) -> int:
         return self._count("count", None)

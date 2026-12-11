@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -648,5 +650,45 @@ func TestTenantScope_StreamReadsBeforeTheTenantUpgradeAre503(t *testing.T) {
 	must(t, err)
 	if len(logged) != 3 || !strings.Contains(logged[0]["error"].(string), "run the tenant upgrade") {
 		t.Errorf("sys lines: %v", logged)
+	}
+}
+
+// lookalikeStore is an app's stream repository whose reads fail with text
+// that reads like the tenant upgrade refusal.
+type lookalikeStore struct{}
+
+var errLookalike = errors.New("password=hunter2: run the tenant upgrade")
+
+func (lookalikeStore) Insert(map[string]any) error { return nil }
+func (lookalikeStore) Query(int, map[string]string, string, string) ([]map[string]any, error) {
+	return nil, errLookalike
+}
+func (lookalikeStore) CountMatching(map[string]string, string, string) (int, error) {
+	return 0, errLookalike
+}
+func (lookalikeStore) Count() (int, error)                                          { return 0, nil }
+func (lookalikeStore) Purge(string) (int64, error)                                  { return 0, nil }
+func (lookalikeStore) Search(string, string, string, int) ([]map[string]any, error) { return nil, nil }
+func (lookalikeStore) NoteWriteFailure()                                            {}
+func (lookalikeStore) Degraded() bool                                               { return false }
+
+// Only a fasten store's TenantUpgradePendingError is a 503: another error
+// whose text reads like it is a 500 with the fixed body, and its text is
+// in neither the body nor a sys line.
+func TestTenantScope_OnlyTheStoreRefusalIs503(t *testing.T) {
+	resetGlobals(t)
+	must(t, Init(Config{ServiceID: "svc", NodeID: "node", APIStore: lookalikeStore{}}))
+	h := NewReader(WithoutAuth(), WithTenantScope(func(*http.Request) (string, bool) { return "tenant-a", true }))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api", nil))
+	if body := rec.Body.String(); rec.Code != http.StatusInternalServerError || strings.Contains(body, "hunter2") {
+		t.Errorf("/api: %d %q", rec.Code, body)
+	}
+	logged, err := GetTransport().QuerySyslog(50, StreamQuery{})
+	must(t, err)
+	for _, row := range logged {
+		if row["event"] == "reader_tenant_upgrade_pending" || strings.Contains(fmt.Sprint(row), "hunter2") {
+			t.Errorf("sys line: %v", row)
+		}
 	}
 }

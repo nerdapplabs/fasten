@@ -461,8 +461,8 @@ fasten::log::api(serde_json::json!({ "method": "GET", "path": "/orders", "status
   error texts.
 - A table created before `tenant_id` gains the column, empty, when a store
   opens it for writing. Until the table is upgraded, a tenant-scoped query
-  or count of it fails ("run the tenant upgrade") rather than miss older
-  rows. Once every writer of the table runs a fasten that writes
+  or count of it fails with `Error::TenantUpgradePending` rather than miss
+  older rows. Once every writer of the table runs a fasten that writes
   `tenant_id`, run
   `fasten::upgrade_tenant_column(dsn, table, stream)` once (`table` empty
   takes the DSN's `?table=`, else `api_log` or `syslog`): on a connection of
