@@ -194,7 +194,8 @@ fn tenant_ready(conn: &Connection, table: &str) -> Result<bool, Error> {
 /// Upgrade `table`, a table of `stream` created before `tenant_id`, in the
 /// existing database at `path`, on a connection of its own: add the column
 /// if it lacks it, fill it from each row's payload in batches of rows by
-/// `seq` that each commit, pass after pass until one fills nothing, then
+/// `seq` that each commit and then leave the write lock free at least as
+/// long as they held it, pass after pass until one fills nothing, then
 /// build its index. A missing file or table is an error; nothing is
 /// created. The index is built in one IMMEDIATE transaction with the check
 /// for it and a last fill pass, which holds off writers in every process
@@ -230,6 +231,9 @@ pub fn upgrade_tenant_column(path: &str, table: &str, stream: Stream) -> Result<
     Ok(TenantUpgrade { filled: filled + late, skipped, index_built })
 }
 
+/// The least the fill leaves the write lock free after a batch.
+const BATCH_YIELD: std::time::Duration = std::time::Duration::from_millis(2);
+
 /// A table's tenant fill on the upgrade's connection.
 struct SqliteFill<'a> {
     conn: &'a Connection,
@@ -264,6 +268,7 @@ impl TenantFill for SqliteFill<'_> {
         } else {
             None
         };
+        let held = std::time::Instant::now();
         let mut n = 0;
         {
             let mut stmt = self.conn.prepare_cached(&sql)?;
@@ -273,6 +278,10 @@ impl TenantFill for SqliteFill<'_> {
         }
         if let Some(tx) = tx {
             tx.commit()?;
+            // SQLite's busy handler is not FIFO: a writer waiting on the
+            // lock polls for it, so it stays free at least as long as the
+            // batch held it, or back-to-back batches would starve writers.
+            std::thread::sleep(held.elapsed().max(BATCH_YIELD));
         }
         Ok(n)
     }
@@ -502,6 +511,36 @@ mod tests {
         assert_eq!(count(&c, "SELECT COUNT(*) FROM api_log WHERE tenant_id IS NULL"), 0);
         assert_eq!(got.filled, 1_000_000 + u64::try_from(older).unwrap());
         assert_eq!(count(&c, "SELECT COUNT(*) FROM api_log WHERE tenant_id = 't1'"), 250_000 + older);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// SQLite's busy handler is not FIFO, so the fill leaves the write lock
+    /// free between batches: a writer waiting at most 100 ms, far less
+    /// than the fill takes, inserts throughout the fill and never fails.
+    #[test]
+    fn a_writer_with_a_short_busy_timeout_is_never_locked_out_by_the_fill() {
+        let path = temp_db("tenant-starve");
+        let c = old_table_with_rows(&path, 1_000_000);
+        drop(SqliteStreamStore::open(&path, "api_log", Stream::Api, true).unwrap());
+        c.busy_timeout(std::time::Duration::from_millis(100)).unwrap();
+        let upgrade = {
+            let path = path.clone();
+            std::thread::spawn(move || upgrade_tenant_column(&path, "api_log", Stream::Api))
+        };
+        let (mut ok, mut locked) = (0, Vec::new());
+        // Until most rows are filled: the index build after the fill holds
+        // the write lock, as any index build does.
+        while count(&c, "SELECT COUNT(*) FROM api_log WHERE tenant_id IS NULL") > 100_000 {
+            for _ in 0..20 {
+                match c.execute("INSERT INTO api_log (request_id, payload) VALUES ('w', '{\"tenant_id\": \"t1\"}')", []) {
+                    Ok(_) => ok += 1,
+                    Err(e) => locked.push(e.to_string()),
+                }
+            }
+        }
+        upgrade.join().unwrap().unwrap();
+        assert!(locked.is_empty(), "{} of {} inserts failed: {:?}", locked.len(), ok + locked.len(), locked.first());
+        assert!(ok > 100, "{ok}");
         let _ = std::fs::remove_file(&path);
     }
 

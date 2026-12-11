@@ -1577,8 +1577,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   60 s on a session advisory lock, so it needs a direct connection rather
   than a pooler in transaction mode. A run that adds the column or builds
   or rebuilds the index needs the table's owner; once both exist, SELECT
-  and UPDATE suffice. On SQLite the index build holds off writers in every
-  process while it runs.
+  and UPDATE suffice. On SQLite a writer waits for one fill batch at most,
+  and the index build holds off writers in every process while it runs.
 
 ### Added: an option to redact card numbers sent as numbers
 

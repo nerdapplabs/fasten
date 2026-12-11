@@ -145,7 +145,10 @@ rows without the column, then run the upgrade once. It:
 2. fills `tenant_id` where it is `NULL` from the row's payload, as an
    insert lifts it (a string; on PostgreSQL without a NUL), in batches of
    1000 rows by `seq` that each commit; on PostgreSQL readers never wait
-   and a writer waits for one batch's row locks at most;
+   and a writer waits for one batch's row locks at most; on SQLite each
+   batch then leaves the write lock free at least as long as it held it,
+   since SQLite's busy handler does not serve waiting writers in turn, so
+   a writer waits for one batch at most;
 3. repeats the fill until a pass over the table fills nothing, so rows an
    older writer stored meanwhile are filled too, and fails after 5 passes
    that still fill rows;

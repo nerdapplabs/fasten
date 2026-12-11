@@ -499,9 +499,10 @@ app.use(apiLogger({ skip: ['/healthz'] }));   // Express; see below for node:htt
   Once every writer of the table runs this version, call
   `await upgradeTenantColumn({ dsn, table, stream })` from `fasten-sdk`
   once (`table` absent takes the DSN's `?table=`, else `api_log` or
-  `syslog`): on a connection of its own, so a store's inserts are not held
-  behind it, it fills the column from each row's payload and builds its
-  index, and stores already open serve tenant reads once it is done.
+  `syslog`): on a connection of its own, so a store's insert waits for one
+  fill batch at most, it fills the column from each row's payload and
+  builds its index, and stores already open serve tenant reads once it is
+  done.
   Running it again is safe. On PostgreSQL a run that adds the column or
   builds or rebuilds the index needs the table's owner; once both exist,
   SELECT and UPDATE suffice. It needs a direct connection, not a pooler

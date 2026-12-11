@@ -118,11 +118,11 @@ export function auditStoreFromDsn(dsn) {
  * commit, until a pass fills nothing, then build its index. `dsn` takes the
  * forms of FASTEN_API_DSN; `table` names the table, or when absent the
  * DSN's ?table= does, else api_log or syslog. It runs on a connection of its
- * own, never a store's, so a store's inserts are not held behind it; a
- * missing table or SQLite file rejects and nothing is created. Until it has
- * built the index, a store rejects a tenant-scoped query or count of the
- * table, since rows not yet filled would be missed. Upgrade every writer of
- * the table first. It resolves once done; running it again is safe.
+ * own, never a store's, so a store's insert waits for one fill batch at
+ * most; a missing table or SQLite file rejects and nothing is created.
+ * Until it has built the index, a store rejects a tenant-scoped query or
+ * count of the table, since rows not yet filled would be missed. Upgrade
+ * every writer of the table first. It resolves once done; running it again is safe.
  *
  * On PostgreSQL the index is built with CREATE INDEX CONCURRENTLY, and
  * upgrades of one table wait for each other up to 60 s on a session lock,
