@@ -176,6 +176,14 @@ one synchronous INSERT and commit per pushed row. With WAL and
 `synchronous=NORMAL` there is no fsync per commit, but it is still a disk
 write per row.
 
+A table created before `tenant_id` gains the column, empty, when a store
+opens it. Once every writer of the table runs this version, run
+`fasten upgrade-tenant-column --stream api` (and `--stream sys`), which
+reads `FASTEN_API_DSN` or `FASTEN_SYSLOG_DSN` unless `--dsn` names one, or
+call `upgrade_tenant_column()` on the store: it fills the column from each
+row's payload and builds its index, and until then older rows match no
+tenant scope. Running it again is safe.
+
 ## Audit-store failure handling
 
 `fasten.emit()` defaults to **queue mode**: rows go onto a bounded in-memory

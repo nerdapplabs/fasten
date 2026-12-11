@@ -459,6 +459,11 @@ fasten::log::api(serde_json::json!({ "method": "GET", "path": "/orders", "status
 - `persist_streams` (or `FASTEN_PERSIST_STREAMS=api,sys`) makes `init` fail
   unless it names exactly the streams that have a store, with Python's
   error texts.
+- A table created before `tenant_id` gains the column, empty, when a store
+  opens it. Once every writer of the table runs this version, call
+  `upgrade_tenant_column()` on its store once: it fills the column from each
+  row's payload and builds its index, and until then older rows match no
+  tenant scope. Running it again is safe.
 - `retention_api` / `retention_syslog` (or `FASTEN_RETENTION_API` /
   `FASTEN_RETENTION_SYSLOG`) delete older stream rows hourly. Audit rows are
   never deleted for age.

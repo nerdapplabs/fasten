@@ -115,6 +115,18 @@ extern "C" {
         char** out_json, uint64_t* out_skipped, char** out_err);
     int32_t fasten_store_redact_rows(
         struct FastenStore* store, const char* ids_json, char** out_ids_json, char** out_err);
+    int32_t fasten_store_read(
+        struct FastenStore* store, const char* query_json, char** out_rows_json, char** out_err);
+    int32_t fasten_store_read_count(
+        struct FastenStore* store, const char* query_json, uint64_t* out_count, char** out_err);
+    int32_t fasten_store_search(
+        struct FastenStore* store, const char* search_json, char** out_rows_json, char** out_err);
+    int32_t fasten_store_sources(
+        struct FastenStore* store, const char* since, const char* until,
+        char** out_json, char** out_err);
+    int32_t fasten_store_chain_tail(
+        struct FastenStore* store, const char* node, uint32_t limit,
+        char** out_rows_json, char** out_err);
 }
 
 namespace fasten {
@@ -1471,6 +1483,16 @@ struct Globals {
 
     // Config::output, guarded by cfg_mu. Empty writes to stdout.
     std::function<void(const std::string&)> output;
+    // Config::search_enabled or FASTEN_SEARCH_ENABLED, guarded by cfg_mu.
+    bool search_enabled = false;
+
+    // fasten_reader.hpp's query callbacks and tenant isolation switch, kept
+    // here so reset_for_tests() clears them.
+    std::function<std::vector<Row>(const std::string&, const std::string&,
+                                   const std::string&, int)> reader_audit_query;
+    std::function<std::vector<Row>(const std::string&, const std::string&, const std::string&,
+                                   const std::string&, int)> reader_scoped_audit_query;
+    std::atomic<bool> reader_isolation{false};
 
     std::function<void(const Row&)> audit_sink;
     // Set instead of audit_sink by set_allocating_audit_sink().
@@ -1561,7 +1583,8 @@ struct Globals {
     }
 
     // Reset runtime state between tests: stops the queue and clears config,
-    // the audit sink and the log rings. The code registry is kept.
+    // the audit sink, the log rings and the reader's callbacks and tenant
+    // isolation. The code registry is kept.
     void reset_for_tests() {
         stop_queues(kQueueStopTimeout);
         {
@@ -1574,6 +1597,7 @@ struct Globals {
             redact_sys_opts.clear();
             boot_request_id.clear();
             output = nullptr;
+            search_enabled = false;
         }
         {
             std::lock_guard<std::mutex> lk(sink_mu);
@@ -1583,6 +1607,9 @@ struct Globals {
         syslog_ring.clear();
         api_ring.clear();
         boot_over = false;
+        reader_audit_query = nullptr;
+        reader_scoped_audit_query = nullptr;
+        reader_isolation = false;
     }
 };
 
@@ -2077,6 +2104,11 @@ struct Config {
     // to call from several at once. A throw costs only that line. SDK
     // self-reports still go to stderr. Empty writes to stdout.
     std::function<void(const std::string&)> output;
+
+    // Free-text search on the reader's /search and /sys?q= (spec
+    // persistent-streams §9). Also on when env FASTEN_SEARCH_ENABLED is 1,
+    // true, yes or on.
+    bool                     search_enabled = false;
 };
 
 inline void install_drainer_(const Config& cfg);
@@ -2119,6 +2151,12 @@ inline void init(Config cfg = {}) {
         throw InitError("init: audit_store_failure_strategy must be \"queue\" or \"raise\"");
     }
 
+    std::string search_env = env_or("FASTEN_SEARCH_ENABLED");
+    std::transform(search_env.begin(), search_env.end(), search_env.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    const bool search_enabled = cfg.search_enabled || search_env == "1" ||
+        search_env == "true" || search_env == "yes" || search_env == "on";
+
     std::string boot_id;
     try {
         boot_id = detail_::mint_sentinel("boot", service_id);
@@ -2137,6 +2175,7 @@ inline void init(Config cfg = {}) {
         g.failure_strategy = std::move(strategy);
         g.boot_request_id  = std::move(boot_id);
         g.output           = cfg.output;
+        g.search_enabled   = search_enabled;
     }
     g.boot_over = false;
     g.syslog_ring.set_max_bytes(fasten_ring_max_bytes());
@@ -2210,7 +2249,8 @@ public:
         throw std::runtime_error(std::string("fasten ") + kind_ + " insert: " + msg);
     }
 
-    /// An AuditSink that calls insert(). The store must outlive it. Set as
+    /// An AuditSink that calls insert(). The store must outlive it and any
+    /// reader server, whose routes read the audit sink's store. Set as
     /// the audit sink, the queue hands rows to the store inside fasten-core
     /// and writes each sealed row as a second audit line.
     AuditSink sink() {
@@ -2223,6 +2263,9 @@ public:
     };
 
     struct FastenStore* handle() const { return store_; }
+
+    /// "SqliteStore" or "PostgresStore".
+    const char* kind() const { return kind_; }
 
     /// The rows of `source_node_id`'s chain, or of every node when it is
     /// empty, by node and seq, as fasten-core's JSON array, for
@@ -2311,6 +2354,8 @@ private:
 
 }  // namespace detail_
 
+// A SqliteStore or PostgresStore set here through its sink() is also the
+// store the reader routes read, so it must outlive the reader server too.
 inline void set_audit_sink(AuditSink sink) {
     auto& g = detail_::globals();
     std::lock_guard<std::mutex> lk(g.sink_mu);

@@ -1,6 +1,7 @@
 package fasten
 
 import (
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"path/filepath"
@@ -243,5 +244,31 @@ func TestStreamStore_SysTableHasNoAPIColumns(t *testing.T) {
 	}
 	if n, err := s.CountMatching(map[string]string{"status": ""}, "", ""); err != nil || n != 1 {
 		t.Errorf("an empty value is no filter: %d, %v", n, err)
+	}
+}
+
+// UpgradeTenantColumn fills tenant_id on a table created before it, so a
+// tenant-scoped read finds the older rows.
+func TestStreamStore_UpgradeTenantColumnFillsAnOldTable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	db, err := sql.Open("sqlite", path)
+	must(t, err)
+	_, err = db.Exec(`CREATE TABLE api_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT, timestamp TEXT,
+		level TEXT, service_id TEXT, event TEXT, method TEXT, path TEXT, status INTEGER, payload TEXT NOT NULL);
+		INSERT INTO api_log (payload) VALUES ('{"tenant_id": "t1"}');`)
+	must(t, err)
+	must(t, db.Close())
+	s := fileStreamStore(t, path, "api_log")
+	t1 := map[string]string{"tenant_id": "t1"}
+	if n, err := s.CountMatching(t1, "", ""); err != nil || n != 0 {
+		t.Fatalf("before the upgrade: %d, %v; want 0", n, err)
+	}
+	got, err := s.UpgradeTenantColumn()
+	must(t, err)
+	if want := (TenantUpgrade{Filled: 1, IndexBuilt: true}); got != want {
+		t.Fatalf("UpgradeTenantColumn() = %+v, want %+v", got, want)
+	}
+	if n, err := s.CountMatching(t1, "", ""); err != nil || n != 1 {
+		t.Fatalf("after the upgrade: %d, %v; want 1", n, err)
 	}
 }

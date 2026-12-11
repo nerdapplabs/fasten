@@ -97,6 +97,10 @@ impl<S: CoreStore + 'static, R: Runner> CoreStream<S, R> {
         self.call(|s| s.purge(&cutoff))
     }
 
+    pub(crate) fn upgrade_tenant_column(&self) -> Result<fasten_core::store::stream::TenantUpgrade, Error> {
+        self.call(CoreStore::upgrade_tenant_column)
+    }
+
     pub(crate) fn note_write_failure(&self) {
         self.write_failures.fetch_add(1, Ordering::Relaxed);
     }
@@ -109,6 +113,19 @@ macro_rules! core_stream_store {
             /// Failed writes that were dropped.
             pub fn write_failures(&self) -> u64 {
                 self.inner.write_failures()
+            }
+
+            /// Upgrade a table created before `tenant_id`: add the column
+            /// if it lacks it, fill it from each row's payload in batches
+            /// that each commit, until a pass fills nothing, then build its
+            /// index (on PostgreSQL concurrently). Until it has run, rows
+            /// stored before the column existed match no tenant scope.
+            /// Upgrade every writer of the table first. It blocks until
+            /// done; running it again, or alongside another upgrade, is
+            /// safe. On PostgreSQL it needs SELECT and UPDATE on the table,
+            /// and the table's owner when the column or index is missing.
+            pub fn upgrade_tenant_column(&self) -> Result<$crate::TenantUpgrade, $crate::Error> {
+                self.inner.upgrade_tenant_column()
             }
         }
 

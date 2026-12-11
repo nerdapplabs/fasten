@@ -388,6 +388,60 @@
       "expected": {"note": "***CC***"}
     },
     {
+      "name": "safe_decimal_fraction_like_card",
+      "group": "safe",
+      "input":    {"value": "7.611954372189463"},
+      "expected": {"value": "7.611954372189463"}
+    },
+    {
+      "name": "safe_decimal_fraction_16_digit",
+      "group": "safe",
+      "input":    {"value": "0.6011000990139424"},
+      "expected": {"value": "0.6011000990139424"}
+    },
+    {
+      "name": "value_cc_before_a_fraction",
+      "group": "value_shape",
+      "input":    {"note": "charging 4111111111111111.0"},
+      "expected": {"note": "***CC***"}
+    },
+    {
+      "name": "value_cc_spaced_after_a_decimal",
+      "group": "value_shape",
+      "input":    {"note": "x 7.4111 1111 1111 1111"},
+      "expected": {"note": "***CC***"}
+    },
+    {
+      "name": "value_cc_dashed_after_a_decimal",
+      "group": "value_shape",
+      "input":    {"note": "1.4111-1111-1111-1111"},
+      "expected": {"note": "***CC***"}
+    },
+    {
+      "name": "safe_decimals_joined_by_spaces",
+      "group": "safe",
+      "input":    {"value": "[7.611954372189463 0.25 1.5]", "note": "reading 1399.6796896346134 42 kW", "pair": "7.611954372189463 3.2"},
+      "expected": {"value": "[7.611954372189463 0.25 1.5]", "note": "reading 1399.6796896346134 42 kW", "pair": "7.611954372189463 3.2"}
+    },
+    {
+      "name": "safe_decimal_in_text",
+      "group": "safe",
+      "input":    {"note": "reading = 1399.6796896346134 kW"},
+      "expected": {"note": "reading = 1399.6796896346134 kW"}
+    },
+    {
+      "name": "value_cc_then_full_stop_and_text",
+      "group": "value_shape",
+      "input":    {"note": "card 4111-1111-1111-1111. 2 retries"},
+      "expected": {"note": "***CC***"}
+    },
+    {
+      "name": "value_cc_beside_a_decimal",
+      "group": "value_shape",
+      "input":    {"note": "total 7.5 card 4111111111111111"},
+      "expected": {"note": "***CC***"}
+    },
+    {
       "name": "value_cc_grouped",
       "group": "value_shape",
       "input":    {"note": "4111 1111 1111 1111"},

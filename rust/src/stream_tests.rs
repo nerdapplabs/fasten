@@ -326,6 +326,30 @@ fn stream_stores_on_every_backend() {
     }
 }
 
+/// The upgrade fills `tenant_id` on a table created before it, so a
+/// tenant-scoped read finds the older rows.
+#[cfg(feature = "store-postgres")]
+#[test]
+fn upgrade_tenant_column_fills_an_old_table() {
+    use crate::pg_test_support::{client, dsn, table, DropTable};
+    let Some(dsn) = dsn() else { return };
+    let table = table("old_api");
+    let _drop = DropTable(dsn.clone(), table.clone());
+    client(&dsn)
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (seq BIGSERIAL PRIMARY KEY, request_id TEXT, timestamp TEXT, level TEXT, service_id TEXT, \
+             event TEXT, method TEXT, path TEXT, status INTEGER, payload TEXT NOT NULL);
+             INSERT INTO {table} (payload) VALUES ('{{\"tenant_id\": \"t1\"}}');"
+        ))
+        .unwrap();
+    let s = crate::PostgresStreamStore::new(&dsn, &table, crate::StreamKind::Api).unwrap();
+    let t1 = StreamFilter { tenant_id: Some("t1".into()), ..Default::default() };
+    assert_eq!(s.count_matching(&t1).unwrap(), 0);
+    let got = s.upgrade_tenant_column().unwrap();
+    assert_eq!((got.filled, got.skipped, got.index_built), (1, 0, true));
+    assert_eq!(s.count_matching(&t1).unwrap(), 1);
+}
+
 /// A sys store's table has no method, path or status: the payload keeps
 /// them, and a read filtering on one fails.
 #[test]

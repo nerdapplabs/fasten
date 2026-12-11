@@ -6,6 +6,16 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed: a decimal written as a string is no longer read as a card number
+
+- fasten-core: the unbroken digits after a decimal point are a fraction, not
+  a card, so `"7.611954372189463"` and a message that quotes it keep their
+  text. Before, about 3.5% of float strings, those whose fractional digits
+  start like a card and pass Luhn, came back as `***CC***`. A card before a
+  decimal point (`"4111111111111111.0"`), or written in groups after one, is
+  still redacted. Every SDK gets the fix through fasten-core; nine cases in
+  `spec/redact-conformance.json`.
+
 ### Added: fasten-core redaction settings, envelope and markers
 
 - fasten-core: `fasten_redact_opts` takes `"max_bytes": "env"`, which reads
@@ -177,6 +187,14 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `total`, the `/correlate` audit total and its `truncated`, and the
   `/audit/doctor` store `rows` are null. The scoped `/audit` `next_after`
   pages on past a page that holds none of the caller's rows.
+- **Breaking:** Rust: api and sys rows stored before a table had
+  `tenant_id` match no tenant scope until
+  `upgrade_tenant_column()` runs on its `PostgresStreamStore` or
+  `SqliteStreamStore`. Opening the table adds the column, empty. To
+  upgrade: first upgrade every writer of the table, then call
+  `upgrade_tenant_column()` once; it fills the column from each payload,
+  builds the index and returns a `TenantUpgrade` with the rows filled and
+  skipped. Running it again is safe.
 
 ### Changed: Swift redaction, codes and queue run in fasten-core
 
@@ -306,6 +324,13 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   its `truncated`, and the `/audit/doctor` store `rows` are null. The
   scoped `/audit` `next_after` pages on past a page that holds none of the
   caller's rows.
+- **Breaking:** JS: api and sys rows stored before a table had
+  `tenant_id` match no tenant scope until `upgradeTenantColumn()` runs on
+  its `SqliteStreamStore` or `PostgresStreamStore`. Opening the table adds
+  the column, empty. To upgrade: first upgrade every writer of the table,
+  then call `upgradeTenantColumn()` once; it fills the column from each
+  payload, builds the index and resolves to `{ filled, skipped,
+  indexBuilt }`. Running it again is safe.
 
 ### Changed: Go redaction, catalog and queue run in fasten-core
 
@@ -398,6 +423,13 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   its `truncated`, and the `/audit/doctor` store `rows` are null. The
   scoped `/audit` `next_after` pages on past a page that holds none of the
   caller's rows.
+- **Breaking:** Go: api and sys rows stored before a table had
+  `tenant_id` match no tenant scope until `UpgradeTenantColumn()` runs on
+  its `StreamStore` or `PostgresStreamStore`. Opening the table adds the
+  column, empty. To upgrade: first upgrade every writer of the table, then
+  call `UpgradeTenantColumn()` once; it fills the column from each payload,
+  builds the index and returns a `TenantUpgrade` with the rows filled and
+  skipped. Running it again is safe.
 - Go: `Meta` has `DeclaredUnused`, the catalog's `declared_unused`, as
   in the other SDKs.
 
@@ -476,6 +508,15 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `/correlate` audit total and its `truncated`, and the `/audit/doctor`
   store `rows` are null. The scoped `/audit` `next_after` pages on past a
   page that holds none of the caller's rows.
+- **Breaking:** Python: api and sys rows stored before a table had
+  `tenant_id` match no tenant scope until the table is upgraded. Opening
+  the table adds the column, empty. To upgrade: first upgrade every writer
+  of the table, then run `fasten upgrade-tenant-column --stream api` (and
+  `sys`; the DSN comes from `--dsn`, `FASTEN_API_DSN` or
+  `FASTEN_SYSLOG_DSN`), or call `upgrade_tenant_column()` on the
+  `StreamStore` or `PostgresStreamStore`. It fills the column from each
+  payload, builds the index and reports the rows filled and skipped.
+  Running it again is safe.
 
 ### Added: an option to send fasten's output lines somewhere other than stdout
 
@@ -1114,6 +1155,39 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - C++: `Meta` has `declared_unused`, the catalog's flag, as in the other
   SDKs.
 
+### Added: the C++ reader serves every reader route
+
+- C++: the reader serves `/correlate` (`handle_correlate`): the audit, api
+  and sys rows of one `request_id` with `counts`, `totals`, `truncated` and
+  `completeness`, as the other readers do.
+- C++: `/audit` reads the `SqliteStore` or `PostgresStore` set as the audit
+  sink when no query callback is set, with Go's filters (`source_node_id`,
+  `tenant_id`, `actor`, `target`, `since`, `until`), `offset` and `after`
+  paging, its 422 for a bad parameter, and `total`, `limit`, `offset`,
+  `next_after` and `completeness` in the body. A query callback answers 400
+  for the filters it cannot take, and its `total` and `next_after` are null.
+- C++: the reader serves `/search` (`handle_search`) when
+  `Config::search_enabled` or `FASTEN_SEARCH_ENABLED` turns search on:
+  audit matches come from the store set as the audit sink, and api and sys,
+  which C++ keeps in memory only, are listed in `errors`. `/sys?q=` answers
+  as `/search` does for sys, `/api?q=` is a 400, and `/sys` and `/api`
+  carry `completeness`.
+- C++: the reader serves `/topology` (`handle_topology`): the nodes,
+  services and tenants writing to the store set as the audit sink.
+- C++: the reader serves `/audit/doctor` (`handle_audit_doctor`): the
+  audit store's reachability and row count, the queue, the rings, the init
+  settings and a verify of this node's latest 50 rows by seq. A query
+  callback reports `reachable: null`, and before `init()` the chain check
+  is skipped (`no node id to check`).
+- C++: when the audit sink is not a `SqliteStore` or `PostgresStore`
+  `sink()` (a sink of your own, a wrapper, or `set_allocating_audit_sink()`),
+  `/audit`, `/search`, `/topology` and the doctor say the reader routes
+  cannot read it.
+- C++: a store error answers 500 `{"error":"internal error"}` and logs
+  `reader_query_failed` with the fasten-core call and its `rc`, never the
+  store's message. On the Simple-Web-Server adapter, a throw from the auth
+  function, the tenant function or a handler answers the same 500.
+
 ### Changed: Swift builds its rows and checks its catalog through fasten-core
 
 - Swift: `emit` builds its rows with `fasten_row_build`, `Fasten.register`
@@ -1463,15 +1537,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   so a writer role needs only SELECT and INSERT on it and USAGE on its
   `seq` sequence. Opening for writing a table that still needs DDL, with a
   role that may not run it, fails with an error naming the table and the
-  columns and indexes it lacks. To upgrade such a table its owner opens it
-  once for writing, or runs `ALTER TABLE <table> ADD COLUMN tenant_id TEXT`
-  and builds each index the error names with `CREATE INDEX CONCURRENTLY`,
-  as `CREATE INDEX CONCURRENTLY idx_<table>_tnt ON <table>(tenant_id)`.
-  The fill is left to the store: an `UPDATE` that casts payloads to
-  `jsonb` stops at the first one that is not JSON or holds `\u0000`, which
-  the store skips. Until a fill has finished, which marks the column with
-  the comment `fasten: filled from each payload`, each writable open by a
-  role that owns the table resumes it; another role leaves it.
+  columns and indexes it lacks; its owner opens it once for writing, or
+  runs `fasten_stream_upgrade`.
 - Rust: `PostgresStreamStore` runs on fasten-core's store and holds up to
   4 connections. Its errors read as fasten-core's: a database error as
   `stream store: postgres: db error: <message>`, a failed reconnect as
@@ -1479,20 +1546,23 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   that loses its connection fails rather than running again, so its count
   is never a second run's.
 - fasten-core: api and sys tables have an indexed `tenant_id` column,
-  filled from the row, and stream filters take `tenant_id`. A store opening
-  an existing table for writing commits the new column on its own, then
-  fills it from each row's payload in batches of 1000 rows that each
-  commit, so the table stays readable and writable throughout. On
-  PostgreSQL the fill runs after the open returns, on a connection of its
-  own, and a tenant-scoped read finds older rows as the fill reaches them;
-  on SQLite the open returns once the fill is done and the `tenant_id`
-  index is built. A fill that stops early resumes on a later writable
-  open, and a finished one is not run again. A row an older fasten writes
-  to the table afterwards has `tenant_id` NULL and no tenant-scoped read
-  finds it, so upgrade every writer of a table together. On PostgreSQL,
-  opening an existing table builds no `tenant_id` index, which would hold
-  off every writer while it ran; build it with
-  `CREATE INDEX CONCURRENTLY idx_<table>_tnt ON <table>(tenant_id)`.
+  filled from the row, and stream filters take `tenant_id`. Opening an
+  existing table for writing adds the column, empty, and nothing else: no
+  fill and no `tenant_id` index. On PostgreSQL adding it waits at most 2 s
+  for a lock a long query or transaction holds on the table; past that the
+  open fails, saying so, and opening again once the lock is gone succeeds.
+- **Breaking:** fasten-core: rows stored before a table had `tenant_id`
+  match no tenant-scoped read until `fasten_stream_upgrade` runs on it. To
+  upgrade a table: first upgrade every writer of it, so none stores rows
+  without the column; then run `fasten_stream_upgrade`, which fills each
+  row's `tenant_id` from its payload in batches of 1000 rows that each
+  commit, so the table stays readable and writable, and then builds the
+  `tenant_id` index (on PostgreSQL with `CREATE INDEX CONCURRENTLY`). It
+  blocks until done, skips payloads that are not JSON or give no string
+  `tenant_id`, and returns what it filled, skipped and built. Running it
+  again is safe, and so is running it from two places at once. On
+  PostgreSQL it needs SELECT and UPDATE on the table, and the table's owner
+  when the column or index is missing.
 
 ### Added: an option to redact card numbers sent as numbers
 

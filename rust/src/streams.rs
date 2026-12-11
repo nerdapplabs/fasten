@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 
-pub use fasten_core::store::stream::{Stream as StreamKind, StreamFilter, StreamRow};
+pub use fasten_core::store::stream::{Stream as StreamKind, StreamFilter, StreamRow, TenantUpgrade};
 
 use crate::Error;
 

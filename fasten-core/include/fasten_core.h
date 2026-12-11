@@ -2151,11 +2151,13 @@ typedef struct FastenStreamStore FastenStreamStore;
 
 /**
  * Open a stream table, creating it and its indexes if absent. A table that
- * exists gains a column it lacks, and an index it lacks but, on
- * PostgreSQL, the tenant_id one, which its owner builds with
- * CREATE INDEX CONCURRENTLY. A PostgreSQL table that needs none of that is
- * opened without DDL; one that does, opened by a role that may not run it,
- * fails with FASTEN_ERR_BACKEND and an error naming what the table lacks.
+ * exists gains a column it lacks, and an index it lacks but the tenant_id
+ * one, which fasten_stream_upgrade() builds. A PostgreSQL table that needs
+ * none of that is opened without DDL; one that does, opened by a role that
+ * may not run it, fails with FASTEN_ERR_BACKEND and an error naming what
+ * the table lacks. On PostgreSQL adding a column waits at most 2 s for the
+ * table's lock (a long query or transaction holds it), then the open fails
+ * with FASTEN_ERR_BACKEND.
  *
  * @param backend       "sqlite" or "postgres".
  * @param connstr       A file path (or ":memory:") for SQLite, a DSN for
@@ -2165,11 +2167,9 @@ typedef struct FastenStreamStore FastenStreamStore;
  * @param stream        "api" or "sys": the stream the table holds, which
  *                      decides its columns. A sys table has no method, path
  *                      or status; one created with them keeps them NULL.
- *                      A table created without tenant_id gains it here,
- *                      filled from each row's payload in batches that
- *                      each commit; on PostgreSQL after this returns, by
- *                      a role that owns the table, until a fill finishes.
- *                      Anything else is FASTEN_ERR_NULL_ARG.
+ *                      A table created without tenant_id gains the
+ *                      column here, empty: fasten_stream_upgrade() fills
+ *                      it. Anything else is FASTEN_ERR_NULL_ARG.
  * @param options_json  NULL, or a JSON object, as for fasten_store_connect():
  *                      {"wal": false} for SQLite, {"pool_size": n} for
  *                      PostgreSQL.
@@ -2343,6 +2343,38 @@ FastenErrorCode fasten_stream_purge(
     FastenStreamStore* store,
     const char*        before,
     uint64_t*          out_deleted,
+    char**             out_err
+);
+
+/**
+ * Upgrade a table created before tenant_id: add the column if it lacks it,
+ * fill it from each row's payload where it is NULL (a string tenant_id, in
+ * batches of rows by seq that each commit, pass after pass until one fills
+ * nothing), then build its index, on PostgreSQL with
+ * CREATE INDEX CONCURRENTLY, dropping first one a failed build left
+ * invalid. Blocks until done. Safe to run again, and alongside writers,
+ * readers and another upgrade of the same table, which waits for this one.
+ * Until it has run, rows stored before the column existed match no tenant
+ * filter.
+ *
+ * PostgreSQL: filling needs SELECT and UPDATE on the table; adding the
+ * column and building the index need its owner. An error names what is
+ * missing.
+ *
+ * @param out_summary_json  Non-null; set to {"filled": n, "skipped": n,
+ *                          "index_built": bool}: rows filled, rows left
+ *                          NULL whose payload mentions tenant_id but gives
+ *                          no string for it (not JSON, not a string, or on
+ *                          PostgreSQL a NUL in it), and whether this call
+ *                          built the index. Free with fasten_store_free_str().
+ *
+ * @return FASTEN_OK, or FASTEN_ERR_BACKEND for a store opened read-only or
+ *         a database error, including rows without tenant_id that keep
+ *         arriving from an older writer.
+ */
+FastenErrorCode fasten_stream_upgrade(
+    FastenStreamStore* store,
+    char**             out_summary_json,
     char**             out_err
 );
 

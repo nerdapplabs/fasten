@@ -118,6 +118,15 @@ if(FASTEN_BUILD_TESTS)
     endif()
     add_test(NAME reader_no_auth_smoke COMMAND reader_no_auth_smoke)
 
+    add_executable(reader_routes_smoke tests/reader_routes_smoke.cpp)
+    target_include_directories(reader_routes_smoke BEFORE PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/shim_stubs/simpleweb)
+    target_link_libraries(reader_routes_smoke PRIVATE fasten)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(reader_routes_smoke PRIVATE pthread)
+    endif()
+    add_test(NAME reader_routes_smoke COMMAND reader_routes_smoke)
+
     add_executable(redact_substring_smoke tests/redact_substring_smoke.cpp)
     target_link_libraries(redact_substring_smoke PRIVATE fasten)
     if(UNIX AND NOT APPLE)
@@ -215,8 +224,15 @@ if(FASTEN_BUILD_TESTS)
             target_link_libraries(pii_redaction_smoke PRIVATE pthread)
         endif()
         add_test(NAME pii_redaction_smoke COMMAND pii_redaction_smoke)
+
+        add_executable(reader_store_errors_smoke tests/reader_store_errors_smoke.cpp)
+        target_link_libraries(reader_store_errors_smoke PRIVATE fasten SQLite::SQLite3)
+        if(UNIX AND NOT APPLE)
+            target_link_libraries(reader_store_errors_smoke PRIVATE pthread)
+        endif()
+        add_test(NAME reader_store_errors_smoke COMMAND reader_store_errors_smoke)
     else()
-        message(STATUS "SQLite::SQLite3 target unavailable, skipping sqlite_store_smoke and pii_redaction_smoke")
+        message(STATUS "SQLite::SQLite3 target unavailable, skipping sqlite_store_smoke, pii_redaction_smoke and reader_store_errors_smoke")
     endif()
 
     # postgres_store_smoke reads the tables with libpq itself. CI sets this

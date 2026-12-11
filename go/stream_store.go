@@ -210,6 +210,28 @@ func (s *streamStore) Count() (int, error) { return s.CountMatching(nil, "", "")
 // Rows without a timestamp are kept.
 func (s *streamStore) Purge(before string) (int64, error) { return s.c.purge(before) }
 
+// TenantUpgrade is what UpgradeTenantColumn did.
+type TenantUpgrade struct {
+	// Filled is how many rows it gave a tenant_id from their payload.
+	Filled int64 `json:"filled"`
+	// Skipped is how many rows it left without one whose payload mentions
+	// tenant_id but gives no string for it: not JSON, not a string, or on
+	// PostgreSQL holding a NUL.
+	Skipped int64 `json:"skipped"`
+	// IndexBuilt is whether it built the tenant_id index.
+	IndexBuilt bool `json:"index_built"`
+}
+
+// UpgradeTenantColumn upgrades a table created before tenant_id: it adds
+// the column if the table lacks it, fills it from each row's payload in
+// batches that each commit, until a pass fills nothing, then builds its
+// index (on PostgreSQL concurrently). Until it has run, rows stored before
+// the column existed match no tenant scope. Upgrade every writer of the
+// table first. It blocks until done; running it again, or alongside
+// another upgrade, is safe. On PostgreSQL it needs SELECT and UPDATE on the
+// table, and the table's owner when the column or index is missing.
+func (s *streamStore) UpgradeTenantColumn() (TenantUpgrade, error) { return s.c.upgrade() }
+
 // Search returns rows whose stored JSON holds q, ignoring case, within
 // [since, until], newest first, up to limit (none for limit <= 0). "%", "_"
 // and "\" in q match literally.

@@ -493,6 +493,11 @@ app.use(apiLogger({ skip: ['/healthz'] }));   // Express; see below for node:htt
   api rows cannot land in the syslog table, and so is `stream`, `'api'` or
   `'sys'`, which decides the columns. `SqliteStreamStore` from `fasten-sdk/store/stream_sqlite`
   is the same on SQLite (WAL, file created 0600).
+- A table created before `tenant_id` gains the column, empty, when a store
+  opens it. Once every writer of the table runs this version, call
+  `await store.upgradeTenantColumn()` once: it fills the column from each
+  row's payload and builds its index, and until then older rows match no
+  tenant scope. Running it again is safe.
 - `PostgresStreamStore` and `PostgresStore` take a connection string (a pg
   `Pool` is refused) and `poolSize` (at most 64). No store opens its
   database until `init()` or its first call, which creates the table;
