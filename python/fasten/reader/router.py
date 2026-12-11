@@ -238,8 +238,10 @@ def router(
     def _counts_by_tenant(s: Any) -> bool:
         """Whether the audit store's ``count`` honours ``tenant_id``: fasten's
         own stores' does. A store of the app's own, or one whose ``count``
-        the app overrides, may not."""
-        return getattr(type(s), "count", None) is CoreAuditStore.count
+        the app overrides on the class or the instance, may not."""
+        m = getattr(s, "count", None)
+        return (getattr(m, "__func__", None) is CoreAuditStore.count
+                and getattr(m, "__self__", None) is s)
 
     def _audit_total(s: Any, scope: Optional[str], **filters: Any) -> Optional[int]:
         """The store's count of rows matching ``filters``, or None when that

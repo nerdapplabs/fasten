@@ -453,3 +453,14 @@ def test_audit_cursor_walks_past_other_tenants_pages(limit):
     _init_audit_shared(_LooseAuditStore(":memory:"), na=3, nb=10)
     seqs = _walk_audit(_client(tenant_scope=lambda _r: "tenant-a"), limit)
     assert len(seqs) == 3 and len(set(seqs)) == 3, seqs
+
+
+def test_audit_totals_from_a_store_whose_instance_count_is_replaced_are_null():
+    """A count replaced on one of fasten's own stores' instance may span
+    every tenant, so under a scope the totals are None."""
+    store = SQLiteStore(":memory:")
+    _init_audit_shared(store)
+    store.count = lambda **kw: SQLiteStore.count(store, **{**kw, "tenant_id": None})
+    _, _, tenants, totals = _audit_reads(_client(tenant_scope=lambda _r: "tenant-a"))
+    assert tenants == {"tenant-a"}
+    assert totals == {"audit": None, "correlate": None, "truncated": None, "doctor": None}
