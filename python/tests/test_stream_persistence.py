@@ -149,6 +149,15 @@ def test_upgrade_tenant_column_fills_an_old_table(tmp_path):
         fasten.upgrade_tenant_column(str(path), None, "sys")
 
 
+def test_upgrade_tenant_column_takes_the_table_and_stream(tmp_path):
+    """dsn, table and stream are all required, as in Go, JS and Rust."""
+    with pytest.raises(TypeError):
+        fasten.upgrade_tenant_column(f"sqlite:///{tmp_path / 'x.db'}")  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        fasten.upgrade_tenant_column(f"sqlite:///{tmp_path / 'x.db'}", None)  # type: ignore[call-arg]
+    assert not (tmp_path / "x.db").exists()
+
+
 def test_the_cli_upgrades_the_table_a_dsn_names(tmp_path, capsys, monkeypatch):
     import json
 

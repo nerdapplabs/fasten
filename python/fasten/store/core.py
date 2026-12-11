@@ -429,8 +429,8 @@ class CoreStreamStore(_CoreHandle):
         return out
 
 
-def upgrade_tenant_column(dsn: str, table: Optional[str] = None,
-                          stream: str = "api") -> dict[str, Any]:
+def upgrade_tenant_column(dsn: str, table: Optional[str],
+                          stream: str) -> dict[str, Any]:
     """Upgrade a table of ``stream`` (``"api"`` or ``"sys"``) created before
     ``tenant_id``: add the column if the table lacks it, fill it from each
     row's payload in batches that each commit, until a pass fills nothing,
