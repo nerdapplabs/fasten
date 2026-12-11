@@ -133,32 +133,45 @@ so a long query or transaction on the table cannot queue every later
 query behind it; past that the open fails, naming the cause, and a later
 open adds it.
 
-Rows stored before the column existed match no tenant scope until the
-store's upgrade call (`fasten_stream_upgrade` in the C ABI) runs. The
+The upgrade is its own entry point, not a store open: each SDK has a
+function that takes the stream's DSN, table and stream
+(`fasten_stream_upgrade` in the C ABI) and opens a connection of its own.
+A missing table or SQLite file is an error; it creates nothing. The
 procedure is two steps: upgrade every writer of the table, so none stores
-rows without the column, then run the upgrade call once. The call:
+rows without the column, then run the upgrade once. It:
 
-1. adds the column if it is missing, with the same 2 s lock wait, tried
-   up to 5 times;
+1. adds the column if it is missing (on PostgreSQL with the same 2 s lock
+   wait, tried up to 5 times);
 2. fills `tenant_id` where it is `NULL` from the row's payload, as an
    insert lifts it (a string; on PostgreSQL without a NUL), in batches of
-   1000 rows by `seq` that each commit, so readers never wait and a writer
-   waits for one batch's row locks at most; a payload that is not JSON or
-   gives no string is skipped;
+   1000 rows by `seq` that each commit; on PostgreSQL readers never wait
+   and a writer waits for one batch's row locks at most;
 3. repeats the fill until a pass over the table fills nothing, so rows an
    older writer stored meanwhile are filled too, and fails after 5 passes
    that still fill rows;
 4. builds `idx_<table>_tnt`: on PostgreSQL with
    `CREATE INDEX CONCURRENTLY`, first dropping one a failed build left
-   invalid; on SQLite with `CREATE INDEX`, which holds off writers while it
+   invalid; on SQLite with `CREATE INDEX` in one IMMEDIATE transaction with
+   the check for it, which holds off writers in every process while it
    runs.
 
-It blocks until done and returns the rows filled, the rows skipped, and
-whether it built the index. Running it again is safe. On PostgreSQL two
-upgrades of one table, under any of its names, run one after the other
-(an advisory lock on the table's OID, taken by polling). It needs SELECT
-and UPDATE on the table, and the table's owner when the column or index is
-missing; an error names the privilege it lacked.
+It blocks until done and returns the rows filled, the rows skipped (left
+without a tenant: not JSON, or no string `tenant_id`, rows that never
+named one included) and whether it built the index. Running it again is
+safe. On PostgreSQL upgrades of one table, under any of its names, run one
+at a time on a session advisory lock keyed by the table's OID, which one
+waits up to 60 s for before failing with the pid holding it; a pooler in
+transaction mode can keep that lock, so the upgrade runs on a direct
+connection. The first run, which adds the column and builds the index,
+needs the table's owner; a run with both present needs SELECT and UPDATE
+on the table. An error names the privilege it lacked.
+
+The valid tenant index marks the upgrade done. Until a table has it, a
+store refuses a `tenant_id` filter on the table (it would miss the rows
+not yet filled), saying to run the tenant upgrade; a store checks at open
+and again on a refused read, so one opened before the upgrade serves
+tenant reads once it is done. A table created with the column gets the
+index with it.
 
 A tenant-scoped read (a reader with a tenant scope) filters on the
 `tenant_id` column, so the index serves it and the read's limit and count

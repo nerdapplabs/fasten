@@ -1537,8 +1537,7 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   so a writer role needs only SELECT and INSERT on it and USAGE on its
   `seq` sequence. Opening for writing a table that still needs DDL, with a
   role that may not run it, fails with an error naming the table and the
-  columns and indexes it lacks; its owner opens it once for writing, or
-  runs `fasten_stream_upgrade`.
+  columns and indexes it lacks; its owner opens it once for writing.
 - Rust: `PostgresStreamStore` runs on fasten-core's store and holds up to
   4 connections. Its errors read as fasten-core's: a database error as
   `stream store: postgres: db error: <message>`, a failed reconnect as
@@ -1551,18 +1550,29 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   fill and no `tenant_id` index. On PostgreSQL adding it waits at most 2 s
   for a lock a long query or transaction holds on the table; past that the
   open fails, saying so, and opening again once the lock is gone succeeds.
-- **Breaking:** fasten-core: rows stored before a table had `tenant_id`
-  match no tenant-scoped read until `fasten_stream_upgrade` runs on it. To
-  upgrade a table: first upgrade every writer of it, so none stores rows
-  without the column; then run `fasten_stream_upgrade`, which fills each
-  row's `tenant_id` from its payload in batches of 1000 rows that each
-  commit, so the table stays readable and writable, and then builds the
-  `tenant_id` index (on PostgreSQL with `CREATE INDEX CONCURRENTLY`). It
-  blocks until done, skips payloads that are not JSON or give no string
-  `tenant_id`, and returns what it filled, skipped and built. Running it
-  again is safe, and so is running it from two places at once. On
-  PostgreSQL it needs SELECT and UPDATE on the table, and the table's owner
-  when the column or index is missing.
+- **Breaking:** fasten-core: a table created before `tenant_id` is
+  upgraded by `fasten_stream_upgrade(backend, connstr, table, stream, ...)`,
+  which takes the table, not a store, and opens a connection of its own.
+  Until it has built the table's `tenant_id` index, a store refuses a
+  `tenant_id` filter on the table (`FASTEN_ERR_BAD_JSON`, "run the tenant
+  upgrade") rather than miss the rows it has not filled; a store opened
+  before the upgrade serves such reads once it is done. To upgrade a
+  table: first upgrade every writer of it, so none stores rows without the
+  column; then run `fasten_stream_upgrade`. It adds the column if missing,
+  fills each row's `tenant_id` from its payload in batches of 1000 rows
+  that each commit, then builds the index, and returns the rows filled, the
+  rows skipped (left without a tenant: not JSON or no string `tenant_id`,
+  rows that never named one included) and whether it built the index. A
+  missing table or SQLite file is an error and nothing is created. It
+  blocks until done, and running it again is safe. On PostgreSQL the index
+  is built with `CREATE INDEX CONCURRENTLY`, readers never wait and writers
+  wait for one batch at most; adding the column waits at most 2 s for the
+  table's lock, 5 times; upgrades of one table wait for each other up to
+  60 s on a session advisory lock, so it needs a direct connection rather
+  than a pooler in transaction mode. The first run, which adds the column
+  and builds the index, needs the table's owner; a re-run with both present
+  needs SELECT and UPDATE. On SQLite the index build holds off writers in
+  every process while it runs.
 
 ### Added: an option to redact card numbers sent as numbers
 

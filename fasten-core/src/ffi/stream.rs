@@ -299,22 +299,29 @@ pub unsafe extern "C" fn fasten_stream_purge(
     finish(r, |n| *out_deleted = n, out_err)
 }
 
-/// Give a table created before `tenant_id` the column, fill it from each
-/// row's payload and build its index, and set `out_summary_json` to
-/// `{"filled": n, "skipped": n, "index_built": bool}`. Blocks until done;
-/// safe to run again, and alongside writers, readers and another upgrade.
+/// Upgrade `table`, a table of `stream` created before `tenant_id`, on a
+/// connection of its own: add the column, fill it from each row's payload,
+/// build its index, and set `out_summary_json` to
+/// `{"filled": n, "skipped": n, "index_built": bool}`. `backend`,
+/// `connstr`, `table` and `stream` are as for `fasten_stream_open`; a
+/// missing table or file is an error and nothing is created. Blocks until
+/// done; safe to run again.
 #[no_mangle]
 pub unsafe extern "C" fn fasten_stream_upgrade(
-    handle: *mut FastenStreamHandle,
+    backend: *const c_char,
+    connstr: *const c_char,
+    table: *const c_char,
+    stream: *const c_char,
     out_summary_json: *mut *mut c_char,
     out_err: *mut *mut c_char,
 ) -> FastenErrorCode {
     let r = guarded(|| {
-        let h = enter(handle)?;
         if out_summary_json.is_null() {
             return Err(Error::NullArg);
         }
-        Ok(serde_json::to_string(&h.store.upgrade_tenant_column()?)?)
+        let stream = Stream::parse(read_req(stream)?)?;
+        let done = crate::store::stream::upgrade_tenant_column(read_req(backend)?, read_req(connstr)?, read_req(table)?, stream)?;
+        Ok(serde_json::to_string(&done)?)
     });
     finish(r, |json| set_error(out_summary_json, &json), out_err)
 }

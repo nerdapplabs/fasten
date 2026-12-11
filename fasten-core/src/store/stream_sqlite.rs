@@ -1,17 +1,19 @@
 //! `SQLite` store for the api or sys stream: the same table as the Python, Go
 //! and JS `SQLite` stream stores (spec persistent-streams.md §2).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use rusqlite::types::ToSqlOutput;
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 
 use super::stream::{
-    add_columns_sql, check_filter, count_sql, ddl, fill_tenants, insert_sql, lifted_values, present, purge_sql,
-    search_sql, select_sql, Stream, StreamFilter, StreamParam, StreamPayload, StreamStore, TenantFill, TenantUpgrade,
-    FILL_BATCH,
+    add_columns_sql, check_filter, count_sql, ddl, fill_tenants, insert_sql, lifted_values, not_upgraded, present,
+    purge_sql, search_sql, select_sql, Stream, StreamFilter, StreamParam, StreamPayload, StreamStore, TenantFill,
+    TenantUpgrade, FILL_BATCH,
 };
 use crate::error::Error;
+use crate::validate::validate_table_name;
 
 /// One stream's table in a `SQLite` file.
 ///
@@ -26,6 +28,10 @@ pub struct SqliteStreamStore {
     lifted: Vec<&'static str>,
     insert_sql: String,
     readonly: bool,
+    /// Whether the table has `tenant_id` and its index, which
+    /// [`upgrade_tenant_column`] builds last; until then a tenant-scoped
+    /// read would miss the rows it has not filled, so it is refused.
+    tenant_ready: AtomicBool,
 }
 
 impl std::fmt::Debug for SqliteStreamStore {
@@ -47,8 +53,9 @@ impl SqliteStreamStore {
     /// Open the database at `path` (a file path, a `file:` URI or
     /// `":memory:"`) and create `stream`'s table and its indexes if absent,
     /// adding a column or index a table created before it lacks, but the
-    /// `tenant_id` index, which [`StreamStore::upgrade_tenant_column`]
-    /// builds and fills. A new file is created owner-only on Unix. `table`
+    /// `tenant_id` index, which [`upgrade_tenant_column`] builds and fills;
+    /// until it has, a tenant-scoped read is refused. A new file is created
+    /// owner-only on Unix. `table`
     /// must match `^[A-Za-z_][A-Za-z0-9_]*$`: `SQLite` takes no schema here.
     pub fn open(path: &str, table: &str, stream: Stream, wal: bool) -> Result<Self, Error> {
         if table.contains('.') {
@@ -85,6 +92,7 @@ impl SqliteStreamStore {
                 conn.execute_batch(stmt)?;
             }
         }
+        let ready = tenant_ready(&conn, table)?;
         Ok(Self {
             conn: Mutex::new(conn),
             table: table.to_owned(),
@@ -92,6 +100,7 @@ impl SqliteStreamStore {
             lifted: stream.lifted().collect(),
             insert_sql: insert_sql(stream, table, |n| format!("?{n}"))?,
             readonly: false,
+            tenant_ready: AtomicBool::new(ready),
         })
     }
 
@@ -112,11 +121,38 @@ impl SqliteStreamStore {
             return Err(Error::Store(format!("{table} is not a log table: no {}", missing.join(", "))));
         }
         let lifted = present(stream, has);
-        Ok(Self { conn: Mutex::new(conn), table: table.to_owned(), stream, lifted, insert_sql, readonly: true })
+        let ready = AtomicBool::new(tenant_ready(&conn, table)?);
+        Ok(Self {
+            conn: Mutex::new(conn),
+            table: table.to_owned(),
+            stream,
+            lifted,
+            insert_sql,
+            readonly: true,
+            tenant_ready: ready,
+        })
     }
 
     fn writable(&self) -> Result<(), Error> {
         if self.readonly { Err(super::stream::read_only(&self.table)) } else { Ok(()) }
+    }
+
+    /// Refuse a filter on a column the table lacks, or on `tenant_id`
+    /// before the table's tenant upgrade has finished. A refused tenant
+    /// filter looks again, so a store opened before the upgrade serves
+    /// tenant reads once it is done.
+    fn check(&self, filter: &StreamFilter) -> Result<(), Error> {
+        if filter.tenant_id.as_deref().is_none_or(str::is_empty) {
+            return check_filter(&self.lifted, &self.table, filter);
+        }
+        if !self.tenant_ready.load(Ordering::Relaxed) {
+            if !tenant_ready(&self.lock(), &self.table)? {
+                return Err(not_upgraded(&self.table));
+            }
+            self.tenant_ready.store(true, Ordering::Relaxed);
+        }
+        let lifted: Vec<&str> = self.lifted.iter().copied().chain(["tenant_id"]).collect();
+        check_filter(&lifted, &self.table, filter)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -141,69 +177,85 @@ fn table_exists(conn: &Connection, table: &str) -> Result<bool, Error> {
     Ok(n > 0)
 }
 
-impl SqliteStreamStore {
-    fn upgrade(&self) -> Result<TenantUpgrade, Error> {
-        self.writable()?;
-        let table = self.table.as_str();
-        {
-            let mut conn = self.lock();
-            if !add_columns_sql(self.stream, table, false, has_column(&conn, table)?).is_empty() {
-                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                for stmt in add_columns_sql(self.stream, table, false, has_column(&tx, table)?) {
-                    tx.execute_batch(&stmt)?;
-                }
-                tx.commit()?;
-            }
-        }
-        let (filled, skipped) = fill_tenants(&mut SqliteFill { store: self }, table, |_| true)?;
-        let name = super::object_name("idx", table, "tnt", false);
-        let conn = self.lock();
-        let had: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1 COLLATE NOCASE",
-            [&name],
-            |r| r.get(0),
-        )?;
-        conn.execute_batch(&format!("CREATE INDEX IF NOT EXISTS {name} ON {table}(tenant_id)"))?;
-        Ok(TenantUpgrade { filled, skipped, index_built: had == 0 })
-    }
+fn has_tenant_index(conn: &Connection, table: &str) -> Result<bool, Error> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1 COLLATE NOCASE",
+        [super::object_name("idx", table, "tnt", false)],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
 }
 
-/// A table's tenant fill through the store's connection, taken for one
-/// statement or batch at a time, so the store's own inserts run between.
+/// Whether `table` has `tenant_id` and its tenant index.
+fn tenant_ready(conn: &Connection, table: &str) -> Result<bool, Error> {
+    Ok(has_column(conn, table)?("tenant_id") && has_tenant_index(conn, table)?)
+}
+
+/// Upgrade `table`, a table of `stream` created before `tenant_id`, in the
+/// existing database at `path`, on a connection of its own: add the column
+/// if it lacks it, fill it from each row's payload in batches of rows by
+/// `seq` that each commit, pass after pass until one fills nothing, then
+/// build its index. A missing file or table is an error; nothing is
+/// created. The index is built in one IMMEDIATE transaction with the check
+/// for it, which holds off writers in every process while it runs.
+pub fn upgrade_tenant_column(path: &str, table: &str, stream: Stream) -> Result<TenantUpgrade, Error> {
+    if table.contains('.') {
+        return Err(Error::InvalidTableName(table.to_owned()));
+    }
+    validate_table_name(table)?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let mut conn = Connection::open_with_flags(path, flags)
+        .map_err(|e| Error::Store(format!("cannot open the database at {path}: {e}")))?;
+    conn.busy_timeout(super::sqlite::BUSY_TIMEOUT)?;
+    if !table_exists(&conn, table)? {
+        return Err(Error::Store(format!("table {table} does not exist")));
+    }
+    if !add_columns_sql(stream, table, false, has_column(&conn, table)?).is_empty() {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        for stmt in add_columns_sql(stream, table, false, has_column(&tx, table)?) {
+            tx.execute_batch(&stmt)?;
+        }
+        tx.commit()?;
+    }
+    let (filled, skipped) = fill_tenants(&mut SqliteFill { conn: &mut conn, table }, table, |_| true)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let index_built = !has_tenant_index(&tx, table)?;
+    if index_built {
+        let name = super::object_name("idx", table, "tnt", false);
+        tx.execute_batch(&format!("CREATE INDEX {name} ON {table}(tenant_id)"))?;
+    }
+    tx.commit()?;
+    Ok(TenantUpgrade { filled, skipped, index_built })
+}
+
+/// A table's tenant fill on the upgrade's connection.
 struct SqliteFill<'a> {
-    store: &'a SqliteStreamStore,
+    conn: &'a mut Connection,
+    table: &'a str,
 }
 
 impl TenantFill for SqliteFill<'_> {
     fn last_seq(&mut self) -> Result<Option<i64>, Error> {
-        let sql = format!("SELECT max(seq) FROM {}", self.store.table);
-        Ok(self.store.lock().query_row(&sql, [], |r| r.get(0))?)
+        let sql = format!("SELECT max(seq) FROM {}", self.table);
+        Ok(self.conn.query_row(&sql, [], |r| r.get(0))?)
     }
 
     fn window_end(&mut self, after: i64) -> Result<Option<i64>, Error> {
-        let sql = format!(
-            "SELECT max(seq) FROM (SELECT seq FROM {} WHERE seq > ?1 ORDER BY seq LIMIT {FILL_BATCH})",
-            self.store.table
-        );
-        Ok(self.store.lock().query_row(&sql, [after], |r| r.get(0))?)
+        let sql =
+            format!("SELECT max(seq) FROM (SELECT seq FROM {} WHERE seq > ?1 ORDER BY seq LIMIT {FILL_BATCH})", self.table);
+        Ok(self.conn.query_row(&sql, [after], |r| r.get(0))?)
     }
 
     fn unfilled(&mut self, after: i64, end: i64) -> Result<Vec<(i64, String)>, Error> {
-        let sql = format!(
-            "SELECT seq, payload FROM {} WHERE seq > ?1 AND seq <= ?2 AND tenant_id IS NULL \
-             AND instr(payload, '\"tenant_id\"') > 0",
-            self.store.table
-        );
-        let conn = self.store.lock();
-        let mut stmt = conn.prepare_cached(&sql)?;
+        let sql = format!("SELECT seq, payload FROM {} WHERE seq > ?1 AND seq <= ?2 AND tenant_id IS NULL", self.table);
+        let mut stmt = self.conn.prepare_cached(&sql)?;
         let rows = stmt.query_map([after, end], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
 
     fn set(&mut self, seqs: &[i64], tenants: &[String]) -> Result<u64, Error> {
-        let sql = format!("UPDATE {} SET tenant_id = ?2 WHERE seq = ?1 AND tenant_id IS NULL", self.store.table);
-        let mut conn = self.store.lock();
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let sql = format!("UPDATE {} SET tenant_id = ?2 WHERE seq = ?1 AND tenant_id IS NULL", self.table);
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut n = 0;
         {
             let mut stmt = tx.prepare_cached(&sql)?;
@@ -223,10 +275,6 @@ fn has_column(conn: &Connection, table: &str) -> Result<impl Fn(&str) -> bool, E
 }
 
 impl StreamStore for SqliteStreamStore {
-    fn upgrade_tenant_column(&self) -> Result<TenantUpgrade, Error> {
-        self.upgrade()
-    }
-
     fn insert(&self, payload: &StreamPayload) -> Result<(), Error> {
         self.writable()?;
         let mut values: Vec<Option<StreamParam>> = lifted_values(self.stream, payload.row());
@@ -237,13 +285,13 @@ impl StreamStore for SqliteStreamStore {
     }
 
     fn payloads(&self, filter: &StreamFilter, limit: u32) -> Result<Vec<String>, Error> {
-        check_filter(&self.lifted, &self.table, filter)?;
+        self.check(filter)?;
         let (clause, params) = filter.where_clause(|n| format!("?{n}"));
         self.texts(&select_sql(&self.table, &clause, limit), &params)
     }
 
     fn count_matching(&self, filter: &StreamFilter) -> Result<u64, Error> {
-        check_filter(&self.lifted, &self.table, filter)?;
+        self.check(filter)?;
         let (clause, params) = filter.where_clause(|n| format!("?{n}"));
         let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
         let n: i64 = self.lock().prepare(&count_sql(&self.table, &clause))?.query_row(refs.as_slice(), |r| r.get(0))?;
@@ -350,27 +398,32 @@ mod tests {
 
     /// A writable open of a table created without `tenant_id` adds the
     /// column and nothing else: no row is filled and no tenant index is
-    /// built. A read-only open of one without it refuses a tenant filter.
+    /// built. Until the upgrade builds the index, a tenant-scoped read is
+    /// refused, by a store opened read-only or for writing; once it has,
+    /// both serve it without opening again.
     #[test]
-    fn an_open_adds_tenant_id_and_nothing_else() {
+    fn a_tenant_read_waits_for_the_upgrade_and_an_open_adds_only_the_column() {
         let path = temp_db("tenant-open");
         let c = old_table_with_rows(&path, 3);
-        let ro = SqliteStreamStore::open_readonly(&path, "api_log", Stream::Api).unwrap();
         let t1 = StreamFilter { tenant_id: Some("t1".into()), ..Default::default() };
-        assert!(matches!(ro.count_matching(&t1), Err(Error::BadFilter(m))
-            if m == "api_log has no tenant_id column to filter on until its tenant upgrade runs"));
-        drop(ro);
+        let refused = |r: Result<u64, Error>| matches!(r, Err(Error::BadFilter(m)) if m.contains("has not finished its tenant upgrade"));
+        let ro = SqliteStreamStore::open_readonly(&path, "api_log", Stream::Api).unwrap();
+        assert!(refused(ro.count_matching(&t1)));
         let s = SqliteStreamStore::open(&path, "api_log", Stream::Api, true).unwrap();
         s.insert(&row(json!({"request_id": "a", "tenant_id": "t1"}))).unwrap();
-        assert_eq!(s.count_matching(&t1).unwrap(), 1);
+        assert!(refused(s.count_matching(&t1)));
         assert_eq!(count(&c, "SELECT COUNT(*) FROM api_log WHERE tenant_id IS NULL"), 3);
         assert_eq!(tenant_index(&c), 0);
+        upgrade_tenant_column(&path, "api_log", Stream::Api).unwrap();
+        assert_eq!(s.count_matching(&t1).unwrap(), 2);
+        assert_eq!(ro.count_matching(&t1).unwrap(), 2);
         let _ = std::fs::remove_file(&path);
     }
 
     /// The upgrade fills `tenant_id` from each payload that gives a string,
-    /// past one that is not JSON, builds the index, and runs again finding
-    /// nothing to do. A store opened read-only refuses it.
+    /// an escaped key included, past one that is not JSON, builds the
+    /// index, and runs again finding nothing to do. A missing table or file
+    /// is refused, and no file is created.
     #[test]
     fn the_upgrade_fills_tenant_id_and_builds_its_index() {
         let path = temp_db("tenant-upgrade");
@@ -379,15 +432,13 @@ mod tests {
             "{OLD_API}
              INSERT INTO api_log (request_id, payload) VALUES ('old', '{{\"request_id\": \"old\", \"tenant_id\": \"t1\"}}');
              INSERT INTO api_log (request_id, payload) VALUES ('nul', '{{\"tenant_id\": \"t1\", \"x\": \"\\u0000\"}}');
+             INSERT INTO api_log (request_id, payload) VALUES ('esc', '{{\"tenant\\u005fid\": \"t1\"}}');
              INSERT INTO api_log (request_id, payload) VALUES ('bad', 'not json \"tenant_id\"');
              INSERT INTO api_log (request_id, payload) VALUES ('num', '{{\"tenant_id\": 1}}');
              INSERT INTO api_log (request_id, payload) VALUES ('none', '{{}}');"
         ))
         .unwrap();
-        let s = SqliteStreamStore::open(&path, "api_log", Stream::Api, true).unwrap();
-        let ro = SqliteStreamStore::open_readonly(&path, "api_log", Stream::Api).unwrap();
-        assert!(ro.upgrade_tenant_column().is_err());
-        assert_eq!(s.upgrade_tenant_column().unwrap(), TenantUpgrade { filled: 2, skipped: 2, index_built: true });
+        assert_eq!(upgrade_tenant_column(&path, "api_log", Stream::Api).unwrap(), TenantUpgrade { filled: 3, skipped: 3, index_built: true });
         let filled: Vec<String> = c
             .prepare("SELECT request_id FROM api_log WHERE tenant_id = 't1' ORDER BY seq")
             .unwrap()
@@ -395,12 +446,18 @@ mod tests {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        assert_eq!(filled, ["old", "nul"]);
+        assert_eq!(filled, ["old", "nul", "esc"]);
         let plan: String = c
             .query_row("EXPLAIN QUERY PLAN SELECT payload FROM api_log WHERE tenant_id = 't1'", [], |r| r.get(3))
             .unwrap();
         assert!(plan.contains("idx_api_log_tnt"), "{plan}");
-        assert_eq!(s.upgrade_tenant_column().unwrap(), TenantUpgrade { filled: 0, skipped: 2, index_built: false });
+        assert_eq!(upgrade_tenant_column(&path, "api_log", Stream::Api).unwrap(), TenantUpgrade { filled: 0, skipped: 3, index_built: false });
+        let err = upgrade_tenant_column(&path, "syslog", Stream::Sys).unwrap_err().to_string();
+        assert_eq!(err, "table syslog does not exist");
+        let none = temp_db("tenant-none");
+        let err = upgrade_tenant_column(&none, "api_log", Stream::Api).unwrap_err().to_string();
+        assert!(err.starts_with("cannot open the database at"), "{err}");
+        assert!(!std::path::Path::new(&none).exists());
         let _ = std::fs::remove_file(&path);
     }
 
@@ -412,9 +469,12 @@ mod tests {
     fn the_upgrade_leaves_the_table_writable_and_fills_rows_stored_meanwhile() {
         let path = temp_db("tenant-live");
         let c = old_table_with_rows(&path, 1_000_000);
-        let s = SqliteStreamStore::open(&path, "api_log", Stream::Api, true).unwrap();
+        drop(SqliteStreamStore::open(&path, "api_log", Stream::Api, true).unwrap());
         c.busy_timeout(std::time::Duration::from_millis(300)).unwrap();
-        let upgrade = std::thread::spawn(move || s.upgrade_tenant_column());
+        let upgrade = {
+            let path = path.clone();
+            std::thread::spawn(move || upgrade_tenant_column(&path, "api_log", Stream::Api))
+        };
         // Until most rows are filled: the tenant index is built after the
         // fill, holding the write lock as any index build does.
         let mut during = 0;
@@ -433,8 +493,8 @@ mod tests {
     }
 
     /// Stores opening one old table together each succeed, and the table
-    /// gains one `tenant_id`; two upgrades of it together both succeed and
-    /// fill each row once.
+    /// gains one `tenant_id`; two upgrades of it together both succeed,
+    /// fill each row once, and exactly one says it built the index.
     #[test]
     fn stores_upgrading_one_old_table_together_all_succeed() {
         let dir = std::env::temp_dir().join(format!("fasten-upgrade-race-{}", std::process::id()));
@@ -448,23 +508,29 @@ mod tests {
                     let (path, barrier) = (path.clone(), barrier.clone());
                     std::thread::spawn(move || {
                         barrier.wait();
-                        SqliteStreamStore::open(&path, "api_log", Stream::Api, true)
+                        SqliteStreamStore::open(&path, "api_log", Stream::Api, true).map(drop)
                     })
                 })
                 .collect();
-            let (stores, failed): (Vec<_>, Vec<_>) = handles.into_iter().map(|h| h.join().unwrap()).partition(Result::is_ok);
-            let failed: Vec<String> = failed.into_iter().filter_map(Result::err).map(|e| e.to_string()).collect();
+            let failed: Vec<String> =
+                handles.into_iter().filter_map(|h| h.join().unwrap().err()).map(|e| e.to_string()).collect();
             assert!(failed.is_empty(), "round {round}: {} of 20 opens failed: {:?}", failed.len(), failed);
             let c = Connection::open(&path).unwrap();
             let n = count(&c, "SELECT COUNT(*) FROM pragma_table_info('api_log') WHERE name = 'tenant_id'");
             assert_eq!(n, 1);
-            let upgrades: Vec<_> = stores
-                .into_iter()
-                .take(2)
-                .map(|s| std::thread::spawn(move || s.unwrap().upgrade_tenant_column()))
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let upgrades: Vec<_> = (0..2)
+                .map(|_| {
+                    let (path, barrier) = (path.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        upgrade_tenant_column(&path, "api_log", Stream::Api)
+                    })
+                })
                 .collect();
             let got: Vec<TenantUpgrade> = upgrades.into_iter().map(|h| h.join().unwrap().unwrap()).collect();
             assert_eq!(got.iter().map(|g| g.filled).sum::<u64>(), 5000, "round {round}: {got:?}");
+            assert_eq!(got.iter().filter(|g| g.index_built).count(), 1, "round {round}: {got:?}");
             assert_eq!(count(&c, "SELECT COUNT(*) FROM api_log WHERE tenant_id IS NULL"), 0);
             assert_eq!(tenant_index(&c), 1);
         }

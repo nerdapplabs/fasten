@@ -28,7 +28,7 @@ extern "C" {
     fn fasten_stream_search(store: *mut FastenStreamStore, q: *const c_char, since: *const c_char, until: *const c_char, limit: u32, out_rows_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_stream_search_json(store: *mut FastenStreamStore, search_json: *const c_char, out_rows_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_stream_purge(store: *mut FastenStreamStore, before: *const c_char, out_deleted: *mut u64, out_err: *mut *mut c_char) -> FastenErrorCode;
-    fn fasten_stream_upgrade(store: *mut FastenStreamStore, out_summary_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_stream_upgrade(backend: *const c_char, connstr: *const c_char, table: *const c_char, stream: *const c_char, out_summary_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_store_free_str(s: *mut c_char);
 }
 
@@ -125,12 +125,6 @@ impl Store {
     fn search_json(&self, search: &str) -> Result<Vec<Value>, (FastenErrorCode, String)> {
         let (mut out, mut err) = (null_mut(), null_mut());
         let rc = unsafe { fasten_stream_search_json(self.0, cs(search).as_ptr(), &mut out, &mut err) };
-        if rc == FastenErrorCode::Ok { Ok(serde_json::from_str(&take(out)).unwrap()) } else { Err((rc, take(err))) }
-    }
-
-    fn upgrade(&self) -> Result<Value, (FastenErrorCode, String)> {
-        let (mut out, mut err) = (null_mut(), null_mut());
-        let rc = unsafe { fasten_stream_upgrade(self.0, &mut out, &mut err) };
         if rc == FastenErrorCode::Ok { Ok(serde_json::from_str(&take(out)).unwrap()) } else { Err((rc, take(err))) }
     }
 
@@ -583,8 +577,17 @@ fn readonly_open_reads_refuses_writes_and_creates_nothing() {
     }
 }
 
-/// The upgrade fills `tenant_id` on a table created without it and says
-/// what it did; a read-only store refuses it.
+fn upgrade(backend: &str, connstr: &str, table: &str) -> Result<Value, (FastenErrorCode, String)> {
+    let (mut out, mut err) = (null_mut(), null_mut());
+    let rc = unsafe {
+        fasten_stream_upgrade(cs(backend).as_ptr(), cs(connstr).as_ptr(), cs(table).as_ptr(), cs(stream_of(table)).as_ptr(), &mut out, &mut err)
+    };
+    if rc == FastenErrorCode::Ok { Ok(serde_json::from_str(&take(out)).unwrap()) } else { Err((rc, take(err))) }
+}
+
+/// The upgrade, given the table rather than a store, fills `tenant_id` on
+/// a table created without it and says what it did; until then a store
+/// refuses a tenant filter, and a missing table is refused.
 #[test]
 fn upgrade_fills_tenant_id_and_reports_it() {
     for (backend, connstr) in backends() {
@@ -599,13 +602,14 @@ fn upgrade_fills_tenant_id_and_reports_it() {
         );
         exec(backend, &connstr, &format!("INSERT INTO {table} (seq, payload) VALUES (1, '{{\"tenant_id\": \"t1\"}}')"));
         let s = open(backend, &connstr, &table, None).unwrap();
-        assert_eq!(s.count(Some(r#"{"tenant_id": "t1"}"#)).unwrap(), 0, "{backend}");
-        assert_eq!(s.upgrade().unwrap(), json!({"filled": 1, "skipped": 0, "index_built": true}), "{backend}");
+        assert_eq!(s.count(Some(r#"{"tenant_id": "t1"}"#)).unwrap_err().0, FastenErrorCode::ErrBadJson, "{backend}");
+        assert_eq!(upgrade(backend, &connstr, &table).unwrap(), json!({"filled": 1, "skipped": 0, "index_built": true}), "{backend}");
         assert_eq!(s.count(Some(r#"{"tenant_id": "t1"}"#)).unwrap(), 1, "{backend}");
-        let ro = open_readonly(backend, &connstr, &table).unwrap();
-        assert_eq!(ro.upgrade().unwrap_err().0, FastenErrorCode::ErrBackend, "{backend}");
+        let missing = uniq("upgrade_api");
+        assert_eq!(upgrade(backend, &connstr, &missing).unwrap_err(), (FastenErrorCode::ErrBackend, format!("table {missing} does not exist")), "{backend}");
         let mut err = null_mut();
-        assert_eq!(unsafe { fasten_stream_upgrade(s.0, null_mut(), &mut err) }, FastenErrorCode::ErrNullArg, "{backend}");
+        let rc = unsafe { fasten_stream_upgrade(cs(backend).as_ptr(), cs(&connstr).as_ptr(), cs(&table).as_ptr(), cs("api").as_ptr(), null_mut(), &mut err) };
+        assert_eq!(rc, FastenErrorCode::ErrNullArg, "{backend}");
         take(err);
     }
 }

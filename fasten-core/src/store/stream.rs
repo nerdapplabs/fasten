@@ -251,13 +251,6 @@ pub trait StreamStore: Send + Sync {
     /// canonical form. Rows without a timestamp are kept.
     fn purge(&self, before: &str) -> Result<u64, Error>;
 
-    /// Give a table created before `tenant_id` the column, fill it from
-    /// each row's payload, and build its index; see [`TenantUpgrade`]. It
-    /// blocks until done and may be run again at any time, alongside
-    /// writers, readers and another upgrade. A store opened read-only
-    /// refuses it.
-    fn upgrade_tenant_column(&self) -> Result<TenantUpgrade, Error>;
-
     /// [`StreamStore::payloads`], decoded.
     fn query(&self, filter: &StreamFilter, limit: u32) -> Result<Vec<StreamRow>, Error> {
         decode(&self.payloads(filter, limit)?)
@@ -269,14 +262,35 @@ pub trait StreamStore: Send + Sync {
     }
 }
 
-/// What [`StreamStore::upgrade_tenant_column`] did.
+/// Upgrade a table of `stream` created before `tenant_id`, opening nothing
+/// but its own connection: add the column if the table lacks it, fill it
+/// from each row's payload, and build its index. `backend` is `"sqlite"`
+/// (`connstr` a file path) or `"postgres"` (`connstr` a DSN). A missing
+/// table or file is an error; nothing is created. It blocks until done and
+/// may be run again at any time, alongside writers and readers. Until it
+/// has built the index, a store refuses a tenant-scoped read of the table.
+/// See `stream_postgres::upgrade_tenant_column` and
+/// `stream_sqlite::upgrade_tenant_column` for each backend.
+pub fn upgrade_tenant_column(backend: &str, connstr: &str, table: &str, stream: Stream) -> Result<TenantUpgrade, Error> {
+    #[cfg(not(any(feature = "sqlite", feature = "postgres")))]
+    let _ = (connstr, table, stream);
+    match backend {
+        #[cfg(feature = "sqlite")]
+        "sqlite" => super::stream_sqlite::upgrade_tenant_column(connstr, table, stream),
+        #[cfg(feature = "postgres")]
+        "postgres" => super::stream_postgres::upgrade_tenant_column(connstr, table, stream),
+        other => Err(Error::UnknownBackend(other.to_owned())),
+    }
+}
+
+/// What [`upgrade_tenant_column`] did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct TenantUpgrade {
     /// Rows whose `tenant_id` it filled from their payload.
     pub filled: u64,
-    /// Rows left without one whose payload mentions `tenant_id` but gives
-    /// no string for it: a payload that is not JSON, a value that is not a
-    /// string, or on `PostgreSQL` one holding a NUL.
+    /// Rows it left without one, as an insert would: a payload that is not
+    /// JSON or has no string `tenant_id` (on `PostgreSQL`, also one holding
+    /// a NUL). Rows that never named a tenant are among them.
     pub skipped: u64,
     /// Whether it built the `tenant_id` index.
     pub index_built: bool,
@@ -289,7 +303,7 @@ pub(crate) trait TenantFill {
     /// The highest `seq` of the next [`FILL_BATCH`] rows after `after`.
     fn window_end(&mut self, after: i64) -> Result<Option<i64>, Error>;
     /// `(seq, payload)` of each row in `(after, end]` without a
-    /// `tenant_id` whose payload mentions one.
+    /// `tenant_id`.
     fn unfilled(&mut self, after: i64, end: i64) -> Result<Vec<(i64, String)>, Error>;
     /// Set each row's `tenant_id` that is still NULL; how many it set.
     fn set(&mut self, seqs: &[i64], tenants: &[String]) -> Result<u64, Error>;
@@ -435,12 +449,19 @@ pub(crate) fn present(stream: Stream, has: impl Fn(&str) -> bool) -> Vec<&'stati
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) fn check_filter(lifted: &[&str], table: &str, filter: &StreamFilter) -> Result<(), Error> {
     match filter.columns().into_iter().find(|c| !lifted.contains(c)) {
-        Some("tenant_id") => Err(Error::BadFilter(format!(
-            "{table} has no tenant_id column to filter on until its tenant upgrade runs"
-        ))),
         Some(c) => Err(Error::BadFilter(format!("{table} has no {c} column to filter on"))),
         None => Ok(()),
     }
+}
+
+/// The error for a tenant-scoped read of a table whose tenant upgrade has
+/// not finished.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn not_upgraded(table: &str) -> Error {
+    Error::BadFilter(format!(
+        "{table} has not finished its tenant upgrade (no valid tenant_id index): run the tenant upgrade on it \
+         before a tenant-scoped read"
+    ))
 }
 
 /// The error for a write to a store opened read-only.
@@ -637,6 +658,35 @@ mod tests {
         assert!(check_filter(&sys, "syslog", &f).is_err());
         let f = StreamFilter { event: Some("e".into()), tenant_id: Some("t".into()), since: Some("2026".into()), ..Default::default() };
         assert!(check_filter(&sys, "syslog", &f).is_ok());
+    }
+
+    /// A table where each pass finds new rows to fill.
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    struct Endless(i64);
+
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    impl TenantFill for Endless {
+        fn last_seq(&mut self) -> Result<Option<i64>, Error> {
+            self.0 += 1;
+            Ok(Some(self.0))
+        }
+        fn window_end(&mut self, _after: i64) -> Result<Option<i64>, Error> {
+            Ok(Some(self.0))
+        }
+        fn unfilled(&mut self, _after: i64, end: i64) -> Result<Vec<(i64, String)>, Error> {
+            Ok(vec![(end, r#"{"tenant_id": "t"}"#.to_owned())])
+        }
+        fn set(&mut self, seqs: &[i64], _tenants: &[String]) -> Result<u64, Error> {
+            Ok(seqs.len() as u64)
+        }
+    }
+
+    #[test]
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    fn a_fill_that_keeps_finding_rows_fails_after_five_passes() {
+        let err = fill_tenants(&mut Endless(0), "api_log", |_| true).unwrap_err().to_string();
+        assert!(err.contains("api_log: rows without tenant_id kept arriving over 5 passes (5 filled)"), "{err}");
+        assert!(err.contains("upgrade every writer"), "{err}");
     }
 
     #[test]

@@ -1,6 +1,9 @@
 //! Postgres store for the api or sys stream: the same table as the Python,
 //! Go and JS Postgres stream stores (spec persistent-streams.md §2).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
 use pg::error::SqlState;
 use pg::types::ToSql;
 
@@ -9,9 +12,9 @@ use super::postgres::{
     reconnect_failed, Pool, DEFAULT_POOL_SIZE, VALID_TIMEOUT,
 };
 use super::stream::{
-    add_columns_sql, check_filter, count_sql, ddl, fill_tenants, insert_sql, lifted_values, present, purge_sql,
-    search_sql, select_sql, Stream, StreamFilter, StreamParam, StreamPayload, StreamStore, TenantFill, TenantUpgrade,
-    FILL_BATCH,
+    add_columns_sql, check_filter, count_sql, ddl, fill_tenants, insert_sql, lifted_values, not_upgraded, present,
+    purge_sql, search_sql, select_sql, Stream, StreamFilter, StreamParam, StreamPayload, StreamStore, TenantFill,
+    TenantUpgrade, FILL_BATCH,
 };
 use crate::error::Error;
 use crate::validate::{split_table, validate_table_name};
@@ -33,6 +36,10 @@ pub struct PostgresStreamStore {
     insert_sql: String,
     pool: Pool<pg::Client>,
     readonly: bool,
+    /// Whether the table has `tenant_id` and a valid tenant index, which
+    /// [`upgrade_tenant_column`] builds last; until then a tenant-scoped
+    /// read would miss the rows it has not filled, so it is refused.
+    tenant_ready: AtomicBool,
 }
 
 impl std::fmt::Debug for PostgresStreamStore {
@@ -70,9 +77,10 @@ fn reconnect(dsn: &str, readonly: bool) -> Result<pg::Client, Error> {
 impl PostgresStreamStore {
     /// Connect to `dsn` and create the schema, `stream`'s table and its
     /// indexes if absent. A table that exists gains a column it lacks and an
-    /// index it lacks but the `tenant_id` one, which
-    /// [`StreamStore::upgrade_tenant_column`] builds and fills. Adding a
-    /// column waits at most 2 s for the table's lock, then the open fails.
+    /// index it lacks but the `tenant_id` one, which [`upgrade_tenant_column`]
+    /// builds and fills; until it has, a tenant-scoped read is refused.
+    /// Adding a column waits at most 2 s for the table's lock, then the open
+    /// fails.
     /// `table` is a name or `schema.name`. `sslmode` is handled as for the
     /// audit store.
     pub fn connect(dsn: &str, table: &str, stream: Stream) -> Result<Self, Error> {
@@ -90,6 +98,7 @@ impl PostgresStreamStore {
         let insert_sql = insert_sql(stream, table, |n| format!("${n}"))?;
         let mut client = connect_client(dsn)?;
         bootstrap(&mut client, stream, table, bare, schema, &ddl)?;
+        let ready = tenant_ready(&mut client, table)?;
         Ok(Self {
             dsn: dsn.to_string(),
             table: table.to_string(),
@@ -98,6 +107,7 @@ impl PostgresStreamStore {
             insert_sql,
             pool: Pool::new(pool_size, client),
             readonly: false,
+            tenant_ready: AtomicBool::new(ready),
         })
     }
 
@@ -118,6 +128,7 @@ impl PostgresStreamStore {
             return Err(Error::Store(format!("{table} is not a log table: no {}", missing.join(", "))));
         }
         let lifted = present(stream, has);
+        let ready = tenant_ready(&mut client, table)?;
         Ok(Self {
             dsn: dsn.to_string(),
             table: table.to_string(),
@@ -126,11 +137,30 @@ impl PostgresStreamStore {
             insert_sql,
             pool: Pool::new(DEFAULT_POOL_SIZE, client),
             readonly: true,
+            tenant_ready: AtomicBool::new(ready),
         })
     }
 
     fn writable(&self) -> Result<(), Error> {
         if self.readonly { Err(super::stream::read_only(&self.table)) } else { Ok(()) }
+    }
+
+    /// Refuse a filter on a column the table lacks, or on `tenant_id`
+    /// before the table's tenant upgrade has finished. A refused tenant
+    /// filter looks again, so a store opened before the upgrade serves
+    /// tenant reads once it is done.
+    fn check(&self, filter: &StreamFilter) -> Result<(), Error> {
+        if filter.tenant_id.as_deref().is_none_or(str::is_empty) {
+            return check_filter(&self.lifted, &self.table, filter);
+        }
+        if !self.tenant_ready.load(Ordering::Relaxed) {
+            if !self.call(true, |c| tenant_ready_query(c, &self.table))? {
+                return Err(not_upgraded(&self.table));
+            }
+            self.tenant_ready.store(true, Ordering::Relaxed);
+        }
+        let lifted: Vec<&str> = self.lifted.iter().copied().chain(["tenant_id"]).collect();
+        check_filter(&lifted, &self.table, filter)
     }
 
     /// Run `f` on the connection, opening one first when there is none or it
@@ -168,6 +198,22 @@ impl PostgresStreamStore {
         let refs = refs(&boxed);
         self.call(true, |c| c.query(sql, &refs).map(|rows| rows.iter().map(|r| r.get(0)).collect()))
     }
+}
+
+fn tenant_ready_query(c: &mut pg::Client, table: &str) -> Result<bool, pg::Error> {
+    let name = super::object_name("idx", &split_table(table).1.to_lowercase(), "tnt", true);
+    let row = c.query_one(
+        "SELECT EXISTS (SELECT 1 FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid \
+           JOIN pg_attribute a ON a.attrelid = x.indrelid AND a.attname = 'tenant_id' AND NOT a.attisdropped \
+           WHERE x.indrelid = to_regclass($1) AND i.relname = $2 AND x.indisvalid)",
+        &[&table, &name],
+    )?;
+    Ok(row.get(0))
+}
+
+/// Whether `table` has `tenant_id` and a valid tenant index.
+fn tenant_ready(c: &mut pg::Client, table: &str) -> Result<bool, Error> {
+    Ok(tenant_ready_query(c, table)?)
 }
 
 /// What opening a table for writing still has to create. A missing table
@@ -370,53 +416,88 @@ const UPGRADE_LOCK: i64 = 0x6661_7374 << 32;
 /// [`ADD_COLUMN_WAIT`] for the table's lock.
 const ADD_COLUMN_TRIES: u32 = 5;
 
-impl PostgresStreamStore {
-    fn upgrade(&self) -> Result<TenantUpgrade, Error> {
-        self.writable()?;
-        let table = self.table.as_str();
-        let mut c = connect_client(&self.dsn)?;
-        let oid: Option<u32> = c.query_one("SELECT to_regclass($1)::oid", &[&table])?.get(0);
-        let Some(oid) = oid else { return Err(Error::Store(format!("table {table} does not exist"))) };
-        // Polled, so no statement of this session waits holding a snapshot,
-        // which the holder's CREATE INDEX CONCURRENTLY would wait for in
-        // turn. The lock ends with the connection.
-        let try_lock = "SELECT pg_try_advisory_lock($1 | $2::oid::bigint)";
-        while !c.query_one(try_lock, &[&UPGRADE_LOCK, &oid])?.get::<_, bool>(0) {
-            std::thread::sleep(std::time::Duration::from_millis(200));
-        }
-        self.add_tenant_column(&mut c)?;
-        let (filled, skipped) = fill_tenants(&mut PgFill::new(&mut c, table), table, |t| !t.contains('\0'))
-            .map_err(|e| needs(e, table, "SELECT and UPDATE on it"))?;
-        let index_built = build_tenant_index(&mut c, table, oid)?;
-        Ok(TenantUpgrade { filled, skipped, index_built })
-    }
+/// How long an upgrade waits for another upgrade of the same table.
+const UPGRADE_WAIT: Duration = Duration::from_secs(60);
 
-    fn add_tenant_column(&self, c: &mut pg::Client) -> Result<(), Error> {
-        let (schema, bare) = split_table(&self.table);
-        for attempt in 1..=ADD_COLUMN_TRIES {
-            let m = missing(c, self.stream, bare, schema)?;
-            if m.columns.is_empty() {
-                return Ok(());
-            }
-            let mut tx = c.transaction()?;
-            match add_columns(&mut tx, self.stream, &self.table, |col| !m.columns.contains(&col)) {
-                Ok(()) => return Ok(tx.commit()?),
-                Err(e) if lock_wait_exceeded(&e) && attempt < ADD_COLUMN_TRIES => {
-                    drop(tx);
-                    std::thread::sleep(std::time::Duration::from_secs(1));
-                }
-                Err(e) if lock_wait_exceeded(&e) => {
-                    return Err(Error::Store(format!(
-                        "could not add tenant_id to {}: another session held a lock on it through \
-                         {ADD_COLUMN_TRIES} waits of {ADD_COLUMN_WAIT}; run the upgrade again once it ends",
-                        self.table
-                    )))
-                }
-                Err(e) => return Err(needs(e, &self.table, "ownership of it, to add tenant_id")),
-            }
+/// Upgrade `table`, a table of `stream` created before `tenant_id`, on a
+/// connection of its own: add the column if it lacks it, fill it from each
+/// row's payload in batches of rows by `seq` that each commit, pass after
+/// pass until one fills nothing, then build its index with CREATE INDEX
+/// CONCURRENTLY, dropping first one a failed build left invalid. A missing
+/// table is an error; nothing is created. Upgrades of one table, under any
+/// of its names, run one at a time: one waits up to 60 s for another, on a
+/// session advisory lock, so it needs a direct connection rather than a
+/// pooler in transaction mode. Filling needs SELECT and UPDATE on the
+/// table; adding the column and building the index need its owner.
+pub fn upgrade_tenant_column(dsn: &str, table: &str, stream: Stream) -> Result<TenantUpgrade, Error> {
+    upgrade_waiting(dsn, table, stream, UPGRADE_WAIT)
+}
+
+fn upgrade_waiting(dsn: &str, table: &str, stream: Stream, wait: Duration) -> Result<TenantUpgrade, Error> {
+    validate_table_name(table)?;
+    let mut c = connect_client(dsn)?;
+    let oid: Option<u32> = c.query_one("SELECT to_regclass($1)::oid", &[&table])?.get(0);
+    let Some(oid) = oid else { return Err(Error::Store(format!("table {table} does not exist"))) };
+    lock_upgrade(&mut c, table, oid, wait)?;
+    add_tenant_column(&mut c, table, stream)?;
+    let (filled, skipped) = fill_tenants(&mut PgFill::new(&mut c, table), table, |t| !t.contains('\0'))
+        .map_err(|e| needs(e, table, "SELECT and UPDATE on it"))?;
+    let index_built = build_tenant_index(&mut c, table, oid)?;
+    Ok(TenantUpgrade { filled, skipped, index_built })
+}
+
+/// Take the upgrade lock of the table `oid`, waiting at most `wait`. It is
+/// polled, so no statement of this session waits holding a snapshot, which
+/// the holder's CREATE INDEX CONCURRENTLY would wait for in turn. The lock
+/// ends with the connection.
+fn lock_upgrade(c: &mut pg::Client, table: &str, oid: u32, wait: Duration) -> Result<(), Error> {
+    let deadline = Instant::now() + wait;
+    while !c.query_one("SELECT pg_try_advisory_lock($1 | $2::oid::bigint)", &[&UPGRADE_LOCK, &oid])?.get::<_, bool>(0) {
+        if Instant::now() >= deadline {
+            let holder: Option<i32> = c
+                .query_opt(
+                    "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND granted AND objsubid = 1 \
+                     AND classid = ($1::bigint >> 32)::oid AND objid = $2::oid",
+                    &[&UPGRADE_LOCK, &oid],
+                )?
+                .map(|r| r.get(0));
+            let holder = holder.map_or_else(|| "unknown".to_owned(), |p| p.to_string());
+            return Err(Error::Store(format!(
+                "another upgrade of {table} held its lock for over {} s (server pid {holder}); let it finish \
+                 or end that session. A pooler in transaction mode can keep such a lock: run the upgrade on a \
+                 direct connection",
+                wait.as_secs()
+            )));
         }
-        Ok(())
+        std::thread::sleep(Duration::from_millis(200));
     }
+    Ok(())
+}
+
+fn add_tenant_column(c: &mut pg::Client, table: &str, stream: Stream) -> Result<(), Error> {
+    let (schema, bare) = split_table(table);
+    for attempt in 1..=ADD_COLUMN_TRIES {
+        let m = missing(c, stream, bare, schema)?;
+        if m.columns.is_empty() {
+            return Ok(());
+        }
+        let mut tx = c.transaction()?;
+        match add_columns(&mut tx, stream, table, |col| !m.columns.contains(&col)) {
+            Ok(()) => return Ok(tx.commit()?),
+            Err(e) if lock_wait_exceeded(&e) && attempt < ADD_COLUMN_TRIES => {
+                drop(tx);
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            Err(e) if lock_wait_exceeded(&e) => {
+                return Err(Error::Store(format!(
+                    "could not add tenant_id to {table}: another session held a lock on it through \
+                     {ADD_COLUMN_TRIES} waits of {ADD_COLUMN_WAIT}; run the upgrade again once it ends"
+                )))
+            }
+            Err(e) => return Err(needs(e, table, "ownership of it, to add tenant_id")),
+        }
+    }
+    Ok(())
 }
 
 /// Build the `tenant_id` index with CREATE INDEX CONCURRENTLY, which
@@ -438,7 +519,9 @@ fn build_tenant_index(c: &mut pg::Client, table: &str, oid: u32) -> Result<bool,
             .map_err(|e| needs(e.into(), table, &need))?,
         None => {}
     }
-    c.batch_execute(&format!("CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} ON {table}(tenant_id)"))
+    // No IF NOT EXISTS: under the upgrade lock the index is known absent,
+    // so an index of that name is another table's, which is an error.
+    c.batch_execute(&format!("CREATE INDEX CONCURRENTLY {name} ON {table}(tenant_id)"))
         .map_err(|e| needs(e.into(), table, &need))?;
     Ok(true)
 }
@@ -463,7 +546,7 @@ impl<'a> PgFill<'a> {
             ),
             unfilled: format!(
                 "SELECT seq::bigint, payload FROM {table} WHERE seq > $1::bigint AND seq <= $2::bigint \
-                 AND tenant_id IS NULL AND strpos(payload, '\"tenant_id\"') > 0"
+                 AND tenant_id IS NULL"
             ),
             set: format!(
                 "UPDATE {table} SET tenant_id = v.t FROM unnest($1::bigint[], $2::text[]) AS v(s, t) \
@@ -492,10 +575,6 @@ impl TenantFill for PgFill<'_> {
 }
 
 impl StreamStore for PostgresStreamStore {
-    fn upgrade_tenant_column(&self) -> Result<TenantUpgrade, Error> {
-        self.upgrade()
-    }
-
     fn insert(&self, payload: &StreamPayload) -> Result<(), Error> {
         self.writable()?;
         // A NULL is bound with its column's type: INTEGER for status. A
@@ -517,7 +596,7 @@ impl StreamStore for PostgresStreamStore {
     }
 
     fn payloads(&self, filter: &StreamFilter, limit: u32) -> Result<Vec<String>, Error> {
-        check_filter(&self.lifted, &self.table, filter)?;
+        self.check(filter)?;
         let (clause, values) = filter.where_clause(|n| format!("${n}"));
         if holds_nul(&values) {
             return Ok(Vec::new());
@@ -526,7 +605,7 @@ impl StreamStore for PostgresStreamStore {
     }
 
     fn count_matching(&self, filter: &StreamFilter) -> Result<u64, Error> {
-        check_filter(&self.lifted, &self.table, filter)?;
+        self.check(filter)?;
         let (clause, values) = filter.where_clause(|n| format!("${n}"));
         if holds_nul(&values) {
             return Ok(0);
@@ -740,29 +819,66 @@ mod tests {
             == 1
     }
 
+    /// A session that takes `lock` on `table` in a transaction, then
+    /// commits when told or after `hold`, so a test that goes wrong fails
+    /// rather than hangs. It returns once the lock is held.
+    fn hold_lock(dsn: &str, table: &str, lock: &str, hold: std::time::Duration) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let (dsn, sql) = (dsn.to_owned(), format!("LOCK TABLE {table} IN {lock} MODE"));
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (end_tx, end_rx) = std::sync::mpsc::channel::<()>();
+        let t = std::thread::spawn(move || {
+            let mut c = connect_client(&dsn).unwrap();
+            let mut tx = c.transaction().unwrap();
+            tx.batch_execute(&sql).unwrap();
+            held_tx.send(()).unwrap();
+            let _ = end_rx.recv_timeout(hold);
+            tx.commit().unwrap();
+        });
+        held_rx.recv().unwrap();
+        (end_tx, t)
+    }
+
+    /// Wait until a session waits for an ACCESS EXCLUSIVE lock on `table`.
+    fn wait_for_queued_alter(admin: &mut pg::Client, table: &str) {
+        let started = std::time::Instant::now();
+        let sql = format!(
+            "SELECT COUNT(*) FROM pg_locks WHERE relation = '{table}'::regclass AND mode = 'AccessExclusiveLock' AND NOT granted"
+        );
+        while count(admin, &sql) == 0 {
+            assert!(started.elapsed() < std::time::Duration::from_secs(5), "no ALTER queued on {table}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
     /// A writable open of a table created without `tenant_id` adds the
-    /// column and nothing else: no row is filled, then or later, and no
-    /// tenant index is built. A new table gets the index.
+    /// column and nothing else: no row is filled and no tenant index is
+    /// built. Until the upgrade builds the index, a tenant-scoped read is
+    /// refused, by a store opened read-only or for writing; once it has,
+    /// both serve it without opening again. A new table gets the index.
     #[test]
-    fn an_open_adds_tenant_id_and_nothing_else() {
+    fn a_tenant_read_waits_for_the_upgrade_and_an_open_adds_only_the_column() {
         let Some(dsn) = dsn() else { return };
         let table = uniq("old_api");
         let mut admin = connect_client(&dsn).unwrap();
         old_table_with_rows(&mut admin, &table, 3);
         let t1 = StreamFilter { tenant_id: Some("t1".into()), ..Default::default() };
+        let refused = |r: Result<u64, Error>| matches!(r, Err(Error::BadFilter(m)) if m.contains("has not finished its tenant upgrade"));
         let ro = PostgresStreamStore::connect_readonly(&dsn, &table, Stream::Api).unwrap();
-        assert!(matches!(ro.count_matching(&t1), Err(Error::BadFilter(m)) if m.ends_with("until its tenant upgrade runs")));
-        drop(ro);
+        assert!(refused(ro.count_matching(&t1)));
         let s = PostgresStreamStore::connect(&dsn, &table, Stream::Api).unwrap();
         s.insert(&row(json!({ "request_id": "a", "tenant_id": "t1" }))).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(500));
         assert_eq!(tenants(&mut admin, &table), [("a".to_owned(), "t1".to_owned())]);
-        assert_eq!(s.count_matching(&t1).unwrap(), 1);
-        drop(s);
         assert_eq!(tenant_indexes(&mut admin, &table), 0);
+        assert!(refused(s.count_matching(&t1)));
+        assert!(matches!(s.query(&t1, 10), Err(Error::BadFilter(_))));
+        assert_eq!(s.count_matching(&StreamFilter::default()).unwrap(), 4);
+        upgrade_tenant_column(&dsn, &table, Stream::Api).unwrap();
+        assert_eq!(s.count_matching(&t1).unwrap(), 2);
+        assert_eq!(ro.count_matching(&t1).unwrap(), 2);
         let fresh = uniq("new_api");
-        drop(PostgresStreamStore::connect(&dsn, &fresh, Stream::Api).unwrap());
+        let s = PostgresStreamStore::connect(&dsn, &fresh, Stream::Api).unwrap();
         assert_eq!(tenant_indexes(&mut admin, &fresh), 1);
+        assert_eq!(s.count_matching(&t1).unwrap(), 0);
         admin.batch_execute(&format!("DROP TABLE {table}; DROP TABLE {fresh}")).unwrap();
     }
 
@@ -776,9 +892,7 @@ mod tests {
         let table = uniq("locked");
         let mut admin = connect_client(&dsn).unwrap();
         old_table_with_rows(&mut admin, &table, 3);
-        let mut long = connect_client(&dsn).unwrap();
-        let mut tx = long.transaction().unwrap();
-        tx.query(&format!("SELECT COUNT(*) FROM {table}") as &str, &[]).unwrap();
+        let (release, holder) = hold_lock(&dsn, &table, "ACCESS SHARE", std::time::Duration::from_secs(10));
         let opener = {
             let (dsn, table) = (dsn.clone(), table.clone());
             std::thread::spawn(move || {
@@ -786,12 +900,15 @@ mod tests {
                 (PostgresStreamStore::connect(&dsn, &table, Stream::Api).map(drop), started.elapsed())
             })
         };
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        wait_for_queued_alter(&mut admin, &table);
+        admin.batch_execute("SET statement_timeout = '5s'").unwrap();
         let started = std::time::Instant::now();
-        count(&mut admin, &format!("SELECT COUNT(*) FROM {table}"));
+        let read = admin.query_one(&format!("SELECT COUNT(*) FROM {table}") as &str, &[]).map(drop);
         let reader = started.elapsed();
         let (opened, took) = opener.join().unwrap();
-        tx.commit().unwrap();
+        let _ = release.send(());
+        holder.join().unwrap();
+        assert!(read.is_ok(), "{read:?}");
         let err = opened.unwrap_err().to_string();
         assert!(err.contains("lacks column tenant_id, and adding it waited over 2s for a lock"), "{err}");
         assert!(took < std::time::Duration::from_secs(4), "{took:?}");
@@ -802,10 +919,11 @@ mod tests {
         admin.batch_execute(&format!("DROP TABLE {table}")).unwrap();
     }
 
-    /// The upgrade adds a missing `tenant_id`, fills it from each payload
-    /// that gives a string, past payloads that are not JSON or hold a
-    /// `\u0000`, builds the index concurrently, and runs again finding
-    /// nothing to do. A store opened read-only refuses it.
+    /// The upgrade adds a missing `tenant_id` and fills it from each
+    /// payload that gives a string, an escaped key included, past payloads
+    /// that are not JSON or hold a `\u0000`; it builds the index and runs
+    /// again finding nothing to do. A missing table is refused and not
+    /// created.
     #[test]
     fn the_upgrade_fills_tenant_id_and_builds_its_index() {
         let Some(dsn) = dsn() else { return };
@@ -816,6 +934,7 @@ mod tests {
                 "{}
                  INSERT INTO {table} (request_id, payload) VALUES ('old', '{{\"request_id\": \"old\", \"tenant_id\": \"t1\"}}');
                  INSERT INTO {table} (request_id, payload) VALUES ('nul', '{{\"tenant_id\": \"t1\", \"x\": \"\\u0000\"}}');
+                 INSERT INTO {table} (request_id, payload) VALUES ('esc', '{{\"tenant\\u005fid\": \"t2\"}}');
                  INSERT INTO {table} (request_id, payload) VALUES ('nultenant', '{{\"tenant_id\": \"t\\u0000\"}}');
                  INSERT INTO {table} (request_id, payload) VALUES ('bad', 'not json \"tenant_id\"');
                  INSERT INTO {table} (request_id, payload) VALUES ('num', '{{\"tenant_id\": 1}}');
@@ -823,22 +942,44 @@ mod tests {
                 old_api(&table)
             ))
             .unwrap();
-        let s = PostgresStreamStore::connect(&dsn, &table, Stream::Api).unwrap();
-        // As an owner who dropped it by hand, so the upgrade adds it.
-        admin.batch_execute(&format!("ALTER TABLE {table} DROP COLUMN tenant_id")).unwrap();
-        let ro = PostgresStreamStore::connect_readonly(&dsn, &table, Stream::Api).unwrap();
-        assert!(ro.upgrade_tenant_column().is_err());
-        let got = s.upgrade_tenant_column().unwrap();
-        assert_eq!(got, TenantUpgrade { filled: 2, skipped: 3, index_built: true });
-        let want: Vec<(String, String)> = [("old", "t1"), ("nul", "t1")].iter().map(|(a, b)| ((*a).into(), (*b).into())).collect();
+        let got = upgrade_tenant_column(&dsn, &table, Stream::Api).unwrap();
+        assert_eq!(got, TenantUpgrade { filled: 3, skipped: 4, index_built: true });
+        let want: Vec<(String, String)> =
+            [("old", "t1"), ("nul", "t1"), ("esc", "t2")].iter().map(|(a, b)| ((*a).into(), (*b).into())).collect();
         assert_eq!(tenants(&mut admin, &table), want);
         assert!(valid_tenant_index(&mut admin, &table));
-        drop(s);
-        let s = PostgresStreamStore::connect(&dsn, &table, Stream::Api).unwrap();
-        let t1 = StreamFilter { tenant_id: Some("t1".into()), ..Default::default() };
-        assert_eq!(s.count_matching(&t1).unwrap(), 2);
-        assert_eq!(s.upgrade_tenant_column().unwrap(), TenantUpgrade { filled: 0, skipped: 3, index_built: false });
+        assert_eq!(upgrade_tenant_column(&dsn, &table, Stream::Api).unwrap(), TenantUpgrade { filled: 0, skipped: 4, index_built: false });
+        let absent = uniq("absent");
+        let err = upgrade_tenant_column(&dsn, &absent, Stream::Api).unwrap_err().to_string();
+        assert_eq!(err, format!("table {absent} does not exist"));
+        assert_eq!(count(&mut admin, &format!("SELECT COUNT(*) FROM pg_class WHERE relname = '{absent}'")), 0);
         admin.batch_execute(&format!("DROP TABLE {table}")).unwrap();
+    }
+
+    /// The upgrade adds `tenant_id` once a lock on the table that held it
+    /// off is released, and fails after five waits while it is held.
+    #[test]
+    fn the_upgrade_retries_adding_tenant_id_five_times() {
+        let Some(dsn) = dsn() else { return };
+        let table = uniq("retry");
+        let mut admin = connect_client(&dsn).unwrap();
+        old_table_with_rows(&mut admin, &table, 3);
+        let (release, holder) = hold_lock(&dsn, &table, "ACCESS SHARE", std::time::Duration::from_secs(3));
+        let got = upgrade_tenant_column(&dsn, &table, Stream::Api);
+        drop(release);
+        holder.join().unwrap();
+        assert_eq!(got.unwrap().filled, 3);
+        let other = uniq("retry");
+        old_table_with_rows(&mut admin, &other, 3);
+        let (release, holder) = hold_lock(&dsn, &other, "ACCESS SHARE", std::time::Duration::from_secs(40));
+        let started = std::time::Instant::now();
+        let err = upgrade_tenant_column(&dsn, &other, Stream::Api).unwrap_err().to_string();
+        let took = started.elapsed();
+        let _ = release.send(());
+        holder.join().unwrap();
+        assert!(err.contains("could not add tenant_id") && err.contains("through 5 waits of 2s"), "{err}");
+        assert!(took >= std::time::Duration::from_secs(10), "{took:?}");
+        admin.batch_execute(&format!("DROP TABLE {table}; DROP TABLE {other}")).unwrap();
     }
 
     /// Rows an older writer stores while the upgrade runs, with
@@ -849,7 +990,7 @@ mod tests {
         let table = uniq("older_writer");
         let mut admin = connect_client(&dsn).unwrap();
         old_table_with_rows(&mut admin, &table, 100_000);
-        let s = PostgresStreamStore::connect(&dsn, &table, Stream::Api).unwrap();
+        drop(PostgresStreamStore::connect(&dsn, &table, Stream::Api).unwrap());
         let writer = {
             let (dsn, table) = (dsn.clone(), table.clone());
             std::thread::spawn(move || {
@@ -866,12 +1007,77 @@ mod tests {
                 }
             })
         };
-        let got = s.upgrade_tenant_column().unwrap();
+        let got = upgrade_tenant_column(&dsn, &table, Stream::Api).unwrap();
         writer.join().unwrap();
         let older = count(&mut admin, &format!("SELECT COUNT(*) FROM {table} WHERE request_id = 'older'"));
         assert!(older > 50);
         assert_eq!(count(&mut admin, &format!("SELECT COUNT(*) FROM {table} WHERE tenant_id IS NULL")), 0);
         assert_eq!(got.filled, 100_000 + u64::try_from(older).unwrap());
+        admin.batch_execute(&format!("DROP TABLE {table}")).unwrap();
+    }
+
+    /// An upgrade whose session ends partway through the fill leaves the
+    /// batches it committed; running it again fills the rest and builds the
+    /// index.
+    #[test]
+    fn an_upgrade_cut_off_mid_fill_finishes_when_run_again() {
+        let Some(dsn) = dsn() else { return };
+        let table = uniq("cut");
+        let mut admin = connect_client(&dsn).unwrap();
+        old_table_with_rows(&mut admin, &table, 200_000);
+        drop(PostgresStreamStore::connect(&dsn, &table, Stream::Api).unwrap());
+        let upgrade = {
+            let (dsn, table) = (dsn.clone(), table.clone());
+            std::thread::spawn(move || upgrade_tenant_column(&dsn, &table, Stream::Api))
+        };
+        let filled = format!("SELECT COUNT(*) FROM {table} WHERE tenant_id IS NOT NULL");
+        let started = std::time::Instant::now();
+        while count(&mut admin, &filled) < 10_000 {
+            assert!(started.elapsed() < std::time::Duration::from_secs(60));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let killed = count(
+            &mut admin,
+            &format!(
+                "SELECT COUNT(pg_terminate_backend(pid)) FROM pg_locks WHERE locktype = 'advisory' AND granted \
+                 AND objsubid = 1 AND classid = {}::oid AND objid = '{table}'::regclass::oid",
+                UPGRADE_LOCK >> 32
+            ),
+        );
+        assert_eq!(killed, 1);
+        assert!(upgrade.join().unwrap().is_err());
+        let before = count(&mut admin, &filled);
+        assert!(before > 0 && before < 200_000, "{before}");
+        let got = upgrade_tenant_column(&dsn, &table, Stream::Api).unwrap();
+        assert_eq!(got.filled, 200_000 - u64::try_from(before).unwrap());
+        assert!(got.index_built);
+        assert_eq!(count(&mut admin, &format!("SELECT COUNT(*) FROM {table} WHERE tenant_id IS NULL")), 0);
+        admin.batch_execute(&format!("DROP TABLE {table}")).unwrap();
+    }
+
+    /// An upgrade that cannot take the table's upgrade lock gives up after
+    /// its wait, naming the server pid that holds it.
+    #[test]
+    fn an_upgrade_waits_for_another_only_so_long() {
+        let Some(dsn) = dsn() else { return };
+        let table = uniq("held");
+        let mut admin = connect_client(&dsn).unwrap();
+        old_table_with_rows(&mut admin, &table, 3);
+        let mut other = connect_client(&dsn).unwrap();
+        let pid: i32 = other
+            .query_one(
+                &format!("SELECT pg_backend_pid() FROM pg_advisory_lock({UPGRADE_LOCK} | '{table}'::regclass::oid::bigint)")
+                    as &str,
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        let started = std::time::Instant::now();
+        let err = upgrade_waiting(&dsn, &table, Stream::Api, std::time::Duration::from_secs(1)).unwrap_err().to_string();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(err.contains(&format!("held its lock for over 1 s (server pid {pid})")), "{err}");
+        assert!(err.contains("direct connection"), "{err}");
+        drop(other);
         admin.batch_execute(&format!("DROP TABLE {table}")).unwrap();
     }
 
@@ -890,9 +1096,8 @@ mod tests {
             .map(|name| {
                 let (dsn, barrier) = (dsn.clone(), barrier.clone());
                 std::thread::spawn(move || {
-                    let s = PostgresStreamStore::connect(&dsn, &name, Stream::Api).unwrap();
                     barrier.wait();
-                    s.upgrade_tenant_column()
+                    upgrade_tenant_column(&dsn, &name, Stream::Api)
                 })
             })
             .collect();
@@ -905,7 +1110,7 @@ mod tests {
     }
 
     /// A tenant index a failed CREATE INDEX CONCURRENTLY left invalid is
-    /// dropped and built again.
+    /// dropped and built again, and until then tenant reads are refused.
     #[test]
     fn an_invalid_tenant_index_is_built_again() {
         let Some(dsn) = dsn() else { return };
@@ -918,24 +1123,31 @@ mod tests {
         assert!(failed.is_err());
         assert_eq!(tenant_indexes(&mut admin, &table), 1);
         assert!(!valid_tenant_index(&mut admin, &table));
-        assert_eq!(s.upgrade_tenant_column().unwrap(), TenantUpgrade { filled: 0, skipped: 0, index_built: true });
+        let dup = StreamFilter { tenant_id: Some("dup".into()), ..Default::default() };
+        assert!(matches!(s.count_matching(&dup), Err(Error::BadFilter(_))));
+        assert_eq!(upgrade_tenant_column(&dsn, &table, Stream::Api).unwrap(), TenantUpgrade { filled: 0, skipped: 0, index_built: true });
         assert!(valid_tenant_index(&mut admin, &table));
         assert_eq!(tenant_indexes(&mut admin, &table), 1);
+        assert_eq!(s.count_matching(&dup).unwrap(), 10);
         admin.batch_execute(&format!("DROP TABLE {table}")).unwrap();
     }
 
-    /// While the upgrade runs on a large table, another session reads and
-    /// writes it, each statement within a second.
+    /// While the upgrade runs on a large table, another session that waits
+    /// at most 50 ms for a lock reads and writes it, through the fill and
+    /// the index build, which is concurrent.
     #[test]
     fn the_upgrade_leaves_the_table_readable_and_writable() {
         let Some(dsn) = dsn() else { return };
         let table = uniq("live");
         let mut admin = connect_client(&dsn).unwrap();
         old_table_with_rows(&mut admin, &table, 300_000);
-        let s = PostgresStreamStore::connect(&dsn, &table, Stream::Api).unwrap();
-        let upgrade = std::thread::spawn(move || s.upgrade_tenant_column());
+        drop(PostgresStreamStore::connect(&dsn, &table, Stream::Api).unwrap());
+        let upgrade = {
+            let (dsn, table) = (dsn.clone(), table.clone());
+            std::thread::spawn(move || upgrade_tenant_column(&dsn, &table, Stream::Api))
+        };
         let mut live = connect_client(&dsn).unwrap();
-        live.batch_execute("SET lock_timeout = '1s'; SET statement_timeout = '1s'").unwrap();
+        live.batch_execute("SET lock_timeout = '50ms'; SET statement_timeout = '1s'").unwrap();
         let mut during = 0;
         while !upgrade.is_finished() {
             live.batch_execute(&format!("INSERT INTO {table} (request_id, payload) VALUES ('live', '{{}}')")).unwrap();
@@ -960,11 +1172,35 @@ mod tests {
             .batch_execute(&format!("INSERT INTO {table} (request_id, payload) VALUES ('old', '{{\"tenant_id\": \"t1\"}}')"))
             .unwrap();
         let role = limited_role(&mut admin, "public", &table, "public");
-        let got = PostgresStreamStore::connect(&as_role(&dsn, &role, "pw"), &table, Stream::Api)
-            .and_then(|s| s.upgrade_tenant_column());
+        let got = upgrade_tenant_column(&as_role(&dsn, &role, "pw"), &table, Stream::Api);
         admin.batch_execute(&format!("DROP TABLE {table}; DROP OWNED BY {role}; DROP ROLE {role}")).unwrap();
         let err = got.unwrap_err().to_string();
         assert!(err.starts_with(&format!("upgrading {table} needs SELECT and UPDATE on it: permission denied")), "{err}");
+    }
+
+    /// A role with SELECT and UPDATE but not ownership fills the rows, then
+    /// is told the index needs the table's owner; the owner's run then
+    /// fills nothing and builds it.
+    #[test]
+    fn a_non_owner_fills_and_the_owner_builds_the_index() {
+        let Some(dsn) = dsn() else { return };
+        let table = uniq("nonowner");
+        let mut admin = connect_client(&dsn).unwrap();
+        old_table_with_rows(&mut admin, &table, 5);
+        drop(PostgresStreamStore::connect(&dsn, &table, Stream::Api).unwrap());
+        let role = limited_role(&mut admin, "public", &table, "public");
+        admin.batch_execute(&format!("GRANT UPDATE ON {table} TO {role}")).unwrap();
+        let got = upgrade_tenant_column(&as_role(&dsn, &role, "pw"), &table, Stream::Api);
+        let filled = count(&mut admin, &format!("SELECT COUNT(*) FROM {table} WHERE tenant_id IS NOT NULL"));
+        let owner = upgrade_tenant_column(&dsn, &table, Stream::Api);
+        admin.batch_execute(&format!("DROP TABLE {table}; DROP OWNED BY {role}; DROP ROLE {role}")).unwrap();
+        let err = got.unwrap_err().to_string();
+        assert!(
+            err.starts_with(&format!("upgrading {table} needs ownership of it, to build idx_{table}_tnt: must be owner")),
+            "{err}"
+        );
+        assert_eq!(filled, 5);
+        assert_eq!(owner.unwrap(), TenantUpgrade { filled: 0, skipped: 0, index_built: true });
     }
 
     /// A role granted SELECT and INSERT on `table`, USAGE on `schema` and on
