@@ -1,6 +1,7 @@
 package fasten
 
 import (
+	"context"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -61,16 +62,34 @@ func listen(t *testing.T, addr string) net.Listener {
 	return ln
 }
 
-func TestReaderWithoutAuthWarnsOnceOnANonLoopbackBind(t *testing.T) {
+// get calls h twice as a server would for a connection whose local address
+// is local.
+func get(h http.Handler, local *net.TCPAddr) {
+	for range 2 {
+		r := httptest.NewRequest(http.MethodGet, "/topology", nil)
+		r = r.WithContext(context.WithValue(r.Context(), http.LocalAddrContextKey, local))
+		h.ServeHTTP(httptest.NewRecorder(), r)
+	}
+}
+
+func TestReaderWithoutAuthWarnsOnceForANonLoopbackLocalAddress(t *testing.T) {
 	e := noAuthEngine(t)
-	ln := listen(t, "0.0.0.0:0")
-	serve(t, e.NewReader(WithoutAuth()), ln, ln.Addr().String())
+	get(e.NewReader(WithoutAuth()), &net.TCPAddr{IP: net.ParseIP("10.1.2.3"), Port: 8000})
 	got := exposedWarnings(t, e)
 	if len(got) != 1 {
 		t.Fatalf("want one reader_no_auth_exposed warning, got %v", got)
 	}
-	if got[0]["level"] != "warn" || got[0]["addr"] != ln.Addr().String() {
+	if got[0]["level"] != "warn" || got[0]["addr"] != "10.1.2.3:8000" {
 		t.Fatalf("warning: %v", got[0])
+	}
+}
+
+func TestReaderWithoutAuthBoundToAllInterfacesDoesNotWarnOverLoopback(t *testing.T) {
+	e := noAuthEngine(t)
+	ln := listen(t, "0.0.0.0:0")
+	serve(t, e.NewReader(WithoutAuth()), ln, ln.Addr().String())
+	if got := exposedWarnings(t, e); len(got) != 0 {
+		t.Fatalf("a loopback connection warned: %v", got)
 	}
 }
 
@@ -99,15 +118,14 @@ func TestReaderWithoutAuthOnLoopbackDoesNotWarn(t *testing.T) {
 	serve(t, e.NewReader(WithoutAuth()), ln, "localhost:0")
 	serve(t, e.NewReader(WithoutAuth()), listen(t, "127.0.0.1:0"), "")
 	if got := exposedWarnings(t, e); len(got) != 0 {
-		t.Fatalf("loopback bind warned: %v", got)
+		t.Fatalf("a loopback address warned: %v", got)
 	}
 }
 
-func TestReaderWithAuthOnANonLoopbackBindDoesNotWarn(t *testing.T) {
+func TestReaderWithAuthOnANonLoopbackAddressDoesNotWarn(t *testing.T) {
 	e := noAuthEngine(t)
 	pass := func(next http.Handler) http.Handler { return next }
-	ln := listen(t, "0.0.0.0:0")
-	serve(t, e.NewReader(WithAuth(pass)), ln, ln.Addr().String())
+	get(e.NewReader(WithAuth(pass)), &net.TCPAddr{IP: net.ParseIP("10.1.2.3"), Port: 8000})
 	if got := exposedWarnings(t, e); len(got) != 0 {
 		t.Fatalf("a reader with auth warned: %v", got)
 	}

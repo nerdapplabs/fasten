@@ -135,8 +135,8 @@ server with the reader behind `RequireBearer`.
 
 A reader built `WithoutAuth()` writes a `reader_no_auth_exposed` warning to
 the sys stream and stderr the first time it serves a request on a
-non-loopback address (the server's `Addr`, else the connection's local
-address), naming the address.
+non-loopback address (the connection's local address), naming the
+address.
 
 For a terminal view, the Python CLI's `fasten tail` and `fasten tui` work
 against this reader, at whatever prefix you mount it. Install the Python

@@ -187,8 +187,7 @@ func (e *Engine) NewReader(opts ...ReaderOption) http.Handler {
 }
 
 // warnNoAuthExposed writes reader_no_auth_exposed once, on the first request
-// a reader built WithoutAuth serves on a non-loopback bind. A handler learns
-// its bind only from a request.
+// a reader built WithoutAuth serves on a non-loopback local address.
 func (e *Engine) warnNoAuthExposed(next http.Handler) http.Handler {
 	var warned atomic.Bool
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -204,17 +203,9 @@ func (e *Engine) warnNoAuthExposed(next http.Handler) http.Handler {
 	})
 }
 
-// servedOn returns the address r's server listens on (its Addr, else the
-// connection's local address) and whether that is not loopback.
+// servedOn returns the address r came in on (its connection's local
+// address) and whether that is not loopback. No TCP address is not judged.
 func servedOn(r *http.Request) (string, bool) {
-	if s, ok := r.Context().Value(http.ServerContextKey).(*http.Server); ok && s.Addr != "" {
-		host, _, err := net.SplitHostPort(s.Addr)
-		if err != nil {
-			host = s.Addr
-		}
-		ip := net.ParseIP(host)
-		return s.Addr, host != "localhost" && (ip == nil || !ip.IsLoopback())
-	}
 	if a, ok := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr); ok {
 		return a.String(), !a.IP.IsLoopback()
 	}
@@ -263,7 +254,7 @@ func WithAuth(mw func(http.Handler) http.Handler) ReaderOption {
 // WithoutAuth builds the reader with no authentication of its own. Use it
 // when the routes are authenticated outside the reader (your router's
 // middleware, a gateway) or are reachable only from a trusted network. The
-// first request it serves on a non-loopback bind writes a
+// first request it serves on a non-loopback local address writes a
 // reader_no_auth_exposed warning to the sys stream and stderr.
 func WithoutAuth() ReaderOption {
 	return func(e *Engine) { e.readerNoAuth = true }
