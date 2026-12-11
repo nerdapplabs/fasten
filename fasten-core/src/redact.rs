@@ -109,30 +109,26 @@ fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-/// Whether the digit run ending at `end` continues past a decimal point
-/// ("7.6", read from the 7), or the one starting at `start` follows one.
-fn point_after(bytes: &[u8], end: usize) -> bool {
-    bytes.get(end) == Some(&b'.') && bytes.get(end + 1).is_some_and(u8::is_ascii_digit)
-}
+/// Whether the digit run starting at `start` is the fraction of a decimal
+/// ("7.6", read from the 6).
 fn point_before(bytes: &[u8], start: usize) -> bool {
     start >= 2 && bytes[start - 1] == b'.' && bytes[start - 2].is_ascii_digit()
 }
 
 /// Whether `s` holds a card number: a group of 13 to 19 digits, or groups in
 /// a card layout, that start with a card prefix and pass the Luhn check.
-/// Digits joined to a letter or `_` are part of an id, and digits joined to
-/// others by a decimal point are part of a number; both are skipped. A
+/// Digits joined to a letter or `_` are part of an id, and the unbroken
+/// digits after a decimal point are a fraction; both are skipped. A
 /// layout is tried only where it starts or ends its run of digit groups,
 /// so a long list of 4-digit values is not read as cards in its middle.
 fn has_card(s: &str) -> bool {
     let bytes = s.as_bytes();
     for run in DIGIT_RUN_RE.find_iter(s) {
-        let open_start = (run.start() == 0 || !is_word_byte(bytes[run.start() - 1]))
-            && !point_before(bytes, run.start());
-        let open_end = (run.end() == bytes.len() || !is_word_byte(bytes[run.end()]))
-            && !point_after(bytes, run.end());
         let groups: Vec<&str> =
             run.as_str().split(is_group_sep).filter(|g| !g.is_empty()).collect();
+        let open_start = (run.start() == 0 || !is_word_byte(bytes[run.start() - 1]))
+            && !(groups.len() == 1 && point_before(bytes, run.start()));
+        let open_end = run.end() == bytes.len() || !is_word_byte(bytes[run.end()]);
         for i in 0..groups.len() {
             if i == 0 && !open_start {
                 continue;

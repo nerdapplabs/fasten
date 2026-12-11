@@ -400,10 +400,22 @@
       "expected": {"value": "0.6011000990139424"}
     },
     {
-      "name": "safe_decimal_whole_part_like_card",
-      "group": "safe",
-      "input":    {"value": "4111111111111111.5"},
-      "expected": {"value": "4111111111111111.5"}
+      "name": "value_cc_before_a_fraction",
+      "group": "value_shape",
+      "input":    {"note": "charging 4111111111111111.0"},
+      "expected": {"note": "***CC***"}
+    },
+    {
+      "name": "value_cc_spaced_after_a_decimal",
+      "group": "value_shape",
+      "input":    {"note": "x 7.4111 1111 1111 1111"},
+      "expected": {"note": "***CC***"}
+    },
+    {
+      "name": "value_cc_dashed_after_a_decimal",
+      "group": "value_shape",
+      "input":    {"note": "1.4111-1111-1111-1111"},
+      "expected": {"note": "***CC***"}
     },
     {
       "name": "safe_decimal_in_text",
