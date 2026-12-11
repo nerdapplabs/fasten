@@ -854,19 +854,17 @@ inline Response doctor(const std::string* tenant) {
         chain = "{\"verified\":null,\"breaks\":null,\"last_verified_at\":null,\"reason\":" +
                 json_str(kForeignSink) + "}";
     }
-    if (store) {
+    if (store && id.node_id.empty()) {
+        chain = "{\"verified\":null,\"breaks\":null,\"last_verified_at\":null,"
+                "\"reason\":\"no node id to check\"}";
+    } else if (store) {
         try {
-            std::string sample;
-            if (!id.node_id.empty()) {
-                // By seq: a timestamp-ordered sample skips seqs after a clock
-                // step back and reads as a break.
-                char* out = nullptr;
-                char* err = nullptr;
-                const int32_t rc = fasten_store_chain_tail(store->handle(), id.node_id.c_str(), 50, &out, &err);
-                sample = core_result(rc, out, err, "store chain_tail");
-            } else {
-                sample = json_array(store_read(*store, store_query({}, 50)));
-            }
+            // By seq: a timestamp-ordered sample skips seqs after a clock
+            // step back and reads as a break.
+            char* out = nullptr;
+            char* err = nullptr;
+            const int32_t rc = fasten_store_chain_tail(store->handle(), id.node_id.c_str(), 50, &out, &err);
+            const std::string sample = core_result(rc, out, err, "store chain_tail");
             if (!fasten::detail_::json_array_objects_(sample).empty()) {
                 const auto res = fasten::verify_chain_json(sample);
                 std::string first = res.ok || res.first_break_at < 0 ? "null" : std::to_string(res.first_break_at);

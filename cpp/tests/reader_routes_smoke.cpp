@@ -387,6 +387,28 @@ void doctor_reads_by_seq() {
     std::cout << "doctor reads by seq: PASS\n";
 }
 
+// Before init() there is no node id, so the doctor has no chain to check:
+// a sample across nodes would read as a break.
+void doctor_without_a_node_id() {
+    fasten::detail_::globals().reset_for_tests();
+    fasten::SqliteStore store(":memory:");
+    fasten::set_audit_sink(store.sink());
+    for (int i = 0; i < 3; ++i) {
+        store.insert(audit_row("evt-n1-" + std::to_string(i), "req-1", ""));
+        auto other = audit_row("evt-n2-" + std::to_string(i), "req-1", "");
+        other.source_node_id = "node-2";
+        store.insert(other);
+    }
+    sh::HttpServer server;
+    sh::mount(server, "/logs", key_ok);
+    auto r = get(server, "/audit/doctor", {});
+    assert(has(r.body, "\"rows\":6,"));
+    assert(has(r.body, "\"chain\":{\"verified\":null,\"breaks\":null,\"last_verified_at\":null,"
+                       "\"reason\":\"no node id to check\"}"));
+    fasten::detail_::globals().reset_for_tests();
+    std::cout << "doctor without a node id: PASS\n";
+}
+
 // A dead-lettered row makes the audit completeness store-degraded.
 void degraded_after_dead_letter() {
     fasten::detail_::globals().reset_for_tests();
@@ -542,6 +564,7 @@ int main() {
     topology();
     doctor();
     doctor_reads_by_seq();
+    doctor_without_a_node_id();
     degraded_after_dead_letter();
     handler_throws();
     foreign_sink();
