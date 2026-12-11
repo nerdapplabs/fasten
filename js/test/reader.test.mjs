@@ -923,3 +923,58 @@ describe('a scoped stream read filters on the tenant_id column', () => {
         await api.close();
     });
 });
+
+// A stream store of the app's own that ignores tenantId.
+class LooseStreamStore extends MemoryStreamStore {
+    _match({ tenantId, ...f }) {
+        return super._match(f);
+    }
+}
+
+// `a` sys and api rows of tenant-a, then `b` of tenant-b, all with request
+// id shared.
+async function pushShared(push, a, b) {
+    for (const [tenant, n] of [['tenant-a', a], ['tenant-b', b]]) {
+        for (let i = 0; i < n; i++) {
+            await push.sys({ event: 'e', request_id: 'shared', tenant_id: tenant });
+            await push.api({ method: 'GET', path: '/', request_id: 'shared', tenant_id: tenant });
+        }
+    }
+}
+
+describe('scoped /correlate totals', () => {
+    test('from a store that ignores the tenant are the caller\'s rows returned', async () => {
+        const { engine } = await setup();
+        const sys = new LooseStreamStore();
+        const api = new LooseStreamStore();
+        await pushShared({ sys: (r) => sys.insert(r), api: (r) => api.insert(r) }, 2, 3);
+        const scoped = reader({ auth: 'none', engine, streams: { sys, api }, tenantScope: () => 'tenant-a' });
+        await serve(scoped, async (get) => {
+            for (const [limit, kept] of [[1, 0], [4, 1], [10, 2]]) {
+                const c = (await get(`/correlate?request_id=shared&limit=${limit}`)).body;
+                assert.deepEqual([c.counts.api, c.counts.sys, c.totals.api, c.totals.sys], [kept, kept, kept, kept], `limit ${limit}`);
+            }
+        });
+        await serve(reader({ auth: 'none', engine, streams: { sys, api } }), async (get) => {
+            assert.equal((await get('/correlate?request_id=shared&limit=1')).body.totals.api, 5);
+        });
+    });
+
+    test('from the ring count the caller\'s rows past the limit', async () => {
+        const e = new Engine();
+        try {
+            await captureLines(async () => {
+                e.init({ serviceId: 'svc', nodeId: 'n-ring' });
+                await pushShared({ sys: (r) => e.pushSyslog(r), api: (r) => e.pushApi(r) }, 2, 3);
+            });
+            const scoped = reader({ auth: 'none', engine: e, tenantScope: () => 'tenant-a' });
+            await serve(scoped, async (get) => {
+                const c = (await get('/correlate?request_id=shared&limit=1')).body;
+                assert.deepEqual([c.counts.api, c.counts.sys, c.totals.api, c.totals.sys], [1, 1, 2, 2]);
+                assert.deepEqual([c.truncated.api, c.truncated.sys], [true, true]);
+            });
+        } finally {
+            await e.resetForTests();
+        }
+    });
+});
