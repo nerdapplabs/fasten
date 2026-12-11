@@ -180,6 +180,12 @@ fasten.StreamSys)`. Persistence is write-through: one synchronous INSERT
 per pushed row. With WAL there is no fsync per commit, but it is still a
 disk write per row.
 
+A table created before `tenant_id` gains the column, empty, when a store
+opens it. Once every writer of the table runs this version, call
+`UpgradeTenantColumn()` on its store once: it fills the column from each
+row's payload and builds its index, and until then older rows match no
+tenant scope. Running it again is safe.
+
 ## Stores from the environment
 
 Without `Config.AuditStore`, `APIStore` or `SyslogStore`, `Init` opens one

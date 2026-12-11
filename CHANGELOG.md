@@ -388,6 +388,13 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   must match it. Under a scope, `/correlate` totals come from the ring
   and fasten's own stores only: with a repository of your own, the api and
   sys totals and their `truncated` are null.
+- **Breaking:** Go: api and sys rows stored before a table had
+  `tenant_id` match no tenant scope until `UpgradeTenantColumn()` runs on
+  its `StreamStore` or `PostgresStreamStore`. Opening the table adds the
+  column, empty. To upgrade: first upgrade every writer of the table, then
+  call `UpgradeTenantColumn()` once; it fills the column from each payload,
+  builds the index and returns a `TenantUpgrade` with the rows filled and
+  skipped. Running it again is safe.
 - Go: `Meta` has `DeclaredUnused`, the catalog's `declared_unused`, as
   in the other SDKs.
 

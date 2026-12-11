@@ -855,6 +855,23 @@ func (c *coreStream) search(q, since, until string, limit int) ([]map[string]any
 	return payloads(text)
 }
 
+func (c *coreStream) upgrade() (TenantUpgrade, error) {
+	p, err := c.acquire()
+	if err != nil {
+		return TenantUpgrade{}, err
+	}
+	defer c.mu.RUnlock()
+	text, err := jsonOut(func(out, cerr **C.char) C.FastenErrorCode {
+		return C.fasten_stream_upgrade(p, out, cerr)
+	})
+	if err != nil {
+		return TenantUpgrade{}, err
+	}
+	var u TenantUpgrade
+	err = json.Unmarshal([]byte(text), &u)
+	return u, err
+}
+
 func (c *coreStream) purge(before string) (int64, error) {
 	p, err := c.acquire()
 	if err != nil {
