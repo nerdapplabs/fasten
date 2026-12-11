@@ -90,6 +90,10 @@
 //         if      (path == "/api/v1/logs/sys")   r = fasten::reader::handle_sys(p);
 //         else if (path == "/api/v1/logs/api")   r = fasten::reader::handle_api(p);
 //         else if (path == "/api/v1/logs/audit") r = fasten::reader::handle_audit(p);
+//         else if (path == "/api/v1/logs/audit/doctor") r = fasten::reader::handle_audit_doctor(p);
+//         else if (path == "/api/v1/logs/correlate") r = fasten::reader::handle_correlate(p);
+//         else if (path == "/api/v1/logs/search")    r = fasten::reader::handle_search(p);
+//         else if (path == "/api/v1/logs/topology")  r = fasten::reader::handle_topology(p);
 //
 //         auto code = static_cast<Pistache::Http::Code>(r.status);
 //         resp.headers().add<Pistache::Http::Header::ContentType>("application/json");
@@ -104,7 +108,9 @@
 //
 //   1. Parse query string into fasten::reader::Params
 //      (unordered_map<string, string>)
-//   2. Call handle_sys / handle_api / handle_audit
+//   2. Call the route's handler: handle_sys, handle_api, handle_audit,
+//      handle_audit_doctor, handle_correlate, handle_search or
+//      handle_topology
 //   3. Return response.status, "Content-Type: application/json", response.body
 //
 // With some parse_qs() helper:
@@ -145,10 +151,12 @@ int main() {
     auto r_sys   = fasten::reader::handle_sys({{"limit", "10"}});
     auto r_api   = fasten::reader::handle_api({});
     auto r_audit = fasten::reader::handle_audit({{"limit", "5"}});
+    auto r_doc   = fasten::reader::handle_audit_doctor({});
 
     std::cout << "GET /sys   -> " << r_sys.status   << " " << r_sys.body   << "\n";
     std::cout << "GET /api   -> " << r_api.status   << " " << r_api.body   << "\n";
     std::cout << "GET /audit -> " << r_audit.status << " " << r_audit.body << "\n";
+    std::cout << "GET /audit/doctor -> " << r_doc.status << " " << r_doc.body << "\n";
 
     return 0;
 }

@@ -109,24 +109,34 @@ fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+/// Whether the digit run starting at `start` is the fraction of a decimal
+/// ("7.6", read from the 6).
+fn point_before(bytes: &[u8], start: usize) -> bool {
+    start >= 2 && bytes[start - 1] == b'.' && bytes[start - 2].is_ascii_digit()
+}
+
 /// Whether `s` holds a card number: a group of 13 to 19 digits, or groups in
 /// a card layout, that start with a card prefix and pass the Luhn check.
-/// Digits joined to a letter or `_` are part of an id and are skipped. A
+/// Digits joined to a letter or `_` are part of an id, and the unbroken
+/// digits after a decimal point are a fraction; both are skipped. A
 /// layout is tried only where it starts or ends its run of digit groups,
 /// so a long list of 4-digit values is not read as cards in its middle.
 fn has_card(s: &str) -> bool {
     let bytes = s.as_bytes();
     for run in DIGIT_RUN_RE.find_iter(s) {
-        let open_start = run.start() == 0 || !is_word_byte(bytes[run.start() - 1]);
-        let open_end = run.end() == bytes.len() || !is_word_byte(bytes[run.end()]);
         let groups: Vec<&str> =
             run.as_str().split(is_group_sep).filter(|g| !g.is_empty()).collect();
+        let open_start = run.start() == 0 || !is_word_byte(bytes[run.start() - 1]);
+        // A fraction is one unbroken group, so after a point only layouts are tried.
+        let fraction = point_before(bytes, run.start());
+        let open_end = run.end() == bytes.len() || !is_word_byte(bytes[run.end()]);
         for i in 0..groups.len() {
             if i == 0 && !open_start {
                 continue;
             }
             let fits_end = |end: usize| end < groups.len() || open_end;
             if (13..=19).contains(&groups[i].len())
+                && !(i == 0 && fraction)
                 && fits_end(i + 1)
                 && card_prefix(groups[i])
                 && luhn_valid(groups[i])
@@ -1173,6 +1183,24 @@ mod tests {
                             \u{0661}\u{0661}\u{0661}\u{0661}\u{0661}\u{0661}\u{0661}\u{0661}";
         let out = Redactor::default().redact_value(&json!({"note": arabic_indic}));
         assert_eq!(out["note"], arabic_indic);
+    }
+
+    // A float's text, alone or in a space-joined list, is never a card.
+    #[test]
+    fn float_strings_are_not_cards() {
+        let redactor = r();
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let f = (x >> 11) as f64 / (1u64 << 53) as f64 * 10f64.powi((x % 13) as i32);
+            let texts =
+                [format!("{f}"), format!("{f:e}"), format!("-{f}"), format!("{f} 3.2"), format!("[{f} 0.25 1.5]")];
+            for s in texts {
+                assert_eq!(redactor.redact_value(&json!(s)), json!(s), "{s}");
+            }
+        }
     }
 }
 
