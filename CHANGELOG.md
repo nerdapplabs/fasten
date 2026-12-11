@@ -948,6 +948,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   drop their oldest rows while they hold more than `FASTEN_RING_MAX_BYTES`
   of row JSON (64 MiB unset), read at each `init()`, as well as past 2000
   rows.
+- C++: routes mounted with `simplehttp::no_auth()` write a
+  `reader_no_auth_exposed` warning to the sys stream and stderr the first
+  time they serve a request on a non-loopback address.
 - C++: `shutdown()` returns false when a row is dead-lettered while it
   runs, as for a row lost at stop.
 - C++: an audit sink that throws in queue mode has its message written to

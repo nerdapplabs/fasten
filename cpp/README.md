@@ -294,7 +294,10 @@ another SDK is left alone and counted on the sys stream.
 `/sys`, `/api` and `/audit`, and need an auth function: it gets the request
 headers and returns whether the caller may read. An empty function throws
 `std::invalid_argument`; `fasten::reader::simplehttp::no_auth()` serves the
-routes to any caller, for a port only a trusted network can reach. With
+routes to any caller, for a port only a trusted network can reach. Routes
+mounted with `no_auth()` write a `reader_no_auth_exposed` warning to the sys
+stream and stderr the first time they serve a request on a non-loopback
+address (the connection's local address), naming the address. With
 another server, check the caller before calling the
 `fasten::reader::handle_*` functions.
 

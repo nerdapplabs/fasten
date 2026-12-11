@@ -27,6 +27,9 @@
  *   auto t = fasten::reader::simplehttp::start(9000, "/api/v1/logs",
  *       fasten::reader::simplehttp::no_auth());
  *   t.detach();
+ * Routes mounted with no_auth() write a reader_no_auth_exposed warning to
+ * the sys stream and stderr the first time they serve a request on a
+ * non-loopback address (the connection's local address).
  *
  * Tenant isolation on a shared multi-tenant store: return the caller's
  * tenant from your auth ("" answers 401); rows are limited to that tenant:
@@ -46,9 +49,12 @@
 #include "fasten_reader.hpp"
 #include "server_http.hpp"
 
+#include <atomic>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <thread>
+#include <utility>
 
 namespace fasten {
 namespace reader {
@@ -79,12 +85,45 @@ inline void unauthorized(std::shared_ptr<HttpServer::Response> response) {
     send(response, {401, "{\"error\":\"unauthorized\"}"});
 }
 
+// The function no_auth() returns; mount() recognises it by its type.
+struct NoAuth {
+    bool operator()(const SimpleWeb::CaseInsensitiveMultimap&) const { return true; }
+};
+
+// The address `ip` and `port` name ("[ip]:port" for IPv6) and whether it
+// is not loopback (127.0.0.0/8, ::1, or either mapped into IPv6).
+inline std::pair<std::string, bool> served_on(std::string ip, unsigned short port) {
+    if (ip.empty()) return {"", false};
+    const bool v6 = ip.find(':') != std::string::npos;
+    std::string addr = (v6 ? "[" + ip + "]" : ip) + ":" + std::to_string(port);
+    const std::string mapped = "::ffff:";
+    if (ip.compare(0, mapped.size(), mapped) == 0 && ip.find('.') != std::string::npos) {
+        ip.erase(0, mapped.size());
+    }
+    const bool loopback = ip == "::1" || ip.compare(0, 4, "127.") == 0;
+    return {addr, !loopback};
+}
+
+// Writes reader_no_auth_exposed the first time it is called with a
+// non-loopback address.
+inline void warn_no_auth_exposed(std::atomic<bool>& warned, const std::string& ip,
+                                 unsigned short port) {
+    if (warned.load()) return;
+    const auto served = served_on(ip, port);
+    if (!served.second || warned.exchange(true)) return;
+    fasten::detail_::drainer_sys_log("warn", "reader_no_auth_exposed", {
+        {"addr", served.first},
+        {"reason", "the routes were mounted with no_auth() and serve a non-loopback "
+                   "address; any caller that reaches them reads the audit trail"},
+    });
+}
+
 } // namespace detail_
 
 // An auth function that lets every request through. Pass it to mount() or
 // start() only when the port is reachable from a trusted network alone.
 inline AuthFn no_auth() {
-    return [](const SimpleWeb::CaseInsensitiveMultimap&) { return true; };
+    return detail_::NoAuth{};
 }
 
 // Mount /sys, /api, /audit under `prefix` on an existing server.
@@ -109,8 +148,15 @@ inline void mount(HttpServer& server,
     using Unscoped = fasten::reader::Response (*)(const fasten::reader::Params&);
     using Scoped   = fasten::reader::Response (*)(const fasten::reader::Params&,
                                                   const std::string&);
-    auto handler = [auth, tenant](Unscoped unscoped, Scoped scoped) {
-        return [auth, tenant, unscoped, scoped](auto resp, auto req) {
+    // One warning for the routes of this mount, when they take no_auth().
+    std::shared_ptr<std::atomic<bool>> warned;
+    if (auth.target<detail_::NoAuth>()) warned = std::make_shared<std::atomic<bool>>(false);
+    auto handler = [auth, tenant, warned](Unscoped unscoped, Scoped scoped) {
+        return [auth, tenant, warned, unscoped, scoped](auto resp, auto req) {
+            if (warned && !warned->load()) {
+                const auto local = req->local_endpoint();
+                detail_::warn_no_auth_exposed(*warned, local.address().to_string(), local.port());
+            }
             if (!auth(req->header)) {
                 return detail_::unauthorized(resp);
             }

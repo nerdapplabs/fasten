@@ -1,0 +1,60 @@
+// Routes mounted with no_auth() write one reader_no_auth_exposed warning,
+// on the first request they serve on a non-loopback address. Built against
+// tests/shim_stubs/simpleweb, which stands in for Simple-Web-Server.
+#include "fasten.hpp"
+#include "fasten_reader_simplehttp.hpp"
+
+#include <cassert>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace sh = fasten::reader::simplehttp;
+
+namespace {
+
+std::vector<fasten::Fields> warnings(const std::string& addr) {
+    std::vector<fasten::Fields> out;
+    for (auto& r : fasten::query_syslog(2000)) {
+        if (r["event"] == "reader_no_auth_exposed" && r["addr"] == addr) out.push_back(r);
+    }
+    return out;
+}
+
+void serve(sh::AuthFn auth, const std::string& ip, unsigned short port) {
+    sh::HttpServer server;
+    sh::mount(server, "/logs", std::move(auth));
+    for (const char* route : {"^/logs/sys$", "^/logs/audit$"}) {
+        auto req = std::make_shared<sh::HttpServer::Request>();
+        req->local.addr.ip = ip;
+        req->local.port_ = port;
+        server.resource[route]["GET"](std::make_shared<sh::HttpServer::Response>(), req);
+    }
+}
+
+}  // namespace
+
+int main() {
+    fasten::init("svc", "node");
+
+    serve(sh::no_auth(), "10.1.2.3", 9000);
+    auto got = warnings("10.1.2.3:9000");
+    assert(got.size() == 1);
+    assert(got[0]["level"] == "warn");
+
+    serve(sh::no_auth(), "2001:db8::1", 9000);
+    assert(warnings("[2001:db8::1]:9000").size() == 1);
+
+    for (const char* ip : {"127.0.0.1", "127.9.9.9", "::1", "::ffff:127.0.0.1"}) {
+        serve(sh::no_auth(), ip, 9001);
+        auto served = sh::detail_::served_on(ip, 9001);
+        assert(!served.second);
+        assert(warnings(served.first).empty());
+    }
+
+    serve([](const SimpleWeb::CaseInsensitiveMultimap&) { return true; }, "10.1.2.4", 9000);
+    assert(warnings("10.1.2.4:9000").empty());
+
+    fasten::shutdown();
+    return 0;
+}
