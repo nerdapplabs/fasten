@@ -6,6 +6,7 @@
 #include "fasten_store_sqlite.hpp"
 
 #include <cassert>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -168,12 +169,13 @@ void correlate() {
     assert(has(r.body, "evt-cb") && !has(r.body, "evt-a0"));
     assert(has(r.body, "\"totals\":{\"audit\":null,"));
     assert(has(r.body, "\"truncated\":{\"audit\":null,"));
-    fasten::reader::set_audit_query({});
     fasten::detail_::globals().reset_for_tests();
+    assert(has(fasten::reader::handle_audit({}).body, "\"warning\""));
     std::cout << "correlate: PASS\n";
 }
 
 void search() {
+    unsetenv("FASTEN_SEARCH_ENABLED");
     fasten::SqliteStore store(":memory:");
     seed(store, true);
     sh::HttpServer server;
@@ -288,14 +290,13 @@ void topology() {
     assert(has(r.body, "tenant-b") && !has(r.body, "tenant-a") && !has(r.body, "node-2"));
     assert(get(scoped, "/topology", {}).status == 401);
 
+    fasten::detail_::globals().reset_for_tests();
     fasten::reader::set_audit_query([](const std::string&, const std::string&,
                                        const std::string&, int) {
         return std::vector<fasten::Row>{};
     });
-    fasten::detail_::globals().reset_for_tests();
     r = get(server, "/topology", {});
     assert(has(r.body, "store does not support topology aggregation"));
-    fasten::reader::set_audit_query({});
     std::cout << "topology: PASS\n";
 }
 

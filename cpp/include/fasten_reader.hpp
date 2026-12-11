@@ -122,18 +122,15 @@ inline Response handle_audit_doctor(const Params& p, const std::string& tenant);
 namespace detail_ {
 
 inline AuditQueryFn& audit_query_fn() {
-    static AuditQueryFn fn;
-    return fn;
+    return fasten::detail_::globals().reader_audit_query;
 }
 
 inline ScopedAuditQueryFn& scoped_audit_query_fn() {
-    static ScopedAuditQueryFn fn;
-    return fn;
+    return fasten::detail_::globals().reader_scoped_audit_query;
 }
 
 inline std::atomic<bool>& isolation_enforced() {
-    static std::atomic<bool> on{false};
-    return on;
+    return fasten::detail_::globals().reader_isolation;
 }
 
 inline Response unscoped() {

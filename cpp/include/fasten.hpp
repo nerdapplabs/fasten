@@ -1481,6 +1481,14 @@ struct Globals {
     // Config::search_enabled or FASTEN_SEARCH_ENABLED, guarded by cfg_mu.
     bool search_enabled = false;
 
+    // fasten_reader.hpp's query callbacks and tenant isolation switch, kept
+    // here so reset_for_tests() clears them.
+    std::function<std::vector<Row>(const std::string&, const std::string&,
+                                   const std::string&, int)> reader_audit_query;
+    std::function<std::vector<Row>(const std::string&, const std::string&, const std::string&,
+                                   const std::string&, int)> reader_scoped_audit_query;
+    std::atomic<bool> reader_isolation{false};
+
     std::function<void(const Row&)> audit_sink;
     // Set instead of audit_sink by set_allocating_audit_sink().
     AllocatingAuditSink             audit_allocator;
@@ -1570,7 +1578,8 @@ struct Globals {
     }
 
     // Reset runtime state between tests: stops the queue and clears config,
-    // the audit sink and the log rings. The code registry is kept.
+    // the audit sink, the log rings and the reader's callbacks and tenant
+    // isolation. The code registry is kept.
     void reset_for_tests() {
         stop_queues(kQueueStopTimeout);
         {
@@ -1593,6 +1602,9 @@ struct Globals {
         syslog_ring.clear();
         api_ring.clear();
         boot_over = false;
+        reader_audit_query = nullptr;
+        reader_scoped_audit_query = nullptr;
+        reader_isolation = false;
     }
 };
 

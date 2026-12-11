@@ -106,16 +106,19 @@ void sys_fields_and_envelope_keys() {
 }
 
 void enforced_isolation_refuses_unscoped_calls() {
+    fasten::detail_::globals().reset_for_tests();
     reader::enforce_tenant_isolation();
     assert(reader::handle_sys({}).status == 401);
     assert(reader::handle_api({}).status == 401);
     assert(reader::handle_audit({}).status == 401);
     assert(reader::handle_sys({}, "tenant-a").status == 200);
-    reader::enforce_tenant_isolation(false);
+    fasten::detail_::globals().reset_for_tests();
+    assert(reader::handle_sys({}).status == 200);
     std::cout << "enforced isolation: PASS\n";
 }
 
 void audit_rows_are_scoped() {
+    fasten::detail_::globals().reset_for_tests();
     reader::set_audit_query([](const std::string&, const std::string&,
                                const std::string&, int) {
         return std::vector<fasten::Row>{audit_row("evt-a", "tenant-a"),
@@ -133,11 +136,11 @@ void audit_rows_are_scoped() {
     r = reader::handle_audit({{"tenant_id", "tenant-b"}}, "tenant-a");
     assert(seen == "tenant-a");
     assert(has(r.body, "evt-a"));
-    reader::set_scoped_audit_query({});
     std::cout << "audit scoped: PASS\n";
 }
 
 void audit_errors_stay_out_of_the_response() {
+    fasten::detail_::globals().reset_for_tests();
     reader::set_audit_query([](const std::string&, const std::string&,
                                const std::string&, int) -> std::vector<fasten::Row> {
         throw std::runtime_error("connection to host=db.internal user=svc failed");
