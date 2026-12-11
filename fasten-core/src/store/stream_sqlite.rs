@@ -205,8 +205,7 @@ pub fn upgrade_tenant_column(path: &str, table: &str, stream: Stream) -> Result<
     }
     validate_table_name(table)?;
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let mut conn = Connection::open_with_flags(path, flags)
-        .map_err(|e| Error::Store(format!("cannot open the database at {path}: {e}")))?;
+    let mut conn = super::sqlite::opened(Connection::open_with_flags(path, flags))?;
     conn.busy_timeout(super::sqlite::BUSY_TIMEOUT)?;
     if !table_exists(&conn, table)? {
         return Err(Error::Store(format!("table {table} does not exist")));
@@ -467,8 +466,11 @@ mod tests {
         assert_eq!(err, "table syslog does not exist");
         let none = temp_db("tenant-none");
         let err = upgrade_tenant_column(&none, "api_log", Stream::Api).unwrap_err().to_string();
-        assert!(err.starts_with("cannot open the database at"), "{err}");
+        assert!(err.to_lowercase().contains("unable to open the database file") && !err.contains(&none), "{err}");
         assert!(!std::path::Path::new(&none).exists());
+        // A DSN taken for a path: its password is in no error.
+        let err = upgrade_tenant_column("postgres://app:s3cretPW@db/app", "api_log", Stream::Api).unwrap_err().to_string();
+        assert!(!err.contains("s3cretPW"), "{err}");
         let _ = std::fs::remove_file(&path);
     }
 

@@ -1049,6 +1049,19 @@ mod tests {
         admin.batch_execute(&format!("DROP TABLE {table}")).unwrap();
     }
 
+    /// No upgrade error carries the DSN's password: a wrong one, an
+    /// unreachable host, or a DSN that does not parse.
+    #[test]
+    fn an_upgrade_error_carries_no_password() {
+        let Some(dsn) = dsn() else { return };
+        let wrong = dsn.replacen("fasten:fasten@", "fasten:s3cretPW@", 1);
+        assert_ne!(wrong, dsn, "the test DSN names user fasten with password fasten");
+        for bad in [wrong.as_str(), "postgres://app:s3cretPW@127.0.0.1:1/app?connect_timeout=2", "postgres://app:s3cretPW@db:notaport/app"] {
+            let err = upgrade_tenant_column(bad, "api_log", Stream::Api).unwrap_err().to_string();
+            assert!(!err.contains("s3cretPW"), "{err}");
+        }
+    }
+
     /// An upgrade whose session ends partway through the fill leaves the
     /// batches it committed; running it again fills the rest and builds the
     /// index.
