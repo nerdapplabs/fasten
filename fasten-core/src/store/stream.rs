@@ -1,7 +1,7 @@
 //! What the api and sys stream stores share (spec persistent-streams.md):
-//! the table layout, the lifted columns, the read filters and the search
+//! the table layouts, the lifted columns, the read filters and the search
 //! pattern. The `SQLite` and Postgres stream stores of every SDK use the same
-//! table, so one SDK can read and append to what another wrote.
+//! tables, so one SDK can read and append to what another wrote.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -12,9 +12,44 @@ use crate::validate::validate_table_name;
 /// One api or sys row: a JSON object, stored whole as the `payload` text.
 pub type StreamRow = Map<String, Value>;
 
-/// The lifted columns of schema form "1" (spec §2.1), in table order.
-pub const INDEXED_FIELDS: [&str; 8] =
-    ["request_id", "timestamp", "level", "service_id", "event", "method", "path", "status"];
+/// The stream a log table holds, which decides its columns (spec §2.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Stream {
+    Api,
+    Sys,
+}
+
+impl Stream {
+    /// `"api"` or `"sys"`; any other name is `UnknownStream`.
+    pub fn parse(name: &str) -> Result<Self, Error> {
+        match name {
+            "api" => Ok(Self::Api),
+            "sys" => Ok(Self::Sys),
+            other => Err(Error::UnknownStream(other.to_owned())),
+        }
+    }
+
+    pub(crate) fn columns(self) -> &'static [super::schema::Column] {
+        match self {
+            Self::Api => &super::schema::API_COLUMNS,
+            Self::Sys => &super::schema::SYSLOG_COLUMNS,
+        }
+    }
+
+    pub(crate) fn indexes(self) -> &'static [super::schema::Index] {
+        match self {
+            Self::Api => &super::schema::API_INDEXES,
+            Self::Sys => &super::schema::SYSLOG_INDEXES,
+        }
+    }
+
+    /// The lifted columns, in table order: every column but `seq` and
+    /// `payload`.
+    pub fn lifted(self) -> impl Iterator<Item = &'static str> {
+        self.columns().iter().map(|c| c.name).filter(|n| !matches!(*n, "seq" | "payload"))
+    }
+}
 
 /// Filters for a stream read. Every field is an exact match and an empty
 /// string is no filter; `since` and `until` bound the timestamp text,
@@ -42,6 +77,18 @@ pub enum StreamParam {
 }
 
 impl StreamFilter {
+    /// The columns the filters that apply match on, `timestamp` for a bound.
+    pub(crate) fn columns(&self) -> Vec<&'static str> {
+        let mut out: Vec<&'static str> = self.equalities().into_iter().map(|(c, _)| c).collect();
+        if self.status.is_some() {
+            out.push("status");
+        }
+        if [&self.since, &self.until].iter().any(|b| b.as_deref().is_some_and(|s| !s.is_empty())) {
+            out.push("timestamp");
+        }
+        out
+    }
+
     /// The text filters that apply, as (column, value).
     pub(crate) fn equalities(&self) -> Vec<(&'static str, &str)> {
         [
@@ -127,12 +174,12 @@ pub fn lifted_status(row: &StreamRow) -> Option<i32> {
     }
 }
 
-/// The values of the lifted columns, in [`INDEXED_FIELDS`] order.
+/// The values of `stream`'s lifted columns, in [`Stream::lifted`] order.
 /// `None` is NULL.
-pub fn lifted_values(row: &StreamRow) -> Vec<Option<StreamParam>> {
-    INDEXED_FIELDS
-        .iter()
-        .map(|f| match *f {
+pub fn lifted_values(stream: Stream, row: &StreamRow) -> Vec<Option<StreamParam>> {
+    stream
+        .lifted()
+        .map(|f| match f {
             "status" => lifted_status(row).map(StreamParam::Int),
             f => lifted_text(row, f).map(StreamParam::Text),
         })
@@ -263,10 +310,19 @@ pub(crate) fn purge_sql(table: &str, before: &str, placeholder: &str) -> Result<
     Ok((format!("DELETE FROM {table} WHERE timestamp < {placeholder}"), super::purge_cutoff(before)?))
 }
 
-/// The stream columns a table lacks, by `has`, in table order.
+/// The columns of `stream` a table lacks, by `has`, in table order.
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
-pub(crate) fn missing_columns(has: impl Fn(&str) -> bool) -> Vec<&'static str> {
-    super::schema::STREAM_COLUMNS.iter().map(|c| c.name).filter(|c| !has(c)).collect()
+pub(crate) fn missing_columns(stream: Stream, has: impl Fn(&str) -> bool) -> Vec<&'static str> {
+    stream.columns().iter().map(|c| c.name).filter(|c| !has(c)).collect()
+}
+
+/// Refuse a filter on a column `stream`'s table does not have.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn check_filter(stream: Stream, table: &str, filter: &StreamFilter) -> Result<(), Error> {
+    match filter.columns().into_iter().find(|c| !stream.lifted().any(|l| l == *c)) {
+        Some(c) => Err(Error::BadFilter(format!("{table} has no {c} column to filter on"))),
+        None => Ok(()),
+    }
 }
 
 /// The error for a write to a store opened read-only.
@@ -305,7 +361,7 @@ pub fn like_pattern(q: &str) -> String {
     out
 }
 
-/// The CREATE statements for a stream table, from spec/store-schema.json:
+/// The CREATE statements for `stream`'s table, from spec/store-schema.json:
 /// the table, then its indexes.
 /// `index_prefix` is the table name without a schema. `table` must be a
 /// name or `schema.name` and `index_prefix` a name, each matching
@@ -313,35 +369,35 @@ pub fn like_pattern(q: &str) -> String {
 /// `InvalidTableName`. For the stream stores of this crate and the SDK; not
 /// a stable API.
 #[doc(hidden)]
-pub fn ddl(table: &str, index_prefix: &str, postgres: bool) -> Result<Vec<String>, Error> {
+pub fn ddl(stream: Stream, table: &str, index_prefix: &str, postgres: bool) -> Result<Vec<String>, Error> {
     validate_table_name(table)?;
     if index_prefix.contains('.') {
         return Err(Error::InvalidTableName(index_prefix.to_owned()));
     }
     validate_table_name(index_prefix)?;
-    let columns: Vec<String> = super::schema::STREAM_COLUMNS
+    let columns: Vec<String> = stream
+        .columns()
         .iter()
         .map(|c| format!("{} {}", c.name, if postgres { c.postgres } else { c.sqlite }))
         .collect();
     let mut out = vec![format!("CREATE TABLE IF NOT EXISTS {table} (\n    {}\n)", columns.join(",\n    "))];
-    for i in super::schema::STREAM_INDEXES {
+    for i in stream.indexes() {
         let name = super::object_name("idx", index_prefix, i.suffix, postgres);
         out.push(format!("CREATE INDEX IF NOT EXISTS {name} ON {table}({})", i.columns));
     }
     Ok(out)
 }
 
-/// The INSERT for a stream table, with `placeholder(n)` for the n-th value.
-/// `table` is checked as in [`ddl`]. For the stream stores of this crate
-/// and the SDK; not a stable API.
+/// The INSERT for `stream`'s table: its lifted columns, then the payload,
+/// with `placeholder(n)` for the n-th value. `table` is checked as in
+/// [`ddl`]. For the stream stores of this crate and the SDK; not a stable
+/// API.
 #[doc(hidden)]
-pub fn insert_sql(table: &str, placeholder: impl Fn(usize) -> String) -> Result<String, Error> {
+pub fn insert_sql(stream: Stream, table: &str, placeholder: impl Fn(usize) -> String) -> Result<String, Error> {
     validate_table_name(table)?;
-    let values: Vec<String> = (1..=9).map(placeholder).collect();
-    Ok(format!(
-        "INSERT INTO {table} (request_id,timestamp,level,service_id,event,method,path,status,payload) VALUES ({})",
-        values.join(",")
-    ))
+    let columns: Vec<&str> = stream.lifted().chain(["payload"]).collect();
+    let values: Vec<String> = (1..=columns.len()).map(placeholder).collect();
+    Ok(format!("INSERT INTO {table} ({}) VALUES ({})", columns.join(","), values.join(",")))
 }
 
 #[cfg(test)]
@@ -396,14 +452,14 @@ mod tests {
 
     #[test]
     fn ddl_and_insert_refuse_a_table_name_the_stores_refuse() {
-        assert!(ddl("logs.syslog", "syslog", true).is_ok());
-        assert!(insert_sql("logs.syslog", |n| format!("${n}")).is_ok());
+        assert!(ddl(Stream::Sys, "logs.syslog", "syslog", true).is_ok());
+        assert!(insert_sql(Stream::Sys, "logs.syslog", |n| format!("${n}")).is_ok());
         for bad in ["x; DROP TABLE y", "a.b.c", "", "1x", "a-b"] {
-            assert!(matches!(ddl(bad, "x", false), Err(Error::InvalidTableName(_))), "{bad}");
-            assert!(matches!(insert_sql(bad, |n| format!("?{n}")), Err(Error::InvalidTableName(_))), "{bad}");
+            assert!(matches!(ddl(Stream::Api, bad, "x", false), Err(Error::InvalidTableName(_))), "{bad}");
+            assert!(matches!(insert_sql(Stream::Api, bad, |n| format!("?{n}")), Err(Error::InvalidTableName(_))), "{bad}");
         }
-        assert!(matches!(ddl("t", "a.b", false), Err(Error::InvalidTableName(_))));
-        assert!(matches!(ddl("t", "x y", false), Err(Error::InvalidTableName(_))));
+        assert!(matches!(ddl(Stream::Api, "t", "a.b", false), Err(Error::InvalidTableName(_))));
+        assert!(matches!(ddl(Stream::Api, "t", "x y", false), Err(Error::InvalidTableName(_))));
     }
 
     #[test]
@@ -418,6 +474,31 @@ mod tests {
         let (sql, v) = search_sql("t", "Ab", "s", None, 0, false);
         assert_eq!(sql, "SELECT payload FROM t WHERE COALESCE(timestamp, '') >= ?1 AND fasten_fold(payload) LIKE ?2 ESCAPE '\\' ORDER BY seq DESC LIMIT 9223372036854775807");
         assert_eq!(v[1], StreamParam::Text("%ab%".into()));
+    }
+
+    #[test]
+    fn a_syslog_table_has_no_api_columns() {
+        let sql = ddl(Stream::Sys, "syslog", "syslog", true).unwrap().join(";");
+        let insert = insert_sql(Stream::Sys, "syslog", |n| format!("${n}")).unwrap();
+        for col in ["method", "path", "status"] {
+            assert!(!sql.contains(col), "{sql}");
+            assert!(!insert.contains(col), "{insert}");
+        }
+        assert_eq!(insert, "INSERT INTO syslog (request_id,timestamp,level,service_id,event,payload) VALUES ($1,$2,$3,$4,$5,$6)");
+        assert_eq!(lifted_values(Stream::Sys, &row(json!({"event": "e", "status": 200}))).len(), 5);
+        assert!(insert_sql(Stream::Api, "api_log", |n| format!("${n}")).unwrap().contains("method,path,status,payload"));
+    }
+
+    #[test]
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    fn a_syslog_filter_on_an_api_column_is_refused() {
+        let f = StreamFilter { status: Some(200), ..Default::default() };
+        assert!(matches!(check_filter(Stream::Sys, "syslog", &f), Err(Error::BadFilter(m)) if m == "syslog has no status column to filter on"));
+        assert!(check_filter(Stream::Api, "api_log", &f).is_ok());
+        let f = StreamFilter { path: Some("/x".into()), ..Default::default() };
+        assert!(check_filter(Stream::Sys, "syslog", &f).is_err());
+        let f = StreamFilter { event: Some("e".into()), since: Some("2026".into()), ..Default::default() };
+        assert!(check_filter(Stream::Sys, "syslog", &f).is_ok());
     }
 
     #[test]

@@ -1333,6 +1333,11 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   as `(SQLSTATE 54000)`.
 - fasten-core: a PostgreSQL error from the server carries its message, as
   `postgres: db error: <message>`.
+- fasten-core: **Breaking:** `fasten_stream_open` and
+  `fasten_stream_open_readonly` take the stream, `"api"` or `"sys"`, after
+  the table. A sys table has no `method`, `path` or `status` columns, and a
+  read filter on one is refused; a sys table that has them still opens and
+  takes rows, leaving them NULL.
 - fasten-core: a PostgreSQL log store runs no DDL on a table that already
   has its columns and indexes, so a writer role needs only SELECT and
   INSERT on it and USAGE on its `seq` sequence.

@@ -7,8 +7,8 @@ use rusqlite::types::ToSqlOutput;
 use rusqlite::Connection;
 
 use super::stream::{
-    count_sql, ddl, insert_sql, lifted_values, purge_sql, search_sql, select_sql, StreamFilter, StreamParam,
-    StreamPayload, StreamStore,
+    check_filter, count_sql, ddl, insert_sql, lifted_values, purge_sql, search_sql, select_sql, Stream, StreamFilter,
+    StreamParam, StreamPayload, StreamStore,
 };
 use crate::error::Error;
 
@@ -20,6 +20,7 @@ use crate::error::Error;
 pub struct SqliteStreamStore {
     conn: Mutex<Connection>,
     table: String,
+    stream: Stream,
     insert_sql: String,
     readonly: bool,
 }
@@ -41,14 +42,14 @@ impl rusqlite::ToSql for StreamParam {
 
 impl SqliteStreamStore {
     /// Open the database at `path` (a file path, a `file:` URI or
-    /// `":memory:"`) and create the table and its indexes if absent. A new
-    /// file is created owner-only on Unix. `table` must match
+    /// `":memory:"`) and create `stream`'s table and its indexes if absent.
+    /// A new file is created owner-only on Unix. `table` must match
     /// `^[A-Za-z_][A-Za-z0-9_]*$`: `SQLite` takes no schema here.
-    pub fn open(path: &str, table: &str, wal: bool) -> Result<Self, Error> {
+    pub fn open(path: &str, table: &str, stream: Stream, wal: bool) -> Result<Self, Error> {
         if table.contains('.') {
             return Err(Error::InvalidTableName(table.to_owned()));
         }
-        let ddl = ddl(table, table, false)?;
+        let ddl = ddl(stream, table, table, false)?;
         super::sqlite::create_owner_only(path);
         let conn = super::sqlite::opened(Connection::open(path))?;
         super::sqlite::register_fold(&conn)?;
@@ -63,27 +64,28 @@ impl SqliteStreamStore {
         Ok(Self {
             conn: Mutex::new(conn),
             table: table.to_owned(),
-            insert_sql: insert_sql(table, |n| format!("?{n}"))?,
+            stream,
+            insert_sql: insert_sql(stream, table, |n| format!("?{n}"))?,
             readonly: false,
         })
     }
 
-    /// Open an existing stream table read-only: nothing is created or
+    /// Open an existing table of `stream` read-only: nothing is created or
     /// altered, and inserts and purges are refused. A missing file or table
-    /// is an error, and so is a table without the stream columns. Locking,
+    /// is an error, and so is a table without the stream's columns. Locking,
     /// hot journals and `file:<path>?immutable=1` are as for
     /// [`super::sqlite::SqliteStore::open_readonly`].
-    pub fn open_readonly(path: &str, table: &str) -> Result<Self, Error> {
+    pub fn open_readonly(path: &str, table: &str, stream: Stream) -> Result<Self, Error> {
         if table.contains('.') {
             return Err(Error::InvalidTableName(table.to_owned()));
         }
-        let insert_sql = insert_sql(table, |n| format!("?{n}"))?;
+        let insert_sql = insert_sql(stream, table, |n| format!("?{n}"))?;
         let (conn, have) = super::sqlite::open_readonly_table(path, table)?;
-        let missing = super::stream::missing_columns(|c| have.iter().any(|h| h.eq_ignore_ascii_case(c)));
+        let missing = super::stream::missing_columns(stream, |c| have.iter().any(|h| h.eq_ignore_ascii_case(c)));
         if !missing.is_empty() {
             return Err(Error::Store(format!("{table} is not a log table: no {}", missing.join(", "))));
         }
-        Ok(Self { conn: Mutex::new(conn), table: table.to_owned(), insert_sql, readonly: true })
+        Ok(Self { conn: Mutex::new(conn), table: table.to_owned(), stream, insert_sql, readonly: true })
     }
 
     fn writable(&self) -> Result<(), Error> {
@@ -106,7 +108,7 @@ impl SqliteStreamStore {
 impl StreamStore for SqliteStreamStore {
     fn insert(&self, payload: &StreamPayload) -> Result<(), Error> {
         self.writable()?;
-        let mut values: Vec<Option<StreamParam>> = lifted_values(payload.row());
+        let mut values: Vec<Option<StreamParam>> = lifted_values(self.stream, payload.row());
         values.push(Some(StreamParam::Text(payload.text().to_owned())));
         let refs: Vec<&dyn rusqlite::ToSql> = values.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
         self.lock().prepare_cached(&self.insert_sql)?.execute(refs.as_slice())?;
@@ -114,11 +116,13 @@ impl StreamStore for SqliteStreamStore {
     }
 
     fn payloads(&self, filter: &StreamFilter, limit: u32) -> Result<Vec<String>, Error> {
+        check_filter(self.stream, &self.table, filter)?;
         let (clause, params) = filter.where_clause(|n| format!("?{n}"));
         self.texts(&select_sql(&self.table, &clause, limit), &params)
     }
 
     fn count_matching(&self, filter: &StreamFilter) -> Result<u64, Error> {
+        check_filter(self.stream, &self.table, filter)?;
         let (clause, params) = filter.where_clause(|n| format!("?{n}"));
         let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
         let n: i64 = self.lock().prepare(&count_sql(&self.table, &clause))?.query_row(refs.as_slice(), |r| r.get(0))?;
@@ -154,7 +158,7 @@ mod tests {
 
     #[test]
     fn rows_round_trip_newest_first() {
-        let s = SqliteStreamStore::open(":memory:", "syslog", true).unwrap();
+        let s = SqliteStreamStore::open(":memory:", "syslog", Stream::Sys, true).unwrap();
         s.insert(&row(json!({"event": "a", "timestamp": "2026-01-01T00:00:00.000000Z", "n": 1}))).unwrap();
         s.insert(&row(json!({"event": "b", "timestamp": "2026-01-02T00:00:00.000000Z", "é": "ü"}))).unwrap();
         let got = s.query(&StreamFilter::default(), 10).unwrap();
@@ -166,9 +170,28 @@ mod tests {
     }
 
     #[test]
+    fn a_new_syslog_table_has_no_api_columns() {
+        let s = SqliteStreamStore::open(":memory:", "syslog", Stream::Sys, true).unwrap();
+        let cols: Vec<String> = s
+            .lock()
+            .prepare("SELECT name FROM pragma_table_info('syslog')")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(cols, ["seq", "request_id", "timestamp", "level", "service_id", "event", "payload"]);
+        s.insert(&row(json!({"event": "e", "method": "GET", "status": 200}))).unwrap();
+        assert_eq!(s.query(&StreamFilter::default(), 1).unwrap()[0]["status"], 200);
+        let f = StreamFilter { method: Some("GET".into()), ..Default::default() };
+        assert!(matches!(s.query(&f, 1), Err(Error::BadFilter(_))));
+        assert!(matches!(s.count_matching(&f), Err(Error::BadFilter(_))));
+    }
+
+    #[test]
     fn bad_table_names_are_refused() {
-        assert!(SqliteStreamStore::open(":memory:", "a.b", true).is_err());
-        assert!(SqliteStreamStore::open(":memory:", "x;drop", true).is_err());
+        assert!(SqliteStreamStore::open(":memory:", "a.b", Stream::Sys, true).is_err());
+        assert!(SqliteStreamStore::open(":memory:", "x;drop", Stream::Sys, true).is_err());
     }
 
     #[test]
@@ -184,7 +207,7 @@ mod tests {
                     std::thread::spawn(move || {
                         barrier.wait();
                         if i % 2 == 0 {
-                            SqliteStreamStore::open(&path, "api_log", true).map(drop)
+                            SqliteStreamStore::open(&path, "api_log", Stream::Api, true).map(drop)
                         } else {
                             crate::store::sqlite::SqliteStore::open(&path, "audit_log", true).map(drop)
                         }
@@ -220,13 +243,19 @@ mod tests {
         )
         .unwrap();
         drop(c);
-        let s = SqliteStreamStore::open(&path, "syslog", true).unwrap();
-        s.insert(&row(json!({"request_id": "r-rust", "event": "started"}))).unwrap();
+        let s = SqliteStreamStore::open(&path, "syslog", Stream::Sys, true).unwrap();
+        s.insert(&row(json!({"request_id": "r-rust", "event": "started", "status": 200}))).unwrap();
         let f = StreamFilter { event: Some("started".into()), ..Default::default() };
         let got = s.query(&f, 10).unwrap();
         assert_eq!(got.len(), 2);
         assert_eq!(got[0]["request_id"], "r-rust");
+        assert_eq!(got[0]["status"], 200);
         assert_eq!(got[1]["n"], 1.0);
+        // The api columns the table has are left NULL.
+        let c = Connection::open(&path).unwrap();
+        let status: Option<i64> =
+            c.query_row("SELECT status FROM syslog WHERE request_id = 'r-rust'", [], |r| r.get(0)).unwrap();
+        assert_eq!(status, None);
         let _ = std::fs::remove_file(&path);
     }
 }

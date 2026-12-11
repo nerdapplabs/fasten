@@ -8,8 +8,8 @@ use super::postgres::{
     reconnect_failed, Pool, DEFAULT_POOL_SIZE, VALID_TIMEOUT,
 };
 use super::stream::{
-    count_sql, ddl, insert_sql, lifted_values, purge_sql, search_sql, select_sql, StreamFilter, StreamParam,
-    StreamPayload, StreamStore, INDEXED_FIELDS,
+    check_filter, count_sql, ddl, insert_sql, lifted_values, purge_sql, search_sql, select_sql, Stream, StreamFilter,
+    StreamParam, StreamPayload, StreamStore,
 };
 use crate::error::Error;
 use crate::validate::{split_table, validate_table_name};
@@ -24,6 +24,7 @@ use crate::validate::{split_table, validate_table_name};
 pub struct PostgresStreamStore {
     dsn: String,
     table: String,
+    stream: Stream,
     insert_sql: String,
     pool: Pool<pg::Client>,
     readonly: bool,
@@ -62,25 +63,32 @@ fn reconnect(dsn: &str, readonly: bool) -> Result<pg::Client, Error> {
 }
 
 impl PostgresStreamStore {
-    /// Connect to `dsn` and create the schema, table and indexes if absent.
-    /// `table` is a name or `schema.name`. `sslmode` is handled as for the
-    /// audit store.
-    pub fn connect(dsn: &str, table: &str) -> Result<Self, Error> {
-        Self::connect_pooled(dsn, table, DEFAULT_POOL_SIZE)
+    /// Connect to `dsn` and create the schema, `stream`'s table and its
+    /// indexes if absent. `table` is a name or `schema.name`. `sslmode` is
+    /// handled as for the audit store.
+    pub fn connect(dsn: &str, table: &str, stream: Stream) -> Result<Self, Error> {
+        Self::connect_pooled(dsn, table, stream, DEFAULT_POOL_SIZE)
     }
 
     /// [`PostgresStreamStore::connect`], with at most `pool_size`
     /// connections, 1 to [`MAX_POOL_SIZE`](super::postgres::MAX_POOL_SIZE);
     /// any other size is `Error::BadOption`.
-    pub fn connect_pooled(dsn: &str, table: &str, pool_size: usize) -> Result<Self, Error> {
+    pub fn connect_pooled(dsn: &str, table: &str, stream: Stream, pool_size: usize) -> Result<Self, Error> {
         validate_table_name(table)?;
         check_pool_size(pool_size)?;
         let (schema, bare) = split_table(table);
-        let ddl = ddl(table, bare, true)?;
-        let insert_sql = insert_sql(table, |n| format!("${n}"))?;
+        let ddl = ddl(stream, table, bare, true)?;
+        let insert_sql = insert_sql(stream, table, |n| format!("${n}"))?;
         let mut client = connect_client(dsn)?;
-        bootstrap(&mut client, table, bare, schema, &ddl)?;
-        Ok(Self { dsn: dsn.to_string(), table: table.to_string(), insert_sql, pool: Pool::new(pool_size, client), readonly: false })
+        bootstrap(&mut client, stream, table, bare, schema, &ddl)?;
+        Ok(Self {
+            dsn: dsn.to_string(),
+            table: table.to_string(),
+            stream,
+            insert_sql,
+            pool: Pool::new(pool_size, client),
+            readonly: false,
+        })
     }
 
     /// Open an existing stream table read-only: nothing is created or
@@ -88,19 +96,20 @@ impl PostgresStreamStore {
     /// session. A missing table, one without the stream columns, and one
     /// this role may not read are errors. The table is found along the
     /// `search_path`.
-    pub fn connect_readonly(dsn: &str, table: &str) -> Result<Self, Error> {
+    pub fn connect_readonly(dsn: &str, table: &str, stream: Stream) -> Result<Self, Error> {
         validate_table_name(table)?;
         let (schema, bare) = split_table(table);
-        let insert_sql = insert_sql(table, |n| format!("${n}"))?;
+        let insert_sql = insert_sql(stream, table, |n| format!("${n}"))?;
         let mut client = connect_readonly_client(dsn)?;
-        let types = readable_columns(&mut client, table, bare, schema, |n| super::schema::STREAM_COLUMNS.iter().any(|c| c.name == n))?;
-        let missing = super::stream::missing_columns(|c| types.iter().any(|(n, _)| n == c));
+        let types = readable_columns(&mut client, table, bare, schema, |n| stream.columns().iter().any(|c| c.name == n))?;
+        let missing = super::stream::missing_columns(stream, |c| types.iter().any(|(n, _)| n == c));
         if !missing.is_empty() {
             return Err(Error::Store(format!("{table} is not a log table: no {}", missing.join(", "))));
         }
         Ok(Self {
             dsn: dsn.to_string(),
             table: table.to_string(),
+            stream,
             insert_sql,
             pool: Pool::new(DEFAULT_POOL_SIZE, client),
             readonly: true,
@@ -150,12 +159,12 @@ impl PostgresStreamStore {
 
 /// Whether the table has every stream column and index, so opening it needs
 /// no DDL, and a role that may only read and insert can write to it.
-fn up_to_date(client: &mut pg::Client, bare: &str, schema: Option<&str>) -> Result<bool, Error> {
+fn up_to_date(client: &mut pg::Client, stream: Stream, bare: &str, schema: Option<&str>) -> Result<bool, Error> {
     // Unquoted identifiers fold to lower case.
     let bare = bare.to_lowercase();
     let schema = schema.map(str::to_lowercase);
     let types = column_types(client, &bare, schema.as_deref())?;
-    if !super::stream::missing_columns(|c| types.iter().any(|(n, _)| n == c)).is_empty() {
+    if !super::stream::missing_columns(stream, |c| types.iter().any(|(n, _)| n == c)).is_empty() {
         return Ok(false);
     }
     let names: Vec<String> = client
@@ -166,13 +175,21 @@ fn up_to_date(client: &mut pg::Client, bare: &str, schema: Option<&str>) -> Resu
         .iter()
         .map(|r| r.get(0))
         .collect();
-    Ok(super::schema::STREAM_INDEXES
+    Ok(stream
+        .indexes()
         .iter()
         .all(|i| names.contains(&super::object_name("idx", &bare, i.suffix, true))))
 }
 
-fn bootstrap(client: &mut pg::Client, table: &str, bare: &str, schema: Option<&str>, ddl: &[String]) -> Result<(), Error> {
-    if up_to_date(client, bare, schema)? {
+fn bootstrap(
+    client: &mut pg::Client,
+    stream: Stream,
+    table: &str,
+    bare: &str,
+    schema: Option<&str>,
+    ddl: &[String],
+) -> Result<(), Error> {
+    if up_to_date(client, stream, bare, schema)? {
         return Ok(());
     }
     let mut tx = client.transaction()?;
@@ -193,9 +210,9 @@ impl StreamStore for PostgresStreamStore {
         // A NULL is bound with its column's type: INTEGER for status. A
         // TEXT column cannot hold a NUL, so a field holding one lifts as
         // NULL rather than failing the row; the payload keeps the value.
-        let mut values: Vec<Box<dyn ToSql + Sync>> = lifted_values(payload.row())
+        let mut values: Vec<Box<dyn ToSql + Sync>> = lifted_values(self.stream, payload.row())
             .iter()
-            .zip(INDEXED_FIELDS)
+            .zip(self.stream.lifted())
             .map(|(v, field)| match v {
                 Some(StreamParam::Text(t)) if t.contains('\0') => Box::new(None::<String>),
                 Some(v) => boxed(v),
@@ -209,6 +226,7 @@ impl StreamStore for PostgresStreamStore {
     }
 
     fn payloads(&self, filter: &StreamFilter, limit: u32) -> Result<Vec<String>, Error> {
+        check_filter(self.stream, &self.table, filter)?;
         let (clause, values) = filter.where_clause(|n| format!("${n}"));
         if holds_nul(&values) {
             return Ok(Vec::new());
@@ -217,6 +235,7 @@ impl StreamStore for PostgresStreamStore {
     }
 
     fn count_matching(&self, filter: &StreamFilter) -> Result<u64, Error> {
+        check_filter(self.stream, &self.table, filter)?;
         let (clause, values) = filter.where_clause(|n| format!("${n}"));
         if holds_nul(&values) {
             return Ok(0);
@@ -293,18 +312,18 @@ mod tests {
              INSERT INTO {go} (request_id, method, path, status, payload) VALUES ('r-go', 'GET', '/go', 200, '{{\"method\":\"GET\",\"path\":\"/go\",\"request_id\":\"r-go\",\"status\":200}}');"
         ))
         .unwrap();
-        for (table, filter) in [
-            (&py, StreamFilter { event: Some("py_event".into()), ..Default::default() }),
-            (&go, StreamFilter { status: Some(200), ..Default::default() }),
+        for (table, stream, filter) in [
+            (&py, Stream::Sys, StreamFilter { event: Some("py_event".into()), ..Default::default() }),
+            (&go, Stream::Api, StreamFilter { status: Some(200), ..Default::default() }),
         ] {
-            let s = PostgresStreamStore::connect(&dsn, table).unwrap();
+            let s = PostgresStreamStore::connect(&dsn, table, stream).unwrap();
             assert_eq!(s.query(&filter, 10).unwrap().len(), 1, "{table}");
             s.insert(&row(json!({ "request_id": "r-rust", "event": "py_event", "status": 200 }))).unwrap();
             assert_eq!(s.count_matching(&filter).unwrap(), 2, "{table}");
             assert_eq!(s.query(&filter, 10).unwrap()[0]["request_id"], "r-rust");
         }
         // The stored payload text reads back as Python wrote it.
-        let s = PostgresStreamStore::connect(&dsn, &py).unwrap();
+        let s = PostgresStreamStore::connect(&dsn, &py, Stream::Sys).unwrap();
         let f = StreamFilter { request_id: Some("r-py".into()), ..Default::default() };
         assert_eq!(s.payloads(&f, 1).unwrap()[0], r#"{"request_id": "r-py", "event": "py_event", "level": "info", "n": 1.0}"#);
     }
@@ -329,7 +348,7 @@ mod tests {
         let role = uniq("writer");
         let mut admin = connect_client(&dsn).unwrap();
         admin.batch_execute(&format!("CREATE SCHEMA {schema}")).unwrap();
-        drop(PostgresStreamStore::connect(&dsn, &table).unwrap());
+        drop(PostgresStreamStore::connect(&dsn, &table, Stream::Sys).unwrap());
         admin
             .batch_execute(&format!(
                 "CREATE ROLE {role} LOGIN PASSWORD 'pw';
@@ -338,12 +357,36 @@ mod tests {
                  GRANT USAGE ON SEQUENCE {schema}.syslog_seq_seq TO {role};"
             ))
             .unwrap();
-        let wrote = PostgresStreamStore::connect(&as_role(&dsn, &role, "pw"), &table)
+        let wrote = PostgresStreamStore::connect(&as_role(&dsn, &role, "pw"), &table, Stream::Sys)
             .and_then(|s| s.insert(&row(json!({ "request_id": "limited", "event": "x" }))));
         let n: i64 = admin.query_one(&format!("SELECT COUNT(*) FROM {table} WHERE request_id = 'limited'") as &str, &[]).unwrap().get(0);
         admin.batch_execute(&format!("DROP SCHEMA {schema} CASCADE; DROP ROLE {role}")).unwrap();
         assert!(wrote.is_ok(), "{wrote:?}");
         assert_eq!(n, 1);
+    }
+
+    /// A new syslog table has no api columns; one created with them opens,
+    /// takes rows with those columns NULL, and refuses a filter on them.
+    #[test]
+    fn a_syslog_table_has_its_own_columns() {
+        let Some(dsn) = dsn() else { return };
+        let mut admin = connect_client(&dsn).unwrap();
+        let fresh = uniq("sys_new");
+        drop(PostgresStreamStore::connect(&dsn, &fresh, Stream::Sys).unwrap());
+        let cols: Vec<String> = column_types(&mut admin, &fresh, None).unwrap().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(cols, ["seq", "request_id", "timestamp", "level", "service_id", "event", "payload"]);
+        let old = uniq("sys_old");
+        drop(PostgresStreamStore::connect(&dsn, &old, Stream::Api).unwrap());
+        let s = PostgresStreamStore::connect(&dsn, &old, Stream::Sys).unwrap();
+        s.insert(&row(json!({ "request_id": "r", "event": "e", "method": "GET", "status": 200 }))).unwrap();
+        assert_eq!(s.query(&StreamFilter::default(), 1).unwrap()[0]["status"], 200);
+        let r = admin.query_one(&format!("SELECT method, status FROM {old}") as &str, &[]).unwrap();
+        assert_eq!((r.get::<_, Option<String>>(0), r.get::<_, Option<i32>>(1)), (None, None));
+        let f = StreamFilter { status: Some(200), ..Default::default() };
+        assert!(matches!(s.count_matching(&f), Err(Error::BadFilter(_))));
+        let ro = PostgresStreamStore::connect_readonly(&dsn, &fresh, Stream::Sys).unwrap();
+        assert!(matches!(ro.query(&f, 1), Err(Error::BadFilter(_))));
+        assert!(PostgresStreamStore::connect_readonly(&dsn, &fresh, Stream::Api).is_err());
     }
 
     /// A session the server ended while idle (a restart, an idle timeout)
@@ -353,7 +396,7 @@ mod tests {
         let Some(dsn) = dsn() else { return };
         let table = uniq("idle");
         // One connection, so the next call meets the ended session.
-        let s = PostgresStreamStore::connect_pooled(&dsn, &table, 1).unwrap();
+        let s = PostgresStreamStore::connect_pooled(&dsn, &table, Stream::Api, 1).unwrap();
         s.insert(&row(json!({ "request_id": "before" }))).unwrap();
         assert_eq!(kill(&dsn, &table), 1);
         s.insert(&row(json!({ "request_id": "after" }))).unwrap();
@@ -366,7 +409,7 @@ mod tests {
     fn an_insert_that_loses_its_connection_is_not_run_again() {
         let Some(dsn) = dsn() else { return };
         let table = uniq("lost");
-        let s = PostgresStreamStore::connect_pooled(&dsn, &table, 1).unwrap();
+        let s = PostgresStreamStore::connect_pooled(&dsn, &table, Stream::Api, 1).unwrap();
         let mut admin = connect_client(&dsn).unwrap();
         admin
             .batch_execute(&format!(
@@ -413,7 +456,7 @@ mod tests {
         let Some(dsn) = dsn() else { return };
         let table = uniq("rerun");
         // One connection, so the next call meets the ended session.
-        let s = PostgresStreamStore::connect_pooled(&dsn, &table, 1).unwrap();
+        let s = PostgresStreamStore::connect_pooled(&dsn, &table, Stream::Api, 1).unwrap();
         s.insert(&row(json!({ "request_id": "a", "timestamp": "2026-01-01T00:00:00.000000Z" }))).unwrap();
         s.insert(&row(json!({ "request_id": "b" }))).unwrap();
         assert_eq!(kill(&dsn, &table), 1);
@@ -433,7 +476,7 @@ mod tests {
     fn a_server_error_carries_the_server_message() {
         let Some(dsn) = dsn() else { return };
         let table = uniq("big");
-        let s = PostgresStreamStore::connect(&dsn, &table).unwrap();
+        let s = PostgresStreamStore::connect(&dsn, &table, Stream::Api).unwrap();
         // Postgres refuses an index entry larger than its page allows, and
         // random text does not compress below that.
         let mut x = 0x9e37_79b9_u32;
@@ -455,9 +498,9 @@ mod tests {
     fn a_schema_qualified_table_is_created() {
         let Some(dsn) = dsn() else { return };
         let table = format!("{}.syslog", uniq("logs"));
-        let s = PostgresStreamStore::connect(&dsn, &table).unwrap();
+        let s = PostgresStreamStore::connect(&dsn, &table, Stream::Sys).unwrap();
         s.insert(&row(json!({ "event": "x", "timestamp": "2026-01-01T00:00:00.000000Z" }))).unwrap();
         assert_eq!(s.purge("2026-01-02").unwrap(), 1);
-        assert!(matches!(PostgresStreamStore::connect(&dsn, "a.b.c"), Err(Error::InvalidTableName(_))));
+        assert!(matches!(PostgresStreamStore::connect(&dsn, "a.b.c", Stream::Sys), Err(Error::InvalidTableName(_))));
     }
 }

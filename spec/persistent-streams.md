@@ -94,41 +94,47 @@ comes back beside that marker the same way.
 
 ## §2 Table schema
 
-**One table per stream.** `api` and `sys` never share rows. The per-stream
-tables share one column set; there is no unified `events` table.
+**One table per stream.** `api` and `sys` never share rows, and each has its
+own column set; there is no unified `events` table. A store is opened for one
+stream, which decides the table it creates.
 
 - Default table names are `api_log` and `syslog`.
 - A DSN MAY override the name (`?table=…`), but the SDK MUST validate it as a
   bare SQL identifier: `^[A-Za-z_][A-Za-z0-9_]*$`, optionally with one
   `schema.` prefix on backends that support schemas.
 
-### §2.1 Columns (schema form `"1"`)
+### §2.1 Columns (schema form `"2"`)
 
-| Column | SQLite / Postgres | Meaning |
-|---|---|---|
-| `seq` | `INTEGER PK AUTOINCREMENT` / `BIGSERIAL PK` | monotonic insert order; the sort key |
-| `request_id` | `TEXT` | correlation id (§7: always non-empty) |
-| `timestamp` | `TEXT` | canonical UTC ISO-8601 string |
-| `level` | `TEXT` | `sys` only |
-| `service_id` | `TEXT` | emitting service |
-| `event` | `TEXT` | `sys` only (structured event name) |
-| `method` | `TEXT` | `api` only (HTTP method) |
-| `path` | `TEXT` | `api` only (HTTP path) |
-| `status` | `INTEGER` | `api` only (HTTP status) |
-| `payload` | `TEXT NOT NULL` | full JSON row (§1) |
+| Column | SQLite / Postgres | Table | Meaning |
+|---|---|---|---|
+| `seq` | `INTEGER PK AUTOINCREMENT` / `BIGSERIAL PK` | both | monotonic insert order; the sort key |
+| `request_id` | `TEXT` | both | correlation id (§7: always non-empty) |
+| `timestamp` | `TEXT` | both | canonical UTC ISO-8601 string |
+| `level` | `TEXT` | both | populated by `sys` |
+| `service_id` | `TEXT` | both | emitting service |
+| `event` | `TEXT` | both | populated by `sys` (structured event name) |
+| `method` | `TEXT` | `api` | HTTP method |
+| `path` | `TEXT` | `api` | HTTP path |
+| `status` | `INTEGER` | `api` | HTTP status |
+| `payload` | `TEXT NOT NULL` | both | full JSON row (§1) |
 
-A stream leaves the columns it does not populate `NULL`.
+A stream leaves the columns it does not populate `NULL`. A `sys` table
+created with `method`, `path` and `status` still opens and takes rows; those
+columns stay `NULL`. A read filter on a column the stream's table does not
+have is refused.
 
 ### §2.2 Indexes
 
-An index MUST exist on every lifted column that a read filters on:
-`request_id`, `timestamp`, `level`, `service_id`, `event`, `method`, `path`,
-`status`.
+An index MUST exist on every lifted column of the table: `request_id`,
+`timestamp`, `level`, `service_id` and `event` on both, and `method`, `path`
+and `status` on `api`.
 
 - `request_id` (correlation) and `timestamp` (windows and retention) are
   mandatory.
 - The others back structured discovery (§3).
-- All are created with `IF NOT EXISTS` at bootstrap.
+- All are created with `IF NOT EXISTS` at bootstrap. A table that already
+  has every column and index is opened without DDL, so a writer role needs
+  only SELECT and INSERT on it.
 
 ---
 
@@ -138,10 +144,11 @@ Operators find a `request_id` from **structured fields** (target, actor, code,
 method, path, time) far more often than by pasting an id. Indexing those fields
 is cheap at write time and covers about 80% of discovery.
 
-The lifted set is:
+The lifted sets are:
 
 ```
-request_id, timestamp, level, service_id, event, method, path, status
+sys: request_id, timestamp, level, service_id, event
+api: request_id, timestamp, level, service_id, event, method, path, status
 ```
 
 
@@ -275,7 +282,7 @@ non-empty `request_id`.
 
 ## §8 Schema `canonical_form_id` rules
 
-The lifted-column set (§2.1) is **form `"1"`**. It is versioned so any future
+The lifted-column sets (§2.1) are **form `"2"`**. It is versioned so any future
 change is explicit and the same across languages:
 
 - The set of lifted columns and their order is fixed for a form id.
@@ -283,8 +290,8 @@ change is explicit and the same across languages:
   makes a **new form**. Form `"1"` is never quietly redefined.
 - Bootstrap DDL is additive. A later form migrates with `ADD COLUMN IF NOT
   EXISTS`, never with a destructive rewrite.
-- All SDKs MUST agree on the form-`"1"` column set, so a table written by one
-  SDK can be read by another.
+- All SDKs MUST agree on the form-`"2"` column sets, so a table written by
+  one SDK can be read by another.
 
 This is **not** the audit `canonical_form_id`. Stream rows are not hashed, so
 there is no tamper-evident form. These rules are about schema compatibility.
@@ -351,7 +358,7 @@ useful life than `audit`.
 **SQLite is the baseline for v1, and Postgres is a supported stream backend**
 in every SDK with a log store: each uses fasten-core's.
 
-- Postgres uses the same form-`"1"` schema (`BIGSERIAL seq`, `ILIKE` for `q=`).
+- Postgres uses the same form-`"2"` schema (`BIGSERIAL seq`, `ILIKE` for `q=`).
 - The backend is selected by the stream DSN scheme (`sqlite://…` or
   `postgres://…`). Go also takes a store the caller constructs through
   config, and opens one from `FASTEN_API_DSN` / `FASTEN_SYSLOG_DSN` when
@@ -361,7 +368,7 @@ in every SDK with a log store: each uses fasten-core's.
 
 The feature MUST behave the same in every SDK with a log store:
 
-- Same form-`"1"` columns and indexes (§2), so a table is portable.
+- Same form-`"2"` columns and indexes (§2), so a table is portable.
 - Same exact-match filters and lexicographic time windows (§4).
 - Same `store` / `ring` / `store-degraded` completeness values (§6).
 - Same sentinel invariant and namespaces (§7).

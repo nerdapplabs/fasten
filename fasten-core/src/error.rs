@@ -198,6 +198,14 @@ pub enum Error {
     #[error("open options: {0}")]
     BadOption(String),
 
+    /// A log store open was given a stream other than api or sys.
+    #[error("unknown stream {0:?}: expected \"api\" or \"sys\"")]
+    UnknownStream(String),
+
+    /// A log read filters on a column its table does not have.
+    #[error("{0}")]
+    BadFilter(String),
+
     /// `fasten_redact_config` refused its overrides or the environment:
     /// the message names the field or variable.
     #[error("redact config: {0}")]
@@ -293,6 +301,9 @@ impl From<&Error> for FastenErrorCode {
             Error::Seal(_)             => FastenErrorCode::ErrBackend,
             Error::BadRow(_)           => FastenErrorCode::ErrBadJson,
             Error::BadOption(_)        => FastenErrorCode::ErrBadJson,
+            Error::BadFilter(_)        => FastenErrorCode::ErrBadJson,
+            // An invalid argument, like a NULL or non-UTF-8 one.
+            Error::UnknownStream(_)    => FastenErrorCode::ErrNullArg,
             Error::Random(_)           => FastenErrorCode::ErrBackend,
             // An invalid argument, like a NULL or non-UTF-8 one.
             Error::UnknownIdKind(_)    => FastenErrorCode::ErrNullArg,

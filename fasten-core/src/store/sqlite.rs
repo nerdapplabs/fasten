@@ -1206,7 +1206,7 @@ mod tests {
     fn a_failed_open_leaves_out_the_path() {
         let path = "/no-such-dir/postgres:/u:pw@h/db";
         let audit = SqliteStore::open(path, "audit_log", false).err().unwrap().to_string();
-        let stream = crate::store::stream_sqlite::SqliteStreamStore::open(path, "api_log", false)
+        let stream = crate::store::stream_sqlite::SqliteStreamStore::open(path, "api_log", crate::store::stream::Stream::Api, false)
             .err()
             .unwrap()
             .to_string();

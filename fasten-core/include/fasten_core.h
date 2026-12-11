@@ -2145,6 +2145,10 @@ typedef struct FastenStreamStore FastenStreamStore;
  *                      PostgreSQL; sslmode as for fasten_store_connect().
  * @param table         A name, or for PostgreSQL also "schema.name"; the
  *                      schema is created if absent.
+ * @param stream        "api" or "sys": the stream the table holds, which
+ *                      decides its columns. A sys table has no method, path
+ *                      or status; one created with them keeps them NULL.
+ *                      Anything else is FASTEN_ERR_NULL_ARG.
  * @param options_json  NULL, or a JSON object, as for fasten_store_connect():
  *                      {"wal": false} for SQLite, {"pool_size": n} for
  *                      PostgreSQL.
@@ -2166,6 +2170,7 @@ FastenErrorCode fasten_stream_open(
     const char*         backend,
     const char*         connstr,
     const char*         table,
+    const char*         stream,
     const char*         options_json,
     FastenStreamStore** out_store,
     char**              out_err
@@ -2179,7 +2184,7 @@ FastenErrorCode fasten_stream_open(
  * counts and searches work; fasten_stream_insert() and
  * fasten_stream_purge() fail with FASTEN_ERR_BACKEND. A missing file or
  * table is an error ("table <name> does not exist"), and so is a table
- * without the stream columns, such as a mistyped name that matches another
+ * without the stream's columns, such as a mistyped name that matches another
  * table, or, on PostgreSQL, one the role may not read.
  *
  * SQLite: locking, hot journals and "file:<path>?immutable=1" are as for
@@ -2195,6 +2200,7 @@ FastenErrorCode fasten_stream_open_readonly(
     const char*         backend,
     const char*         connstr,
     const char*         table,
+    const char*         stream,
     FastenStreamStore** out_store,
     char**              out_err
 );
@@ -2206,8 +2212,9 @@ FastenErrorCode fasten_stream_open_readonly(
 void fasten_stream_close(FastenStreamStore* store);
 
 /**
- * Store one row. request_id, timestamp, level, service_id, event, method
- * and path fill their columns when they are strings, status when it is an
+ * Store one row. request_id, timestamp, level, service_id and event, and on
+ * an api table method and path, fill their columns when they are strings;
+ * on an api table status fills its column when it is an
  * integer, or a string of digits (optionally signed, surrounding spaces
  * ignored), that fits 32 bits. PostgreSQL text cannot hold a NUL, so there
  * a field holding one leaves its column NULL; the payload keeps it.
@@ -2228,7 +2235,8 @@ FastenErrorCode fasten_stream_insert(
  *                       "method", "path" (exact text), "status" (an
  *                       integer), "since" and "until" (timestamp text,
  *                       inclusive; a row without a timestamp compares as
- *                       ""). An empty string is no filter; any other key is
+ *                       ""). An empty string is no filter; any other key,
+ *                       or "method", "path" or "status" on a sys table, is
  *                       FASTEN_ERR_BAD_JSON. On PostgreSQL a value holding
  *                       a NUL matches no row.
  * @param limit          0 for no limit.

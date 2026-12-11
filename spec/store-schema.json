@@ -1,5 +1,5 @@
 {
-  "$comment": "The audit and stream tables fasten-core creates, generated into fasten-core/src/store/schema.rs by spec/codegen.py. A column's type is a kind: text, bigint (INTEGER on SQLite, BIGINT on Postgres), smallint (INTEGER, SMALLINT), integer (INTEGER on both) or serial (the stream table's row number). \"added\": a table created before the column has none, and opening it adds the column. An index with \"where\" is partial. An index is named idx_<table>_<suffix> and the unique constraint uq_<table>_<suffix>, the table without its schema; fasten-core shortens a name past Postgres's 63 bytes.",
+  "$comment": "The audit, api and syslog tables fasten-core creates, generated into fasten-core/src/store/schema.rs by spec/codegen.py. A column's type is a kind: text, bigint (INTEGER on SQLite, BIGINT on Postgres), smallint (INTEGER, SMALLINT), integer (INTEGER on both) or serial (a log table's row number). \"added\": a table created before the column has none, and opening it adds the column. An index with \"where\" is partial. An index is named idx_<table>_<suffix> and the unique constraint uq_<table>_<suffix>, the table without its schema; fasten-core shortens a name past Postgres's 63 bytes.",
   "audit": {
     "columns": [
       {"name": "id",                "type": "text",     "null": false},
@@ -40,7 +40,7 @@
       {"suffix": "pii",       "columns": ["pii_in_detail"], "where": "pii_in_detail = 1"}
     ]
   },
-  "stream": {
+  "api": {
     "columns": [
       {"name": "seq",        "type": "serial"},
       {"name": "request_id", "type": "text",    "null": true},
@@ -62,6 +62,24 @@
       {"suffix": "mth", "columns": ["method"]},
       {"suffix": "pth", "columns": ["path"]},
       {"suffix": "sts", "columns": ["status"]}
+    ]
+  },
+  "syslog": {
+    "columns": [
+      {"name": "seq",        "type": "serial"},
+      {"name": "request_id", "type": "text",    "null": true},
+      {"name": "timestamp",  "type": "text",    "null": true},
+      {"name": "level",      "type": "text",    "null": true},
+      {"name": "service_id", "type": "text",    "null": true},
+      {"name": "event",      "type": "text",    "null": true},
+      {"name": "payload",    "type": "text",    "null": false}
+    ],
+    "indexes": [
+      {"suffix": "req", "columns": ["request_id"]},
+      {"suffix": "ts",  "columns": ["timestamp"]},
+      {"suffix": "lvl", "columns": ["level"]},
+      {"suffix": "svc", "columns": ["service_id"]},
+      {"suffix": "evt", "columns": ["event"]}
     ]
   }
 }

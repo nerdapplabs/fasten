@@ -331,6 +331,14 @@ class StoreSchema(unittest.TestCase):
         self.assertIn('SELECT_COLUMNS: &str = "id,wire_version,origin_id,monotonic_seq,', out)
         self.assertIn(',prev_hash,hash,canonical_form_id,detail_salt,detail_commitment";', out)
 
+    def test_syslog_has_no_api_columns(self) -> None:
+        out = codegen.gen_store_schema({})
+        syslog = out[out.index("SYSLOG_COLUMNS"):]
+        self.assertIn('name: "event"', syslog)
+        for col in ("method", "path", "status"):
+            self.assertNotIn(f'name: "{col}"', syslog)
+            self.assertIn(f'name: "{col}"', out[out.index("API_COLUMNS"):out.index("SYSLOG_COLUMNS")])
+
     def test_an_unknown_type_is_refused(self) -> None:
         with self.assertRaises(KeyError):
             codegen._store_column({"name": "x", "type": "uuid", "null": True})

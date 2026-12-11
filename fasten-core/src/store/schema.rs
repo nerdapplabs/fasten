@@ -70,8 +70,8 @@ pub(crate) const AUDIT_INDEXES: [Index; 6] = [
     Index { suffix: "pii", columns: "pii_in_detail", filter: Some("pii_in_detail = 1") },
 ];
 
-/// The api and sys stream tables' columns, in table order.
-pub(crate) const STREAM_COLUMNS: [Column; 10] = [
+/// The api table's columns, in table order.
+pub(crate) const API_COLUMNS: [Column; 10] = [
     Column { name: "seq", sqlite: "INTEGER PRIMARY KEY AUTOINCREMENT", postgres: "BIGSERIAL PRIMARY KEY", added: false },
     Column { name: "request_id", sqlite: "TEXT", postgres: "TEXT", added: false },
     Column { name: "timestamp", sqlite: "TEXT", postgres: "TEXT", added: false },
@@ -84,7 +84,7 @@ pub(crate) const STREAM_COLUMNS: [Column; 10] = [
     Column { name: "payload", sqlite: "TEXT NOT NULL", postgres: "TEXT NOT NULL", added: false },
 ];
 
-pub(crate) const STREAM_INDEXES: [Index; 8] = [
+pub(crate) const API_INDEXES: [Index; 8] = [
     Index { suffix: "req", columns: "request_id", filter: None },
     Index { suffix: "ts", columns: "timestamp", filter: None },
     Index { suffix: "lvl", columns: "level", filter: None },
@@ -93,5 +93,24 @@ pub(crate) const STREAM_INDEXES: [Index; 8] = [
     Index { suffix: "mth", columns: "method", filter: None },
     Index { suffix: "pth", columns: "path", filter: None },
     Index { suffix: "sts", columns: "status", filter: None },
+];
+
+/// The syslog table's columns, in table order.
+pub(crate) const SYSLOG_COLUMNS: [Column; 7] = [
+    Column { name: "seq", sqlite: "INTEGER PRIMARY KEY AUTOINCREMENT", postgres: "BIGSERIAL PRIMARY KEY", added: false },
+    Column { name: "request_id", sqlite: "TEXT", postgres: "TEXT", added: false },
+    Column { name: "timestamp", sqlite: "TEXT", postgres: "TEXT", added: false },
+    Column { name: "level", sqlite: "TEXT", postgres: "TEXT", added: false },
+    Column { name: "service_id", sqlite: "TEXT", postgres: "TEXT", added: false },
+    Column { name: "event", sqlite: "TEXT", postgres: "TEXT", added: false },
+    Column { name: "payload", sqlite: "TEXT NOT NULL", postgres: "TEXT NOT NULL", added: false },
+];
+
+pub(crate) const SYSLOG_INDEXES: [Index; 5] = [
+    Index { suffix: "req", columns: "request_id", filter: None },
+    Index { suffix: "ts", columns: "timestamp", filter: None },
+    Index { suffix: "lvl", columns: "level", filter: None },
+    Index { suffix: "svc", columns: "service_id", filter: None },
+    Index { suffix: "evt", columns: "event", filter: None },
 ];
 // ── END FASTEN GENERATED ──────────────────────────────────────────────────
