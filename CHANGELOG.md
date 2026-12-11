@@ -253,6 +253,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `chain.verified` as `false` and `breaks` as 1 when the sample holds no
   sealed row (`null` for no rows). Rows a store wrote unsealed do not
   verify.
+- **Breaking:** JS: `SqliteStreamStore` and `PostgresStreamStore` take
+  `stream`, `'api'` or `'sys'`, in their options. A sys table has no
+  `method`, `path` or `status` columns, and a sys store query or count
+  filtering on one rejects.
 
 ### Changed: Go redaction, catalog and queue run in fasten-core
 

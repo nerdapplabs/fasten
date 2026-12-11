@@ -16,9 +16,15 @@ export class SqliteStreamStore implements StreamStore {
 	 * @param path Database file (created 0600; a relative path is resolved
 	 *   now) or ":memory:".
 	 * @param opts.table Required: "api_log", "syslog".
+	 * @param opts.stream The stream the table holds, which decides its
+	 *   columns: a sys table has no method, path or status, and a filter on
+	 *   one rejects.
 	 * @param opts.wal WAL journal mode. Defaults to true.
 	 */
-	constructor(path: string, opts: { table: string; wal?: boolean });
+	constructor(
+		path: string,
+		opts: { table: string; stream: "api" | "sys"; wal?: boolean },
+	);
 	init(): Promise<void>;
 	/**
 	 * Queue the row; rows are stored one at a time, in the order inserted.

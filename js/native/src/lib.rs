@@ -88,6 +88,7 @@ extern "C" {
         backend: *const c_char,
         connstr: *const c_char,
         table: *const c_char,
+        stream: *const c_char,
         options_json: *const c_char,
         out_store: *mut *mut c_void,
         out_err: *mut *mut c_char,
@@ -675,8 +676,14 @@ pub fn store_chain_rows(h: BigInt, filter: Option<String>) -> Job {
 // Stream store
 
 #[napi]
-pub fn stream_open(backend: String, connstr: String, table: String, options: Option<String>) -> Job {
-    job(move || open(fasten_stream_open, fasten_stream_close, &backend, &connstr, &table, options.as_deref()))
+pub fn stream_open(backend: String, connstr: String, table: String, stream: String, options: Option<String>) -> Job {
+    job(move || {
+        let (b, c, t, s, o) = (cs(&backend)?, cs(&connstr)?, cs(&table)?, cs(&stream)?, opt_cs(options.as_deref())?);
+        let (mut h, mut err) = (null_mut(), null_mut());
+        let rc = unsafe { fasten_stream_open(b.as_ptr(), c.as_ptr(), t.as_ptr(), s.as_ptr(), ptr(&o), &mut h, &mut err) };
+        unsafe { finish(rc, err) }?;
+        Ok(Value::Handle(h as usize, fasten_stream_close))
+    })
 }
 
 #[napi]

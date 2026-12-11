@@ -52,11 +52,11 @@ after(async () => {
 describe('PostgresStreamStore', { skip }, () => {
     test('needs a safe table name', () => {
         assert.throws(() => new PostgresStreamStore(DSN, {}), /table name is required/);
-        assert.throws(() => new PostgresStreamStore(DSN, { table: 'a;b' }), /not a valid SQL identifier/);
+        assert.throws(() => new PostgresStreamStore(DSN, { stream: 'sys', table: 'a;b' }), /not a valid SQL identifier/);
     });
 
     test('query, count, search, purge', async () => {
-        const s = new PostgresStreamStore(DSN, { table: table('api_log') });
+        const s = new PostgresStreamStore(DSN, { stream: 'api', table: table('api_log') });
         await s.insert({ method: 'GET', path: '/a', status: 200, request_id: 'r1', service_id: 'svc', timestamp: '2026-01-01T00:00:00.000000Z', note: 'Grüße 100%' });
         await s.insert({ method: 'POST', path: '/b', status: '500', request_id: 'r2', timestamp: '2026-01-02T00:00:00.000000Z', big: 2n ** 60n });
         await s.insert({ method: 'GET', path: '/c', status: 'n/a', request_id: 'r3' });
@@ -79,7 +79,7 @@ describe('PostgresStreamStore', { skip }, () => {
     });
 
     test('search matches % and _ as themselves', async () => {
-        const s = new PostgresStreamStore(DSN, { table: table('api_esc') });
+        const s = new PostgresStreamStore(DSN, { stream: 'api', table: table('api_esc') });
         for (const note of ['x_y', 'xQy', '100%', '100Z']) {
             await s.insert({ method: 'GET', path: `/${note}`, note, timestamp: '2026-01-01T00:00:00.000000Z' });
         }
@@ -91,7 +91,7 @@ describe('PostgresStreamStore', { skip }, () => {
     test('a schema-qualified table, written by overlapping inserts', async () => {
         const t = `s_${suffix}.syslog`;
         await pool.query(`CREATE SCHEMA IF NOT EXISTS s_${suffix}`);
-        const s = new PostgresStreamStore(DSN, { table: t, poolSize: 3 });
+        const s = new PostgresStreamStore(DSN, { stream: 'sys', table: t, poolSize: 3 });
         const want = Array.from({ length: 30 }, (_, i) => `e${i}`);
         await Promise.all(want.map((event) => s.insert({ event, level: 'info' })));
         assert.deepEqual((await s.query({ limit: 30 })).map((r) => r.event).sort(), want.sort());
@@ -358,20 +358,20 @@ readerSuite('Postgres', {
     backend: async () => ({
         kind: 'PostgresStore',
         audit: new PostgresStore(DSN, { table: table('audit') }),
-        api: new PostgresStreamStore(DSN, { table: table('api_log') }),
-        sys: new PostgresStreamStore(DSN, { table: table('syslog') }),
+        api: new PostgresStreamStore(DSN, { stream: 'api', table: table('api_log') }),
+        sys: new PostgresStreamStore(DSN, { stream: 'sys', table: table('syslog') }),
         async setActor(id, actor) {
             await pool.query(`UPDATE ${this.audit._table} SET actor = $2 WHERE id = $1`, [id, actor]);
         },
         async goneStream() {
             const t = table('syslog_gone');
-            const store = new PostgresStreamStore(DSN, { table: t });
+            const store = new PostgresStreamStore(DSN, { stream: 'sys', table: t });
             await store.init();
             return {
                 store,
                 drop: () => pool.query(`DROP TABLE ${t}`),
                 restore: async () => {
-                    const again = new PostgresStreamStore(DSN, { table: t });
+                    const again = new PostgresStreamStore(DSN, { stream: 'sys', table: t });
                     await again.init();
                     await again.close();
                 },
@@ -389,19 +389,19 @@ readerSuite('SQLite', {
         return {
             kind: 'SqliteStore',
             audit: new SqliteStore(path),
-            api: new SqliteStreamStore(path, { table: 'api_log' }),
-            sys: new SqliteStreamStore(path, { table: 'syslog' }),
+            api: new SqliteStreamStore(path, { stream: 'api', table: 'api_log' }),
+            sys: new SqliteStreamStore(path, { stream: 'sys', table: 'syslog' }),
             setActor(id, actor) {
                 sqliteExec(path, 'UPDATE audit_log SET actor = ? WHERE id = ?', actor, id);
             },
             async goneStream() {
-                const store = new SqliteStreamStore(path, { table: 'syslog_gone' });
+                const store = new SqliteStreamStore(path, { stream: 'sys', table: 'syslog_gone' });
                 await store.init();
                 return {
                     store,
                     drop: () => sqliteExec(path, 'DROP TABLE syslog_gone'),
                     restore: async () => {
-                        const again = new SqliteStreamStore(path, { table: 'syslog_gone' });
+                        const again = new SqliteStreamStore(path, { stream: 'sys', table: 'syslog_gone' });
                         await again.init();
                         await again.close();
                     },
@@ -490,8 +490,8 @@ describe('/sys and /api agree across the ring and the stream stores', () => {
     test('ring and SqliteStreamStore', async () => {
         const ring = await readAll(null);
         const sqlite = {
-            api: new SqliteStreamStore(':memory:', { table: 'api_log' }),
-            sys: new SqliteStreamStore(':memory:', { table: 'syslog' }),
+            api: new SqliteStreamStore(':memory:', { stream: 'api', table: 'api_log' }),
+            sys: new SqliteStreamStore(':memory:', { stream: 'sys', table: 'syslog' }),
         };
         const fromSqlite = await readAll(sqlite);
         assert.deepEqual(fromSqlite, ring);
@@ -500,8 +500,8 @@ describe('/sys and /api agree across the ring and the stream stores', () => {
         assert.deepEqual(ring['/sys?since=2025-01-02T00:00:00Z'].map((r) => r.event), ['cmp_d', 'cmp_c']);
         if (!skip) {
             const pg = {
-                api: new PostgresStreamStore(DSN, { table: table('cmp_api') }),
-                sys: new PostgresStreamStore(DSN, { table: table('cmp_sys') }),
+                api: new PostgresStreamStore(DSN, { stream: 'api', table: table('cmp_api') }),
+                sys: new PostgresStreamStore(DSN, { stream: 'sys', table: table('cmp_sys') }),
             };
             try {
                 assert.deepEqual(await readAll(pg), ring);

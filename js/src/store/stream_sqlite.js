@@ -18,9 +18,9 @@ export class SqliteStreamStore extends CoreStreamStore {
 	 * The table is created by init() or on first use.
 	 * @param {string} path database file (created owner-only, 0600), or
 	 *   ":memory:".
-	 * @param {{ table: string, wal?: boolean }} opts
+	 * @param {{ table: string, stream: "api" | "sys", wal?: boolean }} opts
 	 */
-	constructor(path, { table, wal = true } = /** @type {any} */ ({})) {
+	constructor(path, { table, stream, wal = true } = /** @type {any} */ ({})) {
 		if (!table) {
 			throw new Error(
 				'fasten SqliteStreamStore: table name is required (no default: pass "api_log" or "syslog")',
@@ -34,7 +34,7 @@ export class SqliteStreamStore extends CoreStreamStore {
 		// Resolved now: the file opens on first use, and a process.chdir
 		// before then must not move it.
 		const file = path === ":memory:" ? path : resolve(path);
-		super("sqlite", file, table, wal ? null : { wal: false });
+		super("sqlite", file, table, stream, wal ? null : { wal: false });
 		this._table = table;
 	}
 }

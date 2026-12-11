@@ -215,7 +215,7 @@ describe('write-through', () => {
 
     test('sys rows carry six-digit timestamps, so until and purge at that instant reach them', async () => {
         const e = engine();
-        const store = new SqliteStreamStore(':memory:', { table: 'syslog' });
+        const store = new SqliteStreamStore(':memory:', { stream: 'sys', table: 'syslog' });
         const { out } = await captureLines(async () => {
             e.init({ ...base, syslogStore: store });
             e.log.info('ts_event');
@@ -234,7 +234,7 @@ describe('write-through', () => {
 
     test('a sys line nested past the store depth is the marker on stdout and in the store', async () => {
         const e = engine();
-        const store = new SqliteStreamStore(':memory:', { table: 'syslog' });
+        const store = new SqliteStreamStore(':memory:', { stream: 'sys', table: 'syslog' });
         let v = 1;
         for (let i = 0; i < 127; i++) v = [v];
         const { out, err } = await captureLines(async () => {
@@ -586,13 +586,27 @@ describe('SqliteStreamStore', () => {
 
     test('rejects a missing or unsafe table name', () => {
         assert.throws(() => new SqliteStreamStore(':memory:', {}), /table name is required/);
-        assert.throws(() => new SqliteStreamStore(':memory:', { table: 'x; drop' }), /not a valid SQL identifier/);
+        assert.throws(() => new SqliteStreamStore(':memory:', { stream: 'sys', table: 'x; drop' }), /not a valid SQL identifier/);
+    });
+
+    test('a sys table has no method, path or status, and a filter on one rejects', async () => {
+        assert.throws(() => new SqliteStreamStore(':memory:', { table: 'syslog' }), /must be "api" or "sys"/);
+        dir = mkdtempSync(join(tmpdir(), 'fasten-stream-'));
+        const path = join(dir, 's.db');
+        const s = new SqliteStreamStore(path, { stream: 'sys', table: 'syslog' });
+        await s.insert({ event: 'e', method: 'GET', status: 200, request_id: 'r' });
+        assert.equal((await s.query())[0].status, 200);
+        await assert.rejects(s.query({ status: 200 }), /syslog has no status column/);
+        await assert.rejects(s.countMatching({ method: 'GET' }), /syslog has no method column/);
+        await s.close();
+        assert.deepEqual(sqliteExec(path, "SELECT name FROM pragma_table_info('syslog')").map((r) => r.name),
+            ['seq', 'request_id', 'timestamp', 'level', 'service_id', 'event', 'payload']);
     });
 
     test('creates the file owner-only', async () => {
         dir = mkdtempSync(join(tmpdir(), 'fasten-stream-'));
         const path = join(dir, 's.db');
-        const s = new SqliteStreamStore(path, { table: 'syslog' });
+        const s = new SqliteStreamStore(path, { stream: 'sys', table: 'syslog' });
         await s.init();
         await s.close();
         assert.equal(statSync(path).mode & 0o777, 0o600);
@@ -601,7 +615,7 @@ describe('SqliteStreamStore', () => {
     test('query, count, search and purge', async () => {
         dir = mkdtempSync(join(tmpdir(), 'fasten-stream-'));
         const path = join(dir, 's.db');
-        const s = new SqliteStreamStore(path, { table: 'api_log' });
+        const s = new SqliteStreamStore(path, { stream: 'api', table: 'api_log' });
         await s.insert({ method: 'GET', path: '/a', status: 200, request_id: 'r1', timestamp: '2026-01-01T00:00:00.000000Z', note: 'Grüße 100%' });
         await s.insert({ method: 'POST', path: '/b', status: '500', request_id: 'r2', timestamp: '2026-01-02T00:00:00.000000Z', big: 2n ** 60n });
         await s.insert({ method: 'GET', path: '/c', status: 'n/a', request_id: 'r3' });
@@ -622,7 +636,7 @@ describe('SqliteStreamStore', () => {
     });
 
     test('search matches % and _ as themselves', async () => {
-        const s = new SqliteStreamStore(':memory:', { table: 'api_log' });
+        const s = new SqliteStreamStore(':memory:', { stream: 'api', table: 'api_log' });
         for (const note of ['x_y', 'xQy', '100%', '100Z']) {
             await s.insert({ method: 'GET', path: `/${note}`, note, timestamp: '2026-01-01T00:00:00.000000Z' });
         }
@@ -696,11 +710,11 @@ CREATE INDEX IF NOT EXISTS idx_${t}_sts ON ${t}(status);`;
                 sqliteExec(path, 'INSERT INTO syslog (request_id,timestamp,level,service_id,event,method,path,status,payload) VALUES (?,?,?,?,?,?,?,?,?)',
                     r.request_id, r.timestamp, r.level, r.service_id, r.event, null, null, r.status ?? null, json(r));
             }
-            const s = new SqliteStreamStore(path, { table: 'syslog' });
+            const s = new SqliteStreamStore(path, { stream: 'sys', table: 'syslog' });
             assert.deepEqual((await s.query()).map((r) => r.event), ['db_down', 'boot']);
             assert.deepEqual((await s.query({ level: 'error' }))[0], rows[1]);
             assert.equal((await s.countMatching({ serviceId: 'py' })), 2);
-            assert.deepEqual((await s.query({ status: 503 })).map((r) => r.event), ['db_down']);
+            await assert.rejects(s.query({ status: 503 }), /syslog has no status column/);
             assert.deepEqual((await s.search({ q: 'grüße', since: '2026' })).map((r) => r.event), ['boot']);
             await s.insert({ request_id: 'r3', timestamp: '2026-01-03T00:00:00.000000Z', level: 'info', service_id: 'js', event: 'js_row' });
             assert.deepEqual((await s.query({ limit: 1 })).map((r) => r.event), ['js_row']);

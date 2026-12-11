@@ -476,8 +476,8 @@ import { PostgresStreamStore } from 'fasten-sdk/store/stream_postgres';
 
 fasten.init({
     serviceId: 'auth-service', nodeId: 'host-01',
-    apiStore:    new PostgresStreamStore(process.env.DATABASE_URL, { table: 'api_log' }),
-    syslogStore: new PostgresStreamStore(process.env.DATABASE_URL, { table: 'syslog' }),
+    apiStore:    new PostgresStreamStore(process.env.DATABASE_URL, { table: 'api_log', stream: 'api' }),
+    syslogStore: new PostgresStreamStore(process.env.DATABASE_URL, { table: 'syslog', stream: 'sys' }),
     persistStreams: ['api', 'sys'],   // or FASTEN_PERSIST_STREAMS=api,sys
     retentionApi: '7d', retentionSyslog: '30d',
 });
@@ -486,10 +486,11 @@ app.use(apiLogger({ skip: ['/healthz'] }));   // Express; see below for node:htt
 ```
 
 - The tables are the Python and Go stream tables (`seq`, the lifted
-  `request_id`, `timestamp`, `level`, `service_id`, `event`, `method`,
-  `path`, `status` columns, and the whole row as JSON in `payload`), so any
-  SDK reads what another wrote. `table` is required, so api rows cannot land
-  in the syslog table. `SqliteStreamStore` from `fasten-sdk/store/stream_sqlite`
+  `request_id`, `timestamp`, `level`, `service_id`, `event` columns, on the
+  api table also `method`, `path`, `status`, and the whole row as JSON in
+  `payload`), so any SDK reads what another wrote. `table` is required, so
+  api rows cannot land in the syslog table, and so is `stream`, `'api'` or
+  `'sys'`, which decides the columns. `SqliteStreamStore` from `fasten-sdk/store/stream_sqlite`
   is the same on SQLite (WAL, file created 0600).
 - `PostgresStreamStore` and `PostgresStore` take a connection string (a pg
   `Pool` is refused) and `poolSize` (at most 64). No store opens its
@@ -637,8 +638,8 @@ store:
 reader({
     auth: { bearer: process.env.FASTEN_READER_TOKEN },
     store: new PostgresStore(dsn),
-    streams: { api: new PostgresStreamStore(dsn, { table: 'api_log' }),
-               sys: new PostgresStreamStore(dsn, { table: 'syslog' }) },
+    streams: { api: new PostgresStreamStore(dsn, { table: 'api_log', stream: 'api' }),
+               sys: new PostgresStreamStore(dsn, { table: 'syslog', stream: 'sys' }) },
     nodeId: 'host-01',   // the node the doctor checks
 });
 ```

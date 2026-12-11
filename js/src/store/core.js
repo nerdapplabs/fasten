@@ -70,13 +70,15 @@ class CoreHandle {
 	 * @param {string} connstr
 	 * @param {string} table
 	 * @param {Record<string, unknown> | null} options
+	 * @param {string} [stream] "api" or "sys", for a stream table
 	 */
-	constructor(kind, backend, connstr, table, options) {
+	constructor(kind, backend, connstr, table, options, stream) {
 		this._kind = kind;
 		this._args = [
 			backend,
 			connstr,
 			table,
+			...(kind === "stream" ? [stream] : []),
 			options ? JSON.stringify(options) : null,
 		];
 		/** @type {Promise<bigint> | null} */
@@ -524,10 +526,17 @@ export class CoreStreamStore extends CoreHandle {
 	 * @param {string} backend
 	 * @param {string} connstr
 	 * @param {string} table
+	 * @param {"api" | "sys"} stream decides the table's columns: a sys
+	 *   table has no method, path or status, and a filter on one rejects.
 	 * @param {Record<string, unknown> | null} options
 	 */
-	constructor(backend, connstr, table, options) {
-		super("stream", backend, connstr, table, options);
+	constructor(backend, connstr, table, stream, options) {
+		if (stream !== "api" && stream !== "sys") {
+			throw new Error(
+				`fasten: a stream store's stream must be "api" or "sys", not ${JSON.stringify(stream)}`,
+			);
+		}
+		super("stream", backend, connstr, table, options, stream);
 		/** @type {Promise<unknown>} */
 		this._tail = Promise.resolve();
 		this._draining = false;

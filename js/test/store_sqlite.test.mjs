@@ -324,7 +324,7 @@ test('an insert waits out a write lock held for 150 ms, then takes seq 1', async
 
 test('SqliteStreamStore waits for the write lock as SqliteStore does', async () => {
     const path = dbPath();
-    const s = new SqliteStreamStore(path, { table: 'syslog' });
+    const s = new SqliteStreamStore(path, { stream: 'sys', table: 'syslog' });
     await s.init();
     const { released } = await holdLock(path, 150);
     const t0 = Date.now();
@@ -369,7 +369,7 @@ test('a limit below 1 is refused, not read as no limit', async () => {
         await assert.rejects(s.query({ limit }), RangeError, `query ${limit}`);
         await assert.rejects(s.search({ q: 'a', since, limit }), RangeError, `search ${limit}`);
     }
-    const st = new SqliteStreamStore(dbPath(), { table: 'syslog' });
+    const st = new SqliteStreamStore(dbPath(), { stream: 'sys', table: 'syslog' });
     await st.insert({ event: 'lim', timestamp: '2026-01-01T00:00:00.000000Z' });
     for (const limit of [0, -1]) {
         await assert.rejects(st.query({ limit }), RangeError, `stream query ${limit}`);
@@ -392,7 +392,7 @@ test('listUnshipped and chainTail refuse a limit below 1', async () => {
 });
 
 test('stream reads return at most 1000 rows (spec persistent-streams §4)', async () => {
-    const st = new SqliteStreamStore(dbPath(), { table: 'syslog' });
+    const st = new SqliteStreamStore(dbPath(), { stream: 'sys', table: 'syslog' });
     for (let i = 0; i < 1001; i++) st.insert({ event: 'cap', timestamp: '2026-01-01T00:00:00.000000Z' });
     await st.insert({ event: 'cap', timestamp: '2026-01-01T00:00:00.000000Z' });
     assert.equal(await st.count(), 1002);
@@ -505,7 +505,7 @@ test('the WAL and shared-memory files are owner-only too', { skip: process.platf
         assert.equal(statSync(f).mode & 0o777, 0o600, f);
     }
     const spath = dbPath();
-    const st = new SqliteStreamStore(spath, { table: 'syslog' });
+    const st = new SqliteStreamStore(spath, { stream: 'sys', table: 'syslog' });
     await st.insert({ event: 'x' });
     for (const f of [spath, `${spath}-wal`, `${spath}-shm`]) {
         assert.equal(statSync(f).mode & 0o777, 0o600, f);
@@ -522,7 +522,7 @@ test('a relative path stays the file it named after process.chdir', async () => 
     let st;
     try {
         s = new SqliteStore('rel.db');
-        st = new SqliteStreamStore('rel-streams.db', { table: 'syslog' });
+        st = new SqliteStreamStore('rel-streams.db', { stream: 'sys', table: 'syslog' });
         process.chdir(b);
         await s.insert(makeRow({ monotonic_seq: 0, source_node_id: 'n-rel' }));
         await st.insert({ event: 'rel' });
@@ -1092,14 +1092,14 @@ test('a second close returns the first close\'s promise', async () => {
 
 test('close stores the stream rows queued before it, and refuses an insert after it', async () => {
     const path = dbPath();
-    const s = new SqliteStreamStore(path, { table: 'syslog' });
+    const s = new SqliteStreamStore(path, { stream: 'sys', table: 'syslog' });
     const inserts = [];
     for (let i = 0; i < 5; i++) inserts.push(s.insert({ event: `queued-${i}` }));
     const closing = s.close();
     await assert.rejects(s.insert({ event: 'late' }), /closed/);
     await closing;
     await Promise.all(inserts);
-    const back = new SqliteStreamStore(path, { table: 'syslog' });
+    const back = new SqliteStreamStore(path, { stream: 'sys', table: 'syslog' });
     assert.equal(await back.count(), 5);
     await back.close();
 });

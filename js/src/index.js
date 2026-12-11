@@ -553,12 +553,12 @@ export class Engine {
 			api:
 				opts.apiStore ??
 				this.#fromEnv("FASTEN_API_DSN", (d) =>
-					streamStoreFromDsn(d, "api_log"),
+					streamStoreFromDsn(d, "api_log", "api"),
 				),
 			sys:
 				opts.syslogStore ??
 				this.#fromEnv("FASTEN_SYSLOG_DSN", (d) =>
-					streamStoreFromDsn(d, "syslog"),
+					streamStoreFromDsn(d, "syslog", "sys"),
 				),
 		};
 		for (const [name, s] of Object.entries(streamStores)) {

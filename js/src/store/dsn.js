@@ -112,18 +112,18 @@ export function auditStoreFromDsn(dsn) {
 }
 
 /**
- * The api or sys stream store for a DSN: PostgresStreamStore for
- * postgres:// and postgresql://, SqliteStreamStore for sqlite:///path or a
- * bare path. Any other scheme, or libpq's keyword form, is an error, not
- * a file.
+ * The store of `stream` for a DSN: PostgresStreamStore for postgres:// and
+ * postgresql://, SqliteStreamStore for sqlite:///path or a bare path. Any
+ * other scheme, or libpq's keyword form, is an error, not a file.
  * @param {string} dsn
  * @param {string} defaultTable
+ * @param {"api" | "sys"} stream
  */
-export function streamStoreFromDsn(dsn, defaultTable) {
+export function streamStoreFromDsn(dsn, defaultTable, stream) {
 	const d = _checked(dsn, "stream");
 	if (d.scheme === "postgres" || d.scheme === "postgresql") {
 		const { conn, table } = _postgres(dsn, defaultTable);
-		return new PostgresStreamStore(conn, { table });
+		return new PostgresStreamStore(conn, { table, stream });
 	}
 	const path = _sqlitePath(d);
 	if (!path) {
@@ -133,6 +133,7 @@ export function streamStoreFromDsn(dsn, defaultTable) {
 	}
 	return new SqliteStreamStore(path, {
 		table: _param(d.query, "table", defaultTable),
+		stream,
 		wal: d.query.get("wal") !== "false",
 	});
 }
