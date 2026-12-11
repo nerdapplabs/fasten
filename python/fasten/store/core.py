@@ -417,23 +417,6 @@ class CoreStreamStore(_CoreHandle):
             before = canonical_ts(before)
         return self._count("purge", before.encode())
 
-    def upgrade_tenant_column(self) -> dict[str, Any]:
-        """Upgrade a table created before ``tenant_id``: add the column if
-        the table lacks it, fill it from each row's payload in batches that
-        each commit, until a pass fills nothing, then build its index (on
-        PostgreSQL concurrently). Until it has run, rows stored before the
-        column existed match no tenant scope. Upgrade every writer of the
-        table first. It blocks until done; running it again, or alongside
-        another upgrade, is safe. On PostgreSQL it needs SELECT and UPDATE
-        on the table, and the table's owner when the column or index is
-        missing.
-
-        Returns ``{"filled": n, "skipped": n, "index_built": bool}``: rows
-        filled, rows left without one whose payload mentions ``tenant_id``
-        but gives no string for it, and whether it built the index."""
-        out: dict[str, Any] = json.loads(self._call("upgrade"))
-        return out
-
     def search(self, *, q: str, since: str, until: str | None = None,
                limit: int = 50) -> list[dict[str, Any]]:
         """Rows whose stored JSON holds ``q``, ignoring case, within
@@ -444,3 +427,51 @@ class CoreStreamStore(_CoreHandle):
         out: list[dict[str, Any]] = json.loads(self._call(
             "search", q.encode(), since.encode(), until.encode() if until else None, limit))
         return out
+
+
+def upgrade_tenant_column(dsn: str, table: Optional[str] = None,
+                          stream: str = "api") -> dict[str, Any]:
+    """Upgrade a table of ``stream`` (``"api"`` or ``"sys"``) created before
+    ``tenant_id``: add the column if the table lacks it, fill it from each
+    row's payload in batches that each commit, until a pass fills nothing,
+    then build its index. ``dsn`` takes the forms of ``FASTEN_API_DSN``;
+    ``table`` names the table, or when None the DSN's ``?table=`` does, else
+    ``api_log`` or ``syslog``. It runs on a connection of its own, never a
+    store's; a missing table or SQLite file raises RuntimeError and nothing
+    is created. Until it has built the index, a store refuses a
+    tenant-scoped query or count of the table, since rows not yet filled
+    would be missed. Upgrade every writer of the table first. It blocks
+    until done; running it again is safe.
+
+    On PostgreSQL the index is built with CREATE INDEX CONCURRENTLY, and
+    upgrades of one table wait for each other up to 60 s on a session lock,
+    so use a direct connection rather than a pooler in transaction mode. The
+    first run, which adds the column and builds the index, needs the
+    table's owner; a run with both present needs SELECT and UPDATE. On
+    SQLite the index build holds off writers in every process while it
+    runs.
+
+    Returns ``{"filled": n, "skipped": n, "index_built": bool}``: rows
+    filled, rows left without a tenant (not JSON or no string
+    ``tenant_id``, rows that never named one included), and whether it
+    built the index."""
+    from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
+
+    from ..engine import _check_dsn_scheme
+    from .sqlite import sqlite_dsn_params, sqlite_dsn_path
+
+    if stream not in ("api", "sys"):
+        raise ValueError(f'fasten: stream must be "api" or "sys", not {stream!r}')
+    default = "api_log" if stream == "api" else "syslog"
+    if _check_dsn_scheme(dsn, "stream", "streams.db") in ("postgres", "postgresql"):
+        u = urlparse(dsn)
+        q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        named = q.pop("table", default)
+        backend, connstr = "postgres", urlunparse(u._replace(query=urlencode(q)))
+    else:
+        named = sqlite_dsn_params(dsn).get("table", default)
+        backend, connstr = "sqlite", sqlite_dsn_path(dsn)
+        if not connstr:
+            raise ValueError("fasten: the stream DSN has no path. Use sqlite:///./streams.db")
+    out: dict[str, Any] = json.loads(_ffi.stream_upgrade(backend, connstr, table or named, stream))
+    return out

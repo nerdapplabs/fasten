@@ -54,7 +54,8 @@ def main(argv: list[str] | None = None) -> int:
     p_upgrade.add_argument("--stream", choices=["api", "sys"], required=True)
     p_upgrade.add_argument("--dsn", default=None,
                            help="the stream's DSN, as FASTEN_API_DSN or FASTEN_SYSLOG_DSN "
-                                "(default: that variable)")
+                                "(default: that variable); the table is its ?table=, "
+                                "else api_log or syslog")
     p_upgrade.add_argument("--json", action="store_true", help="emit the result as JSON")
 
     p_tail = sub.add_parser("tail", help="stream /logs/* from a fasten-mounted service")
@@ -162,7 +163,7 @@ def _upgrade_tenant_column(stream: str, dsn: str | None, as_json: bool) -> int:
     import json
     import os
 
-    from ..engine import _stream_store_from_dsn
+    from ..store.core import upgrade_tenant_column
 
     var = "FASTEN_API_DSN" if stream == "api" else "FASTEN_SYSLOG_DSN"
     dsn = dsn or os.environ.get(var)
@@ -170,11 +171,7 @@ def _upgrade_tenant_column(stream: str, dsn: str | None, as_json: bool) -> int:
         sys.stderr.write(f"fasten upgrade-tenant-column: pass --dsn or set {var}\n")
         return 1
     try:
-        store = _stream_store_from_dsn(dsn, "api_log" if stream == "api" else "syslog", stream)
-        try:
-            got = store.upgrade_tenant_column()
-        finally:
-            store.close()
+        got = upgrade_tenant_column(dsn, None, stream)
     except (OSError, RuntimeError, ValueError) as e:
         sys.stderr.write(f"fasten upgrade-tenant-column: {e}\n")
         return 1

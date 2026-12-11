@@ -510,15 +510,17 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `/correlate` audit total and its `truncated`, and the `/audit/doctor`
   store `rows` are null. The scoped `/audit` `next_after` pages on past a
   page that holds none of the caller's rows.
-- **Breaking:** Python: api and sys rows stored before a table had
-  `tenant_id` match no tenant scope until the table is upgraded. Opening
-  the table adds the column, empty. To upgrade: first upgrade every writer
-  of the table, then run `fasten upgrade-tenant-column --stream api` (and
-  `sys`; the DSN comes from `--dsn`, `FASTEN_API_DSN` or
-  `FASTEN_SYSLOG_DSN`), or call `upgrade_tenant_column()` on the
-  `StreamStore` or `PostgresStreamStore`. It fills the column from each
-  payload, builds the index and reports the rows filled and skipped.
-  Running it again is safe.
+- **Breaking:** Python: opening a table created before `tenant_id` for
+  writing adds the column, empty, and a tenant-scoped query or count of
+  the table raises ("run the tenant upgrade") until the table is upgraded.
+  To upgrade: first upgrade every writer of the table, then run
+  `fasten upgrade-tenant-column --stream api` (and `sys`; the DSN comes from
+  `--dsn`, `FASTEN_API_DSN` or `FASTEN_SYSLOG_DSN`, the table from its
+  `?table=`, else `api_log` or `syslog`), or call
+  `fasten.upgrade_tenant_column(dsn, table, stream)`. On a connection of
+  its own it fills the column from each payload, builds the index and
+  reports the rows filled, the rows skipped (left without a tenant) and
+  whether it built the index. Running it again is safe.
 
 ### Added: an option to send fasten's output lines somewhere other than stdout
 

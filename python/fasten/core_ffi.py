@@ -130,7 +130,7 @@ def _configure(lib: ctypes.CDLL) -> None:
         ("fasten_stream_count", [vp, c_char_p, ctypes.POINTER(u64), err]),
         ("fasten_stream_search", [vp, c_char_p, c_char_p, c_char_p, u32, out, err]),
         ("fasten_stream_purge", [vp, c_char_p, ctypes.POINTER(u64), err]),
-        ("fasten_stream_upgrade", [vp, out, err]),
+        ("fasten_stream_upgrade", [c_char_p, c_char_p, c_char_p, c_char_p, out, err]),
     ):
         fn = getattr(lib, name)
         fn.restype, fn.argtypes = c_int, args
@@ -477,6 +477,13 @@ def stream_open_readonly(backend: str, connstr: str, table: str, stream: str) ->
                  backend.encode(), connstr.encode(), table.encode(), stream.encode(),
                  ctypes.byref(handle))
     return handle
+
+
+def stream_upgrade(backend: str, connstr: str, table: str, stream: str) -> str:
+    """fasten_stream_upgrade's summary JSON. Raises RuntimeError when the
+    upgrade fails."""
+    return _call_out_str(get_lib().fasten_stream_upgrade, backend.encode(), connstr.encode(),
+                         table.encode(), stream.encode())
 
 
 def stream_close(handle: ctypes.c_void_p) -> None:

@@ -177,12 +177,18 @@ one synchronous INSERT and commit per pushed row. With WAL and
 write per row.
 
 A table created before `tenant_id` gains the column, empty, when a store
-opens it. Once every writer of the table runs this version, run
+opens it for writing. Until the table is upgraded, a tenant-scoped read of
+it raises ("run the tenant upgrade") rather than miss older rows. Once
+every writer of the table runs this version, run
 `fasten upgrade-tenant-column --stream api` (and `--stream sys`), which
-reads `FASTEN_API_DSN` or `FASTEN_SYSLOG_DSN` unless `--dsn` names one, or
-call `upgrade_tenant_column()` on the store: it fills the column from each
-row's payload and builds its index, and until then older rows match no
-tenant scope. Running it again is safe.
+reads `FASTEN_API_DSN` or `FASTEN_SYSLOG_DSN` unless `--dsn` names one and
+takes the table from its `?table=` (else `api_log` or `syslog`), or call
+`fasten.upgrade_tenant_column(dsn, table, stream)`. On a connection of its
+own it fills the column from each row's payload and builds its index, and
+stores already open serve tenant reads once it is done. Running it again
+is safe. On PostgreSQL its first run needs the table's owner (a re-run
+needs SELECT and UPDATE) and a direct connection, not a pooler in
+transaction mode.
 
 ## Audit-store failure handling
 

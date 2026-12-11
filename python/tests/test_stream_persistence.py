@@ -130,32 +130,52 @@ INSERT INTO api_log (payload) VALUES ('{"tenant_id": "t1"}');"""
 
 
 def test_upgrade_tenant_column_fills_an_old_table(tmp_path):
+    """Until the upgrade, a tenant-scoped count refuses; the upgrade, given
+    the DSN, fills the table, and the store already open then serves it."""
     from ._sqlite_tool import sqlite_script
 
     path = tmp_path / "old.db"
     sqlite_script(path, _OLD_API)
     store = StreamStore(path, "api_log", "api")
     try:
-        assert store.count_matching(tenant_id="t1") == 0
-        assert store.upgrade_tenant_column() == {"filled": 1, "skipped": 0, "index_built": True}
+        with pytest.raises(RuntimeError, match="run the tenant upgrade"):
+            store.count_matching(tenant_id="t1")
+        got = fasten.upgrade_tenant_column(f"sqlite:///{path}", None, "api")
+        assert got == {"filled": 1, "skipped": 0, "index_built": True}
         assert store.count_matching(tenant_id="t1") == 1
     finally:
         store.close()
+    with pytest.raises(RuntimeError, match="table syslog does not exist"):
+        fasten.upgrade_tenant_column(str(path), None, "sys")
 
 
-def test_the_cli_upgrades_the_table_a_dsn_names(tmp_path, capsys):
+def test_the_cli_upgrades_the_table_a_dsn_names(tmp_path, capsys, monkeypatch):
     import json
 
     from fasten.cli import main as cli_main
 
     from ._sqlite_tool import sqlite_script
 
+    monkeypatch.delenv("FASTEN_API_DSN", raising=False)
+    monkeypatch.delenv("FASTEN_SYSLOG_DSN", raising=False)
     path = tmp_path / "old.db"
     sqlite_script(path, _OLD_API)
     argv = ["upgrade-tenant-column", "--stream", "api", "--dsn", f"sqlite:///{path}", "--json"]
     assert cli_main(argv) == 0
     assert json.loads(capsys.readouterr().out) == {"filled": 1, "skipped": 0, "index_built": True}
-    assert cli_main(argv) == 0
-    assert json.loads(capsys.readouterr().out) == {"filled": 0, "skipped": 0, "index_built": False}
-    assert cli_main(["upgrade-tenant-column", "--stream", "sys", "--dsn", "ftp://x"]) == 1
-    assert "upgrade-tenant-column" in capsys.readouterr().err
+    assert cli_main(argv[:-1]) == 0
+    assert capsys.readouterr().out == "filled 0 rows, skipped 0; tenant_id index already there\n"
+
+    assert cli_main(["upgrade-tenant-column", "--stream", "sys"]) == 1
+    assert capsys.readouterr().err == "fasten upgrade-tenant-column: pass --dsn or set FASTEN_SYSLOG_DSN\n"
+
+    # --stream sys reads FASTEN_SYSLOG_DSN and the syslog table, which this
+    # file lacks: the failure is one line on stderr, exit 1.
+    monkeypatch.setenv("FASTEN_SYSLOG_DSN", f"sqlite:///{path}")
+    assert cli_main(["upgrade-tenant-column", "--stream", "sys"]) == 1
+    captured = capsys.readouterr()
+    assert captured.err == "fasten upgrade-tenant-column: table syslog does not exist\n"
+    assert "Traceback" not in captured.err + captured.out
+    sqlite_script(path, _OLD_API.replace("api_log", "syslog"))
+    assert cli_main(["upgrade-tenant-column", "--stream", "sys", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["filled"] == 1
