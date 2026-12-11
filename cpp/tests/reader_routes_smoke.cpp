@@ -6,10 +6,12 @@
 #include "fasten_store_sqlite.hpp"
 
 #include <cassert>
+#include <chrono>
 #include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 
 namespace sh = fasten::reader::simplehttp;
@@ -119,6 +121,18 @@ void audit_reads_the_sink_store() {
     sh::mount(scoped, "/logs", key_ok, tenant_of);
     r = get(scoped, "/audit", {{"tenant_id", "tenant-b"}}, "k", "tenant-a");
     assert(has(r.body, "evt-a0") && !has(r.body, "evt-b0"));
+
+    const auto rows = [](const std::string& body) {
+        size_t n = 0;
+        for (auto at = body.find("\"code\":"); at != std::string::npos; at = body.find("\"code\":", at + 1)) ++n;
+        return n;
+    };
+    assert(rows(get(server, "/audit", {{"limit", "2"}}).body) == 2);
+    assert(get(server, "/audit", {{"code", "OTHER"}}).body == "{\"rows\":[]}");
+    assert(rows(get(server, "/audit", {{"code", "ORDER_PLACED"}}).body) == 4);
+    assert(rows(get(server, "/audit", {{"domain", ""}}).body) == 4);
+    assert(rows(get(server, "/audit", {{"domain", "orders"}}).body) == 4);
+    assert(get(server, "/audit", {{"domain", "billing"}}).body == "{\"rows\":[]}");
     fasten::detail_::globals().reset_for_tests();
     std::cout << "audit from the sink store: PASS\n";
 }
@@ -343,6 +357,58 @@ void doctor() {
     std::cout << "doctor: PASS\n";
 }
 
+// The doctor samples by seq: a later row with an earlier timestamp (a
+// clock step back) still verifies.
+void doctor_reads_by_seq() {
+    fasten::SqliteStore store(":memory:");
+    seed(store);
+    auto late = audit_row("evt-late", "req-4", "tenant-a");
+    late.timestamp = "2000-01-01T00:00:00.000000Z";
+    store.insert(late);
+    sh::HttpServer server;
+    sh::mount(server, "/logs", key_ok);
+    auto r = get(server, "/audit/doctor", {});
+    assert(has(r.body, "\"rows\":5,"));
+    assert(has(r.body, "\"chain\":{\"verified\":true,\"breaks\":0,"));
+    fasten::detail_::globals().reset_for_tests();
+    std::cout << "doctor reads by seq: PASS\n";
+}
+
+// A dead-lettered row makes the audit completeness store-degraded.
+void degraded_after_dead_letter() {
+    fasten::detail_::globals().reset_for_tests();
+    fasten::Meta m;
+    m.domain = "orders"; m.category = "orders"; m.action = "place";
+    m.severity = fasten::Sev::Info; m.description = "x"; m.emitter = "t";
+    fasten::register_codes("orders", {{"ORDER_PLACED", m}});
+    fasten::reader::set_audit_query([](const std::string&, const std::string&,
+                                       const std::string&, int) {
+        return std::vector<fasten::Row>{};
+    });
+    fasten::set_audit_sink([](const fasten::Row&) {
+        throw fasten::InsertRejected("refused");
+    });
+    fasten::Config c;
+    c.service_id = "svc";
+    c.node_id = "node";
+    c.audit_store_failure_strategy = "queue";
+    fasten::init(c);
+    sh::HttpServer server;
+    sh::mount(server, "/logs", key_ok);
+    assert(has(get(server, "/correlate", {{"request_id", "req-1"}}).body,
+               "\"completeness\":{\"audit\":\"store\""));
+
+    fasten::emit("ORDER_PLACED", fasten::target("o-1"));
+    fasten::flush(std::chrono::milliseconds(2000));
+    for (int i = 0; i < 200 && fasten::queue_stats()->dead_lettered_total == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    assert(has(get(server, "/correlate", {{"request_id", "req-1"}}).body,
+               "\"completeness\":{\"audit\":\"store-degraded\""));
+    fasten::detail_::globals().reset_for_tests();
+    std::cout << "store-degraded after a dead letter: PASS\n";
+}
+
 void window_timestamps() {
     namespace d = fasten::reader::detail_;
     const auto ok = [](const std::string& in, const std::string& want) {
@@ -374,6 +440,8 @@ int main() {
     search();
     topology();
     doctor();
+    doctor_reads_by_seq();
+    degraded_after_dead_letter();
     window_timestamps();
     return 0;
 }
