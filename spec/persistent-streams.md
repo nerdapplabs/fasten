@@ -268,9 +268,12 @@ sees each of its rows once.
 
 ### §4.2 Tenant-scoped reads before the tenant upgrade
 
-A tenant-scoped `/api`, `/sys` or `/correlate` on a stream table whose
-tenant upgrade (§2.1) has not finished MUST answer 503, not 500 and not
-rows that miss the unfilled ones. The reader tells the refusal from any
+A reader that passes the tenant to the stream store (Go, Python, JS and
+Rust) MUST answer a tenant-scoped `/api`, `/sys` or `/correlate` on a
+stream table whose tenant upgrade (§2.1) has not finished with 503, not
+500 and not rows that miss the unfilled ones. The C++ reader reads
+without a tenant and keeps the caller's rows in memory, so it is never
+refused. The reader tells the refusal from any
 other store error by its kind, never by its text. The response body (a
 plain-text body in Go, `detail` elsewhere) carries the refusal's fixed
 message, which names only the table and says to run the tenant upgrade;

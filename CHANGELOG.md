@@ -1577,10 +1577,12 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   takes the table, not a store, and opens a connection of its own. Until it
   has built the table's `tenant_id` index, a store refuses a `tenant_id`
   filter on the table with `FASTEN_ERR_TENANT_UPGRADE_PENDING` (12), its
-  message naming the table, rather than miss the rows it has not filled; a store opened before the
-  upgrade serves such reads once it is done. Each SDK's reader answers a
-  tenant-scoped `/api`, `/sys` or `/correlate` on such a table with a 503
-  that carries this message. To upgrade a table: first upgrade every writer
+  message naming the table, rather than miss the rows it has not filled; a
+  store opened before the upgrade serves such reads once it is done. The
+  Go, Python, JS and Rust readers, which pass the tenant to the store,
+  answer a tenant-scoped `/api`, `/sys` or `/correlate` on such a table
+  with a 503 that carries this message; the C++ reader keeps the caller's
+  rows in memory and is never refused. To upgrade a table: first upgrade every writer
   of it, so none stores rows without the column; then run
   `fasten_stream_upgrade`. It adds the column if missing, fills each row's
   `tenant_id` from its payload in batches of 1000 rows that each commit,
