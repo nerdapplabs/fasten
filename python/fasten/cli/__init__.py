@@ -4,6 +4,8 @@
   fasten tail            poll /logs/* from a service with the reader mounted
   fasten doctor          check config, stores and correlation
   fasten verify          check an audit table's hash chain, read-only
+  fasten upgrade-tenant-column
+                         fill tenant_id on an api or sys table made before it
   fasten tui             multi-pane live view (needs fasten-sdk[tui])
   fasten codes typegen   write type stubs for a yaml catalog
 """
@@ -42,6 +44,18 @@ def main(argv: list[str] | None = None) -> int:
                                "a chain may start after genesis, and older checkpoints "
                                "below a node's first row are left out")
     p_verify.add_argument("--json", action="store_true", help="emit the report as JSON")
+
+    p_upgrade = sub.add_parser(
+        "upgrade-tenant-column",
+        help="give an api or sys table created before tenant_id the column, fill it from "
+             "each row's payload and build its index; run it once every writer is "
+             "upgraded, again whenever; exit 0 done, 1 failed",
+    )
+    p_upgrade.add_argument("--stream", choices=["api", "sys"], required=True)
+    p_upgrade.add_argument("--dsn", default=None,
+                           help="the stream's DSN, as FASTEN_API_DSN or FASTEN_SYSLOG_DSN "
+                                "(default: that variable)")
+    p_upgrade.add_argument("--json", action="store_true", help="emit the result as JSON")
 
     p_tail = sub.add_parser("tail", help="stream /logs/* from a fasten-mounted service")
     p_tail.add_argument("--url", default="http://localhost:9000/api/v1/logs")
@@ -111,6 +125,8 @@ def main(argv: list[str] | None = None) -> int:
         from ._verify import main as verify_main
         return verify_main(args.dsn, args.node, args.checkpoints, args.json,
                            purged_at=args.purged_at)
+    if args.cmd == "upgrade-tenant-column":
+        return _upgrade_tenant_column(args.stream, args.dsn, args.json)
     if args.cmd == "tail":
         from ._tail import run as tail_run
         return tail_run(
@@ -140,6 +156,34 @@ def main(argv: list[str] | None = None) -> int:
             )
         return 1
     return 1
+
+
+def _upgrade_tenant_column(stream: str, dsn: str | None, as_json: bool) -> int:
+    import json
+    import os
+
+    from ..engine import _stream_store_from_dsn
+
+    var = "FASTEN_API_DSN" if stream == "api" else "FASTEN_SYSLOG_DSN"
+    dsn = dsn or os.environ.get(var)
+    if not dsn:
+        sys.stderr.write(f"fasten upgrade-tenant-column: pass --dsn or set {var}\n")
+        return 1
+    try:
+        store = _stream_store_from_dsn(dsn, "api_log" if stream == "api" else "syslog", stream)
+        try:
+            got = store.upgrade_tenant_column()
+        finally:
+            store.close()
+    except (OSError, RuntimeError, ValueError) as e:
+        sys.stderr.write(f"fasten upgrade-tenant-column: {e}\n")
+        return 1
+    if as_json:
+        print(json.dumps(got, sort_keys=True))
+    else:
+        built = "built" if got["index_built"] else "already there"
+        print(f"filled {got['filled']} rows, skipped {got['skipped']}; tenant_id index {built}")
+    return 0
 
 
 if __name__ == "__main__":

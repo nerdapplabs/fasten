@@ -121,3 +121,41 @@ def test_drainer_self_reports_persist_like_any_syslog_push(capsys):
     rows = t.query_syslog(event="audit_enqueue_failed")  # served from the store
     assert len(rows) == 1
     assert rows[0]["request_id"]  # gets a sentinel id
+
+
+_OLD_API = """CREATE TABLE api_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT,
+    timestamp TEXT, level TEXT, service_id TEXT, event TEXT, method TEXT, path TEXT,
+    status INTEGER, payload TEXT NOT NULL);
+INSERT INTO api_log (payload) VALUES ('{"tenant_id": "t1"}');"""
+
+
+def test_upgrade_tenant_column_fills_an_old_table(tmp_path):
+    from ._sqlite_tool import sqlite_script
+
+    path = tmp_path / "old.db"
+    sqlite_script(path, _OLD_API)
+    store = StreamStore(path, "api_log", "api")
+    try:
+        assert store.count_matching(tenant_id="t1") == 0
+        assert store.upgrade_tenant_column() == {"filled": 1, "skipped": 0, "index_built": True}
+        assert store.count_matching(tenant_id="t1") == 1
+    finally:
+        store.close()
+
+
+def test_the_cli_upgrades_the_table_a_dsn_names(tmp_path, capsys):
+    import json
+
+    from fasten.cli import main as cli_main
+
+    from ._sqlite_tool import sqlite_script
+
+    path = tmp_path / "old.db"
+    sqlite_script(path, _OLD_API)
+    argv = ["upgrade-tenant-column", "--stream", "api", "--dsn", f"sqlite:///{path}", "--json"]
+    assert cli_main(argv) == 0
+    assert json.loads(capsys.readouterr().out) == {"filled": 1, "skipped": 0, "index_built": True}
+    assert cli_main(argv) == 0
+    assert json.loads(capsys.readouterr().out) == {"filled": 0, "skipped": 0, "index_built": False}
+    assert cli_main(["upgrade-tenant-column", "--stream", "sys", "--dsn", "ftp://x"]) == 1
+    assert "upgrade-tenant-column" in capsys.readouterr().err

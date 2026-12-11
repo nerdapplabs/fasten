@@ -417,6 +417,23 @@ class CoreStreamStore(_CoreHandle):
             before = canonical_ts(before)
         return self._count("purge", before.encode())
 
+    def upgrade_tenant_column(self) -> dict[str, Any]:
+        """Upgrade a table created before ``tenant_id``: add the column if
+        the table lacks it, fill it from each row's payload in batches that
+        each commit, until a pass fills nothing, then build its index (on
+        PostgreSQL concurrently). Until it has run, rows stored before the
+        column existed match no tenant scope. Upgrade every writer of the
+        table first. It blocks until done; running it again, or alongside
+        another upgrade, is safe. On PostgreSQL it needs SELECT and UPDATE
+        on the table, and the table's owner when the column or index is
+        missing.
+
+        Returns ``{"filled": n, "skipped": n, "index_built": bool}``: rows
+        filled, rows left without one whose payload mentions ``tenant_id``
+        but gives no string for it, and whether it built the index."""
+        out: dict[str, Any] = json.loads(self._call("upgrade"))
+        return out
+
     def search(self, *, q: str, since: str, until: str | None = None,
                limit: int = 50) -> list[dict[str, Any]]:
         """Rows whose stored JSON holds ``q``, ignoring case, within

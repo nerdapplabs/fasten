@@ -130,6 +130,7 @@ def _configure(lib: ctypes.CDLL) -> None:
         ("fasten_stream_count", [vp, c_char_p, ctypes.POINTER(u64), err]),
         ("fasten_stream_search", [vp, c_char_p, c_char_p, c_char_p, u32, out, err]),
         ("fasten_stream_purge", [vp, c_char_p, ctypes.POINTER(u64), err]),
+        ("fasten_stream_upgrade", [vp, out, err]),
     ):
         fn = getattr(lib, name)
         fn.restype, fn.argtypes = c_int, args

@@ -466,6 +466,15 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   come from the ring and fasten's own stores only: with a store of your
   own, or one whose `count_matching` you override, the api and sys totals
   and their `truncated` are null.
+- **Breaking:** Python: api and sys rows stored before a table had
+  `tenant_id` match no tenant scope until the table is upgraded. Opening
+  the table adds the column, empty. To upgrade: first upgrade every writer
+  of the table, then run `fasten upgrade-tenant-column --stream api` (and
+  `sys`; the DSN comes from `--dsn`, `FASTEN_API_DSN` or
+  `FASTEN_SYSLOG_DSN`), or call `upgrade_tenant_column()` on the
+  `StreamStore` or `PostgresStreamStore`. It fills the column from each
+  payload, builds the index and reports the rows filled and skipped.
+  Running it again is safe.
 
 ### Added: an option to send fasten's output lines somewhere other than stdout
 
