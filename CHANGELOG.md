@@ -212,6 +212,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   through `allocateAndInsertOriginated(_:seal:)`, whose default calls
   `insert`; its `Sealer`, bound to the row the engine built, seals that row
   in fasten-core, so a change the store makes to the row is not sealed.
+- Swift: `Meta` has `highVolume` and `declaredUnused`, the catalog's
+  flags, as in Python and JS.
 
 ### Changed: JS redaction, catalog and audit queue run in fasten-core
 
