@@ -126,8 +126,8 @@ inline AuthFn no_auth() {
     return detail_::NoAuth{};
 }
 
-// Mount /sys, /api, /audit, /correlate, /search and /topology under
-// `prefix` on an existing server.
+// Mount /sys, /api, /audit, /audit/doctor, /correlate, /search and
+// /topology under `prefix` on an existing server.
 // `auth` decides each request; a request it refuses gets 401. It is
 // required: an empty function throws std::invalid_argument (see no_auth()).
 // With `tenant`, each request is scoped to the tenant it returns.
@@ -179,6 +179,8 @@ inline void mount(HttpServer& server,
         handler(&fasten::reader::handle_search, &fasten::reader::handle_search);
     server.resource[route("/topology")]["GET"] =
         handler(&fasten::reader::handle_topology, &fasten::reader::handle_topology);
+    server.resource[route("/audit/doctor")]["GET"] =
+        handler(&fasten::reader::handle_audit_doctor, &fasten::reader::handle_audit_doctor);
 }
 
 // Start a dedicated HTTP server on `port` in a new thread, with the

@@ -39,6 +39,11 @@
 #include <cstdio>
 #include <iterator>
 #include <typeinfo>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace fasten {
 namespace reader {
@@ -94,6 +99,8 @@ inline void enforce_tenant_isolation(bool on = true);
 // /sys?q= answers as /search does for sys; /api refuses q= with a 400.
 // /topology: since, until (RFC 3339). Sources from the store set as the
 //   audit sink.
+// /audit/doctor: audit pipeline health (store, queue, rings, init, and a
+//   verify of this node's latest 50 rows in the store set as the audit sink).
 
 inline Response handle_sys      (const Params& p);
 inline Response handle_api      (const Params& p);
@@ -101,6 +108,7 @@ inline Response handle_audit    (const Params& p);
 inline Response handle_correlate(const Params& p);
 inline Response handle_search   (const Params& p);
 inline Response handle_topology (const Params& p);
+inline Response handle_audit_doctor(const Params& p);
 
 // Scoped to `tenant`; an empty tenant answers 401.
 inline Response handle_sys      (const Params& p, const std::string& tenant);
@@ -109,6 +117,7 @@ inline Response handle_audit    (const Params& p, const std::string& tenant);
 inline Response handle_correlate(const Params& p, const std::string& tenant);
 inline Response handle_search   (const Params& p, const std::string& tenant);
 inline Response handle_topology (const Params& p, const std::string& tenant);
+inline Response handle_audit_doctor(const Params& p, const std::string& tenant);
 
 namespace detail_ {
 
@@ -738,6 +747,124 @@ inline Response topology_rows(const Params& p, const std::string* tenant) {
                  ",\"tenants\":" + std::to_string(tenants.size()) + "}"};
 }
 
+// Logs the type of a failed doctor check and returns the fixed text the
+// response carries in its place: the error can quote the database host.
+inline std::string doctor_error(const char* check, const std::exception& e) {
+#if defined(__cpp_rtti) || defined(__GXX_RTTI) || defined(_CPPRTTI)
+    const char* type = typeid(e).name();
+#else
+    (void)e;
+    const char* type = "std::exception";
+#endif
+    fasten::detail_::drainer_sys_log("error", "doctor_check_failed",
+        {{"check", check}, {"error_type", type}});
+    return std::string(check) + " check failed; see the service log";
+}
+
+inline std::string queue_stats_json(const fasten::QueueStats& q) {
+    const auto n = [](std::size_t v) { return std::to_string(v); };
+    return "{\"depth\":" + n(q.depth) + ",\"capacity\":" + n(q.capacity) +
+           ",\"high_water\":" + n(q.high_water) + ",\"drained_total\":" + n(q.drained_total) +
+           ",\"retry_count_active\":" + n(q.retry_count_active) +
+           ",\"in_backoff_seconds\":" + std::to_string(q.in_backoff_seconds) +
+           ",\"last_error\":" + fasten::detail_::json_str(q.last_error) +
+           ",\"dead_lettered_total\":" + n(q.dead_lettered_total) +
+           ",\"dead_letter_depth\":" + n(q.dead_letter_depth) +
+           ",\"capacity_semantics\":" + fasten::detail_::json_str(q.capacity_semantics) +
+           ",\"lost_total\":" + n(q.lost_total) + ",\"unstored_total\":" + n(q.unstored_total) +
+           ",\"events_dropped\":" + n(q.events_dropped) + "}";
+}
+
+inline long worker_pid() {
+#ifdef _WIN32
+    return static_cast<long>(_getpid());
+#else
+    return static_cast<long>(getpid());
+#endif
+}
+
+// Audit pipeline health: the store (reachable, row count), the queue, the
+// rings, init settings, and a verify of this node's latest 50 rows. A
+// scoped caller gets its own row count, no host tenant_id, and a chain
+// verdict without the row a break is on. Store errors go to the service
+// log, not the response.
+inline Response doctor(const std::string* tenant) {
+    using fasten::detail_::json_str;
+    auto* store = engine_store();
+    const bool callback = audit_query_fn() || scoped_audit_query_fn();
+    const auto id = fasten::detail_::globals().identity();
+
+    std::string kind = "null", rows = "null", last_error = "null";
+    bool reachable = false;
+    if (store) {
+        kind = json_str(store->kind());
+        try {
+            rows = std::to_string(store_count(*store, store_query({{"tenant_id", tenant ? *tenant : ""}})));
+            reachable = true;
+        } catch (const std::exception& e) {
+            last_error = json_str(doctor_error("store", e));
+        }
+    } else if (callback) {
+        // A query callback has no count, so only its presence is known.
+        kind = "\"audit_query\"";
+        reachable = true;
+    }
+
+    std::string chain = "{\"verified\":null,\"breaks\":null,\"last_verified_at\":null}";
+    if (store) {
+        try {
+            std::string sample;
+            if (!id.node_id.empty()) {
+                // By seq: a timestamp-ordered sample skips seqs after a clock
+                // step back and reads as a break.
+                char* out = nullptr;
+                char* err = nullptr;
+                const int32_t rc = fasten_store_chain_tail(store->handle(), id.node_id.c_str(), 50, &out, &err);
+                sample = core_result(rc, out, err, "store chain_tail");
+            } else {
+                sample = json_array(store_read(*store, store_query({}, 50)));
+            }
+            if (!fasten::detail_::json_array_objects_(sample).empty()) {
+                const auto res = fasten::verify_chain_json(sample);
+                std::string first = res.ok || res.first_break_at < 0 ? "null" : std::to_string(res.first_break_at);
+                std::string reason = json_str(res.reason);
+                // The sample is this node's chain, which can hold other
+                // tenants' rows. Filtering it by tenant would break its
+                // prev_hash links, so a scoped caller gets the verdict only.
+                if (tenant && !res.ok) {
+                    first = "null";
+                    reason = "\"chain break in this node's recent rows\"";
+                }
+                chain = std::string("{\"verified\":") + bool_json(res.ok) +
+                        ",\"breaks\":" + (res.ok ? "0" : "1") +
+                        ",\"first_break_at\":" + first + ",\"reason\":" + reason +
+                        ",\"last_verified_at\":" + json_str(fasten::detail_::now_iso8601()) + "}";
+            }
+        } catch (const std::exception& e) {
+            chain = "{\"verified\":null,\"breaks\":null,\"last_verified_at\":null,"
+                    "\"error\":\"query failed\",\"reason\":" + json_str(doctor_error("chain", e)) + "}";
+        }
+    }
+
+    auto qs = fasten::queue_stats();
+    auto& g = fasten::detail_::globals();
+    const bool active = !id.service_id.empty();
+    std::string js = "{\"store\":{\"kind\":" + kind + ",\"reachable\":" + bool_json(reachable) +
+                     ",\"rows\":" + rows + ",\"last_insert_at\":null,\"last_error\":" + last_error + "}";
+    js += ",\"queue\":" + (qs ? queue_stats_json(*qs) : std::string("null"));
+    js += ",\"transport\":{\"stdout_active\":" + bool_json(active) +
+          ",\"syslog_ring_depth\":" + std::to_string(active ? g.syslog_ring.size() : 0) +
+          ",\"api_ring_depth\":" + std::to_string(active ? g.api_ring.size() : 0) + "}";
+    js += ",\"redactor\":{\"active\":" + bool_json(active) + "}";
+    js += ",\"init\":{\"service_id\":" + json_str(id.service_id) +
+          ",\"node_id\":" + json_str(id.node_id) +
+          ",\"tenant_id\":" + (tenant ? std::string("null") : json_str(id.tenant_id)) +
+          ",\"failure_strategy\":" + json_str(g.strategy()) +
+          ",\"worker_pid\":" + std::to_string(worker_pid()) + "}";
+    js += ",\"chain\":" + chain + "}";
+    return {200, js};
+}
+
 } // namespace detail_
 
 inline Response handle_sys(const Params& p) {
@@ -770,6 +897,11 @@ inline Response handle_topology(const Params& p) {
     return detail_::topology_rows(p, nullptr);
 }
 
+inline Response handle_audit_doctor(const Params&) {
+    if (detail_::isolation_enforced()) return detail_::unscoped();
+    return detail_::doctor(nullptr);
+}
+
 inline Response handle_sys(const Params& p, const std::string& tenant) {
     if (tenant.empty()) return detail_::unscoped();
     return detail_::sys_rows(p, &tenant);
@@ -798,6 +930,11 @@ inline Response handle_search(const Params& p, const std::string& tenant) {
 inline Response handle_topology(const Params& p, const std::string& tenant) {
     if (tenant.empty()) return detail_::unscoped();
     return detail_::topology_rows(p, &tenant);
+}
+
+inline Response handle_audit_doctor(const Params&, const std::string& tenant) {
+    if (tenant.empty()) return detail_::unscoped();
+    return detail_::doctor(&tenant);
 }
 
 } // namespace reader

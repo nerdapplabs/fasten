@@ -299,6 +299,49 @@ void topology() {
     std::cout << "topology: PASS\n";
 }
 
+void doctor() {
+    sh::HttpServer server;
+    sh::mount(server, "/logs", key_ok);
+    sh::HttpServer scoped;
+    sh::mount(scoped, "/logs", key_ok, tenant_of);
+    fasten::detail_::globals().reset_for_tests();
+    auto r = get(server, "/audit/doctor", {});
+    assert(r.status == 200);
+    assert(has(r.body, "\"store\":{\"kind\":null,\"reachable\":false,\"rows\":null"));
+    assert(has(r.body, "\"chain\":{\"verified\":null,\"breaks\":null,\"last_verified_at\":null}"));
+    assert(has(r.body, "\"queue\":null") && has(r.body, "\"stdout_active\":false"));
+
+    fasten::SqliteStore store(":memory:");
+    seed(store);
+    r = get(server, "/audit/doctor", {});
+    assert(has(r.body, "\"store\":{\"kind\":\"SqliteStore\",\"reachable\":true,\"rows\":4,"));
+    assert(has(r.body, "\"chain\":{\"verified\":true,\"breaks\":0,\"first_break_at\":null"));
+    assert(has(r.body, "\"transport\":{\"stdout_active\":true,\"syslog_ring_depth\":"));
+    assert(has(r.body, "\"api_ring_depth\":4}"));
+    assert(has(r.body, "\"init\":{\"service_id\":\"svc\",\"node_id\":\"node\",\"tenant_id\":\"\","
+                       "\"failure_strategy\":\"raise\",\"worker_pid\":"));
+    assert(get(server, "/audit/doctor", {}, "wrong").status == 401);
+
+    r = get(scoped, "/audit/doctor", {}, "k", "tenant-b");
+    assert(has(r.body, "\"rows\":1,") && has(r.body, "\"tenant_id\":null"));
+    assert(get(scoped, "/audit/doctor", {}).status == 401);
+
+    // A row stored under the next seq with a hash of its own breaks the chain.
+    auto forged = audit_row("evt-forged", "req-9", "tenant-a");
+    forged.monotonic_seq = 5;
+    forged.canonical_form_id = "2";
+    forged.prev_hash = std::string(64, '0');
+    forged.hash = std::string(64, 'f');
+    store.insert(forged);
+    r = get(server, "/audit/doctor", {});
+    assert(has(r.body, "\"chain\":{\"verified\":false,\"breaks\":1,\"first_break_at\":5,"));
+    r = get(scoped, "/audit/doctor", {}, "k", "tenant-b");
+    assert(has(r.body, "\"first_break_at\":null,\"reason\":\"chain break in this node's recent rows\""));
+
+    fasten::detail_::globals().reset_for_tests();
+    std::cout << "doctor: PASS\n";
+}
+
 void window_timestamps() {
     namespace d = fasten::reader::detail_;
     const auto ok = [](const std::string& in, const std::string& want) {
@@ -329,6 +372,7 @@ int main() {
     correlate();
     search();
     topology();
+    doctor();
     window_timestamps();
     return 0;
 }

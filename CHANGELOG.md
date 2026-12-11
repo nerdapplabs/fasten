@@ -1043,6 +1043,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   carry `completeness`.
 - C++: the reader serves `/topology` (`handle_topology`): the nodes,
   services and tenants writing to the store set as the audit sink.
+- C++: the reader serves `/audit/doctor` (`handle_audit_doctor`): the
+  audit store's reachability and row count, the queue, the rings, the init
+  settings and a verify of this node's latest 50 rows.
 
 ### Changed: Swift builds its rows and checks its catalog through fasten-core
 
