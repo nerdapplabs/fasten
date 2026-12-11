@@ -641,7 +641,9 @@ func (e *Engine) handleSearch(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			// Tenant scope pushed into the store (SQL WHERE tenant_id=?)
-			// when resolveTenant returned a scope; "" is single-tenant.
+			// when resolveTenant returned a scope, and applied to its rows
+			// too, for a store of the app's own that ignores it; "" is
+			// single-tenant.
 			rows, err := searcher.Search(r.Context(), qtext, since, until, tenant, limit)
 			if err != nil {
 				e.serverError(w, r, err)

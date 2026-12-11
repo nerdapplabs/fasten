@@ -660,8 +660,9 @@ def router(
                     errors["audit"] = "requires an audit store with a search method"
                     counts["audit"] = 0
                     continue
-                # Tenant scope pushed into the store (SQL WHERE tenant_id=?),
-                # not post-filtered — the store now accepts it as a kwarg.
+                # Tenant scope pushed into the store (SQL WHERE tenant_id=?)
+                # and applied to its rows too, for a store of the app's own
+                # that ignores it.
                 rows = _scope_audit_rows(
                     s.search(q=q, since=since, until=until, limit=limit, tenant_id=tenant),
                     tenant)

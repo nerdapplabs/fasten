@@ -690,6 +690,28 @@ fn a_scoped_audit_cursor_walks_past_other_tenants_pages() {
     }
 }
 
+/// A store of the app's own whose `search` and `query` ignore the tenant
+/// still gives a scoped caller only its own audit rows on /search and
+/// /correlate.
+#[test]
+fn search_and_correlate_from_an_untenanted_store_are_scoped() {
+    let r = untenanted_reader(3, 10);
+    for limit in [1, 2, 5, 20] {
+        let s = get_ok(&r, &format!("/search?q=shared&since=2000-01-01T00:00:00Z&streams=audit&limit={limit}"));
+        let c = get_ok(&r, &format!("/correlate?request_id=shared&limit={limit}"));
+        for v in [&s, &c] {
+            let body = v.to_string();
+            assert!(!body.contains("theirs") && !body.contains("\"t2\""), "limit {limit}: {body}");
+        }
+        let matches = s["matches"].as_array().unwrap().len();
+        assert_eq!(s["counts"]["audit"], json!(matches));
+        assert_eq!([&c["totals"]["audit"], &c["truncated"]["audit"]], [&Value::Null, &Value::Null]);
+        if limit == 20 {
+            assert_eq!([matches, c["audit"].as_array().unwrap().len()], [3, 3]);
+        }
+    }
+}
+
 #[test]
 fn doctor_reports_a_break_and_hides_it_from_a_scoped_caller() {
     for b in backends() {

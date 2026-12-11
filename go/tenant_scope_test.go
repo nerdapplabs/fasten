@@ -424,6 +424,10 @@ func (l looseAudit) CountFiltered(ctx context.Context, f Filter) (int, error) {
 	return l.SQLiteStore.CountFiltered(ctx, f)
 }
 
+func (l looseAudit) Search(ctx context.Context, q, since, until, _ string, limit int) ([]Row, error) {
+	return l.SQLiteStore.Search(ctx, q, since, until, "", limit)
+}
+
 // initAuditShared stores 2 audit rows of tenant-a, then 3 of tenant-b, all
 // with request_id shared, in store.
 func initAuditShared(t *testing.T, store AuditRepository) {
@@ -572,6 +576,39 @@ func TestTenantScope_AuditTotalsFromFastenStoresAreExact(t *testing.T) {
 	for k, v := range want {
 		if totals[k] != v {
 			t.Errorf("scoped %s %v, want %v", k, totals[k], v)
+		}
+	}
+}
+
+// A store of the app's own whose Search and Query ignore TenantID still
+// gives a scoped caller only its own audit rows on /search and /correlate.
+func TestTenantScope_SearchAndCorrelateFromALooseStoreAreScoped(t *testing.T) {
+	initAuditTenants(t, looseAudit{fileSQLiteStore(t, filepath.Join(t.TempDir(), "a.db"), "audit_search")}, 3, 10)
+	h := NewReader(WithoutAuth(), WithTenantScope(func(*http.Request) (string, bool) { return "tenant-a", true }))
+	for _, limit := range []int{1, 2, 5, 20} {
+		n := strconv.Itoa(limit)
+		for _, path := range []string{
+			"/search?q=shared&since=2000-01-01T00:00:00Z&streams=audit&limit=" + n,
+			"/correlate?request_id=shared&limit=" + n,
+		} {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+			if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "tenant-b") {
+				t.Fatalf("%s: %d %s", path, rec.Code, rec.Body)
+			}
+		}
+		search, _ := getJSON(t, h, "/search?q=shared&since=2000-01-01T00:00:00Z&streams=audit&limit="+n)
+		corr, _ := getJSON(t, h, "/correlate?request_id=shared&limit="+n)
+		matches, _ := search["matches"].([]any)
+		audit, _ := corr["audit"].([]any)
+		if got := search["counts"].(map[string]any)["audit"]; got != float64(len(matches)) {
+			t.Errorf("limit %d: search counts.audit %v, matches %d", limit, got, len(matches))
+		}
+		if corr["totals"].(map[string]any)["audit"] != nil || corr["truncated"].(map[string]any)["audit"] != nil {
+			t.Errorf("limit %d: correlate totals %v truncated %v", limit, corr["totals"], corr["truncated"])
+		}
+		if limit == 20 && (len(matches) != 3 || len(audit) != 3) {
+			t.Errorf("limit 20: search %d correlate %d rows, want 3 each", len(matches), len(audit))
 		}
 	}
 }

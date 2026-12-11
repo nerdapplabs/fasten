@@ -523,6 +523,9 @@ class LooseAuditStore extends SqliteStore {
     count({ tenantId: _t, ...f } = {}) {
         return super.count(f);
     }
+    search({ tenantId: _t, ...o }) {
+        return super.search(o);
+    }
 }
 
 // na audit rows of tenant-a, then nb newer ones of tenant-b, all with
@@ -611,6 +614,35 @@ describe('a scoped /audit cursor over a store that ignores the tenant', () => {
                     }
                     assert.equal(seqs.length, 3, `limit ${limit}: ${seqs}`);
                     assert.equal(new Set(seqs).size, 3, `limit ${limit}: ${seqs}`);
+                }
+            });
+        } finally {
+            for (const e of engines) await e.resetForTests();
+            await store.close();
+        }
+    });
+});
+
+describe('/search and /correlate over a store that ignores the tenant', () => {
+    test('give a scoped caller only its own audit rows', async () => {
+        const store = new LooseAuditStore(':memory:');
+        const engines = [];
+        try {
+            await fillShared(store, 3, 10, engines);
+            const h = reader({ auth: 'none', engine: engines[0], searchEnabled: true, tenantScope: () => 'tenant-a' });
+            await serve(h, async (get) => {
+                for (const limit of [1, 2, 5, 20]) {
+                    const s = await get(`/search?q=shared&since=2000-01-01T00:00:00Z&streams=audit&limit=${limit}`);
+                    const c = await get(`/correlate?request_id=shared&limit=${limit}`);
+                    for (const r of [s, c]) {
+                        assert.equal(r.status, 200, r.text);
+                        assert.ok(!r.text.includes('tenant-b'), r.text);
+                    }
+                    const rows = s.body.matches.map((m) => m.row);
+                    assert.equal(s.body.counts.audit, rows.length);
+                    assert.deepEqual(c.body.totals.audit, null);
+                    assert.deepEqual(c.body.truncated.audit, null);
+                    if (limit === 20) assert.deepEqual([rows.length, c.body.audit.length], [3, 3]);
                 }
             });
         } finally {

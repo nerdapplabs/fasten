@@ -379,6 +379,10 @@ class _LooseAuditStore(SQLiteStore):
         kw.pop("tenant_id", None)
         return super().count(**kw)
 
+    def search(self, **kw):
+        kw.pop("tenant_id", None)
+        return super().search(**kw)
+
 
 def _init_audit_shared(audit, na: int = 2, nb: int = 3) -> None:
     """``na`` audit rows of tenant-a, then ``nb`` newer ones of tenant-b,
@@ -464,3 +468,23 @@ def test_audit_totals_from_a_store_whose_instance_count_is_replaced_are_null():
     _, _, tenants, totals = _audit_reads(_client(tenant_scope=lambda _r: "tenant-a"))
     assert tenants == {"tenant-a"}
     assert totals == {"audit": None, "correlate": None, "truncated": None, "doctor": None}
+
+
+@pytest.mark.parametrize("limit", [1, 2, 5, 20])
+def test_search_and_correlate_from_a_store_that_ignores_the_tenant_are_scoped(limit):
+    """A store of the app's own whose search and query ignore tenant_id
+    still gives a scoped caller only its own audit rows."""
+    _init_audit_shared(_LooseAuditStore(":memory:"), na=3, nb=10)
+    c = _client(tenant_scope=lambda _r: "tenant-a")
+    search = c.get("/api/v1/logs/search", params={
+        "q": "shared", "since": "2000-01-01T00:00:00Z", "streams": "audit", "limit": limit})
+    corr = c.get("/api/v1/logs/correlate", params={"request_id": "shared", "limit": limit})
+    for resp in (search, corr):
+        assert "tenant-b" not in resp.text, resp.text
+    search_rows = [m["row"] for m in search.json()["matches"]]
+    corr_rows = corr.json()["audit"]
+    assert search.json()["counts"]["audit"] == len(search_rows)
+    assert {r["tenant_id"] for r in search_rows + corr_rows} <= {"tenant-a"}
+    assert corr.json()["totals"]["audit"] is None and corr.json()["truncated"]["audit"] is None
+    if limit == 20:
+        assert len(search_rows) == len(corr_rows) == 3, (search_rows, corr_rows)
