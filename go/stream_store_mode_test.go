@@ -22,7 +22,7 @@ func TestOpenStreamStore_NewFileIs0600(t *testing.T) {
 	old := syscall.Umask(0o022)
 	defer syscall.Umask(old)
 	path := filepath.Join(t.TempDir(), "streams.db")
-	s, err := OpenStreamStore(path, "api_stream")
+	s, err := OpenStreamStore(path, "api_stream", StreamAPI)
 	if err != nil {
 		t.Fatalf("OpenStreamStore: %v", err)
 	}
@@ -48,7 +48,7 @@ func TestOpenStreamStore_ExistingFileKeepsMode(t *testing.T) {
 	if err := os.Chmod(path, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	s, err := OpenStreamStore(path, "api_stream")
+	s, err := OpenStreamStore(path, "api_stream", StreamAPI)
 	if err != nil {
 		t.Fatalf("OpenStreamStore: %v", err)
 	}
@@ -67,7 +67,7 @@ func TestOpenStreamStore_DanglingSymlinkTargetIs0600(t *testing.T) {
 	if err := os.Symlink(target, link); err != nil {
 		t.Fatal(err)
 	}
-	s, err := OpenStreamStore(link, "api_stream")
+	s, err := OpenStreamStore(link, "api_stream", StreamAPI)
 	if err != nil {
 		t.Fatalf("OpenStreamStore: %v", err)
 	}

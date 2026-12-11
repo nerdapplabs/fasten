@@ -213,3 +213,24 @@ func TestParseStreamDSN_ErrorQuotesNoPartOfTheDSN(t *testing.T) {
 		}
 	}
 }
+
+// A sys store's table has no method, path or status, and a filter on one
+// is left out, as for any key that is not one of the stream's columns.
+func TestStreamStore_SysTableHasNoAPIColumns(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s.db")
+	s := fileStreamStore(t, path, "syslog")
+	must(t, s.Insert(map[string]any{"event": "e", "method": "GET", "status": 200, "request_id": "r"}))
+	rows := sqliteExec(t, path, "SELECT name FROM pragma_table_info('syslog')")
+	var cols []string
+	for _, r := range rows {
+		cols = append(cols, fmt.Sprint(r[0]))
+	}
+	if want := "seq,request_id,timestamp,level,service_id,event,payload"; strings.Join(cols, ",") != want {
+		t.Fatalf("columns %v, want %s", cols, want)
+	}
+	got, err := s.Query(10, map[string]string{"status": "404"}, "", "")
+	must(t, err)
+	if len(got) != 1 || got[0]["method"] != "GET" {
+		t.Fatalf("rows %v", got)
+	}
+}

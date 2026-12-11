@@ -37,7 +37,7 @@ func TestEnvDSNAutoloadSQLite(t *testing.T) {
 // override the default table name, as the Python SDK does.
 func TestOpenStreamStore_SqliteURL(t *testing.T) {
 	dir := t.TempDir()
-	s, err := OpenStreamStore("sqlite:///"+dir+"/streams.db?table=my_sys", "syslog")
+	s, err := OpenStreamStore("sqlite:///"+dir+"/streams.db?table=my_sys", "syslog", StreamSys)
 	if err != nil {
 		t.Fatalf("sqlite:/// URL DSN with ?table= should be accepted: %v", err)
 	}
@@ -51,7 +51,7 @@ func TestOpenStreamStore_RejectsNonSqliteURL(t *testing.T) {
 	// Neither is a SQLite DSN; reject rather than opening a file literally
 	// named "mysql://...".
 	for _, dsn := range []string{"mysql://host/db", "postgresql+psycopg://host/db", "postgres://host/db"} {
-		if _, err := OpenStreamStore(dsn, "syslog"); err == nil {
+		if _, err := OpenStreamStore(dsn, "syslog", StreamSys); err == nil {
 			t.Fatalf("%s: want an error, not a file", dsn)
 		}
 	}
@@ -208,7 +208,7 @@ func TestEnvAuditDSN_ExplicitConfigWins(t *testing.T) {
 	t.Setenv("FASTEN_AUDIT_DSN", dir+"/env.db")
 	t.Setenv("FASTEN_API_DSN", dir+"/env-api.db")
 	store := fileSQLiteStore(t, dir+"/mine.db", "audit_log")
-	api, err := OpenStreamStore(dir+"/mine-api.db", "api_log")
+	api, err := OpenStreamStore(dir+"/mine-api.db", "api_log", StreamAPI)
 	if err != nil {
 		t.Fatal(err)
 	}

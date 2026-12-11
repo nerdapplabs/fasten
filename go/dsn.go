@@ -238,16 +238,16 @@ func openAuditStore(d storeDSN) (*envStore, error) {
 	return &envStore{store: s, db: s}, nil
 }
 
-// openStreamStore opens the api or sys stream store for d.
-func openStreamStore(d storeDSN) (*envStore, error) {
+// openStreamStore opens the store of stream for d.
+func openStreamStore(d storeDSN, stream Stream) (*envStore, error) {
 	if d.scheme == "postgres" {
-		s, err := NewPostgresStreamStore(d.conn, d.table)
+		s, err := NewPostgresStreamStore(d.conn, d.table, stream)
 		if err != nil {
 			return nil, err
 		}
 		return &envStore{store: s, db: s}, nil
 	}
-	s, err := openSQLiteStreamStore(d)
+	s, err := openSQLiteStreamStore(d, stream)
 	if err != nil {
 		return nil, err
 	}
@@ -328,12 +328,17 @@ func (e *Engine) openEnvStores(slots []envSlot) (map[string]*envStore, error) {
 			next[s.name] = s.held
 			continue
 		}
-		open := openStreamStore
-		if s.name == "FASTEN_AUDIT_DSN" {
-			open = openAuditStore
-		}
+		var es *envStore
+		var err error
 		// A store that fails to open has closed its handle.
-		es, err := open(s.d)
+		switch s.name {
+		case "FASTEN_AUDIT_DSN":
+			es, err = openAuditStore(s.d)
+		case "FASTEN_API_DSN":
+			es, err = openStreamStore(s.d, StreamAPI)
+		default:
+			es, err = openStreamStore(s.d, StreamSys)
+		}
 		if err != nil {
 			e.closeStores(e.out(), opened)
 			return nil, fmt.Errorf("fasten.Init: %s: cannot open the %s store (%s)",

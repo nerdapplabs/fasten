@@ -319,6 +319,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   row as a break, unless `CheckpointOptions.Partial` is set, so
   `/audit/doctor` reports `verified: false` for a sample with no sealed
   row. Rows a store wrote unsealed do not verify.
+- **Breaking:** Go: `NewStreamStore`, `OpenStreamStore` and
+  `NewPostgresStreamStore` take the `Stream` the store holds, `StreamAPI` or
+  `StreamSys`, after the table name. A sys table has no `method`, `path` or
+  `status` columns, and a sys store leaves those filter keys out.
 
 ### Changed: Python's redaction, code catalog and audit queue run in fasten-core
 

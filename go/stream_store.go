@@ -44,22 +44,35 @@ type StreamStore struct{ streamStore }
 // WithPoolSize).
 type PostgresStreamStore struct{ streamStore }
 
-// streamIndexedFields are copied into indexed columns for filtering.
-var streamIndexedFields = []string{
-	"request_id", "timestamp", "level", "service_id",
-	"event", "method", "path", "status",
+// Stream is the log stream a stream store holds, which decides its table's
+// columns: a sys table has no method, path or status.
+type Stream string
+
+const (
+	StreamAPI Stream = "api"
+	StreamSys Stream = "sys"
+)
+
+// indexedFields are the fields stream copies into indexed columns for
+// filtering.
+func (s Stream) indexedFields() []string {
+	if s == StreamSys {
+		return []string{"request_id", "timestamp", "level", "service_id", "event"}
+	}
+	return []string{"request_id", "timestamp", "level", "service_id", "event", "method", "path", "status"}
 }
 
 // NewStreamStore opens the stream table tableName in the SQLite file at
-// path, creating both if absent. A new file is created owner-only (0600).
-// WAL is on unless WithoutWAL is passed. As for NewSQLiteStore, do not open
-// the file through another SQLite library in the same process.
-func NewStreamStore(path, tableName string, opts ...StoreOption) (*StreamStore, error) {
+// path, creating both if absent, with the columns of stream. A new file is
+// created owner-only (0600). WAL is on unless WithoutWAL is passed. As for
+// NewSQLiteStore, do not open the file through another SQLite library in
+// the same process.
+func NewStreamStore(path, tableName string, stream Stream, opts ...StoreOption) (*StreamStore, error) {
 	if tableName == "" {
 		return nil, errors.New("fasten StreamStore: tableName is required")
 	}
 	createOwnerOnly(path)
-	c, err := openCoreStream("sqlite", path, tableName, opts)
+	c, err := openCoreStream("sqlite", path, tableName, stream, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -73,30 +86,31 @@ func NewStreamStore(path, tableName string, opts ...StoreOption) (*StreamStore, 
 //   - a sqlite URL: "sqlite:///./rel.db" (three slashes = relative),
 //     "sqlite:////abs/path.db" (four = absolute)
 //   - "?table=X" to override tableName, "?wal=false" to turn WAL off
-func OpenStreamStore(dsn, tableName string) (*StreamStore, error) {
+func OpenStreamStore(dsn, tableName string, stream Stream) (*StreamStore, error) {
 	d, err := parseStreamDSN(dsn, tableName)
 	if err != nil {
 		return nil, err
 	}
-	return openSQLiteStreamStore(d)
+	return openSQLiteStreamStore(d, stream)
 }
 
 // openSQLiteStreamStore opens the SQLite stream store for a parsed DSN.
-func openSQLiteStreamStore(d storeDSN) (*StreamStore, error) {
+func openSQLiteStreamStore(d storeDSN, stream Stream) (*StreamStore, error) {
 	var opts []StoreOption
 	if !d.wal {
 		opts = append(opts, WithoutWAL())
 	}
-	return NewStreamStore(d.conn, d.table, opts...)
+	return NewStreamStore(d.conn, d.table, stream, opts...)
 }
 
 // NewPostgresStreamStore opens the stream table tableName ("schema.table"
-// allowed) at the PostgreSQL DSN dsn, creating it if absent.
-func NewPostgresStreamStore(dsn, tableName string, opts ...StoreOption) (*PostgresStreamStore, error) {
+// allowed) at the PostgreSQL DSN dsn, creating it if absent with the
+// columns of stream.
+func NewPostgresStreamStore(dsn, tableName string, stream Stream, opts ...StoreOption) (*PostgresStreamStore, error) {
 	if tableName == "" {
 		return nil, errors.New("fasten PostgresStreamStore: tableName is required")
 	}
-	c, err := openCoreStream("postgres", dsn, tableName, opts)
+	c, err := openCoreStream("postgres", dsn, tableName, stream, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -170,8 +184,8 @@ func (s *streamStore) WriteFailures() int64 { return s.writeFailures.Load() }
 func (s *streamStore) Degraded() bool { return s.writeFailures.Load() > 0 }
 
 // Query returns up to limit rows (none for limit <= 0) newest-first: each
-// key of eq that is an indexed field must equal its value ("" is no
-// filter), within [since, until].
+// key of eq that is an indexed field of the store's stream must equal its
+// value ("" is no filter), within [since, until].
 func (s *streamStore) Query(limit int, eq map[string]string, since, until string) ([]map[string]any, error) {
 	return s.c.query(limit, eq, since, until)
 }
@@ -212,13 +226,4 @@ func marshalStreamPayload(row map[string]any) ([]byte, error) {
 		b = b[:n-1]
 	}
 	return b, nil
-}
-
-func isStreamIndexed(col string) bool {
-	for _, f := range streamIndexedFields {
-		if f == col {
-			return true
-		}
-	}
-	return false
 }

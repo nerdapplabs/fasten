@@ -49,7 +49,7 @@ func TestCoreCallsFreeTheirCStrings(t *testing.T) {
 func TestSQLiteDSN_RefusesDriverParameters(t *testing.T) {
 	dir := t.TempDir()
 	dsn := filepath.Join(dir, "streams.db") + "?_pragma=busy_timeout(100)&table=api_log"
-	if s, err := OpenStreamStore(dsn, "api_log"); err == nil {
+	if s, err := OpenStreamStore(dsn, "api_log", StreamAPI); err == nil {
 		s.Close()
 		t.Fatal("OpenStreamStore took a driver parameter")
 	} else if !strings.Contains(err.Error(), "_pragma") {
@@ -65,7 +65,7 @@ func TestSQLiteDSN_RefusesDriverParameters(t *testing.T) {
 	if len(entries) != 0 {
 		t.Fatalf("a refused DSN created %v", entries[0].Name())
 	}
-	s, err := OpenStreamStore(filepath.Join(dir, "streams.db")+"?table=t2&wal=false", "api_log")
+	s, err := OpenStreamStore(filepath.Join(dir, "streams.db")+"?table=t2&wal=false", "api_log", StreamAPI)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,7 +170,7 @@ func TestCStringArguments_RefuseNUL(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	if st, err := NewStreamStore(filepath.Join(dir, "a.db")+"\x00x", "api_log"); err == nil {
+	if st, err := NewStreamStore(filepath.Join(dir, "a.db")+"\x00x", "api_log", StreamAPI); err == nil {
 		st.Close()
 		t.Error("NewStreamStore took a NUL in the path")
 	}

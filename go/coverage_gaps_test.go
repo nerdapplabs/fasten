@@ -26,13 +26,13 @@ func TestStoreConstructors_RejectBadTableNames(t *testing.T) {
 			s.Close()
 			t.Errorf("NewSQLiteStore(%q): want error, got nil", name)
 		}
-		if s, err := NewStreamStore(":memory:", name); err == nil {
+		if s, err := NewStreamStore(":memory:", name, StreamSys); err == nil {
 			s.Close()
 			t.Errorf("NewStreamStore(%q): want error, got nil", name)
 		}
 	}
 	// The stream stores must also reject an empty name.
-	if s, err := NewStreamStore(":memory:", ""); err == nil {
+	if s, err := NewStreamStore(":memory:", "", StreamSys); err == nil {
 		s.Close()
 		t.Error("NewStreamStore(\"\"): want error (no default), got nil")
 	}
@@ -129,7 +129,7 @@ func TestStore_WindowInclusiveOnBothEnds(t *testing.T) {
 // The rejection error mentions "identifier" or "required" so callers can
 // tell the cases apart.
 func TestStoreConstructorErrorsSayWhy(t *testing.T) {
-	_, err := NewStreamStore(":memory:", "")
+	_, err := NewStreamStore(":memory:", "", StreamSys)
 	if err == nil {
 		t.Fatal("empty table name must error")
 	}

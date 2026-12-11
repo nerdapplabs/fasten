@@ -166,7 +166,10 @@ source): if `counts` is less than `totals`, the response is truncated. Raise
 not a durable record, and `completeness` says so. `api` and `sys` are
 ring-only unless you attach a `StreamStore` via `Config.APIStore` /
 `Config.SyslogStore`, or set `FASTEN_API_DSN` / `FASTEN_SYSLOG_DSN` (see
-[Stores from the environment](#stores-from-the-environment)). Persistence is write-through: one synchronous INSERT
+[Stores from the environment](#stores-from-the-environment)). A stream store
+holds one stream, `fasten.StreamAPI` or `fasten.StreamSys`, which decides its
+table's columns: `fasten.NewStreamStore("streams.db", "syslog",
+fasten.StreamSys)`. Persistence is write-through: one synchronous INSERT
 per pushed row. With WAL there is no fsync per commit, but it is still a
 disk write per row.
 

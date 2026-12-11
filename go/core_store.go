@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -687,11 +688,12 @@ func clampU32(n int) uint32 {
 
 // coreStream is a fasten-core stream store, locked as coreAudit is.
 type coreStream struct {
-	mu sync.RWMutex
-	p  *C.FastenStreamStore
+	mu     sync.RWMutex
+	p      *C.FastenStreamStore
+	stream Stream
 }
 
-func openCoreStream(backend, connstr, table string, opts []StoreOption) (*coreStream, error) {
+func openCoreStream(backend, connstr, table string, stream Stream, opts []StoreOption) (*coreStream, error) {
 	o, err := optionsJSON(opts)
 	if err != nil {
 		return nil, err
@@ -703,11 +705,11 @@ func openCoreStream(backend, connstr, table string, opts []StoreOption) (*coreSt
 	defer cs.free()
 	var p *C.FastenStreamStore
 	var cerr *C.char
-	rc := C.fasten_stream_open(cs.of(backend), cs.of(connstr), cs.of(table), cs.orNil(o), &p, &cerr)
+	rc := C.fasten_stream_open(cs.of(backend), cs.of(connstr), cs.of(table), cs.of(string(stream)), cs.orNil(o), &p, &cerr)
 	if err := coreResult(rc, cerr); err != nil {
 		return nil, err
 	}
-	return &coreStream{p: p}, nil
+	return &coreStream{p: p, stream: stream}, nil
 }
 
 func (c *coreStream) close() {
@@ -745,12 +747,12 @@ func (c *coreStream) insert(payload []byte) error {
 }
 
 // streamFilter is the stream filter JSON for eq and [since, until]. Keys
-// that are not indexed columns are left out, as the stores always did;
-// match is false for a status that is not an integer, which no row has.
-func streamFilter(eq map[string]string, since, until string) (f string, match bool) {
+// that are not indexed columns of stream are left out; match is false for
+// a status that is not an integer, which no row has.
+func streamFilter(stream Stream, eq map[string]string, since, until string) (f string, match bool) {
 	m := map[string]any{}
 	for k, v := range eq {
-		if v == "" || !isStreamIndexed(k) || k == "timestamp" {
+		if v == "" || !slices.Contains(stream.indexedFields(), k) || k == "timestamp" {
 			continue
 		}
 		if k == "status" {
@@ -787,7 +789,7 @@ func (c *coreStream) query(limit int, eq map[string]string, since, until string)
 		return nil, err
 	}
 	defer c.mu.RUnlock()
-	f, match := streamFilter(eq, since, until)
+	f, match := streamFilter(c.stream, eq, since, until)
 	if !match || limit <= 0 {
 		return []map[string]any{}, nil
 	}
@@ -809,7 +811,7 @@ func (c *coreStream) count(eq map[string]string, since, until string) (int64, er
 		return 0, err
 	}
 	defer c.mu.RUnlock()
-	f, match := streamFilter(eq, since, until)
+	f, match := streamFilter(c.stream, eq, since, until)
 	if !match {
 		return 0, nil
 	}
