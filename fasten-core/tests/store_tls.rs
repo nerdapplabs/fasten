@@ -1,5 +1,6 @@
 //! A Postgres that accepts only TLS: `sslmode=require` connects over TLS
-//! and a store works on it; a plaintext connection is refused with the
+//! and a store works on it, and refuses an untrusted certificate or one that
+//! does not name the address; a plaintext connection is refused with the
 //! server's reason.
 //!
 //! Needs `FASTEN_TEST_POSTGRES_TLS_DSN`, a DSN with no `sslmode` for a server
@@ -70,6 +71,59 @@ fn sslmode_require_connects_over_tls() {
     drop(store);
     client.batch_execute(&format!("DROP TABLE IF EXISTS {table}")).unwrap();
     assert_eq!(n.unwrap(), 1);
+}
+
+// The error and each cause, which carry the TLS library's reason.
+#[cfg(feature = "postgres-tls")]
+fn reasons(e: &dyn std::error::Error) -> String {
+    let mut out = e.to_string();
+    let mut cause = e.source();
+    while let Some(c) = cause {
+        out += &format!(": {c}");
+        cause = c.source();
+    }
+    out
+}
+
+// The certificate names the server's host name only, so its address fails
+// the host check.
+#[cfg(feature = "postgres-tls")]
+#[test]
+fn sslmode_require_refuses_an_address_the_certificate_does_not_name() {
+    use std::net::ToSocketAddrs;
+
+    let Some(dsn) = dsn("require") else { return };
+    let config: pg::Config = dsn.parse().unwrap();
+    let pg::config::Host::Tcp(host) = &config.get_hosts()[0] else { panic!("needs a TCP host") };
+    let port = config.get_ports().first().copied().unwrap_or(5432);
+    let ip = (host.as_str(), port).to_socket_addrs().unwrap().find(|a| a.is_ipv4()).unwrap().ip();
+    let by_ip = dsn.replacen(&format!("@{host}"), &format!("@{ip}"), 1);
+    assert_ne!(by_ip, dsn, "the test needs a URL DSN with a user");
+    let err = reasons(&connect_client(&by_ip).err().expect("an address not in the certificate must be refused"));
+    assert!(err.contains("IP address mismatch"), "{err}");
+}
+
+// SSL_CERT_FILE trusts the certificate and the TLS library reads it once per
+// process, so this test runs again in a child process without it.
+#[cfg(feature = "postgres-tls")]
+#[test]
+fn sslmode_require_refuses_an_untrusted_certificate() {
+    const NAME: &str = "sslmode_require_refuses_an_untrusted_certificate";
+    let Some(dsn) = dsn("require") else { return };
+    if std::env::var_os("FASTEN_TLS_UNTRUSTED_CHILD").is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--test-threads=1"])
+            .env("FASTEN_TLS_UNTRUSTED_CHILD", "1")
+            .env_remove("SSL_CERT_FILE")
+            .env_remove("SSL_CERT_DIR")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}{}", String::from_utf8_lossy(&out.stderr));
+        return;
+    }
+    let err = reasons(&connect_client(&dsn).err().expect("an untrusted certificate must be refused"));
+    assert!(err.contains("certificate verify failed") && err.contains("self-signed"), "{err}");
 }
 
 #[cfg(not(feature = "postgres-tls"))]
