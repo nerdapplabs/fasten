@@ -430,8 +430,13 @@ const size_t kMaxQueryLength = 1024;
 // persistent-streams §9): q= is capped in characters, search must be
 // enabled, and since= bounds the scan.
 inline std::string search_guard(const std::string& q, const std::string& since) {
+    // Counted as Go's utf8.RuneCountInString counts: a byte that starts no
+    // valid sequence is one character.
     size_t chars = 0;
-    for (unsigned char c : q) chars += (c & 0xC0) != 0x80;
+    for (size_t i = 0; i < q.size(); ++chars) {
+        const size_t n = fasten::detail_::utf8_seq_len_(q, i);
+        i += n ? n : 1;
+    }
     if (chars > kMaxQueryLength) {
         return "q= is capped at " + std::to_string(kMaxQueryLength) + " characters";
     }

@@ -257,6 +257,15 @@ void search() {
     assert(has(r.body, "requires a 'since' bound") && has(r.body, "\"matches\":[]"));
     r = get(server, "/search", {{"q", std::string(1025, 'x')}, {"since", since}});
     assert(has(r.body, "q= is capped at 1024 characters"));
+    // A byte that starts no UTF-8 sequence is one character, as in Go.
+    const auto ascii = get(server, "/search", {{"q", std::string(5000, 'x')}, {"since", since}});
+    r = get(server, "/search", {{"q", std::string(5000, '\x80')}, {"since", since}});
+    assert(has(ascii.body, "q= is capped at 1024 characters"));
+    assert(r.status == ascii.status && r.body == ascii.body);
+    std::string euros;
+    for (int i = 0; i < 1024; ++i) euros += "\xE2\x82\xAC";
+    r = get(server, "/search", {{"q", euros}, {"since", since}, {"streams", "audit"}});
+    assert(r.status == 200 && !has(r.body, "capped") && has(r.body, "\"counts\":{\"audit\":0}"));
     r = get(server, "/search", {{"q", "needle"}, {"since", "2999-01-01T00:00:00+05:30"}, {"streams", "audit"}});
     assert(has(r.body, "\"counts\":{\"audit\":0}"));
 
