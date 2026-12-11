@@ -1031,6 +1031,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - C++: `init()` logs `audit_chain_unavailable` (error) when no audit sink
   is set, or a sink from `set_audit_sink()` that is not a bundled store's,
   since those rows are not sealed.
+- C++: the reader serves `/correlate` (`handle_correlate`): the audit, api
+  and sys rows of one `request_id` with `counts`, `totals`, `truncated` and
+  `completeness`, as the other readers do. `/audit` reads the `SqliteStore`
+  or `PostgresStore` set as the audit sink when no query callback is set.
 
 ### Changed: Swift builds its rows and checks its catalog through fasten-core
 

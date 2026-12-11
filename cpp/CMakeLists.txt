@@ -118,6 +118,15 @@ if(FASTEN_BUILD_TESTS)
     endif()
     add_test(NAME reader_no_auth_smoke COMMAND reader_no_auth_smoke)
 
+    add_executable(reader_routes_smoke tests/reader_routes_smoke.cpp)
+    target_include_directories(reader_routes_smoke BEFORE PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/shim_stubs/simpleweb)
+    target_link_libraries(reader_routes_smoke PRIVATE fasten)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(reader_routes_smoke PRIVATE pthread)
+    endif()
+    add_test(NAME reader_routes_smoke COMMAND reader_routes_smoke)
+
     add_executable(redact_substring_smoke tests/redact_substring_smoke.cpp)
     target_link_libraries(redact_substring_smoke PRIVATE fasten)
     if(UNIX AND NOT APPLE)

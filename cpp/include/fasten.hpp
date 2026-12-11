@@ -115,6 +115,18 @@ extern "C" {
         char** out_json, uint64_t* out_skipped, char** out_err);
     int32_t fasten_store_redact_rows(
         struct FastenStore* store, const char* ids_json, char** out_ids_json, char** out_err);
+    int32_t fasten_store_read(
+        struct FastenStore* store, const char* query_json, char** out_rows_json, char** out_err);
+    int32_t fasten_store_read_count(
+        struct FastenStore* store, const char* query_json, uint64_t* out_count, char** out_err);
+    int32_t fasten_store_search(
+        struct FastenStore* store, const char* search_json, char** out_rows_json, char** out_err);
+    int32_t fasten_store_sources(
+        struct FastenStore* store, const char* since, const char* until,
+        char** out_json, char** out_err);
+    int32_t fasten_store_chain_tail(
+        struct FastenStore* store, const char* node, uint32_t limit,
+        char** out_rows_json, char** out_err);
 }
 
 namespace fasten {
@@ -2218,6 +2230,9 @@ public:
     };
 
     struct FastenStore* handle() const { return store_; }
+
+    /// "SqliteStore" or "PostgresStore".
+    const char* kind() const { return kind_; }
 
     /// The rows of `source_node_id`'s chain, or of every node when it is
     /// empty, by node and seq, as fasten-core's JSON array, for
