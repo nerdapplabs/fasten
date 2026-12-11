@@ -418,6 +418,12 @@ class SdkLogicInCore(unittest.TestCase):
             ("go/ring.go", 'v := os.Getenv("FASTEN_RING_MAX_BYTES")\n'),
             ("python/fasten/ring.py", 'v = os.environ.get("FASTEN_RING_MAX_BYTES")\n'),
             ("cpp/include/detail.hpp", 'auto v = std::getenv("FASTEN_MAX_DETAIL_BYTES");\n'),
+            ("go/aws.go", 'var aws = regexp.MustCompile(`\\bAKIA[0-9A-Z]{16}\\b`)\n'),
+            ("js/src/openai.js", 'const OPENAI = /\\bsk-[A-Za-z0-9_-]{32,}/;\n'),
+            ("python/fasten/gh.py", 'GH = re.compile(r"\\bghp_[A-Za-z0-9]{36}")\n'),
+            ("python/fasten/card.py", "def _luhn(d):\n    return True\n"),
+            ("go/luhn.go", "func is_luhn_valid(d string) bool { return true }\n"),
+            ("js/src/card.js", "function isLuhnValid(d) { return true; }\n"),
         ]:
             with self.subTest(path=path), tempfile.TemporaryDirectory() as d:
                 root = pathlib.Path(d)

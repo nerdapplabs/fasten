@@ -820,6 +820,8 @@ _FASTEN_ENV = r"FASTEN_(?:MAX_DETAIL_BYTES|RING_MAX_BYTES|REDACT_\w+)"
 _ENV_READ = (r"(?:os\.environ(?:\.get)?|os\.getenv|os\.Getenv|os\.LookupEnv|"
              r"process\.env|ProcessInfo\.processInfo\.environment|std::getenv|getenv|"
              r"env::var(?:_os)?|env_or)")
+# A copied regex's own `\b` leaves a letter right before the shape it guards.
+_RE_WB = r"(?<=\\b)"
 _CLASS = r"""[\w.:"'(]*?\b(?i:short|medium|long)\b"""
 _FIELD = r"(?:retention_class|retentionClass)"
 
@@ -833,11 +835,12 @@ LOGIC_RULES: list[tuple[str, re.Pattern[str]]] = [
         r"(?P<lit>\*\*\*(?:JWT|PRIVATE_KEY|AWS_KEY|GH_TOKEN|STRIPE_KEY|OPENAI_KEY|SLACK_TOKEN"
         r"|URL_CREDENTIALS)\*\*\*)")),
     ("redaction value shape", re.compile(
-        r"(?P<lit>eyJ|-----BEGIN|PRIVATE KEY-----|(?<![A-Za-z])(?:AKIA|ASIA)(?![a-z])"
-        r"|\bgh[pousr]_|\(\?:ghp\||github_pat_|sk_live_|(?<![\w-])sk-(?:proj-|\(|\[)"
+        r"(?P<lit>eyJ|-----BEGIN|PRIVATE KEY-----|(?:(?<![A-Za-z])|" + _RE_WB + r")(?:AKIA|ASIA)(?![a-z])"
+        r"|(?:(?<!\w)|" + _RE_WB + r")gh[pousr]_|\(\?:ghp\||github_pat_|sk_live_"
+        r"|(?:(?<![\w-])|" + _RE_WB + r")sk-(?:proj-|\(|\[)"
         r"|xox(?:\[|[abposr]-)|://\[\^)")),
     ("redaction key pattern", re.compile(r"(?P<lit>\w*\[_-\]\??\w*)")),
-    ("redaction card check", re.compile(r"(?i)(?P<lit>\bluhn\w*|card_?prefix\w*)")),
+    ("redaction card check", re.compile(r"(?i)(?P<lit>\w*luhn\w*|card_?prefix\w*)")),
     ("redaction auth header", re.compile(r"(?P<lit>(?:Bearer|Basic)(?:\[ \\t\]|\\s|\[\\s))")),
     ("redaction env read", re.compile(_ENV_READ + r"""\W{0,6}(?P<lit>""" + _FASTEN_ENV + ")")),
     ("envelope key list", re.compile(r"""(?:(["'`])\w+\1\s*,\s*){3,}(["'`])\w+\2""")),
