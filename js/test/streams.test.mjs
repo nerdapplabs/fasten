@@ -586,6 +586,15 @@ describe('sentinels and the ring', () => {
         assert.ok(rows.reduce((t, r) => t + Buffer.byteLength(JSON.stringify(r)), 0) <= 64 * 2 ** 20);
     });
 
+    test('a ring row measures its JSON bytes', () => {
+        // The same row measures 46 bytes in every SDK: two fit in 92, not in 91.
+        for (const [cap, kept] of [[92, 2], [91, 1]]) {
+            const r = new Ring(2000, cap);
+            for (let i = 0; i < 3; i++) r.push({ event: 'a\nb\u0001\u00e9', path: '/q?a=1&b=<x>' });
+            assert.equal(r.length, kept, `cap ${cap}`);
+        }
+    });
+
     test('the ring byte cap reads FASTEN_RING_MAX_BYTES', () => {
         process.env.FASTEN_RING_MAX_BYTES = '100';
         try {

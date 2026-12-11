@@ -28,5 +28,12 @@ int main() {
     rows = small.query(100);
     assert(rows.size() == 2 && rows.front().at("n") == "9");
     unsetenv("FASTEN_RING_MAX_BYTES");
+
+    // The same row measures 46 bytes in every SDK: two fit in 92, not in 91.
+    for (const auto& c : {std::pair<uint64_t, size_t>{92, 2}, {91, 1}}) {
+        RingBuffer ring(2000, c.first);
+        for (int n = 0; n < 3; ++n) ring.push({{"event", "a\nb\x01\xc3\xa9"}, {"path", "/q?a=1&b=<x>"}});
+        assert(ring.size() == c.second);
+    }
     return 0;
 }

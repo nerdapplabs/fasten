@@ -67,13 +67,24 @@ func (rb *RingBuffer[T]) Push(item T) {
 	}
 }
 
-// rowSize is a sys or api row's size in a ring: its JSON length.
+// rowSize is a sys or api row's size in a ring: its JSON length, with
+// & < > unescaped as the other SDKs write them.
 func rowSize[R ~map[string]any](row R) int {
-	b, err := json.Marshal(row)
-	if err != nil {
+	var n byteCounter
+	enc := json.NewEncoder(&n)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(row); err != nil {
 		return 0
 	}
-	return len(b)
+	return int(n) - 1
+}
+
+// byteCounter counts the bytes written to it. Encode ends with a newline.
+type byteCounter int
+
+func (c *byteCounter) Write(p []byte) (int, error) {
+	*c += byteCounter(len(p))
+	return len(p), nil
 }
 
 // All returns a snapshot newest-first.

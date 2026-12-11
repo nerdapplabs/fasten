@@ -707,11 +707,9 @@ inline Meta parse_meta_json(const std::string& json) {
     return m;
 }
 
-// A ring row's size: its JSON with every value quoted.
+// A ring row's size: the bytes of the JSON fields_to_json writes for it.
 inline size_t ring_row_bytes_(const Fields& row) {
-    size_t n = 2;
-    for (const auto& kv : row) n += kv.first.size() + kv.second.size() + 6;
-    return n;
+    return fields_to_json(row).size();
 }
 
 // Bounded, newest-first buffer behind query_syslog() and query_api(): at

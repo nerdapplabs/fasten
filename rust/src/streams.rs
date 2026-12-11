@@ -627,6 +627,18 @@ mod tests {
         assert_eq!(ns, [9, 8]);
     }
 
+    // The same row measures 46 bytes in every SDK: two fit in 92, not in 91.
+    #[test]
+    fn a_ring_row_measures_its_json_bytes() {
+        for (cap, kept) in [(92, 2), (91, 1)] {
+            let ring = Ring::new(RING_SIZE, cap);
+            for _ in 0..3 {
+                ring.push(serde_json::from_value(serde_json::json!({ "event": "a\nb\u{1}\u{e9}", "path": "/q?a=1&b=<x>" })).unwrap());
+            }
+            assert_eq!(ring.len(), kept, "cap {cap}");
+        }
+    }
+
     #[test]
     fn unsupported_scheme_is_refused_without_quoting_the_dsn() {
         let err = stream_store_from_dsn("mysql://user:secret@h/db", "syslog").err().unwrap().to_string();

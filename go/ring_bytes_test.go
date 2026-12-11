@@ -25,6 +25,22 @@ func TestRingKeepsTheNewestRowsWithin64MiB(t *testing.T) {
 	}
 }
 
+// The same row measures 46 bytes in every SDK: two fit in 92, not in 91.
+func TestRingRowMeasuresItsJSONBytes(t *testing.T) {
+	for _, c := range []struct {
+		cap  uint64
+		kept int
+	}{{92, 2}, {91, 1}} {
+		ring := newRingBuffer[SyslogRow](2000).withByteCap(c.cap, rowSize[SyslogRow])
+		for range 3 {
+			ring.Push(SyslogRow{"event": "a\nb\u0001\u00e9", "path": "/q?a=1&b=<x>"})
+		}
+		if got := ring.Len(); got != c.kept {
+			t.Fatalf("cap %d holds %d rows, want %d", c.cap, got, c.kept)
+		}
+	}
+}
+
 func TestRingByteCapReadsFastenRingMaxBytes(t *testing.T) {
 	t.Setenv("FASTEN_RING_MAX_BYTES", "100")
 	ring := NewTransport(2000).API

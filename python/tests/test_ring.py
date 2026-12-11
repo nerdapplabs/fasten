@@ -43,6 +43,15 @@ def test_byte_cap_reads_fasten_ring_max_bytes(monkeypatch):
     assert [r["n"] for r in rb.query()] == [9, 8]
 
 
+def test_a_row_measures_its_json_bytes():
+    # The same row measures 46 bytes in every SDK: two fit in 92, not in 91.
+    for cap, kept in ((92, 2), (91, 1)):
+        rb = RingBuffer(max_bytes=cap)
+        for _ in range(3):
+            rb.push({"event": "a\nb\u0001\u00e9", "path": "/q?a=1&b=<x>"})
+        assert len(rb) == kept, cap
+
+
 def test_query_limit():
     rb = RingBuffer(maxlen=100)
     for i in range(20):
