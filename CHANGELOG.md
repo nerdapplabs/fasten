@@ -1031,6 +1031,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - C++: `init()` logs `audit_chain_unavailable` (error) when no audit sink
   is set, or a sink from `set_audit_sink()` that is not a bundled store's,
   since those rows are not sealed.
+- C++: `Meta` has `declared_unused`, the catalog's flag, as in Python and
+  JS.
 
 ### Changed: Swift builds its rows and checks its catalog through fasten-core
 

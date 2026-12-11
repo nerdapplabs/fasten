@@ -190,6 +190,9 @@ struct Meta {
     // With pii_in_detail, only these detail keys are kept; their values
     // still go through the normal redactor.
     std::vector<std::string> detail_passthrough_keys;
+    // The catalog's declared_unused flag, held with the code as in the
+    // other SDKs.
+    bool        declared_unused = false;
 };
 
 struct Row {
@@ -655,6 +658,7 @@ inline std::string meta_to_codes_json_entry(const Meta& m)
     out += ",\"retention_class\":"  + json_str(fasten::to_string(m.retention_class));
     out += ",\"high_volume\":";     out += (m.high_volume   ? "true" : "false");
     out += ",\"pii_in_detail\":";   out += (m.pii_in_detail ? "true" : "false");
+    out += ",\"declared_unused\":"; out += (m.declared_unused ? "true" : "false");
     out += ",\"detail_passthrough_keys\":[";
     bool first = true;
     for (const auto& k : m.detail_passthrough_keys) {
@@ -696,6 +700,7 @@ inline Meta parse_meta_json(const std::string& json) {
         else if (k == "retention_class") m.retention_class = retention_from_str_(v);
         else if (k == "high_volume")     m.high_volume = v == "true";
         else if (k == "pii_in_detail")   m.pii_in_detail = v == "true";
+        else if (k == "declared_unused") m.declared_unused = v == "true";
         else if (k == "detail_passthrough_keys") {
             for (size_t i = 0; i < kv.second.size(); ++i) {
                 if (kv.second[i] != '"') continue;
