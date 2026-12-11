@@ -74,6 +74,15 @@ export function redactSettings(overrides) {
 	};
 }
 
+/**
+ * The byte cap for the sys and api rings, FASTEN_RING_MAX_BYTES in this
+ * isolate's process.env.
+ * @returns {number}
+ */
+export function ringMaxBytes() {
+	return native().ringMaxBytes(process.env);
+}
+
 let _unredactable = null;
 
 /**

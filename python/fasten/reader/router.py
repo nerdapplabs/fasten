@@ -17,21 +17,30 @@ Without auth, on a trusted network only:
 
     app.include_router(router(dependencies=[]), prefix="/api/v1/logs")
 
+A router mounted with ``dependencies=[]`` writes a ``reader_no_auth_exposed``
+warning to the sys stream and stderr the first time it serves a request on
+a non-loopback address (the ASGI ``server`` address), naming the address.
+
 The store and transport come from the default Engine at request time unless
 ``store=`` or ``transport=`` is passed. The router has no auth of its own.
 """
 from __future__ import annotations
 
 import dataclasses
+import ipaddress
+import json
 import os
+import sys
+import threading
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, Callable, Mapping, Optional
 
 from .. import audit_store as _active_audit_store
 from .. import persisted_streams as _active_persisted_streams
 from .. import redactor as _active_redactor
 from .. import search_enabled as _active_search_enabled
 from ..canonical_ts import canonical_now, canonical_ts
+from ..context import current_request_id
 
 # Imported at module level so FastAPI can resolve the string annotation
 # `request: Request`; otherwise it treats `request` as a query parameter.
@@ -42,6 +51,64 @@ except ImportError:  # pragma: no cover  fastapi missing; router() raises anyway
 from .. import transport as _active_transport
 
 _UNSET: Any = object()
+
+
+def _served_on(scope: Mapping[str, Any]) -> tuple[str, bool]:
+    """The address an ASGI request was served on (``scope["server"]``) and
+    whether it is not loopback. ASGI servers give the socket's address; a
+    host name (a test client's placeholder), a Unix socket or no address is
+    not judged."""
+    server = scope.get("server")
+    if not server or len(server) < 2 or server[1] is None:
+        return "", False
+    host, port = str(server[0]), server[1]
+    addr = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return addr, False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return addr, not ip.is_loopback
+
+
+def _warn_no_auth_exposed(transport_of: Callable[[], Any]) -> Any:
+    """A dependency that writes reader_no_auth_exposed once, on the first
+    request a router mounted with ``dependencies=[]`` serves on a
+    non-loopback address. The line goes through the router's transport, or
+    straight to stderr when there is none."""
+    lock = threading.Lock()
+    warned = False
+
+    def check(request: Request) -> None:
+        nonlocal warned
+        if warned:
+            return
+        addr, exposed = _served_on(request.scope)
+        if not exposed:
+            return
+        with lock:
+            if warned:
+                return
+            t = transport_of()
+            payload: dict[str, Any] = {
+                "level": "warn",
+                "event": "reader_no_auth_exposed",
+                "request_id": current_request_id(),
+                "service_id": getattr(t, "_service_id", "") or None,
+                "timestamp": canonical_now(),
+                "addr": addr,
+                "reason": "the router was mounted with dependencies=[] and serves a non-loopback "
+                          "address; any caller that reaches it reads the audit trail",
+            }
+            if t is not None:
+                t.write_drainer_syslog(payload)
+            else:
+                sys.stderr.write(json.dumps({"shape": "sys", **payload}, default=str) + "\n")
+                sys.stderr.flush()
+            warned = True
+
+    return check
 
 
 def router(
@@ -82,7 +149,7 @@ def router(
             reader can't ship without tenant enforcement.
     """
     try:
-        from fastapi import APIRouter, HTTPException, Query
+        from fastapi import APIRouter, Depends, HTTPException, Query
     except ImportError as e:
         raise RuntimeError(
             "fasten.reader.router() requires fastapi; install fasten-sdk[fastapi]"
@@ -114,7 +181,10 @@ def router(
             "single-tenant deployment."
         )
 
-    r = APIRouter(dependencies=dependencies or [])
+    def _transport() -> Any:
+        return transport if transport is not None else _active_transport()
+
+    r = APIRouter(dependencies=list(dependencies) or [Depends(_warn_no_auth_exposed(_transport))])
 
     def _resolve_tenant(request: "Request") -> Optional[str]:
         """Return the tenant scope for this request, or raise 401 when a
@@ -162,9 +232,6 @@ def router(
             "check": check, "error_type": type(e).__name__,
         })
         return f"{check} check failed; see the service log"
-
-    def _transport() -> Any:
-        return transport if transport is not None else _active_transport()
 
     def _search_on() -> bool:
         return search_enabled if search_enabled is not None else _active_search_enabled()

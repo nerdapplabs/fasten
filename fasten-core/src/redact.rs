@@ -535,13 +535,32 @@ pub const ENVELOPE_EVENT_TRUNCATED: &str = "<truncated>";
 /// [`MAX_DETAIL_BYTES_DEFAULT`], so there is always a cap and a bad value
 /// never fails a redaction.
 pub fn max_detail_bytes_from(raw: Option<&OsStr>) -> u64 {
+    size_from(raw).unwrap_or(MAX_DETAIL_BYTES_DEFAULT)
+}
+
+fn size_from(raw: Option<&OsStr>) -> Option<u64> {
     raw.and_then(OsStr::to_str)
         .map(str::trim)
         .map(|s| s.strip_prefix('+').unwrap_or(s))
         .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|&n| n > 0)
-        .unwrap_or(MAX_DETAIL_BYTES_DEFAULT)
+}
+
+/// The byte cap on an SDK's in-memory sys or api ring when
+/// `FASTEN_RING_MAX_BYTES` is unset or not a size.
+pub const RING_MAX_BYTES_DEFAULT: u64 = 64 * 1024 * 1024;
+
+/// `FASTEN_RING_MAX_BYTES` read from `raw` as [`max_detail_bytes_from`]
+/// reads its variable, with [`RING_MAX_BYTES_DEFAULT`] for anything else.
+pub fn ring_max_bytes_from(raw: Option<&OsStr>) -> u64 {
+    size_from(raw).unwrap_or(RING_MAX_BYTES_DEFAULT)
+}
+
+/// `FASTEN_RING_MAX_BYTES` from the environment, as
+/// [`ring_max_bytes_from`] reads it.
+pub fn ring_max_bytes_from_env() -> u64 {
+    ring_max_bytes_from(std::env::var_os("FASTEN_RING_MAX_BYTES").as_deref())
 }
 
 /// `FASTEN_MAX_DETAIL_BYTES` from the environment, as
@@ -1188,6 +1207,16 @@ mod option_tests {
             assert_eq!(read(raw), want, "{raw:?}");
         }
         assert_eq!(max_detail_bytes_from(None), MAX_DETAIL_BYTES_DEFAULT);
+    }
+
+    #[test]
+    fn ring_max_bytes_parsing() {
+        let read = |s: &str| ring_max_bytes_from(Some(OsStr::new(s)));
+        assert_eq!(RING_MAX_BYTES_DEFAULT, 64 << 20);
+        for (raw, want) in [(" +1048576\n", 1 << 20), ("1", 1), ("0", RING_MAX_BYTES_DEFAULT), ("64MiB", RING_MAX_BYTES_DEFAULT)] {
+            assert_eq!(read(raw), want, "{raw:?}");
+        }
+        assert_eq!(ring_max_bytes_from(None), RING_MAX_BYTES_DEFAULT);
     }
 
     #[cfg(unix)]

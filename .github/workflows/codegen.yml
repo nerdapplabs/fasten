@@ -3,44 +3,42 @@ name: Spec codegen
 # The generated blocks in the SDKs, the hand-written redaction key lists and
 # fasten-core's replacement token must match spec/row-schema.json, and the C
 # ABI error codes in Python, the C header, JS and C++ must match
-# fasten-core/src/error.rs (spec/codegen.py --check).
+# fasten-core/src/error.rs (spec/codegen.py --check). SDK source must not
+# repeat redaction, catalog or queue logic fasten-core implements
+# (spec/test_codegen.py).
 on:
   push:
     branches: [main, dev]
     paths:
       - 'spec/**'
-      - 'python/fasten/codes.py'
-      - 'go/fasten.go'
-      - 'js/src/index.js'
-      - 'rust/src/lib.rs'
-      - 'cpp/include/fasten.hpp'
-      - 'python/fasten/core_ffi.py'
+      - 'python/fasten/**'
+      - 'go/**.go'
+      - 'js/src/**'
+      - 'js/native/src/**'
+      - 'rust/src/**'
+      - 'cpp/include/**'
+      - 'swift/Sources/**'
       - 'fasten-core/src/error.rs'
       - 'fasten-core/include/fasten_core.h'
       - 'java/src/main/java/sh/fasten/Fasten.java'
       - 'fasten-core/src/redact.rs'
       - 'fasten-core/src/store/schema.rs'
-      - 'swift/Sources/Fasten/Redactor.swift'
-      - 'swift/Sources/Fasten/Engine.swift'
-      - 'swift/Sources/Fasten/Fasten.swift'
       - '.github/workflows/codegen.yml'
   pull_request:
     paths:
       - 'spec/**'
-      - 'python/fasten/codes.py'
-      - 'go/fasten.go'
-      - 'js/src/index.js'
-      - 'rust/src/lib.rs'
-      - 'cpp/include/fasten.hpp'
-      - 'python/fasten/core_ffi.py'
+      - 'python/fasten/**'
+      - 'go/**.go'
+      - 'js/src/**'
+      - 'js/native/src/**'
+      - 'rust/src/**'
+      - 'cpp/include/**'
+      - 'swift/Sources/**'
       - 'fasten-core/src/error.rs'
       - 'fasten-core/include/fasten_core.h'
       - 'java/src/main/java/sh/fasten/Fasten.java'
       - 'fasten-core/src/redact.rs'
       - 'fasten-core/src/store/schema.rs'
-      - 'swift/Sources/Fasten/Redactor.swift'
-      - 'swift/Sources/Fasten/Engine.swift'
-      - 'swift/Sources/Fasten/Fasten.swift'
       - '.github/workflows/codegen.yml'
 
 permissions:

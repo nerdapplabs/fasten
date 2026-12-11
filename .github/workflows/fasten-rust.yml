@@ -44,6 +44,19 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
+      # Made TLS-only by fasten-core/tests/pg_tls_setup.sh for
+      # fasten-core/tests/store_tls.rs.
+      postgres-tls:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: fasten
+          POSTGRES_PASSWORD: fasten
+          POSTGRES_DB: fasten_test
+        options: >-
+          --health-cmd "pg_isready -U fasten -d fasten_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
 
     defaults:
       run:
@@ -88,10 +101,16 @@ jobs:
         # FASTEN_REQUIRE_POSTGRES makes them fail instead.
         env:
           FASTEN_TEST_POSTGRES_DSN: postgres://fasten:fasten@postgres:5432/fasten_test?sslmode=disable
+          FASTEN_TEST_POSTGRES_TLS_DSN: postgres://fasten:fasten@postgres-tls:5432/fasten_test
           FASTEN_REQUIRE_POSTGRES: "1"
+          PGUSER: fasten
+          PGPASSWORD: fasten
+          PGDATABASE: fasten_test
         run: |
           apt-get update -qq
-          apt-get install -y -qq pkg-config libssl-dev
+          apt-get install -y -qq pkg-config libssl-dev openssl postgresql-client
+          sh tests/pg_tls_setup.sh postgres-tls "$RUNNER_TEMP/pgtls"
+          export SSL_CERT_FILE="$RUNNER_TEMP/pgtls/roots.pem"
           cargo test --all-features --locked --quiet
 
       # The lints fasten-core declares in src/lib.rs, enforced for library code.

@@ -23,6 +23,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - fasten-core: `fasten_redact_opts_marked` reports which marker, if any,
   the output is, and `fasten_redact_marker` returns the unredactable marker
   and the `"<truncated>"` envelope event.
+- fasten-core: `fasten_ring_max_bytes` returns the byte cap for an SDK's
+  sys and api rings, `FASTEN_RING_MAX_BYTES` read as
+  `FASTEN_MAX_DETAIL_BYTES` is, else 64 MiB.
 - fasten-core: a `_buf` call whose buffer is too small cuts its output, or
   its error message, at the end of a whole UTF-8 character.
 
@@ -102,6 +105,13 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ### Changed: the Rust SDK runs on fasten-core's redaction, catalog and queues
 
+- Rust: the sys and api rings drop their oldest rows while they hold more
+  than `FASTEN_RING_MAX_BYTES` of row JSON (64 MiB unset), as well as past
+  2000 rows.
+- Rust: `Request` carries `local_addr` (`with_local_addr`). A reader built
+  with `Auth::None` writes a `reader_no_auth_exposed` warning to the sys
+  stream and stderr the first time it serves a request whose `local_addr`
+  is not loopback.
 - Rust: `close()` returns false when a row is dead-lettered while it runs,
   by its queue or one a re-init still retires, as for a row lost at stop.
 - Rust: a `detail` over `FASTEN_MAX_DETAIL_BYTES` (64 KiB by default)
@@ -205,6 +215,12 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ### Changed: JS redaction, catalog and audit queue run in fasten-core
 
+- JS: the sys and api rings drop their oldest rows while they hold more
+  than `FASTEN_RING_MAX_BYTES` of row JSON (64 MiB unset), as well as past
+  2000 rows.
+- JS: a reader built with `auth: "none"` writes a `reader_no_auth_exposed`
+  warning to the sys stream and stderr the first time it serves a request
+  on a non-loopback address.
 - JS: `close()` resolves false when a row is dead-lettered while it runs,
   as for a row lost at stop.
 - JS: a failed store insert in queue mode writes `fasten: audit row <id>
@@ -256,6 +272,12 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ### Changed: Go redaction, catalog and queue run in fasten-core
 
+- Go: the sys and api rings drop their oldest rows while they hold more
+  than `FASTEN_RING_MAX_BYTES` of row JSON (64 MiB unset), as well as past
+  their row count.
+- Go: a reader built `WithoutAuth()` writes a `reader_no_auth_exposed`
+  warning to the sys stream and stderr the first time it serves a request
+  on a non-loopback address.
 - Go: `Close` returns false when a queue a re-init still retires
   dead-letters a row while it runs.
 - Go: `Register`, `Load` and `Reload` hand codes to fasten-core, which
@@ -322,6 +344,12 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ### Changed: Python's redaction, code catalog and audit queue run in fasten-core
 
+- Python: the sys and api rings drop their oldest rows while they hold
+  more than `FASTEN_RING_MAX_BYTES` of row JSON (64 MiB unset), as well as
+  past 2000 rows. `RingBuffer` takes `max_bytes`.
+- Python: a router mounted with `dependencies=[]` writes a
+  `reader_no_auth_exposed` warning to the sys stream and stderr the first
+  time it serves a request on a non-loopback address.
 - Python: `FASTEN_REDACT_KEYS`, `FASTEN_REDACT_REPLACEMENT`,
   `FASTEN_REDACT_NUMBERS` and `FASTEN_MAX_DETAIL_BYTES` are read by
   fasten-core. A `Redactor` built without `extra_keys`, `replacement` or
@@ -376,9 +404,12 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   through fasten), one JSON object per call without a newline. Without it,
   lines go to stdout as before. If the function throws (or panics, in Go
   and Rust, or returns a promise that rejects, in JS), only that line is
-  lost; the row is still stored. Except in Go, the function must not emit
-  audit rows: a sealed line is written on the background writer, and once
-  the queue is full an emit there would wait for that same writer.
+  lost; the row is still stored. In Rust and Swift the function must not
+  emit audit rows: a sealed line is written on a background writer, and
+  once the queue is full an emit there waits for that same writer. Go
+  writes a row's sealed line once its insert is settled, so its function
+  may emit; in Python an emit from it on the queue's thread while the queue
+  is full is stored inline.
 - Python `fasten.init(output=...)`, Go `Config.Output`, JS
   `init({ output })`, Rust `Config::output`, C++ `Config::output`, Swift
   `Fasten.configure(output:)`. SDK self-reports stay on stderr, except in
@@ -913,6 +944,13 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ### Changed: C++ drains, redacts and keeps its catalog through fasten-core
 
+- C++: the sys and api rings behind `query_syslog()` and `query_api()`
+  drop their oldest rows while they hold more than `FASTEN_RING_MAX_BYTES`
+  of row JSON (64 MiB unset), read at each `init()`, as well as past 2000
+  rows.
+- C++: routes mounted with `simplehttp::no_auth()` write a
+  `reader_no_auth_exposed` warning to the sys stream and stderr the first
+  time they serve a request on a non-loopback address.
 - C++: `shutdown()` returns false when a row is dead-lettered while it
   runs, as for a row lost at stop.
 - C++: an audit sink that throws in queue mode has its message written to

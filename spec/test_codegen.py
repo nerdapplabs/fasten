@@ -1,10 +1,12 @@
 """The hand-written list checks in codegen.py: a list that is wrong must not
-pass. Covers the redaction key lists and the C ABI error codes.
+pass. Covers the redaction key lists, the C ABI error codes and the
+fasten-core logic SDK source must not repeat.
 
 Run: python3 -m unittest spec/test_codegen.py
 """
 from __future__ import annotations
 
+import collections
 import pathlib
 import sys
 import tempfile
@@ -311,6 +313,208 @@ class RepoErrorCodes(unittest.TestCase):
             with mock.patch.object(codegen, "ROOT", root), \
                     mock.patch.object(codegen, "ERROR_CODE_COPIES", []):
                 self.assertEqual(codegen.check_error_codes(), 1)
+
+
+# (file, literal, how many times it occurs there, why the SDK keeps it).
+LOGIC_ALLOWLIST = [
+    ("python/fasten/engine.py", "audit_sync_fallback_failed", 1,
+     "inline store with no queue: no core queue exists to report it (spec V-9, V-12)"),
+    ("go/engine.go", "audit_sync_fallback_failed", 1,
+     "storeFailed, an inline store outside any queue: no core queue exists to report it"),
+    ("js/src/index.js", "audit_sync_fallback_failed", 1,
+     "inline store when no queue takes the row: no core queue exists to report it"),
+    ("swift/Sources/Fasten/Engine.swift", "audit_sync_fallback_failed", 1,
+     "storeInline after the queue closed: no core queue exists to report it"),
+    ("cpp/include/fasten.hpp", "audit_sync_fallback_failed", 2,
+     "queue mode with no queue: no core queue exists to report it"),
+    ("rust/src/engine.rs", "audit_sync_fallback_failed", 1,
+     "store_unqueued: no core queue exists to report it"),
+    ("go/engine.go", "audit_drain_abandoned", 1,
+     "storeRefused: a row no queue took, with no core queue to report it"),
+    ("go/engine.go", "audit_drain_stored_inline", 1,
+     "storeRefused: a row no queue took, with no core queue to report it"),
+    ("python/fasten/engine.py", "audit_drain_fork_during_insert", 1,
+     "fork handling exists only in the host; fasten-core has no fork hook"),
+    ("python/fasten/engine.py", "audit_drain_reinstall_failed", 1,
+     "reopening the queue after fork failed: no core queue exists in the child"),
+    ("python/fasten/redact.py", "_redact_failed", 1,
+     "_NO_CORE_MARKER: the marker when libfasten_core cannot be loaded"),
+    ("python/fasten/redact.py", "<unredactable>", 1,
+     "_NO_CORE_MARKER: the marker when libfasten_core cannot be loaded"),
+    ("cpp/include/fasten.hpp", "_truncated", 2,
+     "is_core_marker_/field_json_value_: Fields hold strings, so core's marker is typed back"),
+    ("cpp/include/fasten.hpp", "_truncated_bytes", 2,
+     "is_core_marker_/field_json_value_: Fields hold strings, so core's marker is typed back"),
+    ("cpp/include/fasten.hpp", "_redact_failed", 2,
+     "is_core_marker_/field_json_value_: Fields hold strings, so core's marker is typed back"),
+    ("python/fasten/codes.py", "retention_class: RetentionClass = RetentionClass.MEDIUM", 1,
+     "public Meta dataclass default; core applies the catalog rules on register"),
+    ("swift/Sources/Fasten/Codes.swift", "retentionClass: RetentionClass = .medium", 1,
+     "public Meta init default; core applies the catalog rules on register"),
+    ("cpp/include/fasten.hpp", "retention_class = Retention::Medium", 1,
+     "public Meta struct default; core applies the catalog rules on register"),
+    ("cpp/include/fasten.hpp", "retention_class = Retention::Long", 1,
+     "declares fasten's own audit_row_redacted code, which core registers"),
+    ("rust/src/lib.rs", "duplicate code", 1,
+     "Error::DuplicateCode display text for core's refusal"),
+    ("python/fasten/shim/stdlib.py", "_truncated", 1,
+     "_keep_envelope: a caller's own redactor runs in Python, where core's envelope "
+     "option cannot reach it, so its marker gets the sys envelope here"),
+    ("python/fasten/shim/stdlib.py", "_redact_failed", 1,
+     "_keep_envelope: a caller's own redactor runs in Python, where core's envelope "
+     "option cannot reach it, so its marker gets the sys envelope here"),
+    ("js/src/audit_queue.js", "audit_drain_dead_letter", 1,
+     "_event counts core's dead-letter events for close()'s result"),
+    ("swift/Sources/Fasten/QueueDrainer.swift", "audit_drain_dead_letter", 1,
+     "handle counts core's dead-letter events for close's result"),
+    ("swift/Sources/Fasten/Engine.swift", "audit_drain_install_incomplete", 1,
+     "retire: a re-init that drops the queue has no replacing core queue to report it"),
+    ("cpp/include/fasten.hpp", "audit_drain_dead_letter", 1,
+     "the pump counts core's dead-letter events for dead_lettered()"),
+    ("cpp/include/fasten.hpp", "audit_queue_events_dropped", 1,
+     "stored_items_dropped_ reads core's event to count the stored rows it dropped"),
+    ("cpp/include/fasten.hpp", "<unredactable>", 1,
+     "warn_sink_failure_: stderr text when core's redacted error is not text"),
+    ("rust/src/engine.rs", "audit_drain_lost_at_stop", 1,
+     "queue_sys_line reads core's event to tell the caller a row is lost"),
+    ("rust/src/engine.rs", "audit_drain_dead_letter", 1,
+     "queue_sys_line reads core's event to tell the caller a row is lost"),
+]
+
+
+class SdkLogicInCore(unittest.TestCase):
+    """SDK source holds no redaction, catalog or queue logic fasten-core
+    implements, past LOGIC_ALLOWLIST."""
+
+    def test_no_core_logic_in_sdk_source(self) -> None:
+        self.assertEqual(allowlist_violations(codegen.logic_findings()), [],
+                         "SDK source repeats fasten-core logic; move it to fasten-core "
+                         "or allowlist it with the reason")
+
+    def test_allowlist_has_no_duplicates(self) -> None:
+        keys = [(f, lit) for f, lit, _, _ in LOGIC_ALLOWLIST]
+        self.assertEqual(len(keys), len(set(keys)))
+
+    def test_another_occurrence_in_an_allowlisted_file_fails(self) -> None:
+        found = codegen.logic_findings()
+        f, lit, _, _ = LOGIC_ALLOWLIST[0]
+        self.assertNotEqual(allowlist_violations(found + [(f, 1, "planted", lit)]), [])
+
+    def test_planted_core_logic_fails_the_check(self) -> None:
+        tree = codegen.logic_findings()
+        for path, text in [
+            ("go/redact.go", 'var jwt = regexp.MustCompile(`eyJ[A-Za-z0-9_\\-]+`)\n'),
+            ("python/fasten/redact.py", 'AWS = re.compile(r"ASIA[A-Z0-9]{16}")\n'),
+            ("js/src/redact.js", 'const AWS = /AKIA[A-Z0-9]{16}/;\n'),
+            ("rust/src/redact.rs", 'const PEM: &str = r"-----BEGIN (?:RSA |EC |)PRIVATE";\n'),
+            ("swift/Sources/Fasten/Redact.swift", 'let r = "***JWT***"\n'),
+            ("cpp/include/fasten.hpp", "inline bool luhn_ok(const std::string& d) { return true; }\n"),
+            ("go/card.go", "func cardPrefix(d string) bool { return true }\n"),
+            ("js/src/keys.js", 'const KEY = /api[_-]?key/i;\n'),
+            ("python/fasten/auth.py", 'BEARER = re.compile(r"Bearer[ \\t]+(\\S{16,})")\n'),
+            ("go/tokens.go", 'var gh = regexp.MustCompile(`(?:ghp|gho)_[A-Za-z0-9]{36}`)\n'),
+            ("rust/src/keys.rs", 'const S: &str = r"sk_live_[A-Za-z0-9]{24,}";\n'),
+            ("js/src/slack.js", 'const SLACK = /xox[abposr]-[A-Za-z0-9-]{10,}/;\n'),
+            ("go/ring.go", 'v := os.Getenv("FASTEN_RING_MAX_BYTES")\n'),
+            ("python/fasten/ring.py", 'v = os.environ.get("FASTEN_RING_MAX_BYTES")\n'),
+            ("cpp/include/detail.hpp", 'auto v = std::getenv("FASTEN_MAX_DETAIL_BYTES");\n'),
+            ("go/aws.go", 'var aws = regexp.MustCompile(`\\bAKIA[0-9A-Z]{16}\\b`)\n'),
+            ("js/src/openai.js", 'const OPENAI = /\\bsk-[A-Za-z0-9_-]{32,}/;\n'),
+            ("python/fasten/gh.py", 'GH = re.compile(r"\\bghp_[A-Za-z0-9]{36}")\n'),
+            ("python/fasten/card.py", "def _luhn(d):\n    return True\n"),
+            ("go/luhn.go", "func is_luhn_valid(d string) bool { return true }\n"),
+            ("js/src/card.js", "function isLuhnValid(d) { return true; }\n"),
+        ]:
+            with self.subTest(path=path), tempfile.TemporaryDirectory() as d:
+                root = pathlib.Path(d)
+                (root / path).parent.mkdir(parents=True)
+                (root / path).write_text(text)
+                planted = codegen.logic_findings(root)
+                self.assertEqual([f for f, _, _, _ in planted], [path])
+                self.assertEqual(len(allowlist_violations(tree + planted)), 1)
+
+
+def allowlist_violations(found: list[tuple[str, int, str, str]]) -> list[str]:
+    """Findings past LOGIC_ALLOWLIST, and entries that occur another number
+    of times than they list."""
+    allowed = {(f, lit): n for f, lit, n, _ in LOGIC_ALLOWLIST}
+    seen = collections.Counter((f, lit) for f, _, _, lit in found)
+    out = [f"{f}:{line}: {rule}: {lit!r}" for f, line, rule, lit in found if (f, lit) not in allowed]
+    out += [f"{f}: {lit!r} occurs {seen[(f, lit)]} times, allowlisted {n}"
+            for (f, lit), n in allowed.items() if seen[(f, lit)] != n]
+    return out
+
+
+class StripSource(unittest.TestCase):
+    """What the logic rules see of a source file."""
+
+    def rules(self, text: str, lang: str) -> list[str]:
+        code = codegen.strip_source(text, lang)
+        return [m.groupdict().get("lit") or m.group(0)
+                for _, rx in codegen.LOGIC_RULES for m in rx.finditer(code)]
+
+    def test_comments_do_not_count(self) -> None:
+        for lang, text in [
+            ("go", '// "audit_drain_failed"\n/* os.Getenv("FASTEN_REDACT_KEYS") */\nx := 1'),
+            ("js", "// audit_queue_full\n/** forced to SHORT */\nconst x = 1;"),
+            ("rs", "/// duplicate code\n/* /* nested */ _redact_failed */ let x = 1;"),
+            ("swift", "/// `_truncated`\n/* /* a */ audit_drain_failed */ let x = 1"),
+            ("hpp", "// env FASTEN_REDACT_KEYS\nint x = 1; /* audit_drain_failed */"),
+        ]:
+            with self.subTest(lang=lang):
+                self.assertEqual(self.rules(text, lang), [])
+
+    def test_python_comments_and_docstrings_do_not_count(self) -> None:
+        text = 'def f():\n    """Emits audit_drain_failed."""\n    return 1  # forced to\n'
+        self.assertEqual(self.rules(text, "py"), [])
+
+    def test_strings_count(self) -> None:
+        self.assertEqual(self.rules('x = "a // b"; y = "audit_drain_failed"', "go"),
+                         ["audit_drain_failed"])
+        self.assertEqual(self.rules("let s = r#\"_truncated\"#; let c = '\"';", "rs"),
+                         ["_truncated"])
+        self.assertEqual(self.rules('f(R"(duplicate code)");', "hpp"), ["duplicate code"])
+
+    def test_env_reads_count(self) -> None:
+        for lang, text in [
+            ("py", 'v = os.environ.get("FASTEN_REDACT_KEYS")\n'),
+            ("go", 'v, ok := os.LookupEnv("FASTEN_MAX_DETAIL_BYTES")'),
+            ("js", "const v = process.env.FASTEN_REDACT_REPLACEMENT;"),
+            ("swift", 'let v = ProcessInfo.processInfo.environment["FASTEN_REDACT_KEYS"]'),
+            ("hpp", 'auto v = std::getenv("FASTEN_REDACT_NUMBERS");'),
+            ("rs", 'let v = std::env::var("FASTEN_MAX_DETAIL_BYTES");'),
+        ]:
+            with self.subTest(lang=lang):
+                self.assertEqual(len(self.rules(text, lang)), 1)
+
+    def test_rust_test_modules_do_not_count(self) -> None:
+        text = ('fn a() {}\n#[cfg(test)]\nmod tests {\n    fn b() { let _ = "}"; '
+                'c("audit_drain_failed"); }\n}\nfn d() { e("audit_queue_full"); }\n')
+        self.assertEqual(self.rules(text, "rs"), ["audit_queue_full"])
+
+    def test_generated_blocks_do_not_count(self) -> None:
+        text = (f"// {codegen.MARK_B} x\nconst A = \"duplicate code\";\n"
+                f"// {codegen.MARK_E}\nconst B = 1;\n")
+        self.assertEqual(self.rules(text, "js"), [])
+
+    def test_envelope_copy(self) -> None:
+        sys_list = '["timestamp", "level", "event", "service_id", "node_id", "request_id", "logger"]'
+        self.assertEqual(len(self.rules(f"x = {sys_list}\n", "py")), 1)
+        self.assertTrue(codegen._envelope_copy(sys_list))
+        self.assertFalse(codegen._envelope_copy('"request_id", "timestamp", "level", "service_id"'))
+        self.assertFalse(codegen._envelope_copy('"timestamp", "level", "logger"'))
+
+    def test_retention_default(self) -> None:
+        for lang, text, hits in [
+            ("py", "    retention_class: RetentionClass = RetentionClass.MEDIUM\n", 1),
+            ("py", 'c = m.get("retention_class", "medium")\n', 1),
+            ("js", 'const c = opts.retentionClass ?? "long";', 1),
+            ("py", "Meta(retention_class=RetentionClass.LONG)\n", 0),
+            ("rs", "let m = Meta { retention_class: RetentionClass::Long };", 0),
+        ]:
+            with self.subTest(text=text):
+                got = [r for r in self.rules(text, lang) if "etention" in r]
+                self.assertEqual(len(got), hits)
 
 
 class StoreSchema(unittest.TestCase):

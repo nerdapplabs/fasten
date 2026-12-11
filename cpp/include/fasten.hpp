@@ -61,6 +61,7 @@ extern "C" {
         const char* overrides_json, char** out_options_json, char** out_err);
     int32_t fasten_redact_marker(
         const char* kind, char** out_json, char** out_err);
+    uint64_t fasten_ring_max_bytes(void);
     int32_t fasten_register_codes_ex(
         const char* domain, const char* codes_json, const char* source,
         char** out_result_json, char** out_err);
@@ -168,8 +169,7 @@ constexpr const char* kRedactReplacement = "***";
 
 constexpr const char* kAuditRowRedacted = "AUDIT_ROW_REDACTED";
 
-// fasten-core's default size cap on a detail or log line. At 64 KiB, 2000
-// ring slots stay under 128 MiB.
+// fasten-core's default size cap on a detail or log line.
 constexpr uint64_t kMaxDetailBytesDefault = 64 * 1024;
 
 using Fields = std::unordered_map<std::string, std::string>;
@@ -707,21 +707,39 @@ inline Meta parse_meta_json(const std::string& json) {
     return m;
 }
 
-// Bounded, newest-first buffer behind query_syslog() and query_api().
+// A ring row's size: the bytes of the JSON fields_to_json writes for it.
+inline size_t ring_row_bytes_(const Fields& row) {
+    return fields_to_json(row).size();
+}
+
+// Bounded, newest-first buffer behind query_syslog() and query_api(): at
+// most max rows, and at most max_bytes of their JSON (FASTEN_RING_MAX_BYTES,
+// 64 MiB unset). The oldest go first.
 struct RingBuffer {
     size_t             max_;
+    uint64_t           max_bytes_;
+    uint64_t           bytes_ = 0;
     std::deque<Fields> buf_;
+    std::deque<size_t> sizes_;
     mutable std::mutex mu_;
 
-    explicit RingBuffer(size_t max = 2000) : max_(max) {}
+    explicit RingBuffer(size_t max = 2000, uint64_t max_bytes = fasten_ring_max_bytes())
+        : max_(max), max_bytes_(max_bytes) {}
 
     RingBuffer(const RingBuffer&) = delete;
     RingBuffer& operator=(const RingBuffer&) = delete;
 
     void push(Fields row) {
+        const size_t n = ring_row_bytes_(row);
         std::lock_guard<std::mutex> lk(mu_);
         buf_.push_front(std::move(row));
-        while (buf_.size() > max_) buf_.pop_back();
+        sizes_.push_front(n);
+        bytes_ += n;
+        while (!buf_.empty() && (buf_.size() > max_ || bytes_ > max_bytes_)) {
+            buf_.pop_back();
+            bytes_ -= sizes_.back();
+            sizes_.pop_back();
+        }
     }
 
     std::vector<Fields> query(
@@ -764,6 +782,19 @@ struct RingBuffer {
     void clear() {
         std::lock_guard<std::mutex> lk(mu_);
         buf_.clear();
+        sizes_.clear();
+        bytes_ = 0;
+    }
+
+    // Sets the byte cap and drops the oldest rows past it.
+    void set_max_bytes(uint64_t max_bytes) {
+        std::lock_guard<std::mutex> lk(mu_);
+        max_bytes_ = max_bytes;
+        while (!buf_.empty() && bytes_ > max_bytes_) {
+            buf_.pop_back();
+            bytes_ -= sizes_.back();
+            sizes_.pop_back();
+        }
     }
 };
 
@@ -2103,6 +2134,8 @@ inline void init(Config cfg = {}) {
         g.output           = cfg.output;
     }
     g.boot_over = false;
+    g.syslog_ring.set_max_bytes(fasten_ring_max_bytes());
+    g.api_ring.set_max_bytes(fasten_ring_max_bytes());
     install_drainer_(cfg);
     log_chain_unavailable_();
 }

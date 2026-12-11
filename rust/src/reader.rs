@@ -28,6 +28,7 @@
 //! The reader returns raw audit rows, so it is built only with an explicit
 //! auth choice.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
@@ -57,6 +58,10 @@ pub struct Request {
     /// The raw query string, without the `?`.
     pub query: String,
     pub headers: Vec<(String, String)>,
+    /// The address the request came in on: the connection's local address.
+    /// A reader built with [`Auth::None`] warns on the first request it
+    /// serves on a non-loopback one.
+    pub local_addr: Option<std::net::SocketAddr>,
 }
 
 /// Headers whose values `Request`'s `Debug` leaves out.
@@ -83,6 +88,7 @@ impl std::fmt::Debug for Request {
             .field("path", &self.path)
             .field("query", &self.query)
             .field("headers", &Headers(&self.headers))
+            .field("local_addr", &self.local_addr)
             .finish()
     }
 }
@@ -91,7 +97,18 @@ impl Request {
     /// A request for `target`, the path and query as sent (`/audit?limit=5`).
     pub fn new(method: &str, target: &str) -> Self {
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
-        Self { method: method.to_string(), path: path.to_string(), query: query.to_string(), headers: Vec::new() }
+        Self {
+            method: method.to_string(),
+            path: path.to_string(),
+            query: query.to_string(),
+            headers: Vec::new(),
+            local_addr: None,
+        }
+    }
+
+    pub fn with_local_addr(mut self, addr: std::net::SocketAddr) -> Self {
+        self.local_addr = Some(addr);
+        self
     }
 
     pub fn with_header(mut self, name: &str, value: &str) -> Self {
@@ -302,6 +319,7 @@ impl ReaderBuilder {
             search_enabled: self.search_enabled,
             node_id: self.node_id,
             prefix: self.prefix,
+            no_auth_warned: AtomicBool::new(false),
         })
     }
 }
@@ -317,6 +335,7 @@ pub struct Reader {
     search_enabled: Option<bool>,
     node_id: Option<String>,
     prefix: String,
+    no_auth_warned: AtomicBool,
 }
 
 #[derive(Debug)]
@@ -801,6 +820,7 @@ impl Reader {
     }
 
     fn answer(&self, route: Route, path: &str, req: &Request) -> Response {
+        self.warn_no_auth_exposed(req);
         if !self.authorised(req) {
             return Response::detail(401, "unauthenticated");
         }
@@ -839,6 +859,22 @@ impl Reader {
                 Response::detail(e.status, &e.detail)
             }
         }
+    }
+
+    /// Writes reader_no_auth_exposed once, on the first request a reader
+    /// built with `Auth::None` serves on a non-loopback address.
+    fn warn_no_auth_exposed(&self, req: &Request) {
+        let Some(addr) = req.local_addr else { return };
+        if !matches!(self.auth, Auth::None) || addr.ip().to_canonical().is_loopback() {
+            return;
+        }
+        if self.no_auth_warned.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        self.engine.sys_event("warn", "reader_no_auth_exposed", json!({
+            "addr": addr.to_string(),
+            "reason": "the reader was built with Auth::None and serves a non-loopback address; any caller that reaches it reads the audit trail",
+        }));
     }
 
     fn context(&self) -> Ctx<'_> {

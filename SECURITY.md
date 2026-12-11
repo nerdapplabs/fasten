@@ -134,6 +134,20 @@ in the issue tracker; report anything else privately, as described above.
 
 Re-run after adding any dependency: `pip-audit`, `govulncheck ./...`, `npm audit`.
 
+## Denial of service: memory caps
+
+These bound the memory fasten itself holds. They do not make a service that
+embeds fasten safe from denial of service.
+
+| Cap | Default | Override |
+|-----|---------|----------|
+| A `detail` or log line, past which it is replaced by the truncation marker | 64 KiB | `FASTEN_MAX_DETAIL_BYTES` |
+| Each in-memory sys and api ring (Python, Go, JS, Rust, C++), oldest rows dropped first | 2000 rows and 64 MiB of row JSON | `FASTEN_RING_MAX_BYTES` (bytes) |
+| The audit queue, rows queued or being retried | 100 (Swift 500) | `queue_capacity` (Python, C++, Rust), `QueueCapacity` (Go), `queueCapacity` (JS, Swift) |
+| Writes waiting on one api or sys store (JS, Rust), past which a row is not stored and the stream reads as degraded | 10,000 | none |
+
+Both variables take a whole number of bytes; anything else gives the default.
+
 ## Scope
 
 In scope:
@@ -144,6 +158,6 @@ In scope:
 - Supply chain: dependency confusion, typosquatting, compromised build artifacts
 
 Out of scope:
-- Denial of service against a service that embeds fasten (fasten is a library, not a network service)
+- Denial of service against a service that embeds fasten (fasten is a library, not a network service; the caps above bound only fasten's own memory)
 - Vulnerabilities in libraries fasten does not depend on
 - Issues in forks or third-party integrations not maintained in this repo

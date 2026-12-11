@@ -573,6 +573,10 @@ Requests are checked in this order: the method (any but GET, HEAD
 included, is a 405, as in the Python reader), auth (401), the tenant scope
 (401), then the parameters (422).
 
+A reader built with `auth: "none"` writes a `reader_no_auth_exposed`
+warning to the sys stream and stderr the first time it serves a request on
+a non-loopback address (the socket's local address), naming the address.
+
 The reader matches the request path as sent (`req.url` up to `?`), as
 Node and Express pass it, not a normalised form. A path with an empty,
 `.` or `..` segment, a backslash, or `%2e`, `%2f` or `%5c` is not one it

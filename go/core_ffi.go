@@ -86,6 +86,9 @@ func coreRedactMarker(kind string) (string, error) {
 	return s, nil
 }
 
+// coreRingMaxBytes is fasten_ring_max_bytes: the rings' byte cap.
+func coreRingMaxBytes() uint64 { return uint64(C.fasten_ring_max_bytes()) }
+
 // catalogResult is what fasten-core's catalog calls return.
 type catalogResult struct {
 	Warnings []struct {
