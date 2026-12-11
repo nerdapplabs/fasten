@@ -587,10 +587,10 @@ describe('sentinels and the ring', () => {
     });
 
     test('a ring row measures its JSON bytes', () => {
-        // The same row measures 46 bytes in every SDK: two fit in 92, not in 91.
-        for (const [cap, kept] of [[92, 2], [91, 1]]) {
+        // The same row measures 52 bytes in every SDK: two fit in 104, not in 103.
+        for (const [cap, kept] of [[104, 2], [103, 1]]) {
             const r = new Ring(2000, cap);
-            for (let i = 0; i < 3; i++) r.push({ event: 'a\nb\u0001\u00e9', path: '/q?a=1&b=<x>' });
+            for (let i = 0; i < 3; i++) r.push({ event: 'a\nb\u0001\u00e9\u2028\u2029', path: '/q?a=1&b=<x>' });
             assert.equal(r.length, kept, `cap ${cap}`);
         }
     });

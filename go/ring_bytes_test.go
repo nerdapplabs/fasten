@@ -25,19 +25,28 @@ func TestRingKeepsTheNewestRowsWithin64MiB(t *testing.T) {
 	}
 }
 
-// The same row measures 46 bytes in every SDK: two fit in 92, not in 91.
+// The same row measures 52 bytes in every SDK: two fit in 104, not in 103.
 func TestRingRowMeasuresItsJSONBytes(t *testing.T) {
 	for _, c := range []struct {
 		cap  uint64
 		kept int
-	}{{92, 2}, {91, 1}} {
+	}{{104, 2}, {103, 1}} {
 		ring := newRingBuffer[SyslogRow](2000).withByteCap(c.cap, rowSize[SyslogRow])
 		for range 3 {
-			ring.Push(SyslogRow{"event": "a\nb\u0001\u00e9", "path": "/q?a=1&b=<x>"})
+			ring.Push(SyslogRow{"event": "a\nb\u0001\u00e9\u2028\u2029", "path": "/q?a=1&b=<x>"})
 		}
 		if got := ring.Len(); got != c.kept {
 			t.Fatalf("cap %d holds %d rows, want %d", c.cap, got, c.kept)
 		}
+	}
+}
+
+func TestRowSizeCountsLineSeparatorsAsTheirUTF8Bytes(t *testing.T) {
+	if got := rowSize(SyslogRow{"e": "\u2028\u2029"}); got != len(`{"e":""}`)+6 {
+		t.Fatalf("U+2028 U+2029 measure %d", got)
+	}
+	if got := rowSize(SyslogRow{"e": `\u2028`}); got != len(`{"e":"\\u2028"}`) {
+		t.Fatalf("an escaped backslash before u2028 measures %d", got)
 	}
 }
 

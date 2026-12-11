@@ -29,10 +29,10 @@ int main() {
     assert(rows.size() == 2 && rows.front().at("n") == "9");
     unsetenv("FASTEN_RING_MAX_BYTES");
 
-    // The same row measures 46 bytes in every SDK: two fit in 92, not in 91.
-    for (const auto& c : {std::pair<uint64_t, size_t>{92, 2}, {91, 1}}) {
+    // The same row measures 52 bytes in every SDK: two fit in 104, not in 103.
+    for (const auto& c : {std::pair<uint64_t, size_t>{104, 2}, {103, 1}}) {
         RingBuffer ring(2000, c.first);
-        for (int n = 0; n < 3; ++n) ring.push({{"event", "a\nb\x01\xc3\xa9"}, {"path", "/q?a=1&b=<x>"}});
+        for (int n = 0; n < 3; ++n) ring.push({{"event", "a\nb\x01\xc3\xa9\xe2\x80\xa8\xe2\x80\xa9"}, {"path", "/q?a=1&b=<x>"}});
         assert(ring.size() == c.second);
     }
 

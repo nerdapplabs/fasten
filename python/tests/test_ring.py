@@ -44,11 +44,11 @@ def test_byte_cap_reads_fasten_ring_max_bytes(monkeypatch):
 
 
 def test_a_row_measures_its_json_bytes():
-    # The same row measures 46 bytes in every SDK: two fit in 92, not in 91.
-    for cap, kept in ((92, 2), (91, 1)):
+    # The same row measures 52 bytes in every SDK: two fit in 104, not in 103.
+    for cap, kept in ((104, 2), (103, 1)):
         rb = RingBuffer(max_bytes=cap)
         for _ in range(3):
-            rb.push({"event": "a\nb\u0001\u00e9", "path": "/q?a=1&b=<x>"})
+            rb.push({"event": "a\nb\u0001\u00e9\u2028\u2029", "path": "/q?a=1&b=<x>"})
         assert len(rb) == kept, cap
 
 
