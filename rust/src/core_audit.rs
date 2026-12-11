@@ -278,6 +278,9 @@ macro_rules! core_audit_store {
             fn kind(&self) -> &str {
                 $kind
             }
+            fn counts_by_tenant(&self) -> bool {
+                true
+            }
         }
     };
 }

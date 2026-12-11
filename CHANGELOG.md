@@ -456,6 +456,12 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   come from the ring and fasten's own stores only: with a store of your
   own, or one whose `count_matching` you override, the api and sys totals
   and their `truncated` are null.
+- Python: a router with a tenant scope returns only the caller's audit
+  rows, even from an audit store of your own that ignores `tenant_id`, and
+  takes audit counts from fasten's own stores only: with a store of your
+  own, or one whose `count` you override, the scoped `/audit` `total`, the
+  `/correlate` audit total and its `truncated`, and the `/audit/doctor`
+  store `rows` are null.
 
 ### Added: an option to send fasten's output lines somewhere other than stdout
 

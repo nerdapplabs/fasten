@@ -590,6 +590,45 @@ fn rows_from_a_store_that_ignores_the_tenant_are_still_scoped() {
     }
 }
 
+/// The /audit total, the /correlate audit total and truncated at limit 1,
+/// and the doctor's rows, for request id rid-l.
+fn audit_totals(r: &Reader) -> [Value; 4] {
+    let a = get_ok(r, "/audit?request_id=rid-l");
+    let c = get_ok(r, "/correlate?request_id=rid-l&limit=1");
+    let d = get_ok(r, "/audit/doctor");
+    [a["total"].clone(), c["totals"]["audit"].clone(), c["truncated"]["audit"].clone(), d["store"]["rows"].clone()]
+}
+
+/// An audit store of the app's own may count every tenant's rows, so under
+/// a scope the /audit and /correlate audit totals, their truncated and the
+/// doctor's rows are null; the rows stay scoped. Unscoped totals are the
+/// store's counts.
+#[test]
+fn audit_totals_from_an_app_store_are_null_under_a_scope() {
+    let b = &backends()[0];
+    let env = setup(b, Some("t1"));
+    let rows = sealed_rows(&env);
+    let store: Arc<dyn AuditStore> = Arc::new(Loose { rows, tamper: false, fail: None });
+    let r = env.builder().audit_store(Some(Arc::clone(&store))).tenant_scope(|_| Some("t1".into())).build().unwrap();
+    assert_eq!(audit_totals(&r), [Value::Null, Value::Null, Value::Null, Value::Null]);
+    let a = get_ok(&r, "/audit?request_id=rid-l");
+    assert_eq!(a["rows"].as_array().unwrap().len(), 3);
+    assert!(!a.to_string().contains("t2"), "{a}");
+    let r = env.builder().audit_store(Some(store)).build().unwrap();
+    assert_eq!(audit_totals(&r), [json!(4), json!(4), json!(false), json!(4)]);
+}
+
+/// fasten's own audit stores count by tenant, so the scoped totals are
+/// exact.
+#[test]
+fn audit_totals_from_fastens_own_store_are_exact() {
+    let b = &backends()[0];
+    let env = setup(b, Some("t1"));
+    sealed_rows(&env);
+    let r = env.builder().tenant_scope(|_| Some("t1".into())).build().unwrap();
+    assert_eq!(audit_totals(&r), [json!(3), json!(3), json!(true), json!(3)]);
+}
+
 #[test]
 fn doctor_reports_a_break_and_hides_it_from_a_scoped_caller() {
     for b in backends() {

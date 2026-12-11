@@ -365,3 +365,63 @@ def test_ring_only_correlate_totals_count_the_callers_rows():
     for k in ("api", "sys"):
         assert body["counts"][k] == 1 and body["totals"][k] == 2, body
         assert body["truncated"][k] is True, body
+
+
+class _LooseAuditStore(SQLiteStore):
+    """An audit store of the app's own that takes ``tenant_id`` and ignores
+    it."""
+
+    def query(self, **kw):
+        kw.pop("tenant_id", None)
+        return super().query(**kw)
+
+    def count(self, **kw):
+        kw.pop("tenant_id", None)
+        return super().count(**kw)
+
+
+def _init_audit_shared(audit) -> None:
+    """2 audit rows of tenant-a, then 3 of tenant-b, all with request_id
+    shared."""
+    for tid, n in (("tenant-a", 2), ("tenant-b", 3)):
+        fasten.init(service_id="svc", node_id="n", tenant_id=tid, audit_store=audit,
+                    audit_store_failure_strategy="raise")
+        with with_request_id("shared"):
+            for _ in range(n):
+                fasten.emit(code="USER_CREATED", target="u", actor="op")
+    fasten.init(service_id="svc", node_id="n", audit_store=audit,
+                audit_store_failure_strategy="raise")
+
+
+def _audit_reads(client):
+    """/audit, /correlate (limit 1) and /audit/doctor for request_id shared."""
+    audit = client.get("/api/v1/logs/audit?request_id=shared&limit=10").json()
+    corr = client.get("/api/v1/logs/correlate?request_id=shared&limit=1").json()
+    doctor = client.get("/api/v1/logs/audit/doctor").json()
+    tenants = {r["tenant_id"] for r in audit["rows"] + corr["audit"]}
+    if audit["rows"]:
+        assert audit["next_after"] == audit["rows"][-1]["monotonic_seq"], audit
+    totals = {"audit": audit["total"], "correlate": corr["totals"]["audit"],
+              "truncated": corr["truncated"]["audit"], "doctor": doctor["store"]["rows"]}
+    return audit["rows"], corr["audit"], tenants, totals
+
+
+def test_audit_totals_from_an_app_store_are_null_under_a_scope():
+    """An audit store of the app's own may count every tenant's rows, so
+    under a scope its rows are scoped here and the /audit, /correlate and
+    doctor totals are None. Unscoped totals are the store's counts."""
+    _init_audit_shared(_LooseAuditStore(":memory:"))
+    rows, _, tenants, totals = _audit_reads(_client(tenant_scope=lambda _r: "tenant-a"))
+    assert len(rows) == 2 and tenants == {"tenant-a"}, (rows, tenants)
+    assert totals == {"audit": None, "correlate": None, "truncated": None, "doctor": None}
+    _, _, _, totals = _audit_reads(_client())
+    assert (totals["audit"], totals["correlate"], totals["doctor"]) == (5, 5, 5), totals
+
+
+def test_audit_totals_from_fasten_stores_are_exact():
+    """fasten's own audit stores count by tenant, so the scoped totals are
+    exact."""
+    _init_audit_shared(SQLiteStore(":memory:"))
+    rows, corr, tenants, totals = _audit_reads(_client(tenant_scope=lambda _r: "tenant-a"))
+    assert len(rows) == 2 and len(corr) == 1 and tenants == {"tenant-a"}, (rows, corr)
+    assert totals == {"audit": 2, "correlate": 2, "truncated": True, "doctor": 2}

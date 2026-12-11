@@ -654,7 +654,10 @@ On a shared multi-tenant store, pass `tenantScope: (req) => tenant` and
 tenant and ignores `?tenant_id=`; a caller without a tenant gets a 401. The
 store is asked for the tenant's audit rows, and the reader applies the
 tenant scope to every row it returns as well, so a store of your own that
-ignores `tenantId` in `query` or `search` does not widen a read. sys and api
+ignores `tenantId` in `query` or `search` does not widen a read. Only
+fasten's own audit stores' counts are trusted under a scope: with an audit
+store of your own, the scoped `/audit` `total`, the `/correlate` audit
+`totals` and `truncated` and the doctor's `store.rows` are `null`. sys and api
 rows are matched on their `tenant_id` field, and rows without one are left
 out; the SDK does not add one to the rows it writes, so add `tenant_id` to
 the fields you log for a scoped reader to show them.

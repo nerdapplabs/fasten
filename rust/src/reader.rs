@@ -923,9 +923,13 @@ impl Reader {
         self.engine.sys_event("error", event, fields);
     }
 
-    /// The store's count, or `None` when it cannot count: the rows are
-    /// still worth returning.
-    fn count_or_null(&self, store: &dyn AuditStore, q: &AuditQuery) -> Option<u64> {
+    /// The store's count, or `None` when it cannot count, or under a scope
+    /// it is not one of fasten's own, so its count may span every tenant:
+    /// the rows are still worth returning.
+    fn count_or_null(&self, store: &dyn AuditStore, q: &AuditQuery, tenant: Option<&str>) -> Option<u64> {
+        if tenant.is_some() && !store.counts_by_tenant() {
+            return None;
+        }
         match store.count(q) {
             Ok(n) => Some(n),
             Err(Error::Unsupported(_)) => None,
@@ -1070,7 +1074,7 @@ fn route_audit(ctx: &Ctx<'_>, p: &Params, tenant: Option<&str>, out: &mut Out) -
         after_seq: after.map_or(0, i64::unsigned_abs),
     };
     let rows = scope_audit(store.query(&q)?, tenant);
-    let total = ctx.reader.count_or_null(store.as_ref(), &q);
+    let total = ctx.reader.count_or_null(store.as_ref(), &q, tenant);
     // The cursor is the last row's seq: rows are newest first by timestamp,
     // then seq, and the next page keeps rows with a lower seq. With rows
     // from several nodes, or a clock step back, that is not the page's
@@ -1102,7 +1106,7 @@ fn route_correlate(ctx: &Ctx<'_>, p: &Params, tenant: Option<&str>, out: &mut Ou
                 limit,
                 ..Default::default()
             };
-            (scope_audit(s.query(&q)?, tenant), ctx.reader.count_or_null(s.as_ref(), &q))
+            (scope_audit(s.query(&q)?, tenant), ctx.reader.count_or_null(s.as_ref(), &q, tenant))
         }
         None => (Vec::new(), None),
     };
@@ -1299,7 +1303,9 @@ fn route_doctor(ctx: &Ctx<'_>, tenant: Option<&str>) -> Value {
         let q = AuditQuery { tenant_id: tenant.map(str::to_string), ..Default::default() };
         match s.count(&q) {
             Ok(n) => {
-                rows = Some(n);
+                // A store of the app's own may count every tenant's rows: it
+                // is probed, but a scoped caller does not get its number.
+                rows = (!scoped || s.counts_by_tenant()).then_some(n);
                 reachable = true;
             }
             Err(Error::Unsupported(_)) => {}

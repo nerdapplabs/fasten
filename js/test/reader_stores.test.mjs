@@ -514,3 +514,64 @@ describe('/sys and /api agree across the ring and the stream stores', () => {
         await sqlite.sys.close();
     });
 });
+
+// An audit store of the app's own that takes tenantId and ignores it.
+class LooseAuditStore extends SqliteStore {
+    query({ tenantId: _t, ...f } = {}) {
+        return super.query(f);
+    }
+    count({ tenantId: _t, ...f } = {}) {
+        return super.count(f);
+    }
+}
+
+describe('scoped audit totals', () => {
+    // 2 audit rows of tenant-a, then 3 of tenant-b, all with request id
+    // shared; then /audit, /correlate (limit 1) and /audit/doctor for it.
+    async function reads(store, tenantScope) {
+        const engines = [];
+        try {
+            await captureLines(async () => {
+                for (const [tenantId, n] of [['tenant-a', 2], ['tenant-b', 3]]) {
+                    const e = new Engine();
+                    engines.push(e);
+                    e.init({ serviceId: 'svc', nodeId: `n-${tenantId}`, tenantId, auditStore: store, auditStoreFailureStrategy: 'raise' });
+                    for (let i = 0; i < n; i++) await withRequestID('shared', () => e.emit({ code: 'PGR_EVENT', target: 't' }));
+                    await e.flush();
+                }
+            });
+            const out = {};
+            const read = async (opts) => serve(reader({ auth: 'none', engine: engines[0], ...opts }), async (get) => {
+                const a = (await get('/audit?request_id=shared&limit=10')).body;
+                const c = (await get('/correlate?request_id=shared&limit=1')).body;
+                const d = (await get('/audit/doctor')).body;
+                if (a.rows.length) assert.equal(a.next_after, a.rows.at(-1).monotonic_seq);
+                Object.assign(out, {
+                    rows: a.rows.length,
+                    tenants: [...new Set([...a.rows, ...c.audit].map((r) => r.tenant_id))],
+                    totals: { audit: a.total, correlate: c.totals.audit, truncated: c.truncated.audit, doctor: d.store.rows },
+                });
+            });
+            await read({ tenantScope });
+            const scoped = { ...out };
+            await read({});
+            return { scoped, unscoped: out };
+        } finally {
+            for (const e of engines) await e.resetForTests();
+            await store.close();
+        }
+    }
+
+    test('from an audit store of the app\'s own are null', async () => {
+        const { scoped, unscoped } = await reads(new LooseAuditStore(':memory:'), () => 'tenant-a');
+        assert.deepEqual([scoped.rows, scoped.tenants], [2, ['tenant-a']]);
+        assert.deepEqual(scoped.totals, { audit: null, correlate: null, truncated: null, doctor: null });
+        assert.deepEqual([unscoped.totals.audit, unscoped.totals.correlate, unscoped.totals.doctor], [5, 5, 5]);
+    });
+
+    test('from fasten\'s own audit store are exact', async () => {
+        const { scoped } = await reads(new SqliteStore(':memory:'), () => 'tenant-a');
+        assert.deepEqual([scoped.rows, scoped.tenants], [2, ['tenant-a']]);
+        assert.deepEqual(scoped.totals, { audit: 2, correlate: 2, truncated: true, doctor: 2 });
+    });
+});

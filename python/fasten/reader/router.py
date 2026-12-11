@@ -41,6 +41,7 @@ from .. import redactor as _active_redactor
 from .. import search_enabled as _active_search_enabled
 from ..canonical_ts import canonical_now, canonical_ts
 from ..context import current_request_id
+from ..store.core import CoreAuditStore
 
 # Imported at module level so FastAPI can resolve the string annotation
 # `request: Request`; otherwise it treats `request` as a query parameter.
@@ -226,6 +227,31 @@ def router(
         if not t.counts_by_tenant(stream):
             return None
         return max(count(request_id=request_id, tenant_id=scope), kept)
+
+    def _scope_audit_rows(rows: list[Any], scope: Optional[str]) -> list[Any]:
+        """Keep the audit rows of tenant ``scope``, for an audit store of the
+        app's own that ignores the tenant filter."""
+        if scope is None:
+            return rows
+        return [r for r in rows if r.tenant_id == scope]
+
+    def _counts_by_tenant(s: Any) -> bool:
+        """Whether the audit store's ``count`` honours ``tenant_id``: fasten's
+        own stores' does. A store of the app's own, or one whose ``count``
+        the app overrides, may not."""
+        return getattr(type(s), "count", None) is CoreAuditStore.count
+
+    def _audit_total(s: Any, scope: Optional[str], **filters: Any) -> Optional[int]:
+        """The store's count of rows matching ``filters``, or None when that
+        is unknown: the store has no count() or it fails, or under a scope
+        it is not one of fasten's own, so its count may span every tenant.
+        A 500 would lose the rows."""
+        if not hasattr(s, "count") or (scope is not None and not _counts_by_tenant(s)):
+            return None
+        try:
+            return int(s.count(**filters))
+        except Exception:  # noqa: BLE001
+            return None
 
     def _store() -> Any:
         return store if store is not None else _active_audit_store()
@@ -450,16 +476,10 @@ def router(
             actor=actor, target=target,
             since=since, until=until,
         )
-        rows = s.query(limit=limit, offset=offset, after_seq=(after or 0), **filters)
-        # total is None if the store has no count() or it fails. len(rows)
-        # would be wrong (it is capped at limit), and a 500 would lose the
-        # rows. Go's handleAudit does the same.
-        total: int | None = None
-        if hasattr(s, "count"):
-            try:
-                total = s.count(**filters)
-            except Exception:  # noqa: BLE001
-                total = None
+        rows = _scope_audit_rows(
+            s.query(limit=limit, offset=offset, after_seq=(after or 0), **filters), tenant)
+        # len(rows) is no total: it is capped at limit.
+        total = _audit_total(s, tenant, **filters)
         # Offset paging (total/limit/offset) and cursor paging (next_after)
         # are both returned. Rows are newest first, so next_after is the
         # smallest monotonic_seq; pass it back as ?after=.
@@ -494,8 +514,8 @@ def router(
         s = _store()
         t = _transport()
         audit = (
-            [dataclasses.asdict(row) for row in s.query(limit=limit, request_id=request_id,
-                                                       tenant_id=tenant)]
+            [dataclasses.asdict(row) for row in _scope_audit_rows(
+                s.query(limit=limit, request_id=request_id, tenant_id=tenant), tenant)]
             if s is not None else []
         )
         api = _scope_stream_rows(
@@ -508,12 +528,10 @@ def router(
             if t is not None else [],
             tenant,
         )
-        audit_total: int | None = None
-        if s is not None and hasattr(s, "count"):
-            try:
-                audit_total = s.count(request_id=request_id, tenant_id=tenant)
-            except Exception:  # noqa: BLE001
-                audit_total = None
+        audit_total = (
+            _audit_total(s, tenant, request_id=request_id, tenant_id=tenant)
+            if s is not None else None
+        )
         counts = {"audit": len(audit), "api": len(api), "sys": len(sys)}
         totals = {
             "audit": audit_total,
@@ -523,7 +541,7 @@ def router(
             if t is not None else 0,
         }
         # None when the total is unknown (an audit store without count(), or
-        # a stream store of the app's own under a scope).
+        # a store of the app's own under a scope).
         def _trunc(k: str) -> Optional[bool]:
             total = totals[k]
             return None if total is None else counts[k] < total
@@ -640,7 +658,9 @@ def router(
                     continue
                 # Tenant scope pushed into the store (SQL WHERE tenant_id=?),
                 # not post-filtered — the store now accepts it as a kwarg.
-                rows = s.search(q=q, since=since, until=until, limit=limit, tenant_id=tenant)
+                rows = _scope_audit_rows(
+                    s.search(q=q, since=since, until=until, limit=limit, tenant_id=tenant),
+                    tenant)
                 counts["audit"] = len(rows)
                 for row in rows:
                     matches.append({
@@ -735,13 +755,12 @@ def router(
                 # custom store without count() get reachable=true and
                 # rows=null (good enough for the probe).
                 if hasattr(s, "count"):
-                    # Scoped. An unscoped count() here reported the GLOBAL row
-                    # total to a tenant-scoped caller — the data half of the
-                    # leak that resolving the tenant only half-closed.
-                    store_block["rows"] = (
-                        s.count(tenant_id=tenant) if tenant is not None
-                        else s.count()
-                    )
+                    # Scoped. A store of the app's own may count every
+                    # tenant's rows, so it is probed but a scoped caller does
+                    # not get its number.
+                    n = s.count(tenant_id=tenant) if tenant is not None else s.count()
+                    if tenant is None or _counts_by_tenant(s):
+                        store_block["rows"] = n
                 store_block["reachable"] = True
             except Exception as e:  # noqa: BLE001
                 store_block["reachable"] = False

@@ -910,8 +910,18 @@ pub trait AuditStore: Send + Sync {
     }
 
     /// How many rows match `q`, ignoring `limit`, `offset` and `after_seq`.
+    /// Under a tenant scope the reader trusts only fasten's own stores'
+    /// counts: for a store of your own the scoped `/audit` and `/correlate`
+    /// audit totals and the `/audit/doctor` rows are null.
     fn count(&self, _q: &AuditQuery) -> Result<u64, Error> {
         Err(Error::Unsupported("count".into()))
+    }
+
+    /// Whether `count` honours `tenant_id`, which fasten's own stores
+    /// declare.
+    #[doc(hidden)]
+    fn counts_by_tenant(&self) -> bool {
+        false
     }
 
     /// Case-insensitive substring search of `detail` (spec persistent-streams.md §9).

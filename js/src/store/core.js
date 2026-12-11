@@ -532,6 +532,15 @@ export function countsByTenant(store) {
 	);
 }
 
+/**
+ * Whether an audit store's count honours tenantId: fasten's own stores' does.
+ * A store of the app's own, or one whose count the app overrides, may not.
+ * @param {any} store
+ */
+export function auditCountsByTenant(store) {
+	return store?.count === CoreAuditStore.prototype.count;
+}
+
 /** A stream table in fasten-core: SqliteStreamStore and PostgresStreamStore. */
 export class CoreStreamStore extends CoreHandle {
 	/**
