@@ -45,8 +45,10 @@ impl rusqlite::ToSql for StreamParam {
 impl SqliteStreamStore {
     /// Open the database at `path` (a file path, a `file:` URI or
     /// `":memory:"`) and create `stream`'s table and its indexes if absent,
-    /// adding a column or index a table created before it lacks, with
-    /// `tenant_id` filled from each row's payload. A new file is created
+    /// adding a column or index a table created before it lacks. A
+    /// `tenant_id` column just added is filled from each row's payload in
+    /// batches that each commit, so other connections read and write the
+    /// table between them. A new file is created
     /// owner-only on Unix. `table` must match `^[A-Za-z_][A-Za-z0-9_]*$`:
     /// `SQLite` takes no schema here.
     pub fn open(path: &str, table: &str, stream: Stream, wal: bool) -> Result<Self, Error> {
@@ -71,20 +73,14 @@ impl SqliteStreamStore {
             // table together add each column once.
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let has = has_column(&tx, table)?;
-            let backfill = !has("tenant_id");
+            let fill = !has("tenant_id");
             for stmt in add_columns_sql(stream, table, false, &has) {
                 tx.execute_batch(&stmt)?;
             }
-            if backfill {
-                tx.execute(
-                    &format!(
-                        "UPDATE {table} SET tenant_id = json_extract(payload, '$.tenant_id') \
-                         WHERE json_valid(payload) AND json_type(payload, '$.tenant_id') = 'text'"
-                    ),
-                    [],
-                )?;
-            }
             tx.commit()?;
+            if fill {
+                fill_tenant_id(&conn, table)?;
+            }
         }
         for stmt in indexes {
             conn.execute_batch(stmt)?;
@@ -134,6 +130,28 @@ impl SqliteStreamStore {
         let texts = stmt.query_map(refs.as_slice(), |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(texts)
     }
+}
+
+/// Copy each row's `tenant_id` from its payload, a string, into the column.
+/// Each batch takes the next 1000 rows by `seq` and commits on its own.
+fn fill_tenant_id(conn: &Connection, table: &str) -> Result<(), Error> {
+    let last: Option<i64> = conn.query_row(&format!("SELECT max(seq) FROM {table}"), [], |r| r.get(0))?;
+    let Some(last) = last else { return Ok(()) };
+    let mut window = conn.prepare(&format!(
+        "SELECT max(seq) FROM (SELECT seq FROM {table} WHERE seq > ?1 ORDER BY seq LIMIT 1000)"
+    ))?;
+    let mut update = conn.prepare(&format!(
+        "UPDATE {table} SET tenant_id = json_extract(payload, '$.tenant_id') \
+         WHERE seq > ?1 AND seq <= ?2 AND tenant_id IS NULL \
+         AND json_valid(payload) AND json_type(payload, '$.tenant_id') = 'text'"
+    ))?;
+    let mut after = i64::MIN;
+    while after < last {
+        let Some(end) = window.query_row([after], |r| r.get::<_, Option<i64>>(0))? else { break };
+        update.execute([after, end.min(last)])?;
+        after = end;
+    }
+    Ok(())
 }
 
 /// Whether the table has a column, by name, ignoring case.
@@ -267,6 +285,56 @@ mod tests {
             .query_row("EXPLAIN QUERY PLAN SELECT payload FROM api_log WHERE tenant_id = 't1'", [], |r| r.get(3))
             .unwrap();
         assert!(plan.contains("idx_api_log_tnt"), "{plan}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// While an open fills `tenant_id` on a large table, another connection
+    /// that waits at most 300 ms for the write lock reads and writes it, and
+    /// every row whose payload holds a tenant ends up with it.
+    #[test]
+    fn the_tenant_fill_leaves_the_table_readable_and_writable() {
+        let path = std::env::temp_dir().join(format!("fasten-fill-live-{}.db", std::process::id()));
+        let path = path.to_str().unwrap().to_string();
+        let _ = std::fs::remove_file(&path);
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(&format!(
+            "PRAGMA journal_mode=WAL; {OLD_API}
+             WITH RECURSIVE g(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM g WHERE n < 1000000)
+             INSERT INTO api_log (request_id, payload)
+               SELECT 'r' || n, '{{\"request_id\": \"r' || n || '\", \"tenant_id\": \"t' || (n % 4) || '\"}}' FROM g;"
+        ))
+        .unwrap();
+        for stmt in ddl(Stream::Api, "api_log", "api_log", false).unwrap().iter().skip(1) {
+            if !stmt.contains("(tenant_id)") {
+                c.execute_batch(stmt).unwrap();
+            }
+        }
+        c.busy_timeout(std::time::Duration::from_millis(300)).unwrap();
+        let opener = {
+            let path = path.clone();
+            std::thread::spawn(move || SqliteStreamStore::open(&path, "api_log", Stream::Api, true).map(drop))
+        };
+        // Until most rows are filled: the tenant index is built after the
+        // fill, holding the write lock as any index build does.
+        let mut during = 0;
+        loop {
+            c.execute("INSERT INTO api_log (request_id, payload) VALUES ('live', '{}')", []).unwrap();
+            c.query_row("SELECT COUNT(*) FROM api_log WHERE seq <= 100", [], |r| r.get::<_, i64>(0)).unwrap();
+            let column: i64 = c
+                .query_row("SELECT COUNT(*) FROM pragma_table_info('api_log') WHERE name = 'tenant_id'", [], |r| r.get(0))
+                .unwrap();
+            if column == 1
+                && c.query_row("SELECT COUNT(*) FROM api_log WHERE tenant_id IS NULL", [], |r| r.get::<_, i64>(0)).unwrap()
+                    < 100_000
+            {
+                break;
+            }
+            during += 1;
+        }
+        opener.join().unwrap().unwrap();
+        assert!(during > 0);
+        let n: i64 = c.query_row("SELECT COUNT(*) FROM api_log WHERE tenant_id = 't1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 250_000);
         let _ = std::fs::remove_file(&path);
     }
 

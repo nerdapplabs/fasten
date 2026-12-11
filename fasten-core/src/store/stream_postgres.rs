@@ -1,6 +1,9 @@
 //! Postgres store for the api or sys stream: the same table as the Python,
 //! Go and JS Postgres stream stores (spec persistent-streams.md §2).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
 use pg::types::ToSql;
 
 use super::postgres::{
@@ -31,6 +34,8 @@ pub struct PostgresStreamStore {
     insert_sql: String,
     pool: Pool<pg::Client>,
     readonly: bool,
+    #[cfg_attr(not(test), expect(dead_code, reason = "held for its Drop, which stops the fill"))]
+    fill: Option<Filler>,
 }
 
 impl std::fmt::Debug for PostgresStreamStore {
@@ -67,11 +72,13 @@ fn reconnect(dsn: &str, readonly: bool) -> Result<pg::Client, Error> {
 
 impl PostgresStreamStore {
     /// Connect to `dsn` and create the schema, `stream`'s table and its
-    /// indexes if absent. A table that exists gains a column it lacks, with
-    /// `tenant_id` filled from each row's payload, and an index it lacks but
-    /// the `tenant_id` one, which its owner builds with
-    /// `CREATE INDEX CONCURRENTLY`. `table` is a name or `schema.name`.
-    /// `sslmode` is handled as for the audit store.
+    /// indexes if absent. A table that exists gains a column it lacks and an
+    /// index it lacks but the `tenant_id` one, which its owner builds with
+    /// `CREATE INDEX CONCURRENTLY`. A `tenant_id` column just added is
+    /// filled from each row's payload after this returns, on a connection
+    /// of its own, in batches that each commit; dropping the store stops
+    /// the fill. `table` is a name or `schema.name`. `sslmode` is handled
+    /// as for the audit store.
     pub fn connect(dsn: &str, table: &str, stream: Stream) -> Result<Self, Error> {
         Self::connect_pooled(dsn, table, stream, DEFAULT_POOL_SIZE)
     }
@@ -86,7 +93,7 @@ impl PostgresStreamStore {
         let ddl = ddl(stream, table, bare, true)?;
         let insert_sql = insert_sql(stream, table, |n| format!("${n}"))?;
         let mut client = connect_client(dsn)?;
-        bootstrap(&mut client, stream, table, bare, schema, &ddl)?;
+        let fill = bootstrap(&mut client, stream, table, bare, schema, &ddl)?;
         Ok(Self {
             dsn: dsn.to_string(),
             table: table.to_string(),
@@ -95,6 +102,7 @@ impl PostgresStreamStore {
             insert_sql,
             pool: Pool::new(pool_size, client),
             readonly: false,
+            fill: fill.then(|| Filler::start(dsn, table)),
         })
     }
 
@@ -123,11 +131,18 @@ impl PostgresStreamStore {
             insert_sql,
             pool: Pool::new(DEFAULT_POOL_SIZE, client),
             readonly: true,
+            fill: None,
         })
     }
 
     fn writable(&self) -> Result<(), Error> {
         if self.readonly { Err(super::stream::read_only(&self.table)) } else { Ok(()) }
+    }
+
+    /// Wait for the `tenant_id` fill the open started; whether it started one.
+    #[cfg(test)]
+    fn finish_fill(&self) -> bool {
+        self.fill.as_ref().map(Filler::join).is_some()
     }
 
     /// Run `f` on the connection, opening one first when there is none or it
@@ -242,42 +257,98 @@ fn missing(
     Ok(Missing { table: false, columns, indexes })
 }
 
-/// Copy each row's `tenant_id` from its payload into the column just added,
-/// as an insert lifts it: a string without a NUL, else NULL. The payloads
-/// are read here, not cast in SQL, so one that is not JSON, or holds a
-/// `\u0000` that `jsonb` refuses, cannot fail the open.
-fn backfill_tenant_id(tx: &mut pg::Transaction<'_>, table: &str) -> Result<(), Error> {
-    const BATCH: i64 = 1000;
+/// Rows a fill batch spans, by `seq`.
+const FILL_BATCH: i64 = 1000;
+
+/// The fill of `tenant_id` a writable open started, on its own thread and
+/// connection. Dropping it stops the fill after the batch in hand.
+struct Filler {
+    stop: Arc<AtomicBool>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Filler {
+    fn start(dsn: &str, table: &str) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (dsn, table, flag) = (dsn.to_owned(), table.to_owned(), stop.clone());
+        let thread = std::thread::Builder::new()
+            .name("fasten-tenant-fill".into())
+            .spawn(move || {
+                // A fill that fails leaves rows NULL, which a later writable
+                // open fills.
+                let _ = fill_tenant_id(&dsn, &table, &flag);
+            })
+            .ok();
+        Self { stop, thread: Mutex::new(thread) }
+    }
+
+    /// Wait for the fill to end.
+    fn join(&self) {
+        let thread = self.thread.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let Some(t) = thread {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for Filler {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.join();
+    }
+}
+
+/// Copy each row's `tenant_id` from its payload into the column, as an
+/// insert lifts it: a string without a NUL, else NULL. Each batch takes the
+/// next `FILL_BATCH` rows by `seq` and commits on its own, so the table
+/// stays readable and writable while it runs. The payloads are read
+/// here, not cast in SQL, so one that is not JSON, or holds a `\u0000` that
+/// `jsonb` refuses, cannot fail the fill.
+fn fill_tenant_id(dsn: &str, table: &str, stop: &AtomicBool) -> Result<(), Error> {
+    let mut c = connect_client(dsn)?;
+    // One filler per table; another opener's fill leaves it to this one.
+    let ours: bool = c
+        .query_one("SELECT pg_try_advisory_lock(hashtextextended($1, 0))", &[&format!("fasten.fill.{table}")])?
+        .get(0);
+    if !ours {
+        return Ok(());
+    }
+    // Rows stored after this are lifted on insert.
+    let last: Option<i64> = c.query_one(format!("SELECT max(seq)::bigint FROM {table}").as_str(), &[])?.get(0);
+    let window = format!(
+        "SELECT max(seq)::bigint FROM (SELECT seq FROM {table} WHERE seq > $1::bigint ORDER BY seq LIMIT {FILL_BATCH}) w"
+    );
     let select = format!(
-        "SELECT seq::bigint, payload FROM {table} \
-         WHERE seq > $1::bigint AND strpos(payload, '\"tenant_id\"') > 0 ORDER BY seq LIMIT {BATCH}"
+        "SELECT seq::bigint, payload FROM {table} WHERE seq > $1::bigint AND seq <= $2::bigint \
+         AND tenant_id IS NULL AND strpos(payload, '\"tenant_id\"') > 0"
     );
     let update = format!(
-        "UPDATE {table} SET tenant_id = v.t FROM unnest($1::bigint[], $2::text[]) AS v(s, t) WHERE seq = v.s"
+        "UPDATE {table} SET tenant_id = v.t FROM unnest($1::bigint[], $2::text[]) AS v(s, t) \
+         WHERE seq = v.s AND tenant_id IS NULL"
     );
     let mut after = i64::MIN;
-    loop {
-        let rows = tx.query(select.as_str(), &[&after])?;
+    while let Some(last) = last.filter(|l| after < *l) {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let Some(end) = c.query_one(window.as_str(), &[&after])?.get::<_, Option<i64>>(0) else { break };
         let (mut seqs, mut tenants) = (Vec::new(), Vec::new());
-        for r in &rows {
-            let seq: i64 = r.get(0);
-            after = seq;
+        for r in c.query(select.as_str(), &[&after, &end.min(last)])? {
             let tenant = super::stream::parse_payload(r.get(1))
                 .ok()
                 .and_then(|row| super::stream::lifted_text(&row, "tenant_id"))
                 .filter(|t| !t.contains('\0'));
             if let Some(t) = tenant {
-                seqs.push(seq);
+                seqs.push(r.get::<_, i64>(0));
                 tenants.push(t);
             }
         }
         if !seqs.is_empty() {
-            tx.execute(update.as_str(), &[&seqs, &tenants])?;
+            c.execute(update.as_str(), &[&seqs, &tenants])?;
         }
-        if rows.len() < usize::try_from(BATCH).unwrap_or(usize::MAX) {
-            return Ok(());
-        }
+        after = end;
     }
+    Ok(())
 }
 
 fn bootstrap(
@@ -287,10 +358,10 @@ fn bootstrap(
     bare: &str,
     schema: Option<&str>,
     ddl: &[String],
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     let probe = missing(client, stream, bare, schema)?;
     if probe.is_nothing() {
-        return Ok(());
+        return Ok(false);
     }
     let created = create_missing(client, stream, table, bare, schema, ddl);
     match created {
@@ -310,6 +381,10 @@ fn bootstrap(
     }
 }
 
+/// Create what the table lacks; whether an existing table gained
+/// `tenant_id`, which the caller then fills. Columns and indexes go in
+/// transactions of their own: ADD COLUMN holds the table's ACCESS EXCLUSIVE
+/// lock until commit, which an index build would stretch.
 fn create_missing(
     client: &mut pg::Client,
     stream: Stream,
@@ -317,13 +392,14 @@ fn create_missing(
     bare: &str,
     schema: Option<&str>,
     ddl: &[String],
-) -> Result<(), Error> {
-    let mut tx = client.transaction()?;
-    // Stores starting together on a new table race on CREATE TABLE.
-    tx.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", &[&format!("fasten.bootstrap.{table}")])?;
+) -> Result<bool, Error> {
     let Some((create, indexes)) = ddl.split_first() else {
         return Err(Error::Store("no CREATE TABLE for the stream table".into()));
     };
+    let lock = format!("fasten.bootstrap.{table}");
+    let mut tx = client.transaction()?;
+    // Stores starting together on a new table race on CREATE TABLE.
+    tx.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", &[&lock])?;
     // Again under the lock: another opener may have done it meanwhile.
     let m = missing(&mut tx, stream, bare, schema)?;
     if m.table {
@@ -331,21 +407,29 @@ fn create_missing(
             tx.batch_execute(&format!("CREATE SCHEMA IF NOT EXISTS {schema}"))?;
         }
         tx.batch_execute(create)?;
+        for stmt in indexes {
+            tx.batch_execute(stmt)?;
+        }
+        tx.commit()?;
+        return Ok(false);
     }
     // IF NOT EXISTS: an opener that names the table differently (`t`,
     // `public.t`) takes another lock and may have just added it.
-    for stmt in add_columns_sql(stream, table, true, |c| m.table || !m.columns.contains(&c)) {
+    for stmt in add_columns_sql(stream, table, true, |c| !m.columns.contains(&c)) {
         tx.batch_execute(&stmt)?;
     }
-    if !m.table && m.columns.contains(&"tenant_id") {
-        backfill_tenant_id(&mut tx, table)?;
-    }
-    for (stmt, index) in indexes.iter().zip(stream.indexes()) {
-        if m.table || m.indexes.contains(&index.suffix) {
-            tx.batch_execute(stmt)?;
+    tx.commit()?;
+    if !m.indexes.is_empty() {
+        let mut tx = client.transaction()?;
+        tx.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", &[&lock])?;
+        for (stmt, index) in indexes.iter().zip(stream.indexes()) {
+            if m.indexes.contains(&index.suffix) {
+                tx.batch_execute(stmt)?;
+            }
         }
+        tx.commit()?;
     }
-    Ok(tx.commit()?)
+    Ok(m.columns.contains(&"tenant_id"))
 }
 
 impl StreamStore for PostgresStreamStore {
@@ -570,6 +654,7 @@ mod tests {
         assert!(matches!(ro.count_matching(&t1), Err(Error::BadFilter(_))));
         drop(ro);
         let s = PostgresStreamStore::connect(&dsn, &table, Stream::Api).unwrap();
+        assert!(s.finish_fill());
         s.insert(&row(json!({ "request_id": "a", "tenant_id": "t1" }))).unwrap();
         s.insert(&row(json!({ "request_id": "b", "tenant_id": "t2" }))).unwrap();
         let got: Vec<Value> = s.query(&t1, 10).unwrap().into_iter().map(|r| r["request_id"].clone()).collect();
@@ -584,6 +669,58 @@ mod tests {
         let fresh = uniq("new_api");
         drop(PostgresStreamStore::connect(&dsn, &fresh, Stream::Api).unwrap());
         assert_eq!(tenant_indexes(&mut admin, &fresh), 1);
+    }
+
+    /// While an open fills `tenant_id` on a large table, another session
+    /// reads and writes it, each statement within a second, and every row
+    /// whose payload holds a tenant ends up with it.
+    #[test]
+    fn the_tenant_fill_leaves_the_table_readable_and_writable() {
+        let Some(dsn) = dsn() else { return };
+        let table = uniq("fill_live");
+        let mut admin = connect_client(&dsn).unwrap();
+        admin
+            .batch_execute(&format!(
+                "{}
+                 INSERT INTO {table} (request_id, payload)
+                   SELECT 'r' || g, '{{\"request_id\": \"r' || g || '\", \"tenant_id\": \"t' || (g % 3) || '\"}}'
+                   FROM generate_series(1, 300000) g;",
+                old_api(&table)
+            ))
+            .unwrap();
+        for stmt in ddl(Stream::Api, &table, &table, true).unwrap().iter().skip(1) {
+            if !stmt.contains("(tenant_id)") {
+                admin.batch_execute(stmt).unwrap();
+            }
+        }
+        let opener = {
+            let (dsn, table) = (dsn.clone(), table.clone());
+            std::thread::spawn(move || PostgresStreamStore::connect(&dsn, &table, Stream::Api).unwrap())
+        };
+        let mut live = connect_client(&dsn).unwrap();
+        live.batch_execute("SET lock_timeout = '1s'").unwrap();
+        let unfilled = format!("SELECT COUNT(*) FROM {table} WHERE request_id LIKE 'r%' AND tenant_id IS NULL");
+        let has_column = "SELECT COUNT(*) FROM pg_attribute WHERE attrelid = to_regclass($1) AND attname = 'tenant_id'";
+        let (started, mut during) = (std::time::Instant::now(), 0);
+        loop {
+            assert!(started.elapsed() < std::time::Duration::from_secs(120), "the fill did not finish");
+            live.execute(&format!("INSERT INTO {table} (request_id, payload) VALUES ('live', '{{}}')") as &str, &[])
+                .unwrap();
+            live.query_one(&format!("SELECT COUNT(*) FROM {table} WHERE seq <= 100") as &str, &[]).unwrap();
+            let column: i64 = admin.query_one(has_column, &[&table]).unwrap().get(0);
+            if column == 1 && admin.query_one(unfilled.as_str(), &[]).unwrap().get::<_, i64>(0) == 0 {
+                break;
+            }
+            during += 1;
+        }
+        assert!(during > 0);
+        drop(opener.join().unwrap());
+        let n: i64 = admin
+            .query_one(&format!("SELECT COUNT(*) FROM {table} WHERE tenant_id = 't1'") as &str, &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(n, 100_000);
+        admin.batch_execute(&format!("DROP TABLE {table}")).unwrap();
     }
 
     /// A role granted SELECT and INSERT on `table`, USAGE on `schema` and on

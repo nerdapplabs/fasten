@@ -1451,12 +1451,14 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   is never a second run's.
 - fasten-core: api and sys tables have an indexed `tenant_id` column,
   filled from the row, and stream filters take `tenant_id`. A store opening
-  an existing table for writing adds the column and fills it from each
-  row's payload, in the transaction that adds it, so a tenant-scoped read
-  finds the rows stored before; that transaction holds the table's lock,
-  so upgrade a large table at a quiet time. A row an older fasten writes
-  to the table afterwards has `tenant_id` NULL and no tenant-scoped read
-  finds it, so upgrade every writer of a table together. On PostgreSQL,
+  an existing table for writing commits the new column on its own, then
+  fills it from each row's payload in batches of 1000 rows that each
+  commit, so the table stays readable and writable throughout. On
+  PostgreSQL the fill runs after the open returns, on a connection of its
+  own, and a tenant-scoped read finds older rows as the fill reaches them;
+  on SQLite the open returns once the fill is done. A row an older fasten
+  writes to the table afterwards has `tenant_id` NULL and no tenant-scoped
+  read finds it, so upgrade every writer of a table together. On PostgreSQL,
   opening an existing table builds no `tenant_id` index, which would hold
   off every writer while it ran; build it with
   `CREATE INDEX CONCURRENTLY idx_<table>_tnt ON <table>(tenant_id)`.

@@ -122,8 +122,11 @@ stream, which decides the table it creates.
 A stream leaves the columns it does not populate `NULL`. A `sys` table
 created with `method`, `path` and `status` still opens and takes rows; those
 columns stay `NULL`. A table created without `tenant_id` gains it when a
-store opens it for writing, filled in the same transaction from each
-earlier row's payload: its `tenant_id` when that is a string, else `NULL`.
+store opens it for writing. The column commits on its own, and each
+earlier row's is then filled from its payload (its `tenant_id` when that
+is a string, else `NULL`) in batches of rows by `seq` that each commit, so
+the table stays readable and writable. On PostgreSQL the fill runs after
+the open returns, on a connection of its own.
 A read filter on a column the stream's table does not have is refused.
 
 A tenant-scoped read (a reader with a tenant scope) filters on the

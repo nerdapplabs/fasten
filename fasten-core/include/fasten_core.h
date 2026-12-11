@@ -2166,7 +2166,8 @@ typedef struct FastenStreamStore FastenStreamStore;
  *                      decides its columns. A sys table has no method, path
  *                      or status; one created with them keeps them NULL.
  *                      A table created without tenant_id gains it here,
- *                      filled from each row's payload.
+ *                      filled from each row's payload in batches that
+ *                      each commit; on PostgreSQL after this returns.
  *                      Anything else is FASTEN_ERR_NULL_ARG.
  * @param options_json  NULL, or a JSON object, as for fasten_store_connect():
  *                      {"wal": false} for SQLite, {"pool_size": n} for
