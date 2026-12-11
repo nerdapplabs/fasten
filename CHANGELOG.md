@@ -172,6 +172,14 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   caller's rows. Under a scope, `/correlate` totals come from the ring and
   fasten's own stores only: with a `StreamStore` of your own, the api and
   sys totals and their `truncated` are null.
+- **Breaking:** Rust: api and sys rows stored before a table had
+  `tenant_id` match no tenant scope until
+  `upgrade_tenant_column()` runs on its `PostgresStreamStore` or
+  `SqliteStreamStore`. Opening the table adds the column, empty. To
+  upgrade: first upgrade every writer of the table, then call
+  `upgrade_tenant_column()` once; it fills the column from each payload,
+  builds the index and returns a `TenantUpgrade` with the rows filled and
+  skipped. Running it again is safe.
 
 ### Changed: Swift redaction, codes and queue run in fasten-core
 

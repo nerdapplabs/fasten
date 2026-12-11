@@ -44,7 +44,9 @@ pub use fasten_core::replication::{BatchError, IngestResult, ReplicatedRow};
 pub use fasten_core::store::{AuditQuery, AuditSearch, Source};
 
 pub mod streams;
-pub use streams::{is_sentinel, mint_sentinel, stream_store_from_dsn, StreamFilter, StreamKind, StreamRow, StreamStore};
+pub use streams::{
+    is_sentinel, mint_sentinel, stream_store_from_dsn, StreamFilter, StreamKind, StreamRow, StreamStore, TenantUpgrade,
+};
 
 pub mod reader;
 
