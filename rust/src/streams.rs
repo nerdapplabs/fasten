@@ -83,6 +83,14 @@ pub trait StreamStore: Send + Sync {
     fn degraded(&self) -> bool {
         false
     }
+
+    /// Whether `count_matching` honours `tenant_id`, which fasten's own
+    /// stores declare. Under a tenant scope the reader's `/correlate` api
+    /// and sys totals are null for any other store.
+    #[doc(hidden)]
+    fn counts_by_tenant(&self) -> bool {
+        false
+    }
 }
 
 /// Rows kept in memory per stream.
@@ -318,6 +326,12 @@ impl Stream {
             Some(s) => s.count_matching(filter),
             None => Ok(self.ring.count(filter)),
         }
+    }
+
+    /// Whether [`Stream::count_matching`] honours `tenant_id`: the ring's
+    /// does, a store's when it says so.
+    pub(crate) fn counts_by_tenant(&self) -> bool {
+        self.store.as_ref().is_none_or(|s| s.counts_by_tenant())
     }
 
     /// Search covers stored history only: `None` without a store.

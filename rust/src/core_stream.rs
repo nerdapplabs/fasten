@@ -134,6 +134,9 @@ macro_rules! core_stream_store {
             fn degraded(&self) -> bool {
                 self.inner.write_failures() > 0
             }
+            fn counts_by_tenant(&self) -> bool {
+                true
+            }
         }
     };
 }

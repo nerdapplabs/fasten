@@ -663,31 +663,24 @@ fn audit_json(r: &ChainRow, out: &mut Out) -> Value {
     })
 }
 
+/// How many rows matching `f` the caller may see, or `None` when that is
+/// unknown: under a scope only the ring and fasten's own stores are trusted
+/// to count by tenant, so a store of the app's own, whose count may span
+/// every tenant, gives no total.
+fn scoped_total(stream: &StreamRef<'_>, f: &StreamFilter, kept: u64) -> Result<Option<u64>, Error> {
+    if f.tenant_id.is_none() {
+        return stream.count_matching(f).map(Some);
+    }
+    if !stream.counts_by_tenant() {
+        return Ok(None);
+    }
+    Ok(Some(stream.count_matching(f)?.max(kept)))
+}
+
 /// A search has no tenant filter, so its sys and api rows are scoped here; a
 /// query filters on the `tenant_id` column before its limit, and this only
 /// guards a [`crate::StreamStore`] of the app's own that ignores the
 /// filter. A row without a `tenant_id` is left out of a scoped read.
-/// A tenant id no row has, to find a stream store that ignores the tenant
-/// filter. Were a real tenant to have it, its totals would only stop at the
-/// limit.
-const NO_TENANT: &str = "fasten.no-such-tenant";
-
-/// How many rows matching `f` the caller may see. A store that counts a row
-/// for a tenant no row has ignores the tenant filter, so its counts span
-/// every tenant: the total is then the `kept` rows scoped here, which never
-/// tells the caller of another tenant's rows but does not show rows past
-/// the limit.
-fn scoped_total(stream: &StreamRef<'_>, f: &StreamFilter, kept: u64) -> Result<u64, Error> {
-    if f.tenant_id.is_none() {
-        return stream.count_matching(f);
-    }
-    let probe = StreamFilter { tenant_id: Some(NO_TENANT.into()), ..f.clone() };
-    if stream.count_matching(&probe)? > 0 {
-        return Ok(kept);
-    }
-    Ok(stream.count_matching(f)?.max(kept))
-}
-
 fn scope_rows(rows: Vec<StreamRow>, tenant: Option<&str>) -> Vec<StreamRow> {
     match tenant {
         None => rows,
@@ -736,6 +729,14 @@ impl StreamRef<'_> {
             StreamRef::Engine(s) => s.count_matching(f),
             StreamRef::Store(None) => Ok(0),
             StreamRef::Store(Some(s)) => s.count_matching(f),
+        }
+    }
+
+    fn counts_by_tenant(&self) -> bool {
+        match self {
+            StreamRef::Engine(s) => s.counts_by_tenant(),
+            StreamRef::Store(None) => true,
+            StreamRef::Store(Some(s)) => s.counts_by_tenant(),
         }
     }
 
@@ -1123,7 +1124,7 @@ fn route_correlate(ctx: &Ctx<'_>, p: &Params, tenant: Option<&str>, out: &mut Ou
         counts.insert(name.into(), json!(n));
         let total = scoped_total(&stream, &f, n)?;
         totals.insert(name.into(), json!(total));
-        truncated.insert(name.into(), json!(n < total));
+        truncated.insert(name.into(), json!(total.map(|t| n < t)));
         out_rows.insert(name.into(), rows_json(rows));
     }
     let audit: Vec<Value> = audit.iter().map(|r| audit_json(r, out)).collect();

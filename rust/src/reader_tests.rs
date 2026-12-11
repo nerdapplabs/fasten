@@ -907,10 +907,11 @@ fn correlate_counts(r: &Reader, limit: u32) -> [Value; 4] {
     [c["counts"]["api"].clone(), c["counts"]["sys"].clone(), c["totals"]["api"].clone(), c["totals"]["sys"].clone()]
 }
 
-/// A store that ignores `tenant_id` counts every tenant's rows; the scoped
-/// /correlate totals are the caller's rows it returned, never that count.
+/// A store of the app's own may count every tenant's rows, so under a scope
+/// the /correlate api and sys totals, and their truncated, are null; the
+/// rows stay scoped. Unscoped totals are the store's counts.
 #[test]
-fn correlate_totals_from_a_store_that_ignores_the_tenant_do_not_leak() {
+fn correlate_totals_from_an_app_store_are_null_under_a_scope() {
     let b = &backends()[0];
     let env = setup(b, None);
     log_shared(env.engine, 2, 3);
@@ -920,9 +921,25 @@ fn correlate_totals_from_a_store_that_ignores_the_tenant_do_not_leak() {
     let builder = || env.builder().api_store(Some(Arc::clone(&api))).syslog_store(Some(Arc::clone(&sys)));
     let r = builder().tenant_scope(|_| Some("t1".into())).build().unwrap();
     for (limit, kept) in [(1, 0), (4, 1), (10, 2)] {
-        assert_eq!(correlate_counts(&r, limit), [json!(kept), json!(kept), json!(kept), json!(kept)], "limit {limit}");
+        assert_eq!(correlate_counts(&r, limit), [json!(kept), json!(kept), Value::Null, Value::Null], "limit {limit}");
+        let c = get_ok(&r, &format!("/correlate?request_id=rid-shared&limit={limit}"));
+        assert_eq!((c["truncated"]["api"].clone(), c["truncated"]["sys"].clone()), (Value::Null, Value::Null));
     }
     assert_eq!(correlate_counts(&builder().build().unwrap(), 1)[2], json!(5));
+}
+
+/// fasten's own stores count by tenant, so the scoped totals are exact even
+/// when another tenant is named fasten.no-such-tenant.
+#[test]
+fn correlate_totals_from_fastens_own_stores_are_exact() {
+    let b = &backends()[0];
+    let env = setup(b, None);
+    log_both(env.engine, "rid-shared", Some("fasten.no-such-tenant"), "x");
+    log_shared(env.engine, 2, 3);
+    env.flush();
+    let r = env.builder().api_store(Some(Arc::clone(&env.api))).syslog_store(Some(Arc::clone(&env.sys)));
+    let r = r.tenant_scope(|_| Some("t1".into())).build().unwrap();
+    assert_eq!(correlate_counts(&r, 1), [json!(1), json!(1), json!(2), json!(2)]);
 }
 
 /// With no store, the ring applies the tenant filter, so the scoped totals

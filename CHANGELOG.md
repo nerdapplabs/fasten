@@ -169,9 +169,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `StreamStore` of your own must match. A reader with a tenant scope filters
   api and sys reads on it before the limit, so another tenant's newer rows
   do not crowd out the caller's, and `/correlate` totals count the
-  caller's rows. For a store that ignores it, which the reader finds by
-  counting a tenant no row has, `/correlate` totals are the caller's rows
-  in the response, never another tenant's count.
+  caller's rows. Under a scope, `/correlate` totals come from the ring and
+  fasten's own stores only: with a `StreamStore` of your own, the api and
+  sys totals and their `truncated` are null.
 
 ### Changed: Swift redaction, codes and queue run in fasten-core
 
