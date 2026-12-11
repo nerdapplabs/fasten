@@ -467,6 +467,32 @@ fn tenant_scope_applies_to_every_row() {
     }
 }
 
+/// A scoped stream read filters on the `tenant_id` column before its limit,
+/// so another tenant's newer rows do not crowd the caller's out, and the
+/// totals count the caller's rows.
+#[test]
+fn a_scoped_stream_read_filters_before_its_limit() {
+    for b in backends() {
+        let env = setup(&b, Some("t1"));
+        let other = env.tenant_engine("t2");
+        log_both(env.engine, "rid-shared", Some("t1"), "mine");
+        for _ in 0..3 {
+            log_both(other, "rid-shared", Some("t2"), "theirs");
+        }
+        env.flush();
+        assert!(other.flush(std::time::Duration::from_secs(10)));
+        let r = env.builder().tenant_scope(|_| Some("t1".into())).build().unwrap();
+        for path in ["/sys?limit=1", "/api?limit=1"] {
+            let rows = get_ok(&r, path)["rows"].clone();
+            assert_eq!(rows.as_array().unwrap().len(), 1, "{} {path}: {rows}", b.label());
+            assert_eq!(rows[0]["tenant_id"], "t1", "{} {path}", b.label());
+        }
+        let c = get_ok(&r, "/correlate?request_id=rid-shared&limit=1");
+        assert_eq!((c["totals"]["api"].clone(), c["totals"]["sys"].clone()), (json!(1), json!(1)), "{} {c}", b.label());
+        assert_eq!((c["api"][0]["tenant_id"].clone(), c["sys"][0]["tenant_id"].clone()), (json!("t1"), json!("t1")));
+    }
+}
+
 /// Returns every row whatever the filter, and can alter its chain sample.
 struct Loose {
     rows: Vec<ChainRow>,

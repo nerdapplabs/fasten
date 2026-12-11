@@ -155,6 +155,11 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `StreamKind` the store holds, `Api` or `Sys`, after the table. A sys table
   has no `method`, `path` or `status` columns, and a read filtering on one
   fails.
+- **Breaking:** Rust: `StreamFilter` has `tenant_id`, which a
+  `StreamStore` of your own must match. A reader with a tenant scope filters
+  api and sys reads on it before the limit, so another tenant's newer rows
+  do not crowd out the caller's, and `/correlate` totals count the
+  caller's rows.
 
 ### Changed: Swift redaction, codes and queue run in fasten-core
 

@@ -46,7 +46,8 @@ pub fn is_sentinel(request_id: &str) -> bool {
 ///
 /// [`crate::SqliteStreamStore`] and [`crate::PostgresStreamStore`]
 /// implement it. Reads return rows newest first; every filter is an exact
-/// match.
+/// match. The reader scopes a tenant with `tenant_id`, so a store must not
+/// ignore it.
 pub trait StreamStore: Send + Sync {
     /// Store one row. Called from the stream's writer thread, one row at a
     /// time in push order. Must not be run again after a lost connection,

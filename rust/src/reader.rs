@@ -644,8 +644,10 @@ fn audit_json(r: &ChainRow, out: &mut Out) -> Value {
     })
 }
 
-/// sys and api rows carry `tenant_id` in the payload, not a column, so they
-/// are filtered here. A row without one is left out of a scoped read.
+/// A search has no tenant filter, so its sys and api rows are scoped here; a
+/// query filters on the `tenant_id` column before its limit, and this only
+/// guards a [`crate::StreamStore`] of the app's own that ignores the
+/// filter. A row without a `tenant_id` is left out of a scoped read.
 fn scope_rows(rows: Vec<StreamRow>, tenant: Option<&str>) -> Vec<StreamRow> {
     match tenant {
         None => rows,
@@ -918,6 +920,7 @@ fn route_sys(ctx: &Ctx<'_>, p: &Params, tenant: Option<&str>) -> Result2<Value> 
         request_id: p.text("request_id")?,
         service_id: p.text("service_id")?,
         event: p.text("event")?,
+        tenant_id: tenant.map(str::to_owned),
         since,
         until,
         ..Default::default()
@@ -953,6 +956,7 @@ fn route_api(ctx: &Ctx<'_>, p: &Params, tenant: Option<&str>) -> Result2<Value> 
         path: p.text("path")?,
         request_id: p.text("request_id")?,
         status,
+        tenant_id: tenant.map(str::to_owned),
         since: window_ts("since", p.get("since")?)?,
         until: window_ts("until", p.get("until")?)?,
         ..Default::default()
@@ -1056,20 +1060,13 @@ fn route_correlate(ctx: &Ctx<'_>, p: &Params, tenant: Option<&str>, out: &mut Ou
             truncated.insert(name.into(), json!(false));
             continue;
         };
-        let f = StreamFilter { request_id: Some(rid.clone()), ..Default::default() };
+        let f = StreamFilter { request_id: Some(rid.clone()), tenant_id: tenant.map(str::to_owned), ..Default::default() };
         let rows = scope_rows(stream.query(&f, limit)?, tenant);
         let n = rows.len() as u64;
         counts.insert(name.into(), json!(n));
-        if tenant.is_none() {
-            let total = stream.count_matching(&f)?;
-            totals.insert(name.into(), json!(total));
-            truncated.insert(name.into(), json!(n < total));
-        } else {
-            // Stream counts cannot take a tenant, so a scoped caller's
-            // totals count its own rows, as Python and Go do.
-            totals.insert(name.into(), json!(n));
-            truncated.insert(name.into(), json!(false));
-        }
+        let total = stream.count_matching(&f)?;
+        totals.insert(name.into(), json!(total));
+        truncated.insert(name.into(), json!(n < total));
         out_rows.insert(name.into(), rows_json(rows));
     }
     let audit: Vec<Value> = audit.iter().map(|r| audit_json(r, out)).collect();
