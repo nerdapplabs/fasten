@@ -74,11 +74,12 @@ impl PostgresStreamStore {
     /// Connect to `dsn` and create the schema, `stream`'s table and its
     /// indexes if absent. A table that exists gains a column it lacks and an
     /// index it lacks but the `tenant_id` one, which its owner builds with
-    /// `CREATE INDEX CONCURRENTLY`. A `tenant_id` column just added is
-    /// filled from each row's payload after this returns, on a connection
-    /// of its own, in batches that each commit; dropping the store stops
-    /// the fill. `table` is a name or `schema.name`. `sslmode` is handled
-    /// as for the audit store.
+    /// `CREATE INDEX CONCURRENTLY`. Until a fill of `tenant_id` from each
+    /// row's payload has finished, which marks the column with a comment,
+    /// an open by a role that owns the table starts one after it returns,
+    /// on a connection of its own, in batches that each commit; dropping
+    /// the store stops it. `table` is a name or `schema.name`. `sslmode` is
+    /// handled as for the audit store.
     pub fn connect(dsn: &str, table: &str, stream: Stream) -> Result<Self, Error> {
         Self::connect_pooled(dsn, table, stream, DEFAULT_POOL_SIZE)
     }
@@ -93,7 +94,8 @@ impl PostgresStreamStore {
         let ddl = ddl(stream, table, bare, true)?;
         let insert_sql = insert_sql(stream, table, |n| format!("${n}"))?;
         let mut client = connect_client(dsn)?;
-        let fill = bootstrap(&mut client, stream, table, bare, schema, &ddl)?;
+        bootstrap(&mut client, stream, table, bare, schema, &ddl)?;
+        let fill = fill_wanted(&mut client, table)?;
         Ok(Self {
             dsn: dsn.to_string(),
             table: table.to_string(),
@@ -260,6 +262,27 @@ fn missing(
 /// Rows a fill batch spans, by `seq`.
 const FILL_BATCH: i64 = 1000;
 
+/// The comment on a `tenant_id` column every row of which was filled. Any
+/// role reads it; only the table's owner may set it, so another role
+/// leaves the fill to the owner.
+const FILLED: &str = "fasten: filled from each payload";
+
+/// Whether this role should fill the table's `tenant_id`: it owns the table
+/// and the column is not marked [`FILLED`].
+fn fill_wanted(client: &mut pg::Client, table: &str) -> Result<bool, Error> {
+    let row = client.query_opt(
+        "SELECT pg_has_role(c.relowner, 'USAGE') AND col_description(c.oid, a.attnum) IS DISTINCT FROM $2 \
+         FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = 'tenant_id' AND NOT a.attisdropped \
+         WHERE c.oid = to_regclass($1)",
+        &[&table, &FILLED],
+    )?;
+    Ok(row.is_some_and(|r| r.get(0)))
+}
+
+fn mark_filled(client: &mut impl pg::GenericClient, table: &str) -> Result<(), Error> {
+    Ok(client.batch_execute(&format!("COMMENT ON COLUMN {table}.tenant_id IS '{FILLED}'"))?)
+}
+
 /// The fill of `tenant_id` a writable open started, on its own thread and
 /// connection. Dropping it stops the fill after the batch in hand.
 struct Filler {
@@ -348,7 +371,7 @@ fn fill_tenant_id(dsn: &str, table: &str, stop: &AtomicBool) -> Result<(), Error
         }
         after = end;
     }
-    Ok(())
+    mark_filled(&mut c, table)
 }
 
 fn bootstrap(
@@ -358,10 +381,10 @@ fn bootstrap(
     bare: &str,
     schema: Option<&str>,
     ddl: &[String],
-) -> Result<bool, Error> {
+) -> Result<(), Error> {
     let probe = missing(client, stream, bare, schema)?;
     if probe.is_nothing() {
-        return Ok(false);
+        return Ok(());
     }
     let created = create_missing(client, stream, table, bare, schema, ddl);
     match created {
@@ -381,10 +404,9 @@ fn bootstrap(
     }
 }
 
-/// Create what the table lacks; whether an existing table gained
-/// `tenant_id`, which the caller then fills. Columns and indexes go in
-/// transactions of their own: ADD COLUMN holds the table's ACCESS EXCLUSIVE
-/// lock until commit, which an index build would stretch.
+/// Create what the table lacks. Columns and indexes go in transactions of
+/// their own: ADD COLUMN holds the table's ACCESS EXCLUSIVE lock until
+/// commit, which an index build would stretch.
 fn create_missing(
     client: &mut pg::Client,
     stream: Stream,
@@ -392,7 +414,7 @@ fn create_missing(
     bare: &str,
     schema: Option<&str>,
     ddl: &[String],
-) -> Result<bool, Error> {
+) -> Result<(), Error> {
     let Some((create, indexes)) = ddl.split_first() else {
         return Err(Error::Store("no CREATE TABLE for the stream table".into()));
     };
@@ -410,8 +432,8 @@ fn create_missing(
         for stmt in indexes {
             tx.batch_execute(stmt)?;
         }
-        tx.commit()?;
-        return Ok(false);
+        mark_filled(&mut tx, table)?;
+        return Ok(tx.commit()?);
     }
     // IF NOT EXISTS: an opener that names the table differently (`t`,
     // `public.t`) takes another lock and may have just added it.
@@ -429,7 +451,7 @@ fn create_missing(
         }
         tx.commit()?;
     }
-    Ok(m.columns.contains(&"tenant_id"))
+    Ok(())
 }
 
 impl StreamStore for PostgresStreamStore {
@@ -721,6 +743,92 @@ mod tests {
             .get(0);
         assert_eq!(n, 100_000);
         admin.batch_execute(&format!("DROP TABLE {table}")).unwrap();
+    }
+
+    /// The rows of `table` whose `tenant_id` is set, by `request_id`.
+    fn tenants(admin: &mut pg::Client, table: &str) -> Vec<(String, String)> {
+        admin
+            .query(&format!("SELECT request_id, tenant_id FROM {table} WHERE tenant_id IS NOT NULL ORDER BY seq") as &str, &[])
+            .unwrap()
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect()
+    }
+
+    /// A table whose owner added `tenant_id` by hand is filled on the
+    /// owner's next writable open, past payloads that are not JSON or hold
+    /// a `\u0000`; a role that does not own it opens it and leaves the fill.
+    #[test]
+    fn a_column_added_by_hand_is_filled_on_the_owners_next_open() {
+        let Some(dsn) = dsn() else { return };
+        let table = uniq("by_hand");
+        let mut admin = connect_client(&dsn).unwrap();
+        admin
+            .batch_execute(&format!(
+                "{}
+                 INSERT INTO {table} (request_id, payload) VALUES ('nul', '{{\"tenant_id\": \"t1\", \"x\": \"\\u0000\"}}');
+                 INSERT INTO {table} (request_id, payload) VALUES ('bad', 'not json \"tenant_id\"');
+                 INSERT INTO {table} (request_id, payload) VALUES ('t1', '{{\"tenant_id\": \"t1\"}}');
+                 INSERT INTO {table} (request_id, payload) VALUES ('t2', '{{\"tenant_id\": \"t2\"}}');
+                 ALTER TABLE {table} ADD COLUMN tenant_id TEXT;",
+                old_api(&table)
+            ))
+            .unwrap();
+        for stmt in ddl(Stream::Api, &table, &table, true).unwrap().iter().skip(1) {
+            if !stmt.contains("(tenant_id)") {
+                admin.batch_execute(stmt).unwrap();
+            }
+        }
+        let role = limited_role(&mut admin, "public", &table, "public");
+        let limited = PostgresStreamStore::connect(&as_role(&dsn, &role, "pw"), &table, Stream::Api).map(drop);
+        admin.batch_execute(&format!("REVOKE ALL ON {table} FROM {role}; DROP OWNED BY {role}; DROP ROLE {role}")).unwrap();
+        assert!(limited.is_ok(), "{limited:?}");
+        assert_eq!(tenants(&mut admin, &table), []);
+        let s = PostgresStreamStore::connect(&dsn, &table, Stream::Api).unwrap();
+        let want: Vec<(String, String)> =
+            [("nul", "t1"), ("t1", "t1"), ("t2", "t2")].iter().map(|(a, b)| ((*a).into(), (*b).into())).collect();
+        let started = std::time::Instant::now();
+        while tenants(&mut admin, &table) != want {
+            assert!(started.elapsed() < std::time::Duration::from_secs(30), "{:?}", tenants(&mut admin, &table));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        drop(s);
+        admin.batch_execute(&format!("DROP TABLE {table}")).unwrap();
+    }
+
+    /// A table whose fill finished, or that a store created, is not filled
+    /// again: a row left NULL since stays NULL.
+    #[test]
+    fn a_filled_table_does_no_fill_work_on_open() {
+        let Some(dsn) = dsn() else { return };
+        let mut admin = connect_client(&dsn).unwrap();
+        let fresh = uniq("filled_new");
+        drop(PostgresStreamStore::connect(&dsn, &fresh, Stream::Api).unwrap());
+        let old = uniq("filled_old");
+        admin
+            .batch_execute(&format!(
+                "{} INSERT INTO {old} (request_id, payload) VALUES ('t1', '{{\"tenant_id\": \"t1\"}}');",
+                old_api(&old)
+            ))
+            .unwrap();
+        let s = PostgresStreamStore::connect(&dsn, &old, Stream::Api).unwrap();
+        assert!(s.finish_fill());
+        drop(s);
+        for table in [&fresh, &old] {
+            admin
+                .batch_execute(&format!(
+                    "INSERT INTO {table} (request_id, payload) VALUES ('later', '{{\"tenant_id\": \"t1\"}}')"
+                ))
+                .unwrap();
+            let s = PostgresStreamStore::connect(&dsn, table, Stream::Api).unwrap();
+            assert!(!s.finish_fill(), "{table}");
+            let later: Option<String> = admin
+                .query_one(&format!("SELECT tenant_id FROM {table} WHERE request_id = 'later'") as &str, &[])
+                .unwrap()
+                .get(0);
+            assert_eq!(later, None, "{table}");
+            admin.batch_execute(&format!("DROP TABLE {table}")).unwrap();
+        }
     }
 
     /// A role granted SELECT and INSERT on `table`, USAGE on `schema` and on

@@ -1436,13 +1436,15 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   so a writer role needs only SELECT and INSERT on it and USAGE on its
   `seq` sequence. Opening for writing a table that still needs DDL, with a
   role that may not run it, fails with an error naming the table and the
-  columns and indexes it lacks. To upgrade such a table its owner runs
-  `ALTER TABLE <table> ADD COLUMN tenant_id TEXT`, then
-  `UPDATE <table> SET tenant_id = payload::jsonb->>'tenant_id' WHERE jsonb_typeof(payload::jsonb->'tenant_id') = 'string'`
-  (or opens it once for writing as the owner, which does both and skips a
-  payload that is not JSON), then builds each index the error names with
-  `CREATE INDEX CONCURRENTLY`, as
-  `CREATE INDEX CONCURRENTLY idx_<table>_tnt ON <table>(tenant_id)`.
+  columns and indexes it lacks. To upgrade such a table its owner opens it
+  once for writing, or runs `ALTER TABLE <table> ADD COLUMN tenant_id TEXT`
+  and builds each index the error names with `CREATE INDEX CONCURRENTLY`,
+  as `CREATE INDEX CONCURRENTLY idx_<table>_tnt ON <table>(tenant_id)`.
+  The fill is left to the store: an `UPDATE` that casts payloads to
+  `jsonb` stops at the first one that is not JSON or holds `\u0000`, which
+  the store skips. Until a fill has finished, which marks the column with
+  the comment `fasten: filled from each payload`, each writable open by a
+  role that owns the table resumes it; another role leaves it.
 - Rust: `PostgresStreamStore` runs on fasten-core's store and holds up to
   4 connections. Its errors read as fasten-core's: a database error as
   `stream store: postgres: db error: <message>`, a failed reconnect as
@@ -1456,9 +1458,11 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   commit, so the table stays readable and writable throughout. On
   PostgreSQL the fill runs after the open returns, on a connection of its
   own, and a tenant-scoped read finds older rows as the fill reaches them;
-  on SQLite the open returns once the fill is done. A row an older fasten
-  writes to the table afterwards has `tenant_id` NULL and no tenant-scoped
-  read finds it, so upgrade every writer of a table together. On PostgreSQL,
+  on SQLite the open returns once the fill is done and the `tenant_id`
+  index is built. A fill that stops early resumes on a later writable
+  open, and a finished one is not run again. A row an older fasten writes
+  to the table afterwards has `tenant_id` NULL and no tenant-scoped read
+  finds it, so upgrade every writer of a table together. On PostgreSQL,
   opening an existing table builds no `tenant_id` index, which would hold
   off every writer while it ran; build it with
   `CREATE INDEX CONCURRENTLY idx_<table>_tnt ON <table>(tenant_id)`.

@@ -126,7 +126,11 @@ store opens it for writing. The column commits on its own, and each
 earlier row's is then filled from its payload (its `tenant_id` when that
 is a string, else `NULL`) in batches of rows by `seq` that each commit, so
 the table stays readable and writable. On PostgreSQL the fill runs after
-the open returns, on a connection of its own.
+the open returns, on a connection of its own, and only for a role that owns
+the table; when it finishes it sets the column's comment to
+`fasten: filled from each payload`, and a writable open fills a column
+without that comment. On SQLite the open fills while the table has no
+`tenant_id` index, then builds it.
 A read filter on a column the stream's table does not have is refused.
 
 A tenant-scoped read (a reader with a tenant scope) filters on the

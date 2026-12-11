@@ -45,10 +45,11 @@ impl rusqlite::ToSql for StreamParam {
 impl SqliteStreamStore {
     /// Open the database at `path` (a file path, a `file:` URI or
     /// `":memory:"`) and create `stream`'s table and its indexes if absent,
-    /// adding a column or index a table created before it lacks. A
-    /// `tenant_id` column just added is filled from each row's payload in
-    /// batches that each commit, so other connections read and write the
-    /// table between them. A new file is created
+    /// adding a column or index a table created before it lacks. While the
+    /// table has no `tenant_id` index, its `tenant_id` is filled from each
+    /// row's payload in batches that each commit, so other connections read
+    /// and write the table between them, and then the index is built. A new
+    /// file is created
     /// owner-only on Unix. `table` must match `^[A-Za-z_][A-Za-z0-9_]*$`:
     /// `SQLite` takes no schema here.
     pub fn open(path: &str, table: &str, stream: Stream, wal: bool) -> Result<Self, Error> {
@@ -73,14 +74,20 @@ impl SqliteStreamStore {
             // table together add each column once.
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let has = has_column(&tx, table)?;
-            let fill = !has("tenant_id");
             for stmt in add_columns_sql(stream, table, false, &has) {
                 tx.execute_batch(&stmt)?;
             }
             tx.commit()?;
-            if fill {
-                fill_tenant_id(&conn, table)?;
-            }
+        }
+        // The index is built once the fill is done, so a fill an earlier
+        // open left unfinished resumes until then.
+        let tenant_indexes: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1 COLLATE NOCASE",
+            [super::object_name("idx", table, "tnt", false)],
+            |r| r.get(0),
+        )?;
+        if tenant_indexes == 0 {
+            fill_tenant_id(&conn, table)?;
         }
         for stmt in indexes {
             conn.execute_batch(stmt)?;
@@ -335,6 +342,39 @@ mod tests {
         assert!(during > 0);
         let n: i64 = c.query_row("SELECT COUNT(*) FROM api_log WHERE tenant_id = 't1'", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 250_000);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A table given `tenant_id` by hand, with no tenant index, is filled on
+    /// the next writable open, past a payload that is not JSON; one with the
+    /// index is not filled again.
+    #[test]
+    fn a_column_added_by_hand_is_filled_on_the_next_open() {
+        let path = std::env::temp_dir().join(format!("fasten-by-hand-{}.db", std::process::id()));
+        let path = path.to_str().unwrap().to_string();
+        let _ = std::fs::remove_file(&path);
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(&format!(
+            "{OLD_API}
+             INSERT INTO api_log (request_id, payload) VALUES ('bad', 'not json \"tenant_id\"');
+             INSERT INTO api_log (request_id, payload) VALUES ('nul', '{{\"tenant_id\": \"t1\", \"x\": \"\\u0000\"}}');
+             INSERT INTO api_log (request_id, payload) VALUES ('t2', '{{\"tenant_id\": \"t2\"}}');
+             ALTER TABLE api_log ADD COLUMN tenant_id TEXT;"
+        ))
+        .unwrap();
+        let tenants = |c: &Connection| -> Vec<(String, String)> {
+            c.prepare("SELECT request_id, tenant_id FROM api_log WHERE tenant_id IS NOT NULL ORDER BY seq")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        drop(SqliteStreamStore::open(&path, "api_log", Stream::Api, true).unwrap());
+        assert_eq!(tenants(&c), [("nul".to_owned(), "t1".to_owned()), ("t2".to_owned(), "t2".to_owned())]);
+        c.execute("INSERT INTO api_log (request_id, payload) VALUES ('later', '{\"tenant_id\": \"t1\"}')", []).unwrap();
+        drop(SqliteStreamStore::open(&path, "api_log", Stream::Api, true).unwrap());
+        assert_eq!(tenants(&c).len(), 2, "no fill once the tenant index exists");
         let _ = std::fs::remove_file(&path);
     }
 
