@@ -1,4 +1,5 @@
 """RingBuffer: capacity, push order, query filters, thread-safety."""
+import json
 import threading
 from fasten.store.ring import RingBuffer
 from fasten.transport.stdout import StdoutTransport
@@ -21,6 +22,34 @@ def test_eviction_at_capacity():
     assert results[0]["n"] == 4
     assert results[1]["n"] == 3
     assert results[2]["n"] == 2
+
+
+def test_byte_cap_keeps_the_newest_rows_within_64_mib(monkeypatch):
+    monkeypatch.delenv("FASTEN_RING_MAX_BYTES", raising=False)
+    rb = StdoutTransport()._syslog
+    big = "x" * 10_000_000
+    for i in range(10):
+        rb.push({"n": i, "event": big})
+    rows = rb.query(limit=100)
+    assert [r["n"] for r in rows] == [9, 8, 7, 6, 5, 4]
+    assert sum(len(json.dumps(r, separators=(",", ":"))) for r in rows) <= 64 << 20
+
+
+def test_byte_cap_reads_fasten_ring_max_bytes(monkeypatch):
+    monkeypatch.setenv("FASTEN_RING_MAX_BYTES", "100")
+    rb = RingBuffer()
+    for i in range(10):
+        rb.push({"n": i, "event": "x" * 30})
+    assert [r["n"] for r in rb.query()] == [9, 8]
+
+
+def test_a_row_measures_its_json_bytes():
+    # The same row measures 52 bytes in every SDK: two fit in 104, not in 103.
+    for cap, kept in ((104, 2), (103, 1)):
+        rb = RingBuffer(max_bytes=cap)
+        for _ in range(3):
+            rb.push({"event": "a\nb\u0001\u00e9\u2028\u2029", "path": "/q?a=1&b=<x>"})
+        assert len(rb) == kept, cap
 
 
 def test_query_limit():

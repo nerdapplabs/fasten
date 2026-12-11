@@ -32,10 +32,12 @@ from __future__ import annotations
 import argparse
 import ast
 import difflib
+import io
 import json
 import pathlib
 import re
 import sys
+import tokenize
 from typing import Callable
 
 ROOT   = pathlib.Path(__file__).parent.parent
@@ -797,6 +799,272 @@ def check_error_codes() -> int:
         else:
             print(f"  ✓ {name} error codes")
     return drift
+
+
+# fasten-core implements redaction, the catalog rules and the audit queue
+# for every SDK. logic_findings() lists the places in an SDK's own
+# source that still carry that logic: test_codegen.py fails on any not in
+# its allowlist, or past the count an entry lists. Comments, docstrings, generated blocks and tests are left
+# out, so a doc comment or a test fixture never counts.
+SDK_SOURCES: list[tuple[str, str, Callable[[pathlib.Path], bool]]] = [
+    ("python/fasten", "py", lambda p: True),
+    # fastenctx is the cgo-free request-id package; it holds no core logic.
+    ("go", "go", lambda p: not p.name.endswith("_test.go")
+     and p.parts[0] not in ("examples", "fastenctx")),
+    ("js/src", "js", lambda p: p.suffix == ".js"),
+    ("js/native/src", "rs", lambda p: True),
+    ("swift/Sources", "swift", lambda p: True),
+    ("cpp/include", "hpp", lambda p: True),
+    ("rust/src", "rs", lambda p: not re.search(r"(_tests|test_support)\.rs$", p.name)),
+]
+
+_FASTEN_ENV = r"FASTEN_(?:MAX_DETAIL_BYTES|RING_MAX_BYTES|REDACT_\w+)"
+_ENV_READ = (r"(?:os\.environ(?:\.get)?|os\.getenv|os\.Getenv|os\.LookupEnv|"
+             r"process\.env|ProcessInfo\.processInfo\.environment|std::getenv|getenv|"
+             r"env::var(?:_os)?|env_or)")
+# A copied regex's own `\b` leaves a letter right before the shape it guards.
+_RE_WB = r"(?<=\\b)"
+_CLASS = r"""[\w.:"'(]*?\b(?i:short|medium|long)\b"""
+_FIELD = r"(?:retention_class|retentionClass)"
+
+# (rule, regex). The named group `lit`, or the whole match, is what a finding
+# and an allowlist entry name.
+LOGIC_RULES: list[tuple[str, re.Pattern[str]]] = [
+    ("redaction marker", re.compile(r"(?<!\w)(?P<lit>_redact_failed|_truncated\w*)(?!\w)|(?P<u><unredactable>)")),
+    # Value shapes from fasten-core's VALUE_SPECS, key patterns and card and
+    # header checks (redact.rs), as a copy of them would be written.
+    ("redaction replacement", re.compile(
+        r"(?P<lit>\*\*\*(?:JWT|PRIVATE_KEY|AWS_KEY|GH_TOKEN|STRIPE_KEY|OPENAI_KEY|SLACK_TOKEN"
+        r"|URL_CREDENTIALS)\*\*\*)")),
+    ("redaction value shape", re.compile(
+        r"(?P<lit>eyJ|-----BEGIN|PRIVATE KEY-----|(?:(?<![A-Za-z])|" + _RE_WB + r")(?:AKIA|ASIA)(?![a-z])"
+        r"|(?:(?<!\w)|" + _RE_WB + r")gh[pousr]_|\(\?:ghp\||github_pat_|sk_live_"
+        r"|(?:(?<![\w-])|" + _RE_WB + r")sk-(?:proj-|\(|\[)"
+        r"|xox(?:\[|[abposr]-)|://\[\^)")),
+    ("redaction key pattern", re.compile(r"(?P<lit>\w*\[_-\]\??\w*)")),
+    ("redaction card check", re.compile(r"(?i)(?P<lit>\w*luhn\w*|card_?prefix\w*)")),
+    ("redaction auth header", re.compile(r"(?P<lit>(?:Bearer|Basic)(?:\[ \\t\]|\\s|\[\\s))")),
+    ("redaction env read", re.compile(_ENV_READ + r"""\W{0,6}(?P<lit>""" + _FASTEN_ENV + ")")),
+    ("envelope key list", re.compile(r"""(?:(["'`])\w+\1\s*,\s*){3,}(["'`])\w+\2""")),
+    ("catalog retention force", re.compile(r"(?P<lit>forced to)")),
+    ("catalog code regex", re.compile(r"(?P<lit>\[A-Z\]\[A-Z0-9_\]|\[A-Z0-9_\][*+])")),
+    ("catalog duplicate code", re.compile(r"(?P<lit>duplicate code)")),
+    # A default the SDK fills in: a typed parameter or field default, an
+    # assignment, or a fallback when the class is missing. Not a code that
+    # names its own class (`retention_class=...`, `retention_class: X,`).
+    ("catalog retention default", re.compile(
+        r"(?P<lit>" + _FIELD + r"(?:\s*:\s*\w[\w.:<>]*\s*=|\s+=\s+|\s*\{|"
+        r"""["'\]]?\s*(?:,|\?\?|\bor\b|\|\||\.unwrap_or\w*\())\s*""" + _CLASS + ")")),
+    ("queue event", re.compile(r"(?P<lit>audit_(?:drain|queue|sync)_\w+)")),
+    ("queue sqlstate class", re.compile(r"""(?P<lit>(["'])(?:22|23|54)\2)""")),
+    ("queue attempt count", re.compile(
+        r"(?P<lit>\battempts?\w*\s*(?:\+=|\+\+|=\s*\w*attempts?\w*\s*\+\s*1)|\+\+\s*\w*attempts?\b)")),
+    ("queue backoff", re.compile(
+        r"(?i)(?P<lit>(?:retry_?initial\w*|backoff\w*)\s*(?:\*=?|<<)|(?:\*|<<)\s*(?:retry_?initial|backoff)\w*"
+        r"|2(?:\.0)?\s*\*\*\s*\w*attempt|pow\(\s*2)")),
+]
+
+# fasten-core's SYS_ENVELOPE and API_ENVELOPE (redact.rs). A key list is an
+# envelope copy when it holds "timestamp", a key only an envelope has, and
+# four or more keys of one envelope.
+_SYS_ENVELOPE = {"timestamp", "level", "event", "service_id", "node_id", "request_id", "logger"}
+_API_ENVELOPE = {"timestamp", "method", "path", "status", "duration_ms", "request_id"}
+
+
+def _envelope_copy(text: str) -> bool:
+    keys = set(re.findall(r"""["'`](\w+)["'`]""", text))
+    return "timestamp" in keys and bool(keys & {"logger", "node_id", "duration_ms"}) and (
+        len(keys & _SYS_ENVELOPE) >= 4 or len(keys & _API_ENVELOPE) >= 4)
+
+
+# Comment and string syntax per language. Strings are kept, comments become
+# spaces so line numbers hold.
+_LEX = {
+    "go":    {"quotes": "\"'`", "raw": "`", "nest": False},
+    "js":    {"quotes": "\"'`", "raw": "", "nest": False},
+    "rs":    {"quotes": "\"", "raw": "", "nest": True},
+    "swift": {"quotes": "\"", "raw": "", "nest": True},
+    "hpp":   {"quotes": "\"'", "raw": "", "nest": False},
+}
+_RS_CHAR = re.compile(r"'(?:\\(?:u\{[0-9a-fA-F]+\}|x[0-9a-fA-F]{2}|.)|[^\\'\n])'")
+_RS_RAW = re.compile(r'b?r(#*)"')
+_CPP_RAW = re.compile(r'R"([^(\s]{0,16})\(')
+
+
+def _blank(s: str) -> str:
+    return re.sub(r"[^\n]", " ", s)
+
+
+def strip_c_like(text: str, lang: str) -> tuple[str, str]:
+    """(text without comments, the same with string contents blanked too)."""
+    cfg = _LEX[lang]
+    code: list[str] = []
+    masked: list[str] = []
+    i, n = 0, len(text)
+
+    def emit(s: str, mask: bool) -> None:
+        code.append(s)
+        masked.append(_blank(s) if mask else s)
+
+    while i < n:
+        c = text[i]
+        two = text[i:i + 2]
+        if two == "//":
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            emit(_blank(text[i:j]), False)
+            i = j
+            continue
+        if two == "/*":
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if cfg["nest"] and text.startswith("/*", j):
+                    depth, j = depth + 1, j + 2
+                elif text.startswith("*/", j):
+                    depth, j = depth - 1, j + 2
+                else:
+                    j += 1
+            emit(_blank(text[i:j]), False)
+            i = j
+            continue
+        start_word = i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")
+        m = _RS_RAW.match(text, i) if lang == "rs" and start_word else None
+        if m:
+            end = text.find('"' + m.group(1), m.end())
+            j = n if end < 0 else end + 1 + len(m.group(1))
+            emit(text[i:m.end()], False)
+            emit(text[m.end():j], True)
+            i = j
+            continue
+        m = _CPP_RAW.match(text, i) if lang == "hpp" and start_word else None
+        if m:
+            end = text.find(")" + m.group(1) + '"', m.end())
+            j = n if end < 0 else end + 2 + len(m.group(1))
+            emit(text[i:m.end()], False)
+            emit(text[m.end():j], True)
+            i = j
+            continue
+        if lang == "swift" and text.startswith('"""', i):
+            end = text.find('"""', i + 3)
+            j = n if end < 0 else end + 3
+            emit(text[i:i + 3], False)
+            emit(text[i + 3:j], True)
+            i = j
+            continue
+        if lang == "rs" and c == "'":
+            m = _RS_CHAR.match(text, i)
+            j = m.end() if m else i + 1
+            emit(text[i:j], False)
+            i = j
+            continue
+        if c in cfg["quotes"]:
+            j = i + 1
+            while j < n and text[j] != c:
+                if text[j] == "\\" and c not in cfg["raw"]:
+                    j += 1
+                elif text[j] == "\n" and c not in "`":
+                    break
+                j += 1
+            j = min(j + 1, n)
+            emit(c, False)
+            emit(text[i + 1:j - 1], True)
+            emit(text[j - 1:j] if j - 1 > i else "", False)
+            i = j
+            continue
+        emit(c, False)
+        i += 1
+    return "".join(code), "".join(masked)
+
+
+def _strip_rust_tests(code: str, masked: str) -> str:
+    """Blank each #[cfg(test)] item (a test module, fn or use)."""
+    out = code
+    for m in re.finditer(r"#\[cfg\(test\)\]", masked):
+        j = m.end()
+        while j < len(masked) and masked[j] not in "{;":
+            j += 1
+        if j < len(masked) and masked[j] == "{":
+            depth = 0
+            while j < len(masked):
+                if masked[j] == "{":
+                    depth += 1
+                elif masked[j] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+        out = out[:m.start()] + _blank(out[m.start():j + 1]) + out[j + 1:]
+    return out
+
+
+def strip_python(text: str) -> str:
+    """The source without comments and docstrings."""
+    spans: list[tuple[tuple[int, int], tuple[int, int]]] = []
+    toks = [t for t in tokenize.generate_tokens(io.StringIO(text).readline)
+            if t.type not in (tokenize.NL,)]
+    prev = None
+    for k, t in enumerate(toks):
+        if t.type == tokenize.COMMENT:
+            spans.append((t.start, t.end))
+            continue
+        if t.type == tokenize.STRING:
+            nxt = next((u for u in toks[k + 1:] if u.type != tokenize.COMMENT), None)
+            if (prev is None or prev.type in (tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT)) \
+                    and (nxt is None or nxt.type in (tokenize.NEWLINE, tokenize.ENDMARKER)):
+                spans.append((t.start, t.end))
+        prev = t
+    lines = text.splitlines(keepends=True)
+    offsets = [0]
+    for line in lines:
+        offsets.append(offsets[-1] + len(line))
+    out = text
+    for (sr, sc), (er, ec) in spans:
+        a, b = offsets[sr - 1] + sc, offsets[er - 1] + ec
+        out = out[:a] + _blank(out[a:b]) + out[b:]
+    return out
+
+
+def _strip_generated(text: str) -> str:
+    out: list[str] = []
+    inside = False
+    for line in text.splitlines(keepends=True):
+        if MARK_B in line:
+            inside = True
+        out.append(_blank(line) if inside else line)
+        if MARK_E in line:
+            inside = False
+    return "".join(out)
+
+
+def strip_source(text: str, lang: str) -> str:
+    """The code of an SDK source file, as the logic rules see it."""
+    text = _strip_generated(text)
+    if lang == "py":
+        return strip_python(text)
+    code, masked = strip_c_like(text, lang)
+    return _strip_rust_tests(code, masked) if lang == "rs" else code
+
+
+def logic_findings(root: pathlib.Path | None = None) -> list[tuple[str, int, str, str]]:
+    """(file, line, rule, literal) for each match of LOGIC_RULES in the SDK
+    sources under root."""
+    root = root or ROOT
+    found: list[tuple[str, int, str, str]] = []
+    for base, lang, keep in SDK_SOURCES:
+        top = root / base
+        for path in sorted(top.rglob(f"*.{lang}")) if top.is_dir() else []:
+            if not keep(path.relative_to(top)):
+                continue
+            code = strip_source(path.read_text(), lang)
+            rel = path.relative_to(root).as_posix()
+            for rule, rx in LOGIC_RULES:
+                for m in rx.finditer(code):
+                    if rule == "envelope key list" and not _envelope_copy(m.group(0)):
+                        continue
+                    lit = " ".join((m.groupdict().get("lit") or m.groupdict().get("u")
+                                    or m.group(0)).split())
+                    found.append((rel, code.count("\n", 0, m.start()) + 1, rule, lit))
+    return found
 
 
 def main() -> None:

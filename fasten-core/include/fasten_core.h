@@ -895,6 +895,18 @@ void fasten_store_free_str(char* s);
  */
 const char* fasten_store_version(void);
 
+/**
+ * The byte cap for an SDK's in-memory sys and api rings, which also hold at
+ * most 2000 rows each: FASTEN_RING_MAX_BYTES, read at each call as
+ * FASTEN_MAX_DETAIL_BYTES is (surrounding whitespace trimmed, an optional
+ * '+', then ASCII digits for a value in 1..=UINT64_MAX), and 64 MiB
+ * (67108864) when it is unset or anything else. A ring drops its oldest
+ * rows until the JSON of the rows it holds is within the cap.
+ *
+ * Thread-safe; reads only the environment.
+ */
+uint64_t fasten_ring_max_bytes(void);
+
 /* Ids */
 
 /**

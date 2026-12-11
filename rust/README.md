@@ -532,6 +532,10 @@ let res = reader.handle(&Request::new("GET", "/api/v1/logs/audit?limit=10")
   custom store without them gets `Unsupported`, which the reader reports.
 - Free-text search (`/search`, `/sys?q=`) needs `search_enabled` (or
   `FASTEN_SEARCH_ENABLED=true`) and a `since`.
+- A reader built with `Auth::None` writes a `reader_no_auth_exposed`
+  warning to the sys stream and stderr the first time it serves a request
+  whose `local_addr` (the address the server received it on, set with
+  `Request::with_local_addr`) is not loopback, naming the address.
 
 `examples/reader.rs` runs the reader behind tiny_http.
 

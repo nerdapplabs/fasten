@@ -96,38 +96,52 @@ pub(crate) const MAX_PENDING: usize = 10_000;
 /// count at most this often.
 const REPORT_EVERY: Duration = Duration::from_secs(60);
 
-/// The newest rows of one stream, newest first.
+/// The newest rows of one stream, newest first: at most `max`, and at most
+/// `max_bytes` of their JSON. The oldest go first.
 pub(crate) struct Ring {
     max: usize,
-    rows: Mutex<VecDeque<StreamRow>>,
+    max_bytes: u64,
+    rows: Mutex<RingRows>,
+}
+
+#[derive(Default)]
+struct RingRows {
+    rows: VecDeque<(StreamRow, u64)>,
+    bytes: u64,
 }
 
 impl Ring {
-    pub(crate) fn new(max: usize) -> Self {
-        Self { max, rows: Mutex::new(VecDeque::new()) }
+    pub(crate) fn new(max: usize, max_bytes: u64) -> Self {
+        Self { max, max_bytes, rows: Mutex::new(RingRows::default()) }
     }
 
     fn push(&self, row: StreamRow) {
         if self.max == 0 {
             return;
         }
-        let mut rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
-        rows.push_front(row);
-        rows.truncate(self.max);
+        let size = serde_json::to_vec(&row).map_or(0, |b| b.len() as u64);
+        let mut ring = self.rows.lock().unwrap_or_else(|e| e.into_inner());
+        ring.rows.push_front((row, size));
+        ring.bytes += size;
+        while !ring.rows.is_empty() && (ring.rows.len() > self.max || ring.bytes > self.max_bytes) {
+            if let Some((_, n)) = ring.rows.pop_back() {
+                ring.bytes -= n;
+            }
+        }
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.rows.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.rows.lock().unwrap_or_else(|e| e.into_inner()).rows.len()
     }
 
     fn query(&self, filter: &StreamFilter, limit: usize) -> Vec<StreamRow> {
-        let rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
-        rows.iter().filter(|r| filter.matches(r)).take(limit).cloned().collect()
+        let ring = self.rows.lock().unwrap_or_else(|e| e.into_inner());
+        ring.rows.iter().map(|(r, _)| r).filter(|r| filter.matches(r)).take(limit).cloned().collect()
     }
 
     fn count(&self, filter: &StreamFilter) -> u64 {
-        let rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
-        rows.iter().filter(|r| filter.matches(r)).count() as u64
+        let ring = self.rows.lock().unwrap_or_else(|e| e.into_inner());
+        ring.rows.iter().filter(|(r, _)| filter.matches(r)).count() as u64
     }
 }
 
@@ -174,7 +188,7 @@ impl Stream {
     pub(crate) fn new(name: &'static str, store: Option<Arc<dyn StreamStore>>) -> Self {
         let mut s = Self {
             name,
-            ring: Ring::new(RING_SIZE),
+            ring: Ring::new(RING_SIZE, fasten_core::redact::ring_max_bytes_from_env()),
             store,
             writer: Arc::new(Writer { queue: Mutex::new(Queue::default()), work: Condvar::new(), idle: Condvar::new() }),
             thread: Mutex::new(None),
@@ -593,6 +607,43 @@ mod tests {
         assert!(!store.degraded());
         assert_eq!(stream.source(), "store-degraded");
         assert_eq!(Stream::new("sys", Some(store)).source(), "store");
+    }
+
+    #[test]
+    fn a_stream_ring_keeps_the_newest_rows_within_64_mib() {
+        let stream = Stream::new("sys", None);
+        let big = "x".repeat(10_000_000);
+        for n in 0..10 {
+            let row: StreamRow = serde_json::from_value(serde_json::json!({ "n": n, "event": big })).unwrap();
+            stream.ring.push(row);
+        }
+        let rows = stream.ring.query(&StreamFilter::default(), 100);
+        let ns: Vec<i64> = rows.iter().map(|r| r["n"].as_i64().unwrap()).collect();
+        assert_eq!(ns, [9, 8, 7, 6, 5, 4]);
+        let total: usize = rows.iter().map(|r| serde_json::to_vec(r).unwrap().len()).sum();
+        assert!(total <= 64 << 20, "{total}");
+    }
+
+    #[test]
+    fn a_ring_holds_at_most_its_byte_cap() {
+        let ring = Ring::new(RING_SIZE, 100);
+        for n in 0..10 {
+            ring.push(serde_json::from_value(serde_json::json!({ "n": n, "event": "x".repeat(30) })).unwrap());
+        }
+        let ns: Vec<i64> = ring.query(&StreamFilter::default(), 100).iter().map(|r| r["n"].as_i64().unwrap()).collect();
+        assert_eq!(ns, [9, 8]);
+    }
+
+    // The same row measures 52 bytes in every SDK: two fit in 104, not in 103.
+    #[test]
+    fn a_ring_row_measures_its_json_bytes() {
+        for (cap, kept) in [(104, 2), (103, 1)] {
+            let ring = Ring::new(RING_SIZE, cap);
+            for _ in 0..3 {
+                ring.push(serde_json::from_value(serde_json::json!({ "event": "a\nb\u{1}\u{e9}\u{2028}\u{2029}", "path": "/q?a=1&b=<x>" })).unwrap());
+            }
+            assert_eq!(ring.len(), kept, "cap {cap}");
+        }
     }
 
     #[test]
