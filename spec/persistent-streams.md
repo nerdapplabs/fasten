@@ -151,9 +151,10 @@ rows without the column, then run the upgrade once. It:
    that still fill rows;
 4. builds `idx_<table>_tnt`: on PostgreSQL with
    `CREATE INDEX CONCURRENTLY`, first dropping one a failed build left
-   invalid; on SQLite with `CREATE INDEX` in one IMMEDIATE transaction with
-   the check for it, which holds off writers in every process while it
-   runs.
+   invalid, then fills once more the rows an older writer stored during
+   the build, counting them as filled; on SQLite with `CREATE INDEX` in one
+   IMMEDIATE transaction with the check for it and a last fill pass, which
+   holds off writers in every process while it runs.
 
 It blocks until done and returns the rows filled, the rows skipped (left
 without a tenant: not JSON, or no string `tenant_id`, rows that never

@@ -1565,8 +1565,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   table: first upgrade every writer of it, so none stores rows without the
   column; then run `fasten_stream_upgrade`. It adds the column if missing,
   fills each row's `tenant_id` from its payload in batches of 1000 rows
-  that each commit, then builds the index, and returns the rows filled, the
-  rows skipped (left without a tenant: not JSON or no string `tenant_id`,
+  that each commit, then builds the index with one more fill pass for the
+  rows an older writer stored meanwhile (on PostgreSQL, during the build),
+  and returns the rows filled (those included), the rows skipped (left without a tenant: not JSON or no string `tenant_id`,
   rows that never named one included) and whether it built the index. A
   missing table or SQLite file is an error and nothing is created. It
   blocks until done, and running it again is safe. On PostgreSQL the index

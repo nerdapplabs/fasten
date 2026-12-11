@@ -8,7 +8,7 @@ use rusqlite::types::ToSqlOutput;
 use rusqlite::{Connection, OpenFlags};
 
 use super::stream::{
-    add_columns_sql, check_filter, count_sql, ddl, fill_tenants, insert_sql, lifted_values, not_upgraded, present,
+    add_columns_sql, check_filter, count_sql, ddl, fill_pass, fill_tenants, insert_sql, lifted_values, not_upgraded, present,
     purge_sql, search_sql, select_sql, Stream, StreamFilter, StreamParam, StreamPayload, StreamStore, TenantFill,
     TenantUpgrade, FILL_BATCH,
 };
@@ -53,7 +53,7 @@ impl SqliteStreamStore {
     /// Open the database at `path` (a file path, a `file:` URI or
     /// `":memory:"`) and create `stream`'s table and its indexes if absent,
     /// adding a column or index a table created before it lacks, but the
-    /// `tenant_id` index, which [`upgrade_tenant_column`] builds and fills;
+    /// `tenant_id` index, which [`upgrade_tenant_column`] fills and builds;
     /// until it has, a tenant-scoped read is refused. A new file is created
     /// owner-only on Unix. `table`
     /// must match `^[A-Za-z_][A-Za-z0-9_]*$`: `SQLite` takes no schema here.
@@ -197,7 +197,8 @@ fn tenant_ready(conn: &Connection, table: &str) -> Result<bool, Error> {
 /// `seq` that each commit, pass after pass until one fills nothing, then
 /// build its index. A missing file or table is an error; nothing is
 /// created. The index is built in one IMMEDIATE transaction with the check
-/// for it, which holds off writers in every process while it runs.
+/// for it and a last fill pass, which holds off writers in every process
+/// while it runs, so no row an older writer stores is left unfilled.
 pub fn upgrade_tenant_column(path: &str, table: &str, stream: Stream) -> Result<TenantUpgrade, Error> {
     if table.contains('.') {
         return Err(Error::InvalidTableName(table.to_owned()));
@@ -217,20 +218,22 @@ pub fn upgrade_tenant_column(path: &str, table: &str, stream: Stream) -> Result<
         }
         tx.commit()?;
     }
-    let (filled, skipped) = fill_tenants(&mut SqliteFill { conn: &mut conn, table }, table, |_| true)?;
+    let (filled, _) = fill_tenants(&mut SqliteFill { conn: &conn, table }, table, |_| true)?;
+    super::stream::before_index();
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let (late, skipped) = fill_pass(&mut SqliteFill { conn: &tx, table }, &|_: &str| true)?;
     let index_built = !has_tenant_index(&tx, table)?;
     if index_built {
         let name = super::object_name("idx", table, "tnt", false);
         tx.execute_batch(&format!("CREATE INDEX {name} ON {table}(tenant_id)"))?;
     }
     tx.commit()?;
-    Ok(TenantUpgrade { filled, skipped, index_built })
+    Ok(TenantUpgrade { filled: filled + late, skipped, index_built })
 }
 
 /// A table's tenant fill on the upgrade's connection.
 struct SqliteFill<'a> {
-    conn: &'a mut Connection,
+    conn: &'a Connection,
     table: &'a str,
 }
 
@@ -255,15 +258,23 @@ impl TenantFill for SqliteFill<'_> {
 
     fn set(&mut self, seqs: &[i64], tenants: &[String]) -> Result<u64, Error> {
         let sql = format!("UPDATE {} SET tenant_id = ?2 WHERE seq = ?1 AND tenant_id IS NULL", self.table);
-        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // A batch commits on its own, unless it is in the index build's
+        // transaction.
+        let tx = if self.conn.is_autocommit() {
+            Some(rusqlite::Transaction::new_unchecked(self.conn, rusqlite::TransactionBehavior::Immediate)?)
+        } else {
+            None
+        };
         let mut n = 0;
         {
-            let mut stmt = tx.prepare_cached(&sql)?;
+            let mut stmt = self.conn.prepare_cached(&sql)?;
             for (seq, tenant) in seqs.iter().zip(tenants) {
                 n += stmt.execute(rusqlite::params![seq, tenant])? as u64;
             }
         }
-        tx.commit()?;
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
         Ok(n)
     }
 }
@@ -489,6 +500,27 @@ mod tests {
         assert_eq!(count(&c, "SELECT COUNT(*) FROM api_log WHERE tenant_id IS NULL"), 0);
         assert_eq!(got.filled, 1_000_000 + u64::try_from(older).unwrap());
         assert_eq!(count(&c, "SELECT COUNT(*) FROM api_log WHERE tenant_id = 't1'"), 250_000 + older);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A row an older writer stores after the last fill pass, before the
+    /// index build, is filled when the upgrade returns.
+    #[test]
+    fn the_upgrade_fills_a_row_stored_just_before_the_index_build() {
+        let path = temp_db("tenant-late");
+        let c = old_table_with_rows(&path, 10);
+        let late = path.clone();
+        super::super::stream::BEFORE_INDEX.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                Connection::open(&late)
+                    .unwrap()
+                    .execute("INSERT INTO api_log (request_id, payload) VALUES ('late', '{\"tenant_id\": \"t9\"}')", [])
+                    .unwrap();
+            }));
+        });
+        let got = upgrade_tenant_column(&path, "api_log", Stream::Api).unwrap();
+        assert_eq!(count(&c, "SELECT COUNT(*) FROM api_log WHERE request_id = 'late' AND tenant_id = 't9'"), 1);
+        assert_eq!(got, TenantUpgrade { filled: 11, skipped: 0, index_built: true });
         let _ = std::fs::remove_file(&path);
     }
 

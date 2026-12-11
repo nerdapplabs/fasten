@@ -12,7 +12,7 @@ use super::postgres::{
     reconnect_failed, Pool, DEFAULT_POOL_SIZE, VALID_TIMEOUT,
 };
 use super::stream::{
-    add_columns_sql, check_filter, count_sql, ddl, fill_tenants, insert_sql, lifted_values, not_upgraded, present,
+    add_columns_sql, check_filter, count_sql, ddl, fill_pass, fill_tenants, insert_sql, lifted_values, not_upgraded, present,
     purge_sql, search_sql, select_sql, Stream, StreamFilter, StreamParam, StreamPayload, StreamStore, TenantFill,
     TenantUpgrade, FILL_BATCH,
 };
@@ -78,7 +78,7 @@ impl PostgresStreamStore {
     /// Connect to `dsn` and create the schema, `stream`'s table and its
     /// indexes if absent. A table that exists gains a column it lacks and an
     /// index it lacks but the `tenant_id` one, which [`upgrade_tenant_column`]
-    /// builds and fills; until it has, a tenant-scoped read is refused.
+    /// fills and builds; until it has, a tenant-scoped read is refused.
     /// Adding a column waits at most 2 s for the table's lock, then the open
     /// fails.
     /// `table` is a name or `schema.name`. `sslmode` is handled as for the
@@ -423,7 +423,8 @@ const UPGRADE_WAIT: Duration = Duration::from_secs(60);
 /// connection of its own: add the column if it lacks it, fill it from each
 /// row's payload in batches of rows by `seq` that each commit, pass after
 /// pass until one fills nothing, then build its index with CREATE INDEX
-/// CONCURRENTLY, dropping first one a failed build left invalid. A missing
+/// CONCURRENTLY, dropping first one a failed build left invalid, and fill
+/// once more the rows an older writer stored during the build. A missing
 /// table is an error; nothing is created. Upgrades of one table, under any
 /// of its names, run one at a time: one waits up to 60 s for another, on a
 /// session advisory lock, so it needs a direct connection rather than a
@@ -440,10 +441,14 @@ fn upgrade_waiting(dsn: &str, table: &str, stream: Stream, wait: Duration) -> Re
     let Some(oid) = oid else { return Err(Error::Store(format!("table {table} does not exist"))) };
     lock_upgrade(&mut c, table, oid, wait)?;
     add_tenant_column(&mut c, table, stream)?;
-    let (filled, skipped) = fill_tenants(&mut PgFill::new(&mut c, table), table, |t| !t.contains('\0'))
-        .map_err(|e| needs(e, table, "SELECT and UPDATE on it"))?;
+    let keep = |t: &str| !t.contains('\0');
+    let (filled, _) =
+        fill_tenants(&mut PgFill::new(&mut c, table), table, keep).map_err(|e| needs(e, table, "SELECT and UPDATE on it"))?;
+    super::stream::before_index();
     let index_built = build_tenant_index(&mut c, table, oid)?;
-    Ok(TenantUpgrade { filled, skipped, index_built })
+    let (late, skipped) =
+        fill_pass(&mut PgFill::new(&mut c, table), &keep).map_err(|e| needs(e, table, "SELECT and UPDATE on it"))?;
+    Ok(TenantUpgrade { filled: filled + late, skipped, index_built })
 }
 
 /// Take the upgrade lock of the table `oid`, waiting at most `wait`. It is
@@ -457,6 +462,7 @@ fn lock_upgrade(c: &mut pg::Client, table: &str, oid: u32, wait: Duration) -> Re
             let holder: Option<i32> = c
                 .query_opt(
                     "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND granted AND objsubid = 1 \
+                     AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
                      AND classid = ($1::bigint >> 32)::oid AND objid = $2::oid",
                     &[&UPGRADE_LOCK, &oid],
                 )?
@@ -1013,6 +1019,32 @@ mod tests {
         assert!(older > 50);
         assert_eq!(count(&mut admin, &format!("SELECT COUNT(*) FROM {table} WHERE tenant_id IS NULL")), 0);
         assert_eq!(got.filled, 100_000 + u64::try_from(older).unwrap());
+        admin.batch_execute(&format!("DROP TABLE {table}")).unwrap();
+    }
+
+    /// A row an older writer stores after the last fill pass, before the
+    /// index build, is filled when the upgrade returns and counted in
+    /// `filled`.
+    #[test]
+    fn the_upgrade_fills_a_row_stored_just_before_the_index_build() {
+        let Some(dsn) = dsn() else { return };
+        let table = uniq("late");
+        let mut admin = connect_client(&dsn).unwrap();
+        old_table_with_rows(&mut admin, &table, 10);
+        let (late_dsn, late_table) = (dsn.clone(), table.clone());
+        super::super::stream::BEFORE_INDEX.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                connect_client(&late_dsn)
+                    .unwrap()
+                    .batch_execute(&format!(
+                        "INSERT INTO {late_table} (request_id, payload) VALUES ('late', '{{\"tenant_id\": \"t9\"}}')"
+                    ))
+                    .unwrap();
+            }));
+        });
+        let got = upgrade_tenant_column(&dsn, &table, Stream::Api).unwrap();
+        assert_eq!(count(&mut admin, &format!("SELECT COUNT(*) FROM {table} WHERE request_id = 'late' AND tenant_id = 't9'")), 1);
+        assert_eq!(got, TenantUpgrade { filled: 11, skipped: 0, index_built: true });
         admin.batch_execute(&format!("DROP TABLE {table}")).unwrap();
     }
 

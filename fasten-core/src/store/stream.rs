@@ -338,8 +338,9 @@ pub(crate) fn fill_tenants(t: &mut impl TenantFill, table: &str, keep: impl Fn(&
     )))
 }
 
+/// One pass of [`fill_tenants`]: the filled and skipped counts.
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
-fn fill_pass(t: &mut impl TenantFill, keep: &impl Fn(&str) -> bool) -> Result<(u64, u64), Error> {
+pub(crate) fn fill_pass(t: &mut impl TenantFill, keep: &impl Fn(&str) -> bool) -> Result<(u64, u64), Error> {
     let Some(last) = t.last_seq()? else { return Ok((0, 0)) };
     let (mut filled, mut skipped) = (0, 0);
     let mut after = i64::MIN;
@@ -362,6 +363,21 @@ fn fill_pass(t: &mut impl TenantFill, keep: &impl Fn(&str) -> bool) -> Result<(u
         after = end;
     }
     Ok((filled, skipped))
+}
+
+#[cfg(all(test, any(feature = "sqlite", feature = "postgres")))]
+thread_local! {
+    /// Run once by [`before_index`] on this thread, so a test can store a row
+    /// between an upgrade's last fill pass and its index build.
+    pub(crate) static BEFORE_INDEX: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn before_index() {
+    #[cfg(test)]
+    if let Some(f) = BEFORE_INDEX.with(|h| h.borrow_mut().take()) {
+        f();
+    }
 }
 
 fn decode(texts: &[String]) -> Result<Vec<StreamRow>, Error> {

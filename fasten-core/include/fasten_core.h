@@ -2361,7 +2361,9 @@ FastenErrorCode fasten_stream_purge(
  * such reads once it is done.
  *
  * PostgreSQL: the index is built with CREATE INDEX CONCURRENTLY, after
- * dropping one a failed build left invalid. Adding the column waits at most
+ * dropping one a failed build left invalid; then one more fill pass fills
+ * the rows an older writer stored during the build, counted in "filled".
+ * Adding the column waits at most
  * 2 s for the table's lock, tried 5 times. Upgrades of one table, under any
  * of its names, run one at a time: one waits up to 60 s for another on a
  * session advisory lock, then fails naming the server pid that holds it,
@@ -2369,8 +2371,8 @@ FastenErrorCode fasten_stream_purge(
  * mode. The first run, which adds the column and builds the index, needs
  * the table's owner; a run with both present needs SELECT and UPDATE.
  *
- * SQLite: the index is built inside one IMMEDIATE transaction, which holds
- * off writers in every process while it runs.
+ * SQLite: the index is built inside one IMMEDIATE transaction with a last
+ * fill pass, which holds off writers in every process while it runs.
  *
  * @param backend, connstr, table, stream  As for fasten_stream_open().
  * @param out_summary_json  Non-null; set to {"filled": n, "skipped": n,
