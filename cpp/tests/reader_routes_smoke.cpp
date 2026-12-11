@@ -84,12 +84,13 @@ void api_row(const std::string& rid, const std::string& tenant) {
 }
 
 // Two tenants' rows under one request_id, in the store and both rings.
-void seed(fasten::SqliteStore& store) {
+void seed(fasten::SqliteStore& store, bool search = false) {
     fasten::detail_::globals().reset_for_tests();
     fasten::Config c;
     c.service_id = "svc";
     c.node_id = "node";
     c.audit_store_failure_strategy = "raise";
+    c.search_enabled = search;
     fasten::set_audit_sink(store.sink());
     fasten::init(c);
     for (int i = 0; i < 3; ++i) {
@@ -172,10 +173,116 @@ void correlate() {
     std::cout << "correlate: PASS\n";
 }
 
+void search() {
+    fasten::SqliteStore store(":memory:");
+    seed(store, true);
+    sh::HttpServer server;
+    sh::mount(server, "/logs", key_ok);
+    const std::string since = "2000-01-01T00:00:00Z";
+
+    auto r = get(server, "/search", {{"q", "NEEDLE"}, {"since", since}, {"streams", "audit"}});
+    assert(r.status == 200);
+    assert(has(r.body, "\"stream\":\"audit\"") && has(r.body, "\"summary\":\"ORDER_PLACED\""));
+    assert(has(r.body, "\"request_id\":\"req-1\"") && has(r.body, "evt-b0"));
+    assert(has(r.body, "\"counts\":{\"audit\":4}"));
+    assert(has(r.body, "\"completeness\":{\"audit\":\"store\"}"));
+    assert(!has(r.body, "\"errors\""));
+
+    r = get(server, "/search", {{"q", "needle evt-a1"}, {"since", since}, {"streams", "audit"}});
+    assert(has(r.body, "\"counts\":{\"audit\":1}") && has(r.body, "evt-a1"));
+    r = get(server, "/search", {{"q", "needle"}, {"since", since}, {"streams", "audit"}, {"limit", "2"}});
+    assert(has(r.body, "\"counts\":{\"audit\":2}"));
+
+    // api and sys have no store in C++.
+    r = get(server, "/search", {{"q", "needle"}, {"since", since}, {"streams", "sys, api,audit"}});
+    assert(has(r.body, "\"counts\":{\"sys\":0,\"api\":0,\"audit\":4}"));
+    assert(has(r.body, "\"errors\":{\"sys\":\"requires sys persistence: configure a syslog store\","
+                       "\"api\":\"requires api persistence: configure an api store\"}"));
+    r = get(server, "/search", {{"q", "needle"}, {"since", since}});
+    assert(has(r.body, "\"counts\":{\"sys\":0}") && has(r.body, "\"completeness\":{\"sys\":\"ring\"}"));
+
+    assert(get(server, "/search", {{"q", "needle"}, {"since", since}}, "wrong").status == 401);
+    r = get(server, "/search", {{"q", "needle"}, {"since", since}, {"streams", "audit,foo"}});
+    assert(r.status == 400 && has(r.body, "unknown stream \\\"foo\\\""));
+    for (const char* bad : {"0", "201", "x"}) {
+        r = get(server, "/search", {{"q", "needle"}, {"since", since}, {"limit", bad}});
+        assert(r.status == 422 && has(r.body, "limit must be"));
+    }
+    r = get(server, "/search", {{"q", "needle"}, {"since", "yesterday"}});
+    assert(r.status == 422 && has(r.body, "since must be RFC3339"));
+    r = get(server, "/search", {{"q", "needle"}, {"since", since}, {"until", "2026-02-30T00:00:00Z"}});
+    assert(r.status == 422 && has(r.body, "until must be RFC3339"));
+    r = get(server, "/search", {{"since", since}});
+    assert(r.status == 200 && has(r.body, "\"error\":\"q= is required\""));
+    r = get(server, "/search", {{"q", "needle"}});
+    assert(has(r.body, "requires a 'since' bound") && has(r.body, "\"matches\":[]"));
+    r = get(server, "/search", {{"q", std::string(1025, 'x')}, {"since", since}});
+    assert(has(r.body, "q= is capped at 1024 characters"));
+    r = get(server, "/search", {{"q", "needle"}, {"since", "2999-01-01T00:00:00+05:30"}, {"streams", "audit"}});
+    assert(has(r.body, "\"counts\":{\"audit\":0}"));
+
+    sh::HttpServer scoped;
+    sh::mount(scoped, "/logs", key_ok, tenant_of);
+    r = get(scoped, "/search", {{"q", "needle"}, {"since", since}, {"streams", "audit"}}, "k", "tenant-b");
+    assert(has(r.body, "\"counts\":{\"audit\":1}") && has(r.body, "evt-b0") && !has(r.body, "evt-a0"));
+    assert(get(scoped, "/search", {{"q", "needle"}, {"since", since}}).status == 401);
+
+    // /sys?q= answers as /search does for sys, and /api refuses q=.
+    r = get(server, "/sys", {{"q", "needle"}, {"since", since}});
+    assert(r.status == 200 && has(r.body, "\"rows\":[]") &&
+           has(r.body, "search requires sys persistence: configure a syslog store"));
+    r = get(server, "/sys", {{"q", "needle"}, {"since", since}, {"level", "info"}});
+    assert(r.status == 400 && has(r.body, "structured filters (level)"));
+    r = get(server, "/sys", {{"q", "needle"}, {"since", since}, {"limit", "500"}});
+    assert(r.status == 422);
+    r = get(server, "/sys", {});
+    assert(has(r.body, "sys-a0") && has(r.body, "\"completeness\":{\"sys\":\"ring\"}"));
+    r = get(server, "/api", {{"q", ""}});
+    assert(r.status == 400 && has(r.body, "use /search?streams=api"));
+
+    // Search is off unless enabled.
+    fasten::Config off;
+    off.service_id = "svc";
+    off.node_id = "node";
+    off.audit_store_failure_strategy = "raise";
+    fasten::init(off);
+    r = get(server, "/search", {{"q", "needle"}, {"since", since}, {"streams", "audit"}});
+    assert(has(r.body, "search disabled") && has(r.body, "\"counts\":{\"audit\":0}"));
+    r = get(server, "/sys", {{"q", "needle"}, {"since", since}});
+    assert(has(r.body, "search disabled"));
+    fasten::detail_::globals().reset_for_tests();
+    std::cout << "search: PASS\n";
+}
+
+void window_timestamps() {
+    namespace d = fasten::reader::detail_;
+    const auto ok = [](const std::string& in, const std::string& want) {
+        std::string out;
+        assert(d::canonical_ts(in, out) && out == want);
+    };
+    ok("2026-08-21T10:00:00Z", "2026-08-21T10:00:00.000000Z");
+    ok("2026-08-21T10:00:00.5Z", "2026-08-21T10:00:00.500000Z");
+    ok("2026-08-21T10:00:00.1234567+02:00", "2026-08-21T08:00:00.123456Z");
+    ok("2026-08-21T23:30:00-01:00", "2026-08-22T00:30:00.000000Z");
+    ok("2024-02-29T00:00:00Z", "2024-02-29T00:00:00.000000Z");
+    for (const char* bad : {"2026-08-21", "2026-08-21T10:00", "2026-02-30T00:00:00Z",
+                            "2026-08-21T24:00:00Z", "2026-08-21T10:00:60Z",
+                            "2026-08-21T10:00:00+24:00", "2026-08-21T10:00:00.Z",
+                            "2026-08-21T10:00:00+0200", " 2026-08-21T10:00:00Z",
+                            "2026-08-21 10:00:00Z", "0001-01-01T00:00:00+01:00",
+                            "9999-12-31T23:59:59-01:00", "2026-08-21T10:00:00"}) {
+        std::string out;
+        assert(!d::canonical_ts(bad, out));
+    }
+    std::cout << "window timestamps: PASS\n";
+}
+
 }  // namespace
 
 int main() {
     audit_reads_the_sink_store();
     correlate();
+    search();
+    window_timestamps();
     return 0;
 }

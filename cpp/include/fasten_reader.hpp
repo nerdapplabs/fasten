@@ -36,6 +36,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
+#include <iterator>
 #include <typeinfo>
 
 namespace fasten {
@@ -85,17 +87,24 @@ inline void enforce_tenant_isolation(bool on = true);
 //   with counts, totals, truncated and completeness. api and sys come from
 //   the in-process rings; totals.audit is null when the audit rows come
 //   from a query callback, which cannot count.
+// /search: q, since (both required), until, streams (audit, api, sys;
+//   default sys), limit (1..200, default 50). Needs Config::search_enabled.
+//   Audit matches come from the store set as the audit sink; api and sys
+//   have no store in C++, so each gets an entry in "errors".
+// /sys?q= answers as /search does for sys; /api refuses q= with a 400.
 
 inline Response handle_sys      (const Params& p);
 inline Response handle_api      (const Params& p);
 inline Response handle_audit    (const Params& p);
 inline Response handle_correlate(const Params& p);
+inline Response handle_search   (const Params& p);
 
 // Scoped to `tenant`; an empty tenant answers 401.
 inline Response handle_sys      (const Params& p, const std::string& tenant);
 inline Response handle_api      (const Params& p, const std::string& tenant);
 inline Response handle_audit    (const Params& p, const std::string& tenant);
 inline Response handle_correlate(const Params& p, const std::string& tenant);
+inline Response handle_search   (const Params& p, const std::string& tenant);
 
 namespace detail_ {
 
@@ -272,9 +281,147 @@ inline void enforce_tenant_isolation(bool on) {
 
 namespace detail_ {
 
+inline int64_t days_from_civil(int64_t y, int m, int d) {
+    y -= m <= 2;
+    const int64_t era = (y >= 0 ? y : y - 399) / 400;
+    const int64_t yoe = y - era * 400;
+    const int64_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    return era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+}
+
+// An RFC 3339 timestamp ("2026-08-21T10:00:00Z", "...00.5+02:00") in the
+// canonical form stored timestamps have (spec persistent-streams §4.3), so
+// it compares with them as a string. False for anything else.
+inline bool canonical_ts(const std::string& s, std::string& out) {
+    const auto num = [&s](size_t at, size_t n, int& v) {
+        if (at + n > s.size()) return false;
+        v = 0;
+        for (size_t i = at; i < at + n; ++i) {
+            if (s[i] < '0' || s[i] > '9') return false;
+            v = v * 10 + (s[i] - '0');
+        }
+        return true;
+    };
+    int y, mo, d, h, mi, sec;
+    if (!num(0, 4, y) || s.size() < 19 || s[4] != '-' || !num(5, 2, mo) || s[7] != '-' ||
+        !num(8, 2, d) || s[10] != 'T' || !num(11, 2, h) || s[13] != ':' ||
+        !num(14, 2, mi) || s[16] != ':' || !num(17, 2, sec)) {
+        return false;
+    }
+    size_t i = 19;
+    int64_t us = 0;
+    if (i < s.size() && s[i] == '.') {
+        const size_t start = ++i;
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
+        if (i == start) return false;
+        for (size_t k = 0; k < 6; ++k) us = us * 10 + (start + k < i ? s[start + k] - '0' : 0);
+    }
+    int64_t offset = 0;
+    if (i + 1 == s.size() && s[i] == 'Z') {
+    } else if (i + 6 == s.size() && (s[i] == '+' || s[i] == '-') && s[i + 3] == ':') {
+        int oh, om;
+        if (!num(i + 1, 2, oh) || !num(i + 4, 2, om) || oh > 23 || om > 59) return false;
+        offset = (oh * 60 + om) * 60 * (s[i] == '-' ? -1 : 1);
+    } else {
+        return false;
+    }
+    static const int month_days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    const bool leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    if (mo < 1 || mo > 12 || d < 1 || d > month_days[mo - 1] + (mo == 2 && leap) ||
+        h > 23 || mi > 59 || sec > 59) {
+        return false;
+    }
+    const int64_t t = days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + sec - offset;
+    int64_t days = t / 86400, rem = t % 86400;
+    if (rem < 0) {
+        rem += 86400;
+        --days;
+    }
+    const int64_t z = days + 719468;
+    const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    const int64_t doe = z - era * 146097;
+    const int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    const int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    const int64_t mp = (5 * doy + 2) / 153;
+    const int64_t dd = doy - (153 * mp + 2) / 5 + 1;
+    const int64_t mm = mp < 10 ? mp + 3 : mp - 9;
+    const int64_t yy = yoe + era * 400 + (mm <= 2);
+    if (yy < 1 || yy > 9999) return false;
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02d.%06dZ",
+                  static_cast<int>(yy), static_cast<int>(mm), static_cast<int>(dd),
+                  static_cast<int>(rem / 3600), static_cast<int>(rem / 60 % 60),
+                  static_cast<int>(rem % 60), static_cast<int>(us));
+    out = buf;
+    return true;
+}
+
+// ?since= or ?until= in canonical form; empty stays empty. False with the
+// message for a 422 when it is not RFC 3339.
+inline bool parse_window(const Params& p, const char* name, std::string& out, std::string& err) {
+    const auto s = param(p, name);
+    out.clear();
+    if (s.empty() || canonical_ts(s, out)) return true;
+    err = std::string(name) + " must be RFC3339 (e.g. 2026-08-21T10:00:00Z)";
+    return false;
+}
+
+const size_t kMaxQueryLength = 1024;
+
+// Why a q= read is refused, or "" when it may run (spec
+// persistent-streams §9): q= is capped in characters, search must be
+// enabled, and since= bounds the scan.
+inline std::string search_guard(const std::string& q, const std::string& since) {
+    size_t chars = 0;
+    for (unsigned char c : q) chars += (c & 0xC0) != 0x80;
+    if (chars > kMaxQueryLength) {
+        return "q= is capped at " + std::to_string(kMaxQueryLength) + " characters";
+    }
+    {
+        auto& g = fasten::detail_::globals();
+        std::lock_guard<std::mutex> lk(g.cfg_mu);
+        if (!g.search_enabled) {
+            return "search disabled: set search.enabled (FASTEN_SEARCH_ENABLED=true) "
+                   "to enable free-text q=";
+        }
+    }
+    if (since.empty()) return "q= search requires a 'since' bound (no unbounded scans)";
+    return "";
+}
+
+// /sys?q=: free text over sys rows needs a syslog store, which C++ does
+// not keep, so a q= that passes its checks reads no rows and says why.
+inline Response sys_search(const Params& p) {
+    const std::string comp = ",\"completeness\":{\"sys\":\"ring\"}";
+    const auto msg = search_guard(param(p, "q"), param(p, "since"));
+    if (!msg.empty()) {
+        return {200, "{\"rows\":[]" + comp + ",\"error\":" + fasten::detail_::json_str(msg) + "}"};
+    }
+    std::string dropped;
+    for (const char* name : {"level", "request_id", "service_id", "event"}) {
+        if (param(p, name).empty()) continue;
+        if (!dropped.empty()) dropped += ", ";
+        dropped += name;
+    }
+    if (!dropped.empty()) {
+        return error_response(400, "q= is a free-text search and cannot be combined with "
+            "structured filters (" + dropped + "). Use one or the other: structured filters "
+            "run over the store index; q= runs over the raw payload.");
+    }
+    int limit = 0;
+    std::string err, since, until;
+    if (!parse_limit(p, 50, 200, limit, err) || !parse_window(p, "since", since, err) ||
+        !parse_window(p, "until", until, err)) {
+        return error_response(422, err);
+    }
+    return {200, "{\"rows\":[]" + comp +
+                 ",\"error\":\"search requires sys persistence: configure a syslog store\"}"};
+}
+
 // The ring is scanned past `limit` when scoping, so a busy tenant can't hide
 // the caller's rows behind its own.
 inline Response sys_rows(const Params& p, const std::string* tenant) {
+    if (!param(p, "q").empty()) return sys_search(p);
     auto level = param(p, "level");
     auto rid   = param(p, "request_id");
     auto limit = static_cast<size_t>(clamp(param_int(p, "limit", 100), 1, 1000));
@@ -283,10 +430,14 @@ inline Response sys_rows(const Params& p, const std::string* tenant) {
         rows = scope_rows(std::move(rows), *tenant);
         if (rows.size() > limit) rows.resize(limit);
     }
-    return {200, "{\"rows\":" + fields_array(rows) + "}"};
+    return {200, "{\"rows\":" + fields_array(rows) + ",\"completeness\":{\"sys\":\"ring\"}}"};
 }
 
 inline Response api_rows(const Params& p, const std::string* tenant) {
+    if (p.count("q")) {
+        return error_response(400, "free-text q= not accepted on /api; use /search?streams=api "
+                                   "(or /logs/sys?q= for syslog only)");
+    }
     auto meth  = param(p, "method");
     auto path  = param(p, "path");
     auto rid   = param(p, "request_id");
@@ -296,7 +447,7 @@ inline Response api_rows(const Params& p, const std::string* tenant) {
         rows = scope_rows(std::move(rows), *tenant);
         if (rows.size() > limit) rows.resize(limit);
     }
-    return {200, "{\"rows\":" + fields_array(rows) + "}"};
+    return {200, "{\"rows\":" + fields_array(rows) + ",\"completeness\":{\"api\":\"ring\"}}"};
 }
 
 // Audit rows from the query callback when one is set, else from the
@@ -405,6 +556,133 @@ inline Response correlate_rows(const Params& p, const std::string* tenant) {
     return {200, js};
 }
 
+inline std::string member_text(const std::string& obj, const char* key) {
+    auto v = fasten::detail_::json_member_(obj, key);
+    return v.empty() || v == "null" ? "" : fasten::detail_::json_value_text_(v);
+}
+
+inline std::string match_json(const char* stream, const std::string& rid, const std::string& ts,
+                              const std::string& summary, const std::string& row) {
+    const auto str_or_null = [](const std::string& v) {
+        return v.empty() ? std::string("null") : fasten::detail_::json_str(v);
+    };
+    return std::string("{\"stream\":\"") + stream + "\",\"request_id\":" + str_or_null(rid) +
+           ",\"ts\":" + str_or_null(ts) + ",\"summary\":" + fasten::detail_::json_str(summary) +
+           ",\"row\":" + row + "}";
+}
+
+// Free-text search (spec persistent-streams §9) over ?streams=, a
+// comma-separated subset of audit, api and sys (default sys). C++ keeps
+// api and sys rows in memory only, so those streams get an entry in
+// "errors" rather than an empty list that would look like no matches.
+// Audit rows are searched in the SqliteStore or PostgresStore set as the
+// audit sink, under the caller's tenant when scoped.
+inline Response search_rows(const Params& p, const std::string* tenant) {
+    static const char* const order[] = {"sys", "api", "audit"};
+    bool want[3] = {false, false, false};
+    const auto streams = param(p, "streams");
+    size_t start = 0;
+    while (start <= streams.size() && !streams.empty()) {
+        size_t end = streams.find(',', start);
+        if (end == std::string::npos) end = streams.size();
+        auto name = streams.substr(start, end - start);
+        name.erase(0, name.find_first_not_of(" \t"));
+        name.erase(name.find_last_not_of(" \t") + 1);
+        if (!name.empty()) {
+            const auto at = std::find(std::begin(order), std::end(order), name);
+            if (at == std::end(order)) {
+                return error_response(400, "streams=" + fasten::detail_::json_str(streams) +
+                    ": unknown stream " + fasten::detail_::json_str(name) +
+                    " (valid: audit, api, sys)");
+            }
+            want[at - std::begin(order)] = true;
+        }
+        start = end + 1;
+    }
+    if (!want[0] && !want[1] && !want[2]) want[0] = true;
+
+    const std::string audit_comp = want[2] ? audit_completeness() : "";
+    std::string completeness = "{", zero = "{";
+    for (int k = 0; k < 3; ++k) {
+        if (!want[k]) continue;
+        if (completeness.size() > 1) {
+            completeness += ',';
+            zero += ',';
+        }
+        const std::string key = std::string("\"") + order[k] + "\":";
+        completeness += key + fasten::detail_::json_str(k == 2 ? audit_comp : "ring");
+        zero += key + "0";
+    }
+    completeness += "}";
+    zero += "}";
+    const auto fail = [&](const std::string& msg) -> Response {
+        return {200, "{\"matches\":[],\"counts\":" + zero + ",\"completeness\":" + completeness +
+                     ",\"error\":" + fasten::detail_::json_str(msg) + "}"};
+    };
+
+    const auto q = param(p, "q");
+    if (q.empty()) return fail("q= is required");
+    const auto msg = search_guard(q, param(p, "since"));
+    if (!msg.empty()) return fail(msg);
+    if (fasten::detail_::globals().identity().service_id.empty()) return fail("fasten not initialised");
+    int limit = 0;
+    std::string err, since, until;
+    if (!parse_limit(p, 50, 200, limit, err) || !parse_window(p, "since", since, err) ||
+        !parse_window(p, "until", until, err)) {
+        return error_response(422, err);
+    }
+
+    std::vector<std::string> matches;
+    std::string counts = "{", errors = "{";
+    const auto add = [](std::string& obj, const char* key, const std::string& value) {
+        if (obj.size() > 1) obj += ',';
+        obj += std::string("\"") + key + "\":" + value;
+    };
+    if (want[0]) {
+        add(counts, "sys", "0");
+        add(errors, "sys", "\"requires sys persistence: configure a syslog store\"");
+    }
+    if (want[1]) {
+        add(counts, "api", "0");
+        add(errors, "api", "\"requires api persistence: configure an api store\"");
+    }
+    if (want[2]) {
+        auto* store = engine_store();
+        if (!store) {
+            add(counts, "audit", "0");
+            add(errors, "audit", "\"requires an audit store with a Search method\"");
+        } else {
+            std::string query = "{\"q\":" + fasten::detail_::json_str(q) +
+                                ",\"since\":" + fasten::detail_::json_str(since) +
+                                ",\"limit\":" + std::to_string(limit);
+            if (!until.empty()) query += ",\"until\":" + fasten::detail_::json_str(until);
+            if (tenant) query += ",\"tenant_id\":" + fasten::detail_::json_str(*tenant);
+            query += "}";
+            std::vector<std::string> rows;
+            try {
+                char* out = nullptr;
+                char* cerr = nullptr;
+                const int32_t rc = fasten_store_search(store->handle(), query.c_str(), &out, &cerr);
+                rows = fasten::detail_::json_array_objects_(core_result(rc, out, cerr, "store search"));
+            } catch (const std::exception& e) {
+                return server_error("/search", e);
+            }
+            add(counts, "audit", std::to_string(rows.size()));
+            for (auto& row : rows) {
+                std::string ts = member_text(row, "timestamp");
+                std::string canon;
+                if (canonical_ts(ts, canon)) ts = canon;
+                matches.push_back(match_json("audit", member_text(row, "request_id"), ts,
+                                             member_text(row, "code"), row));
+            }
+        }
+    }
+    std::string js = "{\"matches\":" + json_array(matches) + ",\"counts\":" + counts +
+                     "},\"completeness\":" + completeness;
+    if (errors.size() > 1) js += ",\"errors\":" + errors + "}";
+    return {200, js + "}"};
+}
+
 } // namespace detail_
 
 inline Response handle_sys(const Params& p) {
@@ -427,6 +705,11 @@ inline Response handle_correlate(const Params& p) {
     return detail_::correlate_rows(p, nullptr);
 }
 
+inline Response handle_search(const Params& p) {
+    if (detail_::isolation_enforced()) return detail_::unscoped();
+    return detail_::search_rows(p, nullptr);
+}
+
 inline Response handle_sys(const Params& p, const std::string& tenant) {
     if (tenant.empty()) return detail_::unscoped();
     return detail_::sys_rows(p, &tenant);
@@ -445,6 +728,11 @@ inline Response handle_audit(const Params& p, const std::string& tenant) {
 inline Response handle_correlate(const Params& p, const std::string& tenant) {
     if (tenant.empty()) return detail_::unscoped();
     return detail_::correlate_rows(p, &tenant);
+}
+
+inline Response handle_search(const Params& p, const std::string& tenant) {
+    if (tenant.empty()) return detail_::unscoped();
+    return detail_::search_rows(p, &tenant);
 }
 
 } // namespace reader

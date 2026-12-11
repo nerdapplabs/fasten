@@ -1035,6 +1035,12 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   and sys rows of one `request_id` with `counts`, `totals`, `truncated` and
   `completeness`, as the other readers do. `/audit` reads the `SqliteStore`
   or `PostgresStore` set as the audit sink when no query callback is set.
+- C++: the reader serves `/search` (`handle_search`) when
+  `Config::search_enabled` or `FASTEN_SEARCH_ENABLED` turns search on:
+  audit matches come from the store set as the audit sink, and api and sys,
+  which C++ keeps in memory only, are listed in `errors`. `/sys?q=` answers
+  as `/search` does for sys, `/api?q=` is a 400, and `/sys` and `/api`
+  carry `completeness`.
 
 ### Changed: Swift builds its rows and checks its catalog through fasten-core
 

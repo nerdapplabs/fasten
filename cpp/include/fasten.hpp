@@ -1478,6 +1478,8 @@ struct Globals {
 
     // Config::output, guarded by cfg_mu. Empty writes to stdout.
     std::function<void(const std::string&)> output;
+    // Config::search_enabled or FASTEN_SEARCH_ENABLED, guarded by cfg_mu.
+    bool search_enabled = false;
 
     std::function<void(const Row&)> audit_sink;
     // Set instead of audit_sink by set_allocating_audit_sink().
@@ -1581,6 +1583,7 @@ struct Globals {
             redact_sys_opts.clear();
             boot_request_id.clear();
             output = nullptr;
+            search_enabled = false;
         }
         {
             std::lock_guard<std::mutex> lk(sink_mu);
@@ -2084,6 +2087,11 @@ struct Config {
     // to call from several at once. A throw costs only that line. SDK
     // self-reports still go to stderr. Empty writes to stdout.
     std::function<void(const std::string&)> output;
+
+    // Free-text search on the reader's /search and /sys?q= (spec
+    // persistent-streams §9). Also on when env FASTEN_SEARCH_ENABLED is 1,
+    // true, yes or on.
+    bool                     search_enabled = false;
 };
 
 inline void install_drainer_(const Config& cfg);
@@ -2126,6 +2134,12 @@ inline void init(Config cfg = {}) {
         throw InitError("init: audit_store_failure_strategy must be \"queue\" or \"raise\"");
     }
 
+    std::string search_env = env_or("FASTEN_SEARCH_ENABLED");
+    std::transform(search_env.begin(), search_env.end(), search_env.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    const bool search_enabled = cfg.search_enabled || search_env == "1" ||
+        search_env == "true" || search_env == "yes" || search_env == "on";
+
     std::string boot_id;
     try {
         boot_id = detail_::mint_sentinel("boot", service_id);
@@ -2144,6 +2158,7 @@ inline void init(Config cfg = {}) {
         g.failure_strategy = std::move(strategy);
         g.boot_request_id  = std::move(boot_id);
         g.output           = cfg.output;
+        g.search_enabled   = search_enabled;
     }
     g.boot_over = false;
     g.syslog_ring.set_max_bytes(fasten_ring_max_bytes());
