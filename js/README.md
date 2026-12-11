@@ -494,9 +494,10 @@ app.use(apiLogger({ skip: ['/healthz'] }));   // Express; see below for node:htt
   `'sys'`, which decides the columns. `SqliteStreamStore` from `fasten-sdk/store/stream_sqlite`
   is the same on SQLite (WAL, file created 0600).
 - A table created before `tenant_id` gains the column, empty, when a store
-  opens it for writing. Until the table is upgraded, a tenant-scoped read
-  of it rejects ("run the tenant upgrade") rather than miss older rows.
-  Once every writer of the table runs this version, call
+  opens it for writing. Until the table is upgraded, a tenant-scoped
+  query or count of it rejects ("run the tenant upgrade") rather than
+  miss older rows. Once every writer of the table runs a fasten that
+  writes `tenant_id`, call
   `await upgradeTenantColumn({ dsn, table, stream })` from `fasten-sdk`
   once (`table` absent takes the DSN's `?table=`, else `api_log` or
   `syslog`): on a connection of its own, so a store's insert waits for one

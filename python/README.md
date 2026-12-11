@@ -177,9 +177,10 @@ one synchronous INSERT and commit per pushed row. With WAL and
 write per row.
 
 A table created before `tenant_id` gains the column, empty, when a store
-opens it for writing. Until the table is upgraded, a tenant-scoped read of
-it raises ("run the tenant upgrade") rather than miss older rows. Once
-every writer of the table runs this version, run
+opens it for writing. Until the table is upgraded, a tenant-scoped query
+or count of it raises ("run the tenant upgrade") rather than miss older
+rows. Once every writer of the table runs a fasten that writes
+`tenant_id`, run
 `fasten upgrade-tenant-column --stream api` (and `--stream sys`), which
 reads `FASTEN_API_DSN` or `FASTEN_SYSLOG_DSN` unless `--dsn` names one and
 takes the table from its `?table=` (else `api_log` or `syslog`), or call

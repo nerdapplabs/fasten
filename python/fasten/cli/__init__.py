@@ -49,7 +49,7 @@ def main(argv: list[str] | None = None) -> int:
         "upgrade-tenant-column",
         help="give an api or sys table created before tenant_id the column, fill it from "
              "each row's payload and build its index; run it once every writer is "
-             "upgraded, again whenever; exit 0 done, 1 failed",
+             "upgraded. Safe to run again; exit 0 done, 1 failed",
     )
     p_upgrade.add_argument("--stream", choices=["api", "sys"], required=True)
     p_upgrade.add_argument("--dsn", default=None,

@@ -140,8 +140,8 @@ A missing table or SQLite file is an error; it creates nothing. The
 procedure is two steps: upgrade every writer of the table, so none stores
 rows without the column, then run the upgrade once. It:
 
-1. adds the column if it is missing (on PostgreSQL with the same 2 s lock
-   wait, tried up to 5 times);
+1. adds any column of the stream the table lacks, `tenant_id` among them
+   (on PostgreSQL with the same 2 s lock wait, tried up to 5 times);
 2. fills `tenant_id` where it is `NULL` from the row's payload, as an
    insert lifts it (a string; on PostgreSQL without a NUL), in batches of
    1000 rows by `seq` that each commit; on PostgreSQL readers never wait

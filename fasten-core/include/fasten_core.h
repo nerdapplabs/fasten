@@ -2374,7 +2374,9 @@ FastenErrorCode fasten_stream_purge(
  * SQLite: the index is built inside one IMMEDIATE transaction with a last
  * fill pass, which holds off writers in every process while it runs.
  *
- * @param backend, connstr, table, stream  As for fasten_stream_open().
+ * @param backend, connstr, table, stream  As for fasten_stream_open(), but
+ *                          nothing is created: a missing table or file is
+ *                          an error, and ":memory:" fails, holding no table.
  * @param out_summary_json  Non-null; set to {"filled": n, "skipped": n,
  *                          "index_built": bool}: rows filled, rows left
  *                          without a tenant_id (not JSON or no string

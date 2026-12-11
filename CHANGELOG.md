@@ -188,15 +188,15 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `/audit/doctor` store `rows` are null. The scoped `/audit` `next_after`
   pages on past a page that holds none of the caller's rows.
 - **Breaking:** Rust: opening a table created before `tenant_id` for writing
-  adds the column, empty, and a tenant-scoped read of the table fails ("run
-  the tenant upgrade") until `fasten::upgrade_tenant_column(dsn, table,
-  stream)` has run on it. To upgrade: first upgrade every writer of the
-  table, then run it once; on a connection of its own it fills the column
-  from each payload, builds the index and returns a `TenantUpgrade` with the
-  rows filled, the rows skipped (left without a tenant) and whether it built
-  the index. Running it again is safe. Under a tenant scope the reader
-  answers `/api`, `/sys` and `/correlate` on such a table with a 503 whose
-  body carries that message (it names only the table), logged as a
+  adds the column, empty, and a tenant-scoped query or count of the table
+  fails ("run the tenant upgrade") until `fasten::upgrade_tenant_column(dsn,
+  table, stream)` has run on it. To upgrade: first upgrade every writer of
+  the table, then run it once; on a connection of its own it fills the
+  column from each payload, builds the index and returns a `TenantUpgrade`
+  with the rows filled, the rows skipped (left without a tenant) and whether
+  it built the index. Running it again is safe. Under a tenant scope the
+  reader answers `/api`, `/sys` and `/correlate` on such a table with a 503
+  whose body carries that message (it names only the table), logged as a
   `reader_tenant_upgrade_pending` sys line.
 
 ### Changed: Swift redaction, codes and queue run in fasten-core
@@ -1550,11 +1550,12 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   read filter on one is refused; a sys table that has them still opens and
   takes rows, leaving them NULL.
 - fasten-core: a PostgreSQL log store runs no DDL on a table that already
-  has its columns and indexes, wherever on the `search_path` it is found,
-  so a writer role needs only SELECT and INSERT on it and USAGE on its
-  `seq` sequence. Opening for writing a table that still needs DDL, with a
-  role that may not run it, fails with an error naming the table and the
-  columns and indexes it lacks; its owner opens it once for writing.
+  has its columns and indexes (the `tenant_id` index aside, which the
+  upgrade builds), wherever on the `search_path` it is found, so a writer
+  role needs only SELECT and INSERT on it and USAGE on its `seq` sequence.
+  Opening for writing a table that still needs DDL, with a role that may not
+  run it, fails with an error naming the table and the columns and indexes
+  it lacks; its owner opens it once for writing.
 - Rust: `PostgresStreamStore` runs on fasten-core's store and holds up to
   4 connections. Its errors read as fasten-core's: a database error as
   `stream store: postgres: db error: <message>`, a failed reconnect as
@@ -1585,15 +1586,15 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   or no string `tenant_id`, rows that never named one included) and whether
   it built the index. A missing table or SQLite file is an error and nothing
   is created. It blocks until done, and running it again is safe. On
-  PostgreSQL the index is built with `CREATE INDEX CONCURRENTLY`, readers
-  never wait and writers wait for one batch at most; adding the column waits
-  at most 2 s for the table's lock, 5 times; upgrades of one table wait for
-  each other up to 60 s on a session advisory lock, so it needs a direct
-  connection rather than a pooler in transaction mode. A run that adds the
-  column or builds or rebuilds the index needs the table's owner; once both
-  exist, SELECT and UPDATE suffice. On SQLite a writer waits for one fill
-  batch at most, and the index build holds off writers in every process
-  while it runs.
+  PostgreSQL the index is built with `CREATE INDEX CONCURRENTLY`, so readers
+  never wait for it, and during the fill a writer waits for one batch at
+  most; adding the column waits at most 2 s for the table's lock, 5 times;
+  upgrades of one table wait for each other up to 60 s on a session advisory
+  lock, so it needs a direct connection rather than a pooler in transaction
+  mode. A run that adds the column or builds or rebuilds the index needs the
+  table's owner; once both exist, SELECT and UPDATE suffice. On SQLite a
+  writer waits for one fill batch at most, and the index build holds off
+  writers in every process while it runs.
 
 ### Added: an option to redact card numbers sent as numbers
 
