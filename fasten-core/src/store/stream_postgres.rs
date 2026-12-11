@@ -447,9 +447,12 @@ fn upgrade_waiting(dsn: &str, table: &str, stream: Stream, wait: Duration) -> Re
         fill_tenants(&mut PgFill::new(&mut c, table), table, keep).map_err(|e| needs(e, table, "SELECT and UPDATE on it"))?;
     super::stream::before_index();
     let index_built = build_tenant_index(&mut c, table, oid)?;
-    let (late, skipped) =
-        fill_pass(&mut PgFill::new(&mut c, table), &keep).map_err(|e| needs(e, table, "SELECT and UPDATE on it"))?;
-    Ok(TenantUpgrade { filled: filled + late, skipped, index_built })
+    // From the start: a sequence hands out `seq` before its row commits, so
+    // an older writer's row can commit after the passes below the highest
+    // `seq` they covered. This pass holds no lock writers wait on.
+    let late = fill_pass(&mut PgFill::new(&mut c, table), &keep, i64::MIN)
+        .map_err(|e| needs(e, table, "SELECT and UPDATE on it"))?;
+    Ok(TenantUpgrade { filled: filled + late.filled, skipped: late.skipped, index_built })
 }
 
 /// Take the upgrade lock of the table `oid`, waiting at most `wait`. It is

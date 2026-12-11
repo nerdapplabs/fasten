@@ -198,8 +198,9 @@ fn tenant_ready(conn: &Connection, table: &str) -> Result<bool, Error> {
 /// long as they held it, pass after pass until one fills nothing, then
 /// build its index. A missing file or table is an error; nothing is
 /// created. The index is built in one IMMEDIATE transaction with the check
-/// for it and a last fill pass, which holds off writers in every process
-/// while it runs, so no row an older writer stores is left unfilled.
+/// for it and a last fill pass over the rows stored after the earlier
+/// passes, which holds off writers in every process while it runs, so no
+/// row an older writer stores is left unfilled.
 pub fn upgrade_tenant_column(path: &str, table: &str, stream: Stream) -> Result<TenantUpgrade, Error> {
     if table.contains('.') {
         return Err(Error::InvalidTableName(table.to_owned()));
@@ -218,17 +219,20 @@ pub fn upgrade_tenant_column(path: &str, table: &str, stream: Stream) -> Result<
         }
         tx.commit()?;
     }
-    let (filled, _) = fill_tenants(&mut SqliteFill { conn: &conn, table }, table, |_| true)?;
+    let (filled, done) = fill_tenants(&mut SqliteFill { conn: &conn, table }, table, |_| true)?;
     super::stream::before_index();
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let (late, skipped) = fill_pass(&mut SqliteFill { conn: &tx, table }, &|_: &str| true)?;
+    // `seq` is AUTOINCREMENT, so every row an older writer stores after the
+    // passes is past the highest `seq` they covered: the pass under the
+    // write lock reads those rows only.
+    let late = fill_pass(&mut SqliteFill { conn: &tx, table }, &|_: &str| true, done.through)?;
     let index_built = !has_tenant_index(&tx, table)?;
     if index_built {
         let name = super::object_name("idx", table, "tnt", false);
         tx.execute_batch(&format!("CREATE INDEX {name} ON {table}(tenant_id)"))?;
     }
     tx.commit()?;
-    Ok(TenantUpgrade { filled: filled + late, skipped, index_built })
+    Ok(TenantUpgrade { filled: filled + late.filled, skipped: done.skipped + late.skipped, index_built })
 }
 
 /// The least the fill leaves the write lock free after a batch.
@@ -562,6 +566,40 @@ mod tests {
         let got = upgrade_tenant_column(&path, "api_log", Stream::Api).unwrap();
         assert_eq!(count(&c, "SELECT COUNT(*) FROM api_log WHERE request_id = 'late' AND tenant_id = 't9'"), 1);
         assert_eq!(got, TenantUpgrade { filled: 11, skipped: 0, index_built: true });
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The fill pass under the write lock reads only the rows stored after
+    /// the earlier passes, so it is short however many rows name no
+    /// tenant: a row stored then is filled, a row those passes skipped is
+    /// not read again (its payload, changed here only to show that, stays
+    /// unread), and the skipped count keeps the rows they skipped.
+    #[test]
+    fn the_locked_pass_reads_only_rows_stored_after_the_earlier_passes() {
+        let path = temp_db("tenant-locked");
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(&format!(
+            "{OLD_API}
+             WITH RECURSIVE g(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM g WHERE n < 2000)
+             INSERT INTO api_log (request_id, payload) SELECT 'r' || n, '{{}}' FROM g;"
+        ))
+        .unwrap();
+        let late = path.clone();
+        super::super::stream::BEFORE_INDEX.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                Connection::open(&late)
+                    .unwrap()
+                    .execute_batch(
+                        "UPDATE api_log SET payload = '{\"tenant_id\": \"t1\"}' WHERE seq = 1;
+                         INSERT INTO api_log (request_id, payload) VALUES ('late', '{\"tenant_id\": \"t9\"}');",
+                    )
+                    .unwrap();
+            }));
+        });
+        let got = upgrade_tenant_column(&path, "api_log", Stream::Api).unwrap();
+        assert_eq!(got, TenantUpgrade { filled: 1, skipped: 2000, index_built: true });
+        assert_eq!(count(&c, "SELECT COUNT(*) FROM api_log WHERE request_id = 'late' AND tenant_id = 't9'"), 1);
+        assert_eq!(count(&c, "SELECT COUNT(*) FROM api_log WHERE seq = 1 AND tenant_id IS NULL"), 1);
         let _ = std::fs::remove_file(&path);
     }
 

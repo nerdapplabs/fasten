@@ -320,16 +320,16 @@ const FILL_PASSES: usize = 5;
 
 /// Fill `tenant_id` from each payload, as an insert lifts it (a string
 /// that `keep` accepts), pass after pass until one fills nothing, so rows
-/// an older writer stored meanwhile are filled too. The filled and skipped
-/// counts.
+/// an older writer stored meanwhile are filled too. The filled count, then
+/// the last pass's: the rows it skipped and the highest `seq` it covered.
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
-pub(crate) fn fill_tenants(t: &mut impl TenantFill, table: &str, keep: impl Fn(&str) -> bool) -> Result<(u64, u64), Error> {
+pub(crate) fn fill_tenants(t: &mut impl TenantFill, table: &str, keep: impl Fn(&str) -> bool) -> Result<(u64, Pass), Error> {
     let mut filled = 0;
     for _ in 0..FILL_PASSES {
-        let (n, skipped) = fill_pass(t, &keep)?;
-        filled += n;
-        if n == 0 {
-            return Ok((filled, skipped));
+        let pass = fill_pass(t, &keep, i64::MIN)?;
+        filled += pass.filled;
+        if pass.filled == 0 {
+            return Ok((filled, pass));
         }
     }
     Err(Error::Store(format!(
@@ -338,12 +338,23 @@ pub(crate) fn fill_tenants(t: &mut impl TenantFill, table: &str, keep: impl Fn(&
     )))
 }
 
-/// One pass of [`fill_tenants`]: the filled and skipped counts.
+/// What one fill pass did.
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
-pub(crate) fn fill_pass(t: &mut impl TenantFill, keep: &impl Fn(&str) -> bool) -> Result<(u64, u64), Error> {
-    let Some(last) = t.last_seq()? else { return Ok((0, 0)) };
-    let (mut filled, mut skipped) = (0, 0);
-    let mut after = i64::MIN;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Pass {
+    pub(crate) filled: u64,
+    pub(crate) skipped: u64,
+    /// The highest `seq` it covered; `after` when the table had no row past
+    /// it.
+    pub(crate) through: i64,
+}
+
+/// One pass of [`fill_tenants`] over the rows after `seq` `after`.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn fill_pass(t: &mut impl TenantFill, keep: &impl Fn(&str) -> bool, after: i64) -> Result<Pass, Error> {
+    let mut pass = Pass { filled: 0, skipped: 0, through: after };
+    let Some(last) = t.last_seq()? else { return Ok(pass) };
+    let mut after = after;
     while after < last {
         let Some(end) = t.window_end(after)? else { break };
         let end = end.min(last);
@@ -354,15 +365,16 @@ pub(crate) fn fill_pass(t: &mut impl TenantFill, keep: &impl Fn(&str) -> bool) -
                     seqs.push(seq);
                     tenants.push(v);
                 }
-                None => skipped += 1,
+                None => pass.skipped += 1,
             }
         }
         if !seqs.is_empty() {
-            filled += t.set(&seqs, &tenants)?;
+            pass.filled += t.set(&seqs, &tenants)?;
         }
         after = end;
     }
-    Ok((filled, skipped))
+    pass.through = pass.through.max(last);
+    Ok(pass)
 }
 
 #[cfg(all(test, any(feature = "sqlite", feature = "postgres")))]
