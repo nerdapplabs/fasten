@@ -380,6 +380,11 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   must match it. Under a scope, `/correlate` totals come from the ring
   and fasten's own stores only: with a repository of your own, the api and
   sys totals and their `truncated` are null.
+- Go: a reader with a tenant scope returns only the caller's audit rows,
+  even from an `AuditRepository` of your own that ignores `TenantID`, and
+  takes audit counts from fasten's own stores only: with a repository of
+  your own, the scoped `/audit` `total`, the `/correlate` audit total and
+  its `truncated`, and the `/audit/doctor` store `rows` are null.
 - Go: `Meta` has `DeclaredUnused`, the catalog's `declared_unused`, as
   in the other SDKs.
 

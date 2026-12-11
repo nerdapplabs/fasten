@@ -623,6 +623,10 @@ type Sealer func(prevHash string, monotonicSeq int64) (Row, error)
 // the Hash of its last sealed row, calls seal(prevHash, highest+1), stores
 // the row seal returns and returns it. A store without that method stores
 // rows unsealed, and Init logs audit_chain_unavailable.
+//
+// Under a tenant scope the reader keeps only the caller's rows and trusts
+// only fasten's own stores' counts: for a store of your own, the scoped
+// /audit and /correlate audit totals and the /audit/doctor rows are null.
 type AuditRepository interface {
 	Insert(ctx context.Context, row Row) error
 	Query(ctx context.Context, f Filter) ([]Row, error)
