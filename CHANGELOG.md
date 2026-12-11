@@ -347,6 +347,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   not crowd out the caller's, and `/correlate` totals count the caller's
   rows.
   `StreamQuery` has `TenantID`.
+- Go: `Meta` has `DeclaredUnused`, the catalog's `declared_unused`, as
+  in Python and JS.
 
 ### Changed: Python's redaction, code catalog and audit queue run in fasten-core
 

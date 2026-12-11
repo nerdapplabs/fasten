@@ -220,6 +220,9 @@ type Meta struct {
 	// DetailPassthroughKeys are the Detail keys kept when PiiInDetail is
 	// set. Empty means none.
 	DetailPassthroughKeys []string
+	// DeclaredUnused is the catalog's declared_unused flag, held with the
+	// code as in the other SDKs.
+	DeclaredUnused bool
 }
 
 // coreMeta is Meta in the JSON form fasten-core's catalog reads and
@@ -236,6 +239,7 @@ type coreMeta struct {
 	HighVolume            bool           `json:"high_volume"`
 	PiiInDetail           bool           `json:"pii_in_detail"`
 	DetailPassthroughKeys []string       `json:"detail_passthrough_keys,omitempty"`
+	DeclaredUnused        bool           `json:"declared_unused"`
 }
 
 // clearBothRegistries clears fasten-core's catalog and the catalog files
