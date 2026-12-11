@@ -207,12 +207,14 @@ class StdoutTransport:
         request_id: str | None = None,
         service_id: str | None = None,
         event: str | None = None,
+        tenant_id: str | None = None,
         since: str | None = None,
         until: str | None = None,
     ) -> list[dict[str, Any]]:
         src = self._syslog_store if self._syslog_store is not None else self._syslog
         return src.query(limit=limit, level=level, request_id=request_id,
-                         service_id=service_id, event=event, since=since, until=until)
+                         service_id=service_id, event=event, tenant_id=tenant_id,
+                         since=since, until=until)
 
     def count_syslog(self, **filters: Any) -> int:
         """Number of sys rows matching the filters, without query_syslog()'s
@@ -260,12 +262,13 @@ class StdoutTransport:
         path: str | None = None,
         request_id: str | None = None,
         status: int | None = None,
+        tenant_id: str | None = None,
         since: str | None = None,
         until: str | None = None,
     ) -> list[dict[str, Any]]:
         src = self._api_store if self._api_store is not None else self._api
-        return src.query(limit=limit, method=method, path=path,
-                         request_id=request_id, status=status, since=since, until=until)
+        return src.query(limit=limit, method=method, path=path, request_id=request_id,
+                         status=status, tenant_id=tenant_id, since=since, until=until)
 
     def count_api(self, **filters: Any) -> int:
         """Number of api rows matching the filters, without query_api()'s

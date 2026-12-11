@@ -245,3 +245,24 @@ def test_doctor_hides_the_broken_row_from_a_scoped_caller(tmp_path):
     assert chain["breaks"] == 1
     assert row_id not in chain["reason"]
     assert chain["first_break_at"] is None
+
+
+def test_a_scoped_stream_read_filters_before_its_limit():
+    """The tenant filter runs on the tenant_id column before the limit, so
+    another tenant's newer rows do not crowd the caller's out, and the
+    correlate totals count the caller's rows."""
+    _init_shared_store()
+    t = fasten.transport()
+    for _ in range(3):
+        t.push_syslog({"event": "auth", "tenant_id": "tenant-b", "request_id": "req-a1",
+                       "timestamp": "2026-08-22T11:00:00.000000Z"})
+        t.push_api({"method": "GET", "path": "/b", "status": 200, "tenant_id": "tenant-b",
+                    "request_id": "req-a1", "timestamp": "2026-08-22T11:00:00.000000Z"})
+    c = _client(tenant_scope=lambda _r: "tenant-a")
+    for path in ("/api/v1/logs/api?limit=1", "/api/v1/logs/sys?limit=1"):
+        rows = c.get(path).json()["rows"]
+        assert [r["tenant_id"] for r in rows] == ["tenant-a"], path
+    body = c.get("/api/v1/logs/correlate?request_id=req-a1&limit=1").json()
+    assert body["totals"]["api"] == 1 and body["totals"]["sys"] == 1
+    assert [r["tenant_id"] for r in body["api"]] == ["tenant-a"]
+    assert [r["tenant_id"] for r in body["sys"]] == ["tenant-a"]

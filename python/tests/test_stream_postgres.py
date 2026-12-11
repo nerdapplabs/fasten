@@ -118,4 +118,5 @@ def test_a_new_sys_table_has_its_columns(tmp_path):
     path = tmp_path / "s.db"
     StreamStore(path, "syslog", stream="sys").close()
     cols = [r[1] for r in sqlite3.connect(path).execute("PRAGMA table_info(syslog)")]
-    assert cols == ["seq", "request_id", "timestamp", "level", "service_id", "event", "payload"]
+    assert cols == ["seq", "request_id", "timestamp", "level", "service_id", "event",
+                    "tenant_id", "payload"]

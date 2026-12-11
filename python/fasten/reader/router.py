@@ -134,17 +134,12 @@ def router(
     def _scope_stream_rows(
         rows: list[dict[str, Any]], scope: Optional[str],
     ) -> list[dict[str, Any]]:
-        """Post-filter sys/api stream rows by tenant. sys/api rows are
-        freeform dicts with an optional ``tenant_id`` key — not a lifted
-        index column — so we can't push this down to the store the way
-        we can for audit. Post-filter is defensive: rows without a
-        tenant_id are dropped when a scope is active (fail-closed:
-        undated-tenant rows are ambiguous, and returning them to a
-        scoped caller would leak). Scope=None (single-tenant mode)
-        returns rows unchanged.
-
-        This is the enforcement point for /logs/sys, /logs/api,
-        /correlate api+sys, and /search api+sys."""
+        """Keep the sys/api rows of tenant ``scope``. A search has no tenant
+        filter, so this scopes its rows; a query filters on the
+        ``tenant_id`` column before its limit, and this only guards a store
+        of the app's own that ignores the filter. Rows without a tenant_id
+        are dropped when a scope is active (fail-closed). Scope=None
+        (single-tenant mode) returns rows unchanged."""
         if scope is None:
             return rows
         return [r for r in rows if r.get("tenant_id") == scope]
@@ -286,6 +281,7 @@ def router(
             request_id=request_id,
             service_id=service_id,
             event=event,
+            tenant_id=tenant,
             since=since,
             until=until,
         )
@@ -327,6 +323,7 @@ def router(
             path=path,
             request_id=request_id,
             status=status,
+            tenant_id=tenant,
             since=_parse_window_ts("since", since),
             until=_parse_window_ts("until", until),
         )
@@ -422,11 +419,13 @@ def router(
             if s is not None else []
         )
         api = _scope_stream_rows(
-            t.query_api(limit=limit, request_id=request_id) if t is not None else [],
+            t.query_api(limit=limit, request_id=request_id, tenant_id=tenant)
+            if t is not None else [],
             tenant,
         )
         sys = _scope_stream_rows(
-            t.query_syslog(limit=limit, request_id=request_id) if t is not None else [],
+            t.query_syslog(limit=limit, request_id=request_id, tenant_id=tenant)
+            if t is not None else [],
             tenant,
         )
         audit_total: int | None = None
@@ -436,17 +435,11 @@ def router(
             except Exception:  # noqa: BLE001
                 audit_total = None
         counts = {"audit": len(audit), "api": len(api), "sys": len(sys)}
-        # Stream count APIs don't take tenant_id; when a scope is active
-        # the totals for api/sys are the visible-after-post-filter len,
-        # not the unfiltered store count. Post-filter is a defensive
-        # over-count avoidance — the response truncated boolean below
-        # reads consistently with what the caller actually sees.
         totals = {
             "audit": audit_total,
-            "api": len(api) if tenant is not None
-            else (t.count_api(request_id=request_id) if t is not None else 0),
-            "sys": len(sys) if tenant is not None
-            else (t.count_syslog(request_id=request_id) if t is not None else 0),
+            "api": t.count_api(request_id=request_id, tenant_id=tenant) if t is not None else 0,
+            "sys": t.count_syslog(request_id=request_id, tenant_id=tenant)
+            if t is not None else 0,
         }
         # None when the total is unknown (audit store without count()).
         def _trunc(k: str) -> Optional[bool]:

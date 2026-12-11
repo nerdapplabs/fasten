@@ -37,6 +37,7 @@ class RingBuffer:
         path: str | None = None,
         event: str | None = None,
         status: int | None = None,
+        tenant_id: str | None = None,
         since: str | None = None,
         until: str | None = None,
     ) -> list[dict[str, Any]]:
@@ -56,6 +57,8 @@ class RingBuffer:
             rows = [r for r in rows if r.get("event") == event]
         if status is not None:
             rows = [r for r in rows if r.get("status") == status]
+        if tenant_id:
+            rows = [r for r in rows if r.get("tenant_id") == tenant_id]
         if since:
             rows = [r for r in rows if _row_ts(r) >= since]
         if until:

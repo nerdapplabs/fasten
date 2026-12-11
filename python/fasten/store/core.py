@@ -382,8 +382,8 @@ class CoreStreamStore(_CoreHandle):
     def query(
         self, *, limit: int = 100, level: str | None = None, request_id: str | None = None,
         service_id: str | None = None, method: str | None = None, path: str | None = None,
-        event: str | None = None, status: int | None = None, since: str | None = None,
-        until: str | None = None,
+        event: str | None = None, status: int | None = None, tenant_id: str | None = None,
+        since: str | None = None, until: str | None = None,
     ) -> list[dict[str, Any]]:
         """Up to ``limit`` rows, newest first. Every filter but ``since`` and
         ``until`` is an exact match; those bound the timestamp, inclusive."""
@@ -391,20 +391,21 @@ class CoreStreamStore(_CoreHandle):
             return []
         f = self._filter(dict(level=level, request_id=request_id, service_id=service_id,
                               method=method, path=path, event=event, status=status,
-                              since=since, until=until))
+                              tenant_id=tenant_id, since=since, until=until))
         out: list[dict[str, Any]] = json.loads(self._call("query", f, limit))
         return out
 
     def count_matching(
         self, *, level: str | None = None, request_id: str | None = None,
         service_id: str | None = None, method: str | None = None, path: str | None = None,
-        event: str | None = None, status: int | None = None, since: str | None = None,
-        until: str | None = None,
+        event: str | None = None, status: int | None = None, tenant_id: str | None = None,
+        since: str | None = None, until: str | None = None,
     ) -> int:
         """Number of rows matching the same filters as query(), with no limit."""
         return self._count("count", self._filter(dict(
             level=level, request_id=request_id, service_id=service_id, method=method,
-            path=path, event=event, status=status, since=since, until=until)))
+            path=path, event=event, status=status, tenant_id=tenant_id, since=since,
+            until=until)))
 
     def count(self) -> int:
         return self._count("count", None)
