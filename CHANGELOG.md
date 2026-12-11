@@ -405,10 +405,13 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `PostgresStreamStore.from_dsn` take the `stream` the store holds, `"api"`
   or `"sys"`, after the table. A sys table has no `method`, `path` or
   `status` columns, and a sys store query or count filtering on one raises.
-- Python: a reader with a tenant scope filters api and sys reads on the
-  `tenant_id` column before the limit, so another tenant's newer rows do
-  not crowd out the caller's, and `/correlate` totals count the caller's
-  rows. Stream store and ring queries and counts take `tenant_id`.
+- **Breaking:** Python: a reader with a tenant scope filters api and sys
+  reads on the `tenant_id` column before the limit, so another tenant's
+  newer rows do not crowd out the caller's, and `/correlate` totals count
+  the caller's rows. Stream store and ring queries and counts take
+  `tenant_id`, which a stream store of your own must match. It is passed
+  only under a tenant scope, so a store whose query and count do not take
+  it keeps serving an app without one.
 
 ### Added: an option to send fasten's output lines somewhere other than stdout
 

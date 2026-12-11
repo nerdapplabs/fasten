@@ -266,3 +266,34 @@ def test_a_scoped_stream_read_filters_before_its_limit():
     assert body["totals"]["api"] == 1 and body["totals"]["sys"] == 1
     assert [r["tenant_id"] for r in body["api"]] == ["tenant-a"]
     assert [r["tenant_id"] for r in body["sys"]] == ["tenant-a"]
+
+
+class _UntenantedStore:
+    """A stream store of the app's own whose query and count take no
+    ``tenant_id``, as written before the filter existed."""
+
+    def __init__(self, rows):
+        self.rows = rows
+
+    def query(self, *, limit=100, method=None, path=None, request_id=None, status=None,
+              level=None, service_id=None, event=None, since=None, until=None):
+        return [r for r in self.rows if request_id in (None, r.get("request_id"))][:limit]
+
+    def count_matching(self, *, method=None, path=None, request_id=None, status=None,
+                       level=None, service_id=None, event=None, since=None, until=None):
+        return len(self.query(limit=10**9, request_id=request_id))
+
+
+def test_a_store_without_tenant_id_serves_unscoped_reads():
+    from fasten.transport.stdout import StdoutTransport
+    rows = [{"request_id": "r1", "tenant_id": "tenant-a"}, {"request_id": "r2"}]
+    store = _UntenantedStore(rows)
+    t = StdoutTransport(api_store=store, syslog_store=store, output=lambda _l: None)
+    assert t.query_api(request_id="r1") == rows[:1]
+    assert t.query_syslog(request_id="r1", tenant_id=None) == rows[:1]
+    assert t.count_api(request_id="r1", tenant_id=None) == 1
+    assert t.count_syslog() == 2
+    with pytest.raises(TypeError):
+        t.query_api(request_id="r1", tenant_id="tenant-a")
+    with pytest.raises(TypeError):
+        t.count_syslog(tenant_id="tenant-a")
