@@ -1333,6 +1333,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   as `(SQLSTATE 54000)`.
 - fasten-core: a PostgreSQL error from the server carries its message, as
   `postgres: db error: <message>`.
+- fasten-core: a PostgreSQL log store runs no DDL on a table that already
+  has its columns and indexes, so a writer role needs only SELECT and
+  INSERT on it and USAGE on its `seq` sequence.
 - Rust: `PostgresStreamStore` runs on fasten-core's store and holds up to
   4 connections. Its errors read as fasten-core's: a database error as
   `stream store: postgres: db error: <message>`, a failed reconnect as

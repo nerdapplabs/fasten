@@ -4,8 +4,8 @@
 use pg::types::ToSql;
 
 use super::postgres::{
-    check_pool_size, connect_client, connect_readonly_client, connection_lost, readable_columns, reconnect_failed, Pool,
-    DEFAULT_POOL_SIZE, VALID_TIMEOUT,
+    check_pool_size, column_types, connect_client, connect_readonly_client, connection_lost, readable_columns,
+    reconnect_failed, Pool, DEFAULT_POOL_SIZE, VALID_TIMEOUT,
 };
 use super::stream::{
     count_sql, ddl, insert_sql, lifted_values, purge_sql, search_sql, select_sql, StreamFilter, StreamParam,
@@ -79,7 +79,7 @@ impl PostgresStreamStore {
         let ddl = ddl(table, bare, true)?;
         let insert_sql = insert_sql(table, |n| format!("${n}"))?;
         let mut client = connect_client(dsn)?;
-        bootstrap(&mut client, table, schema, &ddl)?;
+        bootstrap(&mut client, table, bare, schema, &ddl)?;
         Ok(Self { dsn: dsn.to_string(), table: table.to_string(), insert_sql, pool: Pool::new(pool_size, client), readonly: false })
     }
 
@@ -148,7 +148,33 @@ impl PostgresStreamStore {
     }
 }
 
-fn bootstrap(client: &mut pg::Client, table: &str, schema: Option<&str>, ddl: &[String]) -> Result<(), Error> {
+/// Whether the table has every stream column and index, so opening it needs
+/// no DDL, and a role that may only read and insert can write to it.
+fn up_to_date(client: &mut pg::Client, bare: &str, schema: Option<&str>) -> Result<bool, Error> {
+    // Unquoted identifiers fold to lower case.
+    let bare = bare.to_lowercase();
+    let schema = schema.map(str::to_lowercase);
+    let types = column_types(client, &bare, schema.as_deref())?;
+    if !super::stream::missing_columns(|c| types.iter().any(|(n, _)| n == c)).is_empty() {
+        return Ok(false);
+    }
+    let names: Vec<String> = client
+        .query(
+            "SELECT indexname::text FROM pg_indexes WHERE schemaname = COALESCE($1, current_schema()) AND tablename = $2",
+            &[&schema, &bare],
+        )?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    Ok(super::schema::STREAM_INDEXES
+        .iter()
+        .all(|i| names.contains(&super::object_name("idx", &bare, i.suffix, true))))
+}
+
+fn bootstrap(client: &mut pg::Client, table: &str, bare: &str, schema: Option<&str>, ddl: &[String]) -> Result<(), Error> {
+    if up_to_date(client, bare, schema)? {
+        return Ok(());
+    }
     let mut tx = client.transaction()?;
     // Stores starting together on a new table race on CREATE TABLE.
     tx.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", &[&format!("fasten.bootstrap.{table}")])?;
@@ -281,6 +307,43 @@ mod tests {
         let s = PostgresStreamStore::connect(&dsn, &py).unwrap();
         let f = StreamFilter { request_id: Some("r-py".into()), ..Default::default() };
         assert_eq!(s.payloads(&f, 1).unwrap()[0], r#"{"request_id": "r-py", "event": "py_event", "level": "info", "n": 1.0}"#);
+    }
+
+    /// `dsn` signing in as `role` with password `pw`.
+    fn as_role(dsn: &str, role: &str, pw: &str) -> String {
+        let (scheme, rest) = dsn.split_once("://").unwrap();
+        let host = match (rest.find('@'), rest.find('/')) {
+            (Some(at), slash) if slash.is_none_or(|s| at < s) => &rest[at + 1..],
+            _ => rest,
+        };
+        format!("{scheme}://{role}:{pw}@{host}")
+    }
+
+    /// A writer role needs no CREATE once the table exists: one granted only
+    /// SELECT and INSERT, and USAGE on the seq sequence, opens it and writes.
+    #[test]
+    fn a_role_that_may_only_read_and_insert_opens_and_writes() {
+        let Some(dsn) = dsn() else { return };
+        let schema = uniq("grants");
+        let table = format!("{schema}.syslog");
+        let role = uniq("writer");
+        let mut admin = connect_client(&dsn).unwrap();
+        admin.batch_execute(&format!("CREATE SCHEMA {schema}")).unwrap();
+        drop(PostgresStreamStore::connect(&dsn, &table).unwrap());
+        admin
+            .batch_execute(&format!(
+                "CREATE ROLE {role} LOGIN PASSWORD 'pw';
+                 GRANT USAGE ON SCHEMA {schema} TO {role};
+                 GRANT SELECT, INSERT ON {table} TO {role};
+                 GRANT USAGE ON SEQUENCE {schema}.syslog_seq_seq TO {role};"
+            ))
+            .unwrap();
+        let wrote = PostgresStreamStore::connect(&as_role(&dsn, &role, "pw"), &table)
+            .and_then(|s| s.insert(&row(json!({ "request_id": "limited", "event": "x" }))));
+        let n: i64 = admin.query_one(&format!("SELECT COUNT(*) FROM {table} WHERE request_id = 'limited'") as &str, &[]).unwrap().get(0);
+        admin.batch_execute(&format!("DROP SCHEMA {schema} CASCADE; DROP ROLE {role}")).unwrap();
+        assert!(wrote.is_ok(), "{wrote:?}");
+        assert_eq!(n, 1);
     }
 
     /// A session the server ended while idle (a restart, an idle timeout)

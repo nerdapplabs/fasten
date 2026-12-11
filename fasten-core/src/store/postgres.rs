@@ -1428,7 +1428,7 @@ fn refuse_short_timestamp(
 }
 
 /// [`column_info`] without the privileges.
-fn column_types(
+pub(crate) fn column_types(
     client: &mut impl pg::GenericClient,
     bare: &str,
     schema: Option<&str>,
