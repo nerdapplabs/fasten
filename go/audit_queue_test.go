@@ -390,6 +390,36 @@ func TestQueuePanickingStoreIsAFailedInsert(t *testing.T) {
 	}
 }
 
+func TestQueueUnstoredRowMarksDegraded(t *testing.T) {
+	t.Run("dead-lettered", func(t *testing.T) {
+		registerTestCodes(t)
+		resetGlobals(t)
+		initQueue(t, newFlakyStore(t, math.MaxInt32), Config{QueueDrainMaxAttempts: 2})
+		emitN(t, 1)
+		Flush(2 * time.Second)
+		if len(sysEvents(t, "audit_drain_dead_letter")) != 1 {
+			t.Fatal("want one audit_drain_dead_letter")
+		}
+		if !Default.auditWriteSwallowed.Load() {
+			t.Fatal("a dead-lettered row must mark the engine degraded")
+		}
+	})
+	t.Run("lost at stop", func(t *testing.T) {
+		registerTestCodes(t)
+		resetGlobals(t)
+		initQueue(t, newFlakyStore(t, math.MaxInt32), Config{QueueRetryInitial: 10 * time.Second, QueueRetryMax: 10 * time.Second})
+		emitN(t, 1)
+		waitInBackoff(t)
+		Default.uninstallDrainer()
+		if len(sysEvents(t, "audit_drain_lost_at_stop")) != 1 {
+			t.Fatal("want one audit_drain_lost_at_stop")
+		}
+		if !Default.auditWriteSwallowed.Load() {
+			t.Fatal("a row lost at stop must mark the engine degraded")
+		}
+	})
+}
+
 func TestQueueFlushWaitsForARetiringDrainer(t *testing.T) {
 	registerTestCodes(t)
 	resetGlobals(t)

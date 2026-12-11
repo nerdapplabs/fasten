@@ -2103,7 +2103,9 @@ FastenErrorCode fasten_queue_flush(
 /**
  * Queue stats: the fasten_drainer_stats_json() object, plus "lost_total"
  * (rows reported with audit_drain_lost_at_stop), "unstored_total"
- * (dead-lettered plus lost) and "events_dropped".
+ * (dead-lettered plus lost, counted before the row's event goes out),
+ * "finished_total" (rows stored, dead-lettered or lost whose events have
+ * gone out) and "events_dropped".
  *
  * @param out_json  Non-null.
  */

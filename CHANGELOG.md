@@ -107,6 +107,11 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   any it drops: stored rows in `stored_row_ids`, the others in `row_ids`,
   at most 100 of each, with `row_ids_omitted` and `stored_row_ids_omitted`
   counting the rest.
+- fasten-core: a dead-lettered or lost row counts in `dead_lettered_total`
+  or `lost_total`, and so `unstored_total`, before its event goes out, so a
+  host that reads the stats on the event sees the row. `finished_total`
+  counts the rows stored, dead-lettered or lost whose events have gone out,
+  and a flush waits on it.
 - fasten-core: `fasten_queue_next` returns `{"kind":"timeout"}` early when
   a row is stored, dead-lettered or lost, a flush returns drained, a close
   finishes, a replaced queue finishes retiring, or the host calls

@@ -90,6 +90,10 @@ pub struct QueueStats {
     /// Rows dead-lettered or lost at stop: `dead_lettered_total` plus
     /// `lost_total`.
     pub unstored_total: usize,
+    /// Rows stored, dead-lettered or lost at stop whose events have all
+    /// been sent. A row counts in the other totals before its dead-letter
+    /// or lost-at-stop event goes out, and here after it.
+    pub finished_total: usize,
 }
 
 /// Occupied slots. With `block`, `acquire` waits while all `capacity` are
@@ -157,6 +161,8 @@ struct InternalStats {
     degraded_fired: bool,
     dead_lettered_total: usize,
     lost_at_stop_total: usize,
+    /// Rows whose events have all been sent; what flush waits on.
+    finished_total: usize,
     /// Ids of the rows reported lost at stop, in report order.
     lost_ids: Vec<String>,
     dlq: VecDeque<Queued>,
@@ -431,13 +437,12 @@ impl Drainer {
         // plus rows in flight now.
         let target = {
             let st = lock_or_recover(&self.inner.stats);
-            st.drained_total + st.dead_lettered_total + st.lost_at_stop_total
-                + self.inner.slots.used()
+            st.finished_total + self.inner.slots.used()
         };
         let deadline = Instant::now() + timeout;
         let mut st = lock_or_recover(&self.inner.stats);
         loop {
-            let done = st.drained_total + st.dead_lettered_total + st.lost_at_stop_total;
+            let done = st.finished_total;
             // Once stopping, slot counts no longer track queued rows; wait
             // for the drain thread, which handles every queued row first.
             let stopping = self.inner.stop.load(Ordering::SeqCst);
@@ -480,6 +485,7 @@ impl Drainer {
             capacity_semantics: self.inner.cfg.on_full.capacity_semantics(),
             lost_total: st.lost_at_stop_total,
             unstored_total: st.dead_lettered_total + st.lost_at_stop_total,
+            finished_total: st.finished_total,
         }
     }
 
@@ -604,13 +610,12 @@ impl Drainer {
         };
         let ids = in_flight.into_iter().chain(queued.into_iter().map(|q| q.row.id));
         for id in ids {
+            count_lost(&self.inner, &id);
             self.inner.emit("error", "audit_drain_lost_at_stop", &serde_json::json!({
                 "error_type": "stop_timeout",
                 "row_id": id,
             }));
-            let mut st = lock_or_recover(&self.inner.stats);
-            st.lost_at_stop_total += 1;
-            st.lost_ids.push(id);
+            lock_or_recover(&self.inner.stats).finished_total += 1;
         }
         self.inner.flush_cv.notify_all();
         drop(lock_or_recover(&self.handle).take());
@@ -861,6 +866,7 @@ fn on_success(inner: &DrainerInner) {
     // sees the row twice.
     let mut st = lock_or_recover(&inner.stats);
     st.drained_total += 1;
+    st.finished_total += 1;
     inner.slots.release();
     drop(st);
     row_finished(inner);
@@ -914,18 +920,24 @@ fn on_dead_letter(inner: &DrainerInner, item: &Queued, attempts: usize, msg: &st
     if let Some(hook) = &*lock_or_recover(&inner.before_report) {
         hook();
     }
-    // As in on_success, the event goes out before the row counts as handled.
+    // Counted before the event goes out, so a host reading the stats on
+    // the event sees the row unstored; finished after it, so flush returns
+    // once the event is out.
+    {
+        let mut st = lock_or_recover(&inner.stats);
+        st.dead_lettered_total += 1;
+        if st.dlq.len() >= DLQ_RING_SIZE {
+            st.dlq.pop_front();
+        }
+        st.dlq.push_back(item.clone());
+    }
     inner.emit("error", "audit_drain_dead_letter", &serde_json::json!({
         "row_id": item.row.id,
         "attempt_count": attempts,
         "last_error": msg,
     }));
     let mut st = lock_or_recover(&inner.stats);
-    st.dead_lettered_total += 1;
-    if st.dlq.len() >= DLQ_RING_SIZE {
-        st.dlq.pop_front();
-    }
-    st.dlq.push_back(item.clone());
+    st.finished_total += 1;
     // The next row starts its own retries, and its first failure reports
     // audit_drain_failed again. failure_burst_at is kept until a row is
     // stored, so that success reports audit_drain_recovered.
@@ -942,16 +954,23 @@ fn on_lost_at_stop(inner: &DrainerInner, row: &Row, error_type: &str) {
     if let Some(hook) = &*lock_or_recover(&inner.before_report) {
         hook();
     }
+    // Counted and finished around the event as in on_dead_letter.
+    count_lost(inner, &row.id);
     inner.emit("error", "audit_drain_lost_at_stop", &serde_json::json!({
         "error_type": error_type,
         "row_id": row.id,
     }));
     let mut st = lock_or_recover(&inner.stats);
-    st.lost_at_stop_total += 1;
-    st.lost_ids.push(row.id.clone());
+    st.finished_total += 1;
     inner.slots.release();
     drop(st);
     row_finished(inner);
+}
+
+fn count_lost(inner: &DrainerInner, row_id: &str) {
+    let mut st = lock_or_recover(&inner.stats);
+    st.lost_at_stop_total += 1;
+    st.lost_ids.push(row_id.to_owned());
 }
 
 fn row_finished(inner: &DrainerInner) {
@@ -1477,6 +1496,73 @@ mod stop_tests {
         fn mark_shipped(&self, _: &[String]) -> Result<(), crate::error::Error> { Ok(()) }
         fn purge(&self, _: &str, _: bool) -> Result<u64, crate::error::Error> { Ok(0) }
         fn max_monotonic_seq(&self) -> Result<u64, crate::error::Error> { Ok(0) }
+    }
+
+    /// A drainer whose sys log records each dead-letter or lost-at-stop
+    /// event with the `unstored_total` its stats show while the event goes
+    /// out.
+    fn unstored_on_event(store: Box<dyn Store>, cfg: DrainerConfig) -> (Arc<Drainer>, Arc<Mutex<Vec<(String, usize)>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let slot: Arc<Mutex<Option<Arc<Drainer>>>> = Arc::new(Mutex::new(None));
+        let (sink, d_slot) = (Arc::clone(&seen), Arc::clone(&slot));
+        let d = Drainer::with_hooks(store, cfg, DrainerHooks {
+            sys_log: Some(Arc::new(move |line: &str| {
+                let v: serde_json::Value = serde_json::from_str(line).unwrap();
+                let event = v["event"].as_str().unwrap_or_default().to_owned();
+                if event == "audit_drain_dead_letter" || event == "audit_drain_lost_at_stop" {
+                    let d = lock_or_recover(&d_slot).clone().expect("drainer set");
+                    lock_or_recover(&sink).push((event, d.stats().unstored_total));
+                }
+            })),
+            ..DrainerHooks::default()
+        });
+        *lock_or_recover(&slot) = Some(Arc::clone(&d));
+        (d, seen)
+    }
+
+    /// A host reading the stats on a dead-letter or lost-at-stop event sees
+    /// the row unstored, and flush returns once the event is out.
+    #[test]
+    fn a_row_counts_unstored_before_its_event_goes_out() {
+        let failing = || Box::new(TypedFailStore(Arc::new(std::sync::atomic::AtomicUsize::new(0))));
+        let (d, seen) = unstored_on_event(failing(), DrainerConfig { max_attempts: 1, ..DrainerConfig::default() });
+        assert!(d.enqueue(Row { id: "r-1".into(), ..Row::default() }));
+        assert!(d.flush(Duration::from_secs(5)));
+        assert_eq!(*lock_or_recover(&seen), vec![("audit_drain_dead_letter".to_owned(), 1)]);
+        assert_eq!(d.stats().finished_total, 1);
+        d.stop(Duration::from_secs(2));
+
+        let (d, seen) = unstored_on_event(failing(), DrainerConfig {
+            retry_initial: Duration::from_secs(60),
+            retry_max: Duration::from_secs(60),
+            retry_jitter: false,
+            ..DrainerConfig::default()
+        });
+        assert!(d.enqueue(Row { id: "r-1".into(), ..Row::default() }));
+        let t0 = Instant::now();
+        while d.stats().retry_count_active == 0 {
+            assert!(t0.elapsed() < Duration::from_secs(5), "the row was not tried");
+            thread::sleep(Duration::from_millis(1));
+        }
+        d.stop(Duration::from_secs(2));
+        assert_eq!(*lock_or_recover(&seen), vec![("audit_drain_lost_at_stop".to_owned(), 1)]);
+
+        let (entered, release) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (d, seen) = unstored_on_event(
+            Box::new(GateStore { entered: Arc::clone(&entered), release: Arc::clone(&release) }),
+            DrainerConfig::default(),
+        );
+        assert!(d.enqueue(Row { id: "r-1".into(), ..Row::default() }));
+        assert!(d.enqueue(Row { id: "r-2".into(), ..Row::default() }));
+        while !entered.load(Ordering::SeqCst) {
+            thread::yield_now();
+        }
+        assert_eq!(d.stop_within(Duration::ZERO).lost_row_ids.len(), 2);
+        release.store(true, Ordering::SeqCst);
+        assert_eq!(*lock_or_recover(&seen), vec![
+            ("audit_drain_lost_at_stop".to_owned(), 1),
+            ("audit_drain_lost_at_stop".to_owned(), 2),
+        ]);
     }
 
     /// A bounded stop that gives up just as the row in flight fails still
