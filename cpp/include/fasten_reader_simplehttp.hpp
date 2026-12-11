@@ -152,35 +152,47 @@ inline void mount(HttpServer& server,
     // One warning for the routes of this mount, when they take no_auth().
     std::shared_ptr<std::atomic<bool>> warned;
     if (auth.target<detail_::NoAuth>()) warned = std::make_shared<std::atomic<bool>>(false);
-    auto handler = [auth, tenant, warned](Unscoped unscoped, Scoped scoped) {
-        return [auth, tenant, warned, unscoped, scoped](auto resp, auto req) {
-            if (warned && !warned->load()) {
-                const auto local = req->local_endpoint();
-                detail_::warn_no_auth_exposed(*warned, local.address().to_string(), local.port());
+    // A throw from auth, tenant, the query parsing or the handler answers
+    // 500 and is logged, rather than escaping into the server.
+    auto handler = [auth, tenant, warned, &prefix](const std::string& name, Unscoped unscoped,
+                                                    Scoped scoped) {
+        const std::string path = prefix + name;
+        return [auth, tenant, warned, unscoped, scoped, path](auto resp, auto req) {
+            fasten::reader::Response r;
+            try {
+                if (warned && !warned->load()) {
+                    const auto local = req->local_endpoint();
+                    detail_::warn_no_auth_exposed(*warned, local.address().to_string(), local.port());
+                }
+                if (!auth(req->header)) {
+                    return detail_::unauthorized(resp);
+                }
+                auto params = detail_::to_params(req->parse_query_string());
+                r = tenant ? scoped(params, tenant(req->header)) : unscoped(params);
+            } catch (const std::exception& e) {
+                r = fasten::reader::detail_::server_error(path, &e);
+            } catch (...) {
+                r = fasten::reader::detail_::server_error(path, nullptr);
             }
-            if (!auth(req->header)) {
-                return detail_::unauthorized(resp);
-            }
-            auto params = detail_::to_params(req->parse_query_string());
-            detail_::send(resp, tenant ? scoped(params, tenant(req->header))
-                                       : unscoped(params));
+            detail_::send(resp, r);
         };
     };
 
     server.resource[route("/sys")]["GET"] =
-        handler(&fasten::reader::handle_sys, &fasten::reader::handle_sys);
+        handler("/sys", &fasten::reader::handle_sys, &fasten::reader::handle_sys);
     server.resource[route("/api")]["GET"] =
-        handler(&fasten::reader::handle_api, &fasten::reader::handle_api);
+        handler("/api", &fasten::reader::handle_api, &fasten::reader::handle_api);
     server.resource[route("/audit")]["GET"] =
-        handler(&fasten::reader::handle_audit, &fasten::reader::handle_audit);
+        handler("/audit", &fasten::reader::handle_audit, &fasten::reader::handle_audit);
     server.resource[route("/correlate")]["GET"] =
-        handler(&fasten::reader::handle_correlate, &fasten::reader::handle_correlate);
+        handler("/correlate", &fasten::reader::handle_correlate, &fasten::reader::handle_correlate);
     server.resource[route("/search")]["GET"] =
-        handler(&fasten::reader::handle_search, &fasten::reader::handle_search);
+        handler("/search", &fasten::reader::handle_search, &fasten::reader::handle_search);
     server.resource[route("/topology")]["GET"] =
-        handler(&fasten::reader::handle_topology, &fasten::reader::handle_topology);
+        handler("/topology", &fasten::reader::handle_topology, &fasten::reader::handle_topology);
     server.resource[route("/audit/doctor")]["GET"] =
-        handler(&fasten::reader::handle_audit_doctor, &fasten::reader::handle_audit_doctor);
+        handler("/audit/doctor", &fasten::reader::handle_audit_doctor,
+                &fasten::reader::handle_audit_doctor);
 }
 
 // Start a dedicated HTTP server on `port` in a new thread, with the

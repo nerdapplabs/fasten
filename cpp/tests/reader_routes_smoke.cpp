@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -409,6 +410,52 @@ void degraded_after_dead_letter() {
     std::cout << "store-degraded after a dead letter: PASS\n";
 }
 
+// A throw from the auth or tenant function, std::exception or not, answers
+// 500 and is logged without its message.
+void handler_throws() {
+    fasten::detail_::globals().reset_for_tests();
+    fasten::init("svc", "node");
+    const auto last_failure = [] {
+        for (auto& row : fasten::query_syslog(2000)) {
+            if (row["event"] == "reader_query_failed") return row;
+        }
+        return fasten::Fields{};
+    };
+    const sh::AuthFn auth_std = [](const SimpleWeb::CaseInsensitiveMultimap&) -> bool {
+        throw std::runtime_error("auth backend at db.internal down");
+    };
+    const sh::AuthFn auth_other = [](const SimpleWeb::CaseInsensitiveMultimap&) -> bool {
+        throw 42;
+    };
+    const sh::TenantFn tenant_std = [](const SimpleWeb::CaseInsensitiveMultimap&) -> std::string {
+        throw std::runtime_error("tenant lookup at db.internal down");
+    };
+    const sh::TenantFn tenant_other = [](const SimpleWeb::CaseInsensitiveMultimap&) -> std::string {
+        throw 42;
+    };
+    struct Case {
+        sh::AuthFn auth;
+        sh::TenantFn tenant;
+        bool std_exception;
+    };
+    for (const auto& c : {Case{auth_std, {}, true}, Case{auth_other, {}, false},
+                          Case{key_ok, tenant_std, true}, Case{key_ok, tenant_other, false}}) {
+        for (const char* route : {"/audit", "/audit/doctor", "/correlate"}) {
+            sh::HttpServer server;
+            sh::mount(server, "/logs", c.auth, c.tenant);
+            fasten::detail_::globals().syslog_ring.clear();
+            auto r = get(server, route, {{"request_id", "req-1"}}, "k", "tenant-a");
+            assert(r.status == 500 && r.body == "{\"error\":\"internal error\"}");
+            auto row = last_failure();
+            assert(row["path"] == std::string("/logs") + route);
+            assert(c.std_exception ? row["error_type"] != "unknown" : row["error_type"] == "unknown");
+            for (auto& kv : row) assert(!has(kv.second, "db.internal"));
+        }
+    }
+    fasten::detail_::globals().reset_for_tests();
+    std::cout << "handler throws: PASS\n";
+}
+
 void window_timestamps() {
     namespace d = fasten::reader::detail_;
     const auto ok = [](const std::string& in, const std::string& want) {
@@ -442,6 +489,7 @@ int main() {
     doctor();
     doctor_reads_by_seq();
     degraded_after_dead_letter();
+    handler_throws();
     window_timestamps();
     return 0;
 }
