@@ -215,10 +215,24 @@ inline fasten::detail_::CoreAuditStore* engine_store() {
     return cs ? cs->store : nullptr;
 }
 
+// A fasten-core store call that failed: its return code and name. what()
+// holds the store's message, which stays out of logs and responses.
+class CoreCallError : public std::runtime_error {
+public:
+    CoreCallError(int32_t rc, const char* call, const std::string& msg)
+        : std::runtime_error(std::string("fasten ") + call + ": " + msg), rc_(rc), call_(call) {}
+    int32_t rc() const { return rc_; }
+    const char* call() const { return call_; }
+
+private:
+    int32_t     rc_;
+    const char* call_;
+};
+
 inline std::string core_result(int32_t rc, char* out, char* err, const char* call) {
     std::string text = fasten::detail_::take_core_str_(out);
     std::string msg  = fasten::detail_::take_core_str_(err);
-    if (rc != 0) throw std::runtime_error(std::string("fasten ") + call + ": " + msg);
+    if (rc != 0) throw CoreCallError(rc, call, msg);
     return text;
 }
 
@@ -252,17 +266,29 @@ inline uint64_t store_count(fasten::detail_::CoreAuditStore& s, const std::strin
     return n;
 }
 
-// Logs the error's type, not its text, and answers 500: the store's message
-// can quote SQL and the database host and user.
-inline Response server_error(const char* path, const std::exception& e) {
+// The log fields for an error: its type, and for a failed fasten-core call
+// its rc and call name, never its text: a store's message can quote SQL
+// and the database host and user. `e` is null for a throw that is not a
+// std::exception. The line's request_id is the one in scope.
+inline std::vector<std::pair<std::string, std::string>> error_fields(const std::exception* e) {
+    std::vector<std::pair<std::string, std::string>> fields;
 #if defined(__cpp_rtti) || defined(__GXX_RTTI) || defined(_CPPRTTI)
-    const char* type = typeid(e).name();
+    fields.push_back({"error_type", e ? typeid(*e).name() : "unknown"});
+    if (auto* core = dynamic_cast<const CoreCallError*>(e)) {
+        fields.push_back({"rc", std::to_string(core->rc())});
+        fields.push_back({"call", core->call()});
+    }
 #else
-    (void)e;
-    const char* type = "std::exception";
+    fields.push_back({"error_type", e ? "std::exception" : "unknown"});
 #endif
-    fasten::detail_::drainer_sys_log("error", "reader_query_failed",
-        {{"path", path}, {"error_type", type}});
+    return fields;
+}
+
+// Logs the error (see error_fields()) and answers 500.
+inline Response server_error(const std::string& path, const std::exception* e) {
+    auto fields = error_fields(e);
+    fields.insert(fields.begin(), {"path", path});
+    fasten::detail_::drainer_sys_log("error", "reader_query_failed", fields);
     return {500, "{\"error\":\"internal error\"}"};
 }
 
@@ -492,7 +518,7 @@ inline Response audit_rows(const Params& p, const std::string* tenant) {
         }
         return {200, "{\"rows\":" + json_array(out) + "}"};
     } catch (const std::exception& e) {
-        return server_error("/audit", e);
+        return server_error("/audit", &e);
     }
 }
 
@@ -539,7 +565,7 @@ inline Response correlate_rows(const Params& p, const std::string* tenant) {
             audit_total = std::to_string(store_count(*store, store_query(f)));
         }
     } catch (const std::exception& e) {
-        return server_error("/correlate", e);
+        return server_error("/correlate", &e);
     }
 
     size_t api_total = 0, sys_total = 0;
@@ -675,7 +701,7 @@ inline Response search_rows(const Params& p, const std::string* tenant) {
                 const int32_t rc = fasten_store_search(store->handle(), query.c_str(), &out, &cerr);
                 rows = fasten::detail_::json_array_objects_(core_result(rc, out, cerr, "store search"));
             } catch (const std::exception& e) {
-                return server_error("/search", e);
+                return server_error("/search", &e);
             }
             add(counts, "audit", std::to_string(rows.size()));
             for (auto& row : rows) {
@@ -721,7 +747,7 @@ inline Response topology_rows(const Params& p, const std::string* tenant) {
                                                 &out, &cerr);
         sources = fasten::detail_::json_array_objects_(core_result(rc, out, cerr, "store sources"));
     } catch (const std::exception& e) {
-        return server_error("/topology", e);
+        return server_error("/topology", &e);
     }
     if (tenant) {
         sources.erase(std::remove_if(sources.begin(), sources.end(), [&](const std::string& s) {
@@ -744,17 +770,12 @@ inline Response topology_rows(const Params& p, const std::string* tenant) {
                  ",\"tenants\":" + std::to_string(tenants.size()) + "}"};
 }
 
-// Logs the type of a failed doctor check and returns the fixed text the
-// response carries in its place: the error can quote the database host.
+// Logs a failed doctor check (see error_fields()) and returns the fixed
+// text the response carries in its place.
 inline std::string doctor_error(const char* check, const std::exception& e) {
-#if defined(__cpp_rtti) || defined(__GXX_RTTI) || defined(_CPPRTTI)
-    const char* type = typeid(e).name();
-#else
-    (void)e;
-    const char* type = "std::exception";
-#endif
-    fasten::detail_::drainer_sys_log("error", "doctor_check_failed",
-        {{"check", check}, {"error_type", type}});
+    auto fields = error_fields(&e);
+    fields.insert(fields.begin(), {"check", check});
+    fasten::detail_::drainer_sys_log("error", "doctor_check_failed", fields);
     return std::string(check) + " check failed; see the service log";
 }
 

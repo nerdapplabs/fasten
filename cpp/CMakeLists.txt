@@ -224,8 +224,15 @@ if(FASTEN_BUILD_TESTS)
             target_link_libraries(pii_redaction_smoke PRIVATE pthread)
         endif()
         add_test(NAME pii_redaction_smoke COMMAND pii_redaction_smoke)
+
+        add_executable(reader_store_errors_smoke tests/reader_store_errors_smoke.cpp)
+        target_link_libraries(reader_store_errors_smoke PRIVATE fasten SQLite::SQLite3)
+        if(UNIX AND NOT APPLE)
+            target_link_libraries(reader_store_errors_smoke PRIVATE pthread)
+        endif()
+        add_test(NAME reader_store_errors_smoke COMMAND reader_store_errors_smoke)
     else()
-        message(STATUS "SQLite::SQLite3 target unavailable, skipping sqlite_store_smoke and pii_redaction_smoke")
+        message(STATUS "SQLite::SQLite3 target unavailable, skipping sqlite_store_smoke, pii_redaction_smoke and reader_store_errors_smoke")
     endif()
 
     # postgres_store_smoke reads the tables with libpq itself. CI sets this
