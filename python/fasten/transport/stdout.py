@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import sys
 import threading
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, TypedDict
 
 from ..context import is_sentinel, mint_sentinel
 from ..redact import Redactor
@@ -60,10 +60,14 @@ def _write_line(output: Callable[[str], None], line: str) -> None:
             pass
 
 
-def _tenant(tenant_id: str | None) -> dict[str, str]:
+class _TenantFilter(TypedDict, total=False):
+    tenant_id: str
+
+
+def _tenant(tenant_id: str | None) -> _TenantFilter:
     """``tenant_id`` as a keyword only when it is set, so an app's own stream
     store whose query and count take no ``tenant_id`` serves unscoped reads."""
-    return {"tenant_id": tenant_id} if tenant_id else {}
+    return _TenantFilter(tenant_id=tenant_id) if tenant_id else _TenantFilter()
 
 
 class StdoutTransport:
