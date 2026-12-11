@@ -325,8 +325,9 @@ export function isSentinel(requestId: unknown): boolean;
  * tenant-scoped query or count of the table. Upgrade every writer of the
  * table first. Resolves with the rows filled, the rows skipped (left
  * without a tenant) and whether it built the index. Running it again is
- * safe. On PostgreSQL the first run needs the table's owner (a re-run
- * needs SELECT and UPDATE) and a direct connection, not a pooler in
+ * safe. On PostgreSQL a run that adds the column or builds or
+ * rebuilds the index needs the table's owner; once both exist, SELECT
+ * and UPDATE suffice. It needs a direct connection, not a pooler in
  * transaction mode.
  */
 export function upgradeTenantColumn(opts: {

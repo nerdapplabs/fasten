@@ -467,8 +467,9 @@ fasten::log::api(serde_json::json!({ "method": "GET", "path": "/orders", "status
   takes the DSN's `?table=`, else `api_log` or `syslog`): on a connection of
   its own it fills the column from each row's payload and builds its index,
   and stores already open serve tenant reads once it is done. Running it
-  again is safe. On PostgreSQL its first run needs the table's owner (a
-  re-run needs SELECT and UPDATE) and a direct connection, not a pooler in
+  again is safe. On PostgreSQL a run that adds the column or builds or
+  rebuilds the index needs the table's owner; once both exist, SELECT and
+  UPDATE suffice. It needs a direct connection, not a pooler in
   transaction mode.
 - `retention_api` / `retention_syslog` (or `FASTEN_RETENTION_API` /
   `FASTEN_RETENTION_SYSLOG`) delete older stream rows hourly. Audit rows are

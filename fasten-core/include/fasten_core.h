@@ -2368,8 +2368,8 @@ FastenErrorCode fasten_stream_purge(
  * of its names, run one at a time: one waits up to 60 s for another on a
  * session advisory lock, then fails naming the server pid that holds it,
  * so run it on a direct connection, not through a pooler in transaction
- * mode. The first run, which adds the column and builds the index, needs
- * the table's owner; a run with both present needs SELECT and UPDATE.
+ * mode. A run that adds the column or builds or rebuilds the index needs
+ * the table's owner; once both exist, SELECT and UPDATE suffice.
  *
  * SQLite: the index is built inside one IMMEDIATE transaction with a last
  * fill pass, which holds off writers in every process while it runs.

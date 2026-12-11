@@ -163,9 +163,9 @@ safe. On PostgreSQL upgrades of one table, under any of its names, run one
 at a time on a session advisory lock keyed by the table's OID, which one
 waits up to 60 s for before failing with the pid holding it; a pooler in
 transaction mode can keep that lock, so the upgrade runs on a direct
-connection. The first run, which adds the column and builds the index,
-needs the table's owner; a run with both present needs SELECT and UPDATE
-on the table. An error names the privilege it lacked.
+connection. On PostgreSQL a run that adds the column or builds or
+rebuilds the index needs the table's owner; once both exist, SELECT and
+UPDATE suffice. An error names the privilege it lacked.
 
 The valid tenant index marks the upgrade done. Until a table has it, a
 store refuses a `tenant_id` filter on the table (it would miss the rows

@@ -502,9 +502,10 @@ app.use(apiLogger({ skip: ['/healthz'] }));   // Express; see below for node:htt
   `syslog`): on a connection of its own, so a store's inserts are not held
   behind it, it fills the column from each row's payload and builds its
   index, and stores already open serve tenant reads once it is done.
-  Running it again is safe. On PostgreSQL its first run needs the table's
-  owner (a re-run needs SELECT and UPDATE) and a direct connection, not a
-  pooler in transaction mode.
+  Running it again is safe. On PostgreSQL a run that adds the column or
+  builds or rebuilds the index needs the table's owner; once both exist,
+  SELECT and UPDATE suffice. It needs a direct connection, not a pooler
+  in transaction mode.
 - `PostgresStreamStore` and `PostgresStore` take a connection string (a pg
   `Pool` is refused) and `poolSize` (at most 64). No store opens its
   database until `init()` or its first call, which creates the table;

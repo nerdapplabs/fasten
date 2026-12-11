@@ -1575,10 +1575,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   wait for one batch at most; adding the column waits at most 2 s for the
   table's lock, 5 times; upgrades of one table wait for each other up to
   60 s on a session advisory lock, so it needs a direct connection rather
-  than a pooler in transaction mode. The first run, which adds the column
-  and builds the index, needs the table's owner; a re-run with both present
-  needs SELECT and UPDATE. On SQLite the index build holds off writers in
-  every process while it runs.
+  than a pooler in transaction mode. A run that adds the column or builds
+  or rebuilds the index needs the table's owner; once both exist, SELECT
+  and UPDATE suffice. On SQLite the index build holds off writers in every
+  process while it runs.
 
 ### Added: an option to redact card numbers sent as numbers
 

@@ -126,9 +126,9 @@ export function auditStoreFromDsn(dsn) {
  *
  * On PostgreSQL the index is built with CREATE INDEX CONCURRENTLY, and
  * upgrades of one table wait for each other up to 60 s on a session lock,
- * so use a direct connection rather than a pooler in transaction mode. The
- * first run, which adds the column and builds the index, needs the table's
- * owner; a run with both present needs SELECT and UPDATE. On SQLite the
+ * so use a direct connection rather than a pooler in transaction mode. A
+ * run that adds the column or builds or rebuilds the index needs the
+ * table's owner; once both exist, SELECT and UPDATE suffice. On SQLite the
  * index build holds off writers in every process while it runs.
  * @param {{ dsn: string, table?: string, stream: "api" | "sys" }} opts
  * @returns {Promise<{ filled: number, skipped: number, indexBuilt: boolean }>}

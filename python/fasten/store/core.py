@@ -445,11 +445,10 @@ def upgrade_tenant_column(dsn: str, table: Optional[str],
 
     On PostgreSQL the index is built with CREATE INDEX CONCURRENTLY, and
     upgrades of one table wait for each other up to 60 s on a session lock,
-    so use a direct connection rather than a pooler in transaction mode. The
-    first run, which adds the column and builds the index, needs the
-    table's owner; a run with both present needs SELECT and UPDATE. On
-    SQLite the index build holds off writers in every process while it
-    runs.
+    so use a direct connection rather than a pooler in transaction mode. A
+    run that adds the column or builds or rebuilds the index needs the
+    table's owner; once both exist, SELECT and UPDATE suffice. On SQLite the
+    index build holds off writers in every process while it runs.
 
     Returns ``{"filled": n, "skipped": n, "index_built": bool}``: rows
     filled, rows left without a tenant (not JSON or no string

@@ -428,8 +428,9 @@ const UPGRADE_WAIT: Duration = Duration::from_secs(60);
 /// table is an error; nothing is created. Upgrades of one table, under any
 /// of its names, run one at a time: one waits up to 60 s for another, on a
 /// session advisory lock, so it needs a direct connection rather than a
-/// pooler in transaction mode. Filling needs SELECT and UPDATE on the
-/// table; adding the column and building the index need its owner.
+/// pooler in transaction mode. A run that adds the column or builds or
+/// rebuilds the index needs the table's owner; once both exist, SELECT and
+/// UPDATE suffice.
 pub fn upgrade_tenant_column(dsn: &str, table: &str, stream: Stream) -> Result<TenantUpgrade, Error> {
     upgrade_waiting(dsn, table, stream, UPGRADE_WAIT)
 }
