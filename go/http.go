@@ -726,27 +726,29 @@ type filterCounter interface {
 	CountFiltered(ctx context.Context, f Filter) (int, error)
 }
 
-// noTenant is a tenant id no row has, to find a stream store that ignores
-// the tenant filter. Were a real tenant to have it, its totals would only
-// stop at the limit.
-const noTenant = "fasten.no-such-tenant"
-
-// scopedTotal is how many rows matching q the caller may see. A store that
-// counts a row for a tenant no row has ignores the tenant filter, so its
-// counts span every tenant: the total is then the kept rows scoped here,
-// which never tells the caller of another tenant's rows but does not show
-// rows past the limit.
-func scopedTotal(count func(StreamQuery) (int, error), q StreamQuery, kept int) (int, error) {
-	if q.TenantID == "" {
-		return count(q)
+// fastenStream reports whether r is one of fasten's own stream stores,
+// whose counts honour tenant_id. A repository of the app's own may not.
+func fastenStream(r StreamRepository) bool {
+	switch r.(type) {
+	case *StreamStore, *PostgresStreamStore:
+		return true
 	}
-	probe := q
-	probe.TenantID = noTenant
-	if n, err := count(probe); err != nil || n > 0 {
-		return kept, err
+	return false
+}
+
+// scopedTotal is how many rows matching q the caller may see, or nil when
+// that is unknown: under a tenant scope only the ring and fasten's own
+// stores are trusted to count by tenant, so another repository's count,
+// which may span every tenant, is never shown.
+func scopedTotal(count func(StreamQuery) (int, error), store StreamRepository, q StreamQuery, kept int) (*int, error) {
+	if q.TenantID != "" && store != nil && !fastenStream(store) {
+		return nil, nil
 	}
 	n, err := count(q)
-	return max(n, kept), err
+	if q.TenantID != "" {
+		n = max(n, kept)
+	}
+	return &n, err
 }
 
 // handleCorrelate returns the audit, api and sys rows for one request_id,
@@ -792,43 +794,43 @@ func (e *Engine) handleCorrelate(w http.ResponseWriter, r *http.Request) {
 
 	api := []APIRow{}
 	sys := []SyslogRow{}
-	apiTotal, sysTotal := 0, 0
-	if e.xport.Load() != nil {
+	zero := 0
+	apiTotal, sysTotal := &zero, &zero
+	if x := e.xport.Load(); x != nil {
 		scoped := StreamQuery{RequestID: rid, TenantID: tenant}
-		a, err := e.xport.Load().QueryAPI(limit, scoped)
+		a, err := x.QueryAPI(limit, scoped)
 		if err != nil {
 			e.serverError(w, r, err)
 			return
 		}
 		api = scopeAPIRows(a, tenant)
-		s, err := e.xport.Load().QuerySyslog(limit, scoped)
+		s, err := x.QuerySyslog(limit, scoped)
 		if err != nil {
 			e.serverError(w, r, err)
 			return
 		}
 		sys = scopeSyslogRows(s, tenant)
-		if apiTotal, err = scopedTotal(e.xport.Load().CountAPI, scoped, len(api)); err != nil {
+		if apiTotal, err = scopedTotal(x.CountAPI, x.APIStore, scoped, len(api)); err != nil {
 			e.serverError(w, r, err)
 			return
 		}
-		if sysTotal, err = scopedTotal(e.xport.Load().CountSyslog, scoped, len(sys)); err != nil {
+		if sysTotal, err = scopedTotal(x.CountSyslog, x.SyslogStore, scoped, len(sys)); err != nil {
 			e.serverError(w, r, err)
 			return
 		}
 	}
 
-	// truncated is counts < totals per stream. If the audit total is unknown
-	// (null), so is audit's truncated.
-	var auditTruncated any
-	if auditTotal != nil {
-		auditTruncated = len(audit) < *auditTotal
-	}
-	// map[string]any so audit can be null.
-	totals := map[string]any{"api": apiTotal, "sys": sysTotal}
-	if auditTotal != nil {
-		totals["audit"] = *auditTotal
-	} else {
-		totals["audit"] = nil
+	// truncated is counts < totals per stream; a total that is unknown
+	// (null) makes its truncated null too.
+	totals, truncated := map[string]any{}, map[string]any{}
+	for k, v := range map[string]struct {
+		count int
+		total *int
+	}{"audit": {len(audit), auditTotal}, "api": {len(api), apiTotal}, "sys": {len(sys), sysTotal}} {
+		totals[k], truncated[k] = nil, nil
+		if v.total != nil {
+			totals[k], truncated[k] = *v.total, v.count < *v.total
+		}
 	}
 	writeJSON(w, map[string]any{
 		"request_id": rid,
@@ -837,11 +839,7 @@ func (e *Engine) handleCorrelate(w http.ResponseWriter, r *http.Request) {
 		"sys":        sys,
 		"counts":     map[string]int{"audit": len(audit), "api": len(api), "sys": len(sys)},
 		"totals":     totals,
-		"truncated": map[string]any{
-			"audit": auditTruncated,
-			"api":   len(api) < apiTotal,
-			"sys":   len(sys) < sysTotal,
-		},
+		"truncated":  truncated,
 		"completeness": map[string]string{
 			"audit": e.streamSource("audit"),
 			"api":   e.streamSource("api"),

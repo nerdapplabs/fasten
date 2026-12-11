@@ -376,9 +376,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   rows do not crowd out the caller's, and `/correlate` totals count the
   caller's rows. `StreamQuery` has `TenantID`, which the reader passes to
   a `StreamRepository` as the `tenant_id` key; a repository of your own
-  must match it. For one that ignores it, which the reader finds by
-  counting a tenant no row has, `/correlate` totals are the caller's rows
-  in the response, never another tenant's count.
+  must match it. Under a scope, `/correlate` totals come from the ring
+  and fasten's own stores only: with a repository of your own, the api and
+  sys totals and their `truncated` are null.
 - Go: `Meta` has `DeclaredUnused`, the catalog's `declared_unused`, as
   in the other SDKs.
 

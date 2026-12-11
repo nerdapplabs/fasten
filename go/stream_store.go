@@ -13,7 +13,9 @@ import (
 // *StreamStore (SQLite) and *PostgresStreamStore implement it. Query and
 // CountMatching match each eq key against the row's field of that name;
 // the reader scopes a tenant with the "tenant_id" key, so a repository
-// must not ignore it.
+// must not ignore it. Under a tenant scope /correlate trusts only fasten's
+// own stores' counts: for another repository its api and sys totals are
+// null.
 type StreamRepository interface {
 	Insert(row map[string]any) error
 	Query(limit int, eq map[string]string, since, until string) ([]map[string]any, error)
