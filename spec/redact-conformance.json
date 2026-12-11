@@ -418,6 +418,12 @@
       "expected": {"note": "***CC***"}
     },
     {
+      "name": "safe_decimals_joined_by_spaces",
+      "group": "safe",
+      "input":    {"value": "[7.611954372189463 0.25 1.5]", "note": "reading 1399.6796896346134 42 kW", "pair": "7.611954372189463 3.2"},
+      "expected": {"value": "[7.611954372189463 0.25 1.5]", "note": "reading 1399.6796896346134 42 kW", "pair": "7.611954372189463 3.2"}
+    },
+    {
       "name": "safe_decimal_in_text",
       "group": "safe",
       "input":    {"note": "reading = 1399.6796896346134 kW"},

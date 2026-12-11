@@ -126,8 +126,9 @@ fn has_card(s: &str) -> bool {
     for run in DIGIT_RUN_RE.find_iter(s) {
         let groups: Vec<&str> =
             run.as_str().split(is_group_sep).filter(|g| !g.is_empty()).collect();
-        let open_start = (run.start() == 0 || !is_word_byte(bytes[run.start() - 1]))
-            && !(groups.len() == 1 && point_before(bytes, run.start()));
+        let open_start = run.start() == 0 || !is_word_byte(bytes[run.start() - 1]);
+        // A fraction is one unbroken group, so after a point only layouts are tried.
+        let fraction = point_before(bytes, run.start());
         let open_end = run.end() == bytes.len() || !is_word_byte(bytes[run.end()]);
         for i in 0..groups.len() {
             if i == 0 && !open_start {
@@ -135,6 +136,7 @@ fn has_card(s: &str) -> bool {
             }
             let fits_end = |end: usize| end < groups.len() || open_end;
             if (13..=19).contains(&groups[i].len())
+                && !(i == 0 && fraction)
                 && fits_end(i + 1)
                 && card_prefix(groups[i])
                 && luhn_valid(groups[i])
@@ -1183,7 +1185,7 @@ mod tests {
         assert_eq!(out["note"], arabic_indic);
     }
 
-    // A float's text, in Rust's and in exponent form, is never a card.
+    // A float's text, alone or in a space-joined list, is never a card.
     #[test]
     fn float_strings_are_not_cards() {
         let redactor = r();
@@ -1193,7 +1195,9 @@ mod tests {
             x ^= x >> 7;
             x ^= x << 17;
             let f = (x >> 11) as f64 / (1u64 << 53) as f64 * 10f64.powi((x % 13) as i32);
-            for s in [format!("{f}"), format!("{f:e}"), format!("-{f}")] {
+            let texts =
+                [format!("{f}"), format!("{f:e}"), format!("-{f}"), format!("{f} 3.2"), format!("[{f} 0.25 1.5]")];
+            for s in texts {
                 assert_eq!(redactor.redact_value(&json!(s)), json!(s), "{s}");
             }
         }

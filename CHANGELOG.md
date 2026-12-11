@@ -13,7 +13,7 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   text. Before, about 3.5% of float strings, those whose fractional digits
   start like a card and pass Luhn, came back as `***CC***`. A card before a
   decimal point (`"4111111111111111.0"`), or written in groups after one, is
-  still redacted. Every SDK gets the fix through fasten-core; eight cases in
+  still redacted. Every SDK gets the fix through fasten-core; nine cases in
   `spec/redact-conformance.json`.
 
 ### Added: fasten-core redaction settings, envelope and markers
