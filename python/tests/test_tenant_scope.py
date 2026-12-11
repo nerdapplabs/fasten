@@ -297,3 +297,50 @@ def test_a_store_without_tenant_id_serves_unscoped_reads():
         t.query_api(request_id="r1", tenant_id="tenant-a")
     with pytest.raises(TypeError):
         t.count_syslog(tenant_id="tenant-a")
+
+
+class _LooseStore(StreamStore):
+    """A stream store of the app's own that takes ``tenant_id`` and ignores
+    it."""
+
+    def query(self, **kw):
+        kw.pop("tenant_id", None)
+        return super().query(**kw)
+
+    def count_matching(self, **kw):
+        kw.pop("tenant_id", None)
+        return super().count_matching(**kw)
+
+
+def _push_shared(t, a: int, b: int) -> None:
+    """``a`` api and sys rows of tenant-a, then ``b`` of tenant-b, all with
+    request_id shared."""
+    for tid, n in (("tenant-a", a), ("tenant-b", b)):
+        for _ in range(n):
+            t.push_syslog({"event": "e", "tenant_id": tid, "request_id": "shared"})
+            t.push_api({"method": "GET", "path": "/", "tenant_id": tid, "request_id": "shared"})
+
+
+def test_correlate_totals_from_a_store_that_ignores_the_tenant_do_not_leak():
+    fasten.init(service_id="svc", node_id="n",
+                api_store=_LooseStore(":memory:", table="api_loose", stream="api"),
+                syslog_store=_LooseStore(":memory:", table="sys_loose", stream="sys"))
+    _push_shared(fasten.transport(), 2, 3)
+    c = _client(tenant_scope=lambda _r: "tenant-a")
+    for limit, kept in ((1, 0), (4, 1), (10, 2)):
+        body = c.get(f"/api/v1/logs/correlate?request_id=shared&limit={limit}").json()
+        for k in ("api", "sys"):
+            assert body["counts"][k] == kept, (limit, k, body)
+            assert body["totals"][k] == kept, (limit, k, body)
+    unscoped = _client().get("/api/v1/logs/correlate?request_id=shared&limit=1").json()
+    assert unscoped["totals"]["api"] == 5
+
+
+def test_ring_only_correlate_totals_count_the_callers_rows():
+    fasten.init(service_id="svc", node_id="n")
+    _push_shared(fasten.transport(), 2, 3)
+    body = _client(tenant_scope=lambda _r: "tenant-a").get(
+        "/api/v1/logs/correlate?request_id=shared&limit=1").json()
+    for k in ("api", "sys"):
+        assert body["counts"][k] == 1 and body["totals"][k] == 2, body
+        assert body["truncated"][k] is True, body

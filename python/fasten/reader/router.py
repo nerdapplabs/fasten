@@ -25,7 +25,7 @@ from __future__ import annotations
 import dataclasses
 import os
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from .. import audit_store as _active_audit_store
 from .. import persisted_streams as _active_persisted_streams
@@ -42,6 +42,11 @@ except ImportError:  # pragma: no cover  fastapi missing; router() raises anyway
 from .. import transport as _active_transport
 
 _UNSET: Any = object()
+
+# A tenant id no row has, to find a stream store that ignores the tenant
+# filter. Were a real tenant to have it, its totals would only stop at the
+# limit.
+_NO_TENANT = "fasten.no-such-tenant"
 
 
 def router(
@@ -143,6 +148,20 @@ def router(
         if scope is None:
             return rows
         return [r for r in rows if r.get("tenant_id") == scope]
+
+    def _scoped_total(
+        count: Callable[..., int], request_id: str, scope: Optional[str], kept: int,
+    ) -> int:
+        """How many rows of ``request_id`` the caller may see. A store that
+        counts a row for a tenant no row has ignores the tenant filter, so
+        its counts span every tenant: the total is then the ``kept`` rows
+        scoped here, which never tells the caller of another tenant's rows
+        but does not show rows past the limit."""
+        if scope is None:
+            return count(request_id=request_id)
+        if count(request_id=request_id, tenant_id=_NO_TENANT) > 0:
+            return kept
+        return max(count(request_id=request_id, tenant_id=scope), kept)
 
     def _store() -> Any:
         return store if store is not None else _active_audit_store()
@@ -437,8 +456,9 @@ def router(
         counts = {"audit": len(audit), "api": len(api), "sys": len(sys)}
         totals = {
             "audit": audit_total,
-            "api": t.count_api(request_id=request_id, tenant_id=tenant) if t is not None else 0,
-            "sys": t.count_syslog(request_id=request_id, tenant_id=tenant)
+            "api": _scoped_total(t.count_api, request_id, tenant, len(api))
+            if t is not None else 0,
+            "sys": _scoped_total(t.count_syslog, request_id, tenant, len(sys))
             if t is not None else 0,
         }
         # None when the total is unknown (audit store without count()).

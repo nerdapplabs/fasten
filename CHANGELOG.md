@@ -411,7 +411,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   the caller's rows. Stream store and ring queries and counts take
   `tenant_id`, which a stream store of your own must match. It is passed
   only under a tenant scope, so a store whose query and count do not take
-  it keeps serving an app without one.
+  it keeps serving an app without one. For a store that ignores it, which
+  the reader finds by counting a tenant no row has, `/correlate` totals
+  are the caller's rows in the response, never another tenant's count.
 
 ### Added: an option to send fasten's output lines somewhere other than stdout
 
