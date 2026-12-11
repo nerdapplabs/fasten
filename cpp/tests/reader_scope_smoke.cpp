@@ -111,6 +111,10 @@ void enforced_isolation_refuses_unscoped_calls() {
     assert(reader::handle_sys({}).status == 401);
     assert(reader::handle_api({}).status == 401);
     assert(reader::handle_audit({}).status == 401);
+    assert(reader::handle_correlate({}).status == 401);
+    assert(reader::handle_search({}).status == 401);
+    assert(reader::handle_topology({}).status == 401);
+    assert(reader::handle_audit_doctor({}).status == 401);
     assert(reader::handle_sys({}, "tenant-a").status == 200);
     fasten::detail_::globals().reset_for_tests();
     assert(reader::handle_sys({}).status == 200);
