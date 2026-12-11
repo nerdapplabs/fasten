@@ -65,6 +65,9 @@ pub struct StreamFilter {
     pub path: Option<String>,
     /// The status column is a 32-bit INTEGER.
     pub status: Option<i32>,
+    /// The row's `tenant_id`, from its own column, so a tenant-scoped read
+    /// is served by an index.
+    pub tenant_id: Option<String>,
     pub since: Option<String>,
     pub until: Option<String>,
 }
@@ -98,6 +101,7 @@ impl StreamFilter {
             ("event", &self.event),
             ("method", &self.method),
             ("path", &self.path),
+            ("tenant_id", &self.tenant_id),
         ]
         .into_iter()
         .filter_map(|(col, v)| v.as_deref().filter(|s| !s.is_empty()).map(|s| (col, s)))
@@ -310,16 +314,39 @@ pub(crate) fn purge_sql(table: &str, before: &str, placeholder: &str) -> Result<
     Ok((format!("DELETE FROM {table} WHERE timestamp < {placeholder}"), super::purge_cutoff(before)?))
 }
 
-/// The columns of `stream` a table lacks, by `has`, in table order.
+/// The columns of `stream` a table lacks, by `has`, in table order; with
+/// `added`, also the ones opening a table for writing adds.
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
-pub(crate) fn missing_columns(stream: Stream, has: impl Fn(&str) -> bool) -> Vec<&'static str> {
-    stream.columns().iter().map(|c| c.name).filter(|c| !has(c)).collect()
+pub(crate) fn missing_columns(stream: Stream, added: bool, has: impl Fn(&str) -> bool) -> Vec<&'static str> {
+    stream.columns().iter().filter(|c| added || !c.added).map(|c| c.name).filter(|c| !has(c)).collect()
 }
 
-/// Refuse a filter on a column `stream`'s table does not have.
+/// The `ALTER TABLE` that adds each column of `stream` a table created
+/// before it lacks, by `has`.
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
-pub(crate) fn check_filter(stream: Stream, table: &str, filter: &StreamFilter) -> Result<(), Error> {
-    match filter.columns().into_iter().find(|c| !stream.lifted().any(|l| l == *c)) {
+pub(crate) fn add_columns_sql(stream: Stream, table: &str, postgres: bool, has: impl Fn(&str) -> bool) -> Vec<String> {
+    stream
+        .columns()
+        .iter()
+        .filter(|c| c.added && !has(c.name))
+        .map(|c| {
+            let (exists, decl) = if postgres { ("IF NOT EXISTS ", c.postgres) } else { ("", c.sqlite) };
+            format!("ALTER TABLE {table} ADD COLUMN {exists}{} {decl}", c.name)
+        })
+        .collect()
+}
+
+/// The lifted columns of `stream` a table has, by `has`.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn present(stream: Stream, has: impl Fn(&str) -> bool) -> Vec<&'static str> {
+    stream.lifted().filter(|c| has(c)).collect()
+}
+
+/// Refuse a filter on a column of none of `lifted`, the lifted columns the
+/// table has.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn check_filter(lifted: &[&str], table: &str, filter: &StreamFilter) -> Result<(), Error> {
+    match filter.columns().into_iter().find(|c| !lifted.contains(c)) {
         Some(c) => Err(Error::BadFilter(format!("{table} has no {c} column to filter on"))),
         None => Ok(()),
     }
@@ -443,6 +470,21 @@ mod tests {
     }
 
     #[test]
+    fn tenant_id_lifts_and_filters_on_both_streams() {
+        for stream in [Stream::Api, Stream::Sys] {
+            let v = lifted_values(stream, &row(json!({"tenant_id": "t1", "event": "e"})));
+            let i = stream.lifted().position(|c| c == "tenant_id").unwrap();
+            assert_eq!(v[i], Some(StreamParam::Text("t1".into())));
+            assert!(stream.indexes().iter().any(|x| x.columns == "tenant_id"));
+        }
+        let f = StreamFilter { tenant_id: Some("t1".into()), ..Default::default() };
+        assert_eq!(f.where_clause(|n| format!("${n}")).0, " WHERE tenant_id = $1");
+        assert!(f.matches(&row(json!({"tenant_id": "t1"}))));
+        assert!(!f.matches(&row(json!({"tenant_id": "t2"}))));
+        assert!(!f.matches(&row(json!({}))));
+    }
+
+    #[test]
     fn ring_match_treats_a_missing_timestamp_as_empty() {
         let f = StreamFilter { until: Some("2026".into()), ..Default::default() };
         assert!(f.matches(&row(json!({"event": "x"}))));
@@ -484,21 +526,26 @@ mod tests {
             assert!(!sql.contains(col), "{sql}");
             assert!(!insert.contains(col), "{insert}");
         }
-        assert_eq!(insert, "INSERT INTO syslog (request_id,timestamp,level,service_id,event,payload) VALUES ($1,$2,$3,$4,$5,$6)");
-        assert_eq!(lifted_values(Stream::Sys, &row(json!({"event": "e", "status": 200}))).len(), 5);
-        assert!(insert_sql(Stream::Api, "api_log", |n| format!("${n}")).unwrap().contains("method,path,status,payload"));
+        assert_eq!(
+            insert,
+            "INSERT INTO syslog (request_id,timestamp,level,service_id,event,tenant_id,payload) VALUES ($1,$2,$3,$4,$5,$6,$7)"
+        );
+        assert_eq!(lifted_values(Stream::Sys, &row(json!({"event": "e", "status": 200}))).len(), 6);
+        assert!(insert_sql(Stream::Api, "api_log", |n| format!("${n}")).unwrap().contains("method,path,status,tenant_id,payload"));
     }
 
     #[test]
     #[cfg(any(feature = "sqlite", feature = "postgres"))]
     fn a_syslog_filter_on_an_api_column_is_refused() {
+        let sys: Vec<&str> = Stream::Sys.lifted().collect();
+        let api: Vec<&str> = Stream::Api.lifted().collect();
         let f = StreamFilter { status: Some(200), ..Default::default() };
-        assert!(matches!(check_filter(Stream::Sys, "syslog", &f), Err(Error::BadFilter(m)) if m == "syslog has no status column to filter on"));
-        assert!(check_filter(Stream::Api, "api_log", &f).is_ok());
+        assert!(matches!(check_filter(&sys, "syslog", &f), Err(Error::BadFilter(m)) if m == "syslog has no status column to filter on"));
+        assert!(check_filter(&api, "api_log", &f).is_ok());
         let f = StreamFilter { path: Some("/x".into()), ..Default::default() };
-        assert!(check_filter(Stream::Sys, "syslog", &f).is_err());
-        let f = StreamFilter { event: Some("e".into()), since: Some("2026".into()), ..Default::default() };
-        assert!(check_filter(Stream::Sys, "syslog", &f).is_ok());
+        assert!(check_filter(&sys, "syslog", &f).is_err());
+        let f = StreamFilter { event: Some("e".into()), tenant_id: Some("t".into()), since: Some("2026".into()), ..Default::default() };
+        assert!(check_filter(&sys, "syslog", &f).is_ok());
     }
 
     #[test]

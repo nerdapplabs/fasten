@@ -1364,6 +1364,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `stream store: cannot connect again (postgres <SQLSTATE>)` (or `(tls)`). A purge
   that loses its connection fails rather than running again, so its count
   is never a second run's.
+- fasten-core: api and sys tables have an indexed `tenant_id` column,
+  filled from the row and added to an existing table when a store opens it
+  for writing, and stream filters take `tenant_id`.
 
 ### Added: an option to redact card numbers sent as numbers
 

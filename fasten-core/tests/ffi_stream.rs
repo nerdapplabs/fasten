@@ -281,7 +281,7 @@ fn a_sys_table_has_no_api_columns() {
                 .collect(),
             _ => unreachable!(),
         };
-        assert_eq!(cols, ["seq", "request_id", "timestamp", "level", "service_id", "event", "payload"], "{backend}");
+        assert_eq!(cols, ["seq", "request_id", "timestamp", "level", "service_id", "event", "tenant_id", "payload"], "{backend}");
         let (code, msg) = open_stream(backend, &connstr, &table, "audit", None).unwrap_err();
         assert_eq!((code, msg.as_str()), (FastenErrorCode::ErrNullArg, r#"unknown stream "audit": expected "api" or "sys""#), "{backend}");
     }

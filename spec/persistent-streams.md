@@ -116,18 +116,24 @@ stream, which decides the table it creates.
 | `method` | `TEXT` | `api` | HTTP method |
 | `path` | `TEXT` | `api` | HTTP path |
 | `status` | `INTEGER` | `api` | HTTP status |
+| `tenant_id` | `TEXT` | both | the row's tenant, for tenant-scoped reads |
 | `payload` | `TEXT NOT NULL` | both | full JSON row (§1) |
 
 A stream leaves the columns it does not populate `NULL`. A `sys` table
 created with `method`, `path` and `status` still opens and takes rows; those
-columns stay `NULL`. A read filter on a column the stream's table does not
-have is refused.
+columns stay `NULL`. A table created without `tenant_id` gains it when a
+store opens it for writing; its earlier rows keep the column `NULL`. A read
+filter on a column the stream's table does not have is refused.
+
+A tenant-scoped read (a reader with a tenant scope) filters on the
+`tenant_id` column, so the index serves it and the read's limit and count
+apply to the tenant's rows. A row without a `tenant_id` matches no scope.
 
 ### §2.2 Indexes
 
 An index MUST exist on every lifted column of the table: `request_id`,
-`timestamp`, `level`, `service_id` and `event` on both, and `method`, `path`
-and `status` on `api`.
+`timestamp`, `level`, `service_id`, `event` and `tenant_id` on both, and
+`method`, `path` and `status` on `api`.
 
 - `request_id` (correlation) and `timestamp` (windows and retention) are
   mandatory.
@@ -147,8 +153,8 @@ is cheap at write time and covers about 80% of discovery.
 The lifted sets are:
 
 ```
-sys: request_id, timestamp, level, service_id, event
-api: request_id, timestamp, level, service_id, event, method, path, status
+sys: request_id, timestamp, level, service_id, event, tenant_id
+api: request_id, timestamp, level, service_id, event, method, path, status, tenant_id
 ```
 
 

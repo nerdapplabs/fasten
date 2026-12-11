@@ -288,7 +288,7 @@ impl SqliteStore {
     }
 
     /// The columns `table` has; none when it does not exist.
-    fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>, Error> {
+    pub(crate) fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>, Error> {
         let (schema, bare) = split_table(table);
         let mut stmt = conn.prepare("SELECT name FROM pragma_table_info(?1, ?2)")?;
         let have = stmt

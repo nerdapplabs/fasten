@@ -2148,6 +2148,9 @@ typedef struct FastenStreamStore FastenStreamStore;
  * @param stream        "api" or "sys": the stream the table holds, which
  *                      decides its columns. A sys table has no method, path
  *                      or status; one created with them keeps them NULL.
+ *                      A table created without tenant_id gains it and its
+ *                      index here; a read-only open of one refuses a
+ *                      tenant_id filter.
  *                      Anything else is FASTEN_ERR_NULL_ARG.
  * @param options_json  NULL, or a JSON object, as for fasten_store_connect():
  *                      {"wal": false} for SQLite, {"pool_size": n} for
@@ -2212,8 +2215,9 @@ FastenErrorCode fasten_stream_open_readonly(
 void fasten_stream_close(FastenStreamStore* store);
 
 /**
- * Store one row. request_id, timestamp, level, service_id and event, and on
- * an api table method and path, fill their columns when they are strings;
+ * Store one row. request_id, timestamp, level, service_id, event and
+ * tenant_id, and on an api table method and path, fill their columns when
+ * they are strings;
  * on an api table status fills its column when it is an
  * integer, or a string of digits (optionally signed, surrounding spaces
  * ignored), that fits 32 bits. PostgreSQL text cannot hold a NUL, so there
@@ -2232,7 +2236,7 @@ FastenErrorCode fasten_stream_insert(
  *
  * @param filter_json    NULL for every row, or a JSON object with any of
  *                       "level", "request_id", "service_id", "event",
- *                       "method", "path" (exact text), "status" (an
+ *                       "method", "path", "tenant_id" (exact text), "status" (an
  *                       integer), "since" and "until" (timestamp text,
  *                       inclusive; a row without a timestamp compares as
  *                       ""). An empty string is no filter; any other key,

@@ -179,7 +179,8 @@ pub unsafe extern "C" fn fasten_stream_insert(
 
 /// Up to `limit` rows matching `filter_json` (NULL for all), newest first; 0
 /// means no limit. Filter keys: `level`, `request_id`, `service_id`,
-/// `event`, `method`, `path` (exact text), `status` (an integer), `since`
+/// `event`, `method`, `path`, `tenant_id` (exact text), `status` (an
+/// integer), `since`
 /// and `until` (timestamp text, inclusive); an empty string is no filter
 /// and any other key is an error, as is `method`, `path` or `status` on a
 /// sys table. `out_rows_json` is set to a JSON array of

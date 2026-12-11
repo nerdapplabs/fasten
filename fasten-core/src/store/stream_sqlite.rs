@@ -7,8 +7,8 @@ use rusqlite::types::ToSqlOutput;
 use rusqlite::Connection;
 
 use super::stream::{
-    check_filter, count_sql, ddl, insert_sql, lifted_values, purge_sql, search_sql, select_sql, Stream, StreamFilter,
-    StreamParam, StreamPayload, StreamStore,
+    add_columns_sql, check_filter, count_sql, ddl, insert_sql, lifted_values, present, purge_sql, search_sql,
+    select_sql, Stream, StreamFilter, StreamParam, StreamPayload, StreamStore,
 };
 use crate::error::Error;
 
@@ -21,6 +21,8 @@ pub struct SqliteStreamStore {
     conn: Mutex<Connection>,
     table: String,
     stream: Stream,
+    /// The lifted columns the table has, which a read may filter on.
+    lifted: Vec<&'static str>,
     insert_sql: String,
     readonly: bool,
 }
@@ -42,8 +44,8 @@ impl rusqlite::ToSql for StreamParam {
 
 impl SqliteStreamStore {
     /// Open the database at `path` (a file path, a `file:` URI or
-    /// `":memory:"`) and create `stream`'s table and its indexes if absent.
-    /// A new file is created owner-only on Unix. `table` must match
+    /// `":memory:"`) and create `stream`'s table and its indexes if absent,
+    /// adding a column a table created before it lacks. A new file is created owner-only on Unix. `table` must match
     /// `^[A-Za-z_][A-Za-z0-9_]*$`: `SQLite` takes no schema here.
     pub fn open(path: &str, table: &str, stream: Stream, wal: bool) -> Result<Self, Error> {
         if table.contains('.') {
@@ -58,13 +60,27 @@ impl SqliteStreamStore {
             super::sqlite::enable_wal(&conn)?;
             conn.execute_batch("PRAGMA synchronous=NORMAL;")?;
         }
-        for stmt in ddl {
-            conn.execute_batch(&stmt)?;
+        let Some((create, indexes)) = ddl.split_first() else {
+            return Err(Error::Store("no CREATE TABLE for the stream table".into()));
+        };
+        conn.execute_batch(create)?;
+        let have = super::sqlite::SqliteStore::table_columns(&conn, table)?;
+        for stmt in add_columns_sql(stream, table, false, |c| have.iter().any(|h| h.eq_ignore_ascii_case(c))) {
+            if let Err(e) = conn.execute_batch(&stmt) {
+                // Another opener may have added it meanwhile.
+                if !e.to_string().contains("duplicate column name") {
+                    return Err(e.into());
+                }
+            }
+        }
+        for stmt in indexes {
+            conn.execute_batch(stmt)?;
         }
         Ok(Self {
             conn: Mutex::new(conn),
             table: table.to_owned(),
             stream,
+            lifted: stream.lifted().collect(),
             insert_sql: insert_sql(stream, table, |n| format!("?{n}"))?,
             readonly: false,
         })
@@ -81,11 +97,13 @@ impl SqliteStreamStore {
         }
         let insert_sql = insert_sql(stream, table, |n| format!("?{n}"))?;
         let (conn, have) = super::sqlite::open_readonly_table(path, table)?;
-        let missing = super::stream::missing_columns(stream, |c| have.iter().any(|h| h.eq_ignore_ascii_case(c)));
+        let has = |c: &str| have.iter().any(|h| h.eq_ignore_ascii_case(c));
+        let missing = super::stream::missing_columns(stream, false, has);
         if !missing.is_empty() {
             return Err(Error::Store(format!("{table} is not a log table: no {}", missing.join(", "))));
         }
-        Ok(Self { conn: Mutex::new(conn), table: table.to_owned(), stream, insert_sql, readonly: true })
+        let lifted = present(stream, has);
+        Ok(Self { conn: Mutex::new(conn), table: table.to_owned(), stream, lifted, insert_sql, readonly: true })
     }
 
     fn writable(&self) -> Result<(), Error> {
@@ -116,13 +134,13 @@ impl StreamStore for SqliteStreamStore {
     }
 
     fn payloads(&self, filter: &StreamFilter, limit: u32) -> Result<Vec<String>, Error> {
-        check_filter(self.stream, &self.table, filter)?;
+        check_filter(&self.lifted, &self.table, filter)?;
         let (clause, params) = filter.where_clause(|n| format!("?{n}"));
         self.texts(&select_sql(&self.table, &clause, limit), &params)
     }
 
     fn count_matching(&self, filter: &StreamFilter) -> Result<u64, Error> {
-        check_filter(self.stream, &self.table, filter)?;
+        check_filter(&self.lifted, &self.table, filter)?;
         let (clause, params) = filter.where_clause(|n| format!("?{n}"));
         let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
         let n: i64 = self.lock().prepare(&count_sql(&self.table, &clause))?.query_row(refs.as_slice(), |r| r.get(0))?;
@@ -180,12 +198,50 @@ mod tests {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        assert_eq!(cols, ["seq", "request_id", "timestamp", "level", "service_id", "event", "payload"]);
+        assert_eq!(cols, ["seq", "request_id", "timestamp", "level", "service_id", "event", "tenant_id", "payload"]);
         s.insert(&row(json!({"event": "e", "method": "GET", "status": 200}))).unwrap();
         assert_eq!(s.query(&StreamFilter::default(), 1).unwrap()[0]["status"], 200);
         let f = StreamFilter { method: Some("GET".into()), ..Default::default() };
         assert!(matches!(s.query(&f, 1), Err(Error::BadFilter(_))));
         assert!(matches!(s.count_matching(&f), Err(Error::BadFilter(_))));
+    }
+
+    /// A table created without `tenant_id` gains it, and its index, on a
+    /// writable open; a read-only open of one without it refuses a tenant
+    /// filter.
+    #[test]
+    fn an_old_table_gains_tenant_id_and_a_tenant_read_uses_it() {
+        let path = std::env::temp_dir().join(format!("fasten-tenant-{}.db", std::process::id()));
+        let path = path.to_str().unwrap().to_string();
+        let _ = std::fs::remove_file(&path);
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE api_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT, timestamp TEXT, level TEXT,
+                    service_id TEXT, event TEXT, method TEXT, path TEXT, status INTEGER, payload TEXT NOT NULL);
+                 INSERT INTO api_log (request_id, payload) VALUES ('old', '{\"request_id\": \"old\", \"tenant_id\": \"t1\"}');",
+            )
+            .unwrap();
+        let ro = SqliteStreamStore::open_readonly(&path, "api_log", Stream::Api).unwrap();
+        let t1 = StreamFilter { tenant_id: Some("t1".into()), ..Default::default() };
+        assert!(matches!(ro.count_matching(&t1), Err(Error::BadFilter(m)) if m == "api_log has no tenant_id column to filter on"));
+        drop(ro);
+        let s = SqliteStreamStore::open(&path, "api_log", Stream::Api, true).unwrap();
+        s.insert(&row(json!({"request_id": "a", "tenant_id": "t1"}))).unwrap();
+        s.insert(&row(json!({"request_id": "b", "tenant_id": "t2"}))).unwrap();
+        let got: Vec<String> =
+            s.query(&t1, 10).unwrap().iter().map(|r| r["request_id"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(got, ["a"], "a row stored before the column has it NULL");
+        assert_eq!(s.count_matching(&t1).unwrap(), 1);
+        let c = Connection::open(&path).unwrap();
+        let tenant: Option<String> =
+            c.query_row("SELECT tenant_id FROM api_log WHERE request_id = 'b'", [], |r| r.get(0)).unwrap();
+        assert_eq!(tenant.as_deref(), Some("t2"));
+        let plan: String = c
+            .query_row("EXPLAIN QUERY PLAN SELECT payload FROM api_log WHERE tenant_id = 't1'", [], |r| r.get(3))
+            .unwrap();
+        assert!(plan.contains("idx_api_log_tnt"), "{plan}");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

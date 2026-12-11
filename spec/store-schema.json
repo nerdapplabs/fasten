@@ -51,6 +51,7 @@
       {"name": "method",     "type": "text",    "null": true},
       {"name": "path",       "type": "text",    "null": true},
       {"name": "status",     "type": "integer", "null": true},
+      {"name": "tenant_id",  "type": "text",    "null": true, "added": true},
       {"name": "payload",    "type": "text",    "null": false}
     ],
     "indexes": [
@@ -61,7 +62,8 @@
       {"suffix": "evt", "columns": ["event"]},
       {"suffix": "mth", "columns": ["method"]},
       {"suffix": "pth", "columns": ["path"]},
-      {"suffix": "sts", "columns": ["status"]}
+      {"suffix": "sts", "columns": ["status"]},
+      {"suffix": "tnt", "columns": ["tenant_id"]}
     ]
   },
   "syslog": {
@@ -72,6 +74,7 @@
       {"name": "level",      "type": "text",    "null": true},
       {"name": "service_id", "type": "text",    "null": true},
       {"name": "event",      "type": "text",    "null": true},
+      {"name": "tenant_id",  "type": "text",    "null": true, "added": true},
       {"name": "payload",    "type": "text",    "null": false}
     ],
     "indexes": [
@@ -79,7 +82,8 @@
       {"suffix": "ts",  "columns": ["timestamp"]},
       {"suffix": "lvl", "columns": ["level"]},
       {"suffix": "svc", "columns": ["service_id"]},
-      {"suffix": "evt", "columns": ["event"]}
+      {"suffix": "evt", "columns": ["event"]},
+      {"suffix": "tnt", "columns": ["tenant_id"]}
     ]
   }
 }
