@@ -476,14 +476,16 @@ def router(
             actor=actor, target=target,
             since=since, until=until,
         )
-        rows = _scope_audit_rows(
-            s.query(limit=limit, offset=offset, after_seq=(after or 0), **filters), tenant)
-        # len(rows) is no total: it is capped at limit.
-        total = _audit_total(s, tenant, **filters)
+        page = s.query(limit=limit, offset=offset, after_seq=(after or 0), **filters)
         # Offset paging (total/limit/offset) and cursor paging (next_after)
         # are both returned. Rows are newest first, so next_after is the
-        # smallest monotonic_seq; pass it back as ?after=.
-        next_after = rows[-1].monotonic_seq if rows else None
+        # smallest monotonic_seq; pass it back as ?after=. It comes from the
+        # store's page before the scope filter: a page of only other
+        # tenants' rows is empty but not the end.
+        next_after = page[-1].monotonic_seq if page else None
+        rows = _scope_audit_rows(page, tenant)
+        # len(rows) is no total: it is capped at limit.
+        total = _audit_total(s, tenant, **filters)
         return {
             "rows": [dataclasses.asdict(row) for row in rows],
             "total": total,

@@ -380,17 +380,18 @@ class _LooseAuditStore(SQLiteStore):
         return super().count(**kw)
 
 
-def _init_audit_shared(audit) -> None:
-    """2 audit rows of tenant-a, then 3 of tenant-b, all with request_id
-    shared."""
-    for tid, n in (("tenant-a", 2), ("tenant-b", 3)):
+def _init_audit_shared(audit, na: int = 2, nb: int = 3) -> None:
+    """``na`` audit rows of tenant-a, then ``nb`` newer ones of tenant-b,
+    all with request_id shared and detail note shared."""
+    for tid, n in (("tenant-a", na), ("tenant-b", nb)):
         fasten.init(service_id="svc", node_id="n", tenant_id=tid, audit_store=audit,
                     audit_store_failure_strategy="raise")
         with with_request_id("shared"):
             for _ in range(n):
-                fasten.emit(code="USER_CREATED", target="u", actor="op")
+                fasten.emit(code="USER_CREATED", target="u", actor="op",
+                            detail={"note": "shared"})
     fasten.init(service_id="svc", node_id="n", audit_store=audit,
-                audit_store_failure_strategy="raise")
+                audit_store_failure_strategy="raise", search_enabled=True)
 
 
 def _audit_reads(client):
@@ -425,3 +426,30 @@ def test_audit_totals_from_fasten_stores_are_exact():
     rows, corr, tenants, totals = _audit_reads(_client(tenant_scope=lambda _r: "tenant-a"))
     assert len(rows) == 2 and len(corr) == 1 and tenants == {"tenant-a"}, (rows, corr)
     assert totals == {"audit": 2, "correlate": 2, "truncated": True, "doctor": 2}
+
+
+def _walk_audit(client, limit: int) -> list[int]:
+    """Follow /audit next_after until it is None; every row's seq."""
+    seqs: list[int] = []
+    params: dict = {"request_id": "shared", "limit": limit}
+    for _ in range(100):
+        resp = client.get("/api/v1/logs/audit", params=params)
+        assert "tenant-b" not in resp.text, (limit, resp.text)
+        body = resp.json()
+        assert body["total"] is None, body
+        seqs += [r["monotonic_seq"] for r in body["rows"]]
+        if body["next_after"] is None:
+            return seqs
+        params["after"] = body["next_after"]
+    raise AssertionError(f"limit {limit}: next_after never None")
+
+
+@pytest.mark.parametrize("limit", [1, 2, 5, 20])
+def test_audit_cursor_walks_past_other_tenants_pages(limit):
+    """A store of the app's own that ignores tenant_id hands back pages of
+    other tenants' rows; the scoped reader drops them but keeps the cursor,
+    so a caller walking next_after gets each of its rows once, through
+    empty pages."""
+    _init_audit_shared(_LooseAuditStore(":memory:"), na=3, nb=10)
+    seqs = _walk_audit(_client(tenant_scope=lambda _r: "tenant-a"), limit)
+    assert len(seqs) == 3 and len(set(seqs)) == 3, seqs

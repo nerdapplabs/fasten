@@ -2,7 +2,9 @@ package fasten
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -426,23 +428,85 @@ func (l looseAudit) CountFiltered(ctx context.Context, f Filter) (int, error) {
 // with request_id shared, in store.
 func initAuditShared(t *testing.T, store AuditRepository) {
 	t.Helper()
+	initAuditTenants(t, store, 2, 3)
+}
+
+// initAuditTenants stores na audit rows of tenant-a, then nb newer ones of
+// tenant-b, all with request_id shared and detail note shared, in store.
+func initAuditTenants(t *testing.T, store AuditRepository, na, nb int) {
+	t.Helper()
 	resetGlobals(t)
 	registerTestCodes(t)
 	for _, p := range []struct {
 		tenant string
 		n      int
-	}{{"tenant-a", 2}, {"tenant-b", 3}} {
+	}{{"tenant-a", na}, {"tenant-b", nb}} {
 		must(t, Init(Config{ServiceID: "svc", NodeID: "node", TenantID: p.tenant,
 			AuditStore: store, AuditStoreFailureStrategy: "raise"}))
 		for i := 0; i < p.n; i++ {
 			if _, err := Emit(WithRequestID(context.Background(), "shared"), "USER_CREATED",
-				Target("u"), Actor("op", "user")); err != nil {
+				Target("u"), Actor("op", "user"), WithDetail(map[string]any{"note": "shared"})); err != nil {
 				t.Fatal(err)
 			}
 		}
 	}
 	must(t, Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: store,
-		AuditStoreFailureStrategy: "raise"}))
+		AuditStoreFailureStrategy: "raise", SearchEnabled: true}))
+}
+
+// walkAudit follows /audit next_after from the first page until it is null
+// and returns every row's seq, failing on any page that names tenant-b.
+func walkAudit(t *testing.T, h http.Handler, limit int) []int64 {
+	t.Helper()
+	var seqs []int64
+	path := "/audit?request_id=shared&limit=" + strconv.Itoa(limit)
+	for page := 0; page < 100; page++ {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if strings.Contains(rec.Body.String(), "tenant-b") {
+			t.Fatalf("limit %d page %d names tenant-b: %s", limit, page, rec.Body)
+		}
+		var body struct {
+			Rows []struct {
+				Seq int64 `json:"monotonic_seq"`
+			} `json:"rows"`
+			Total     *int   `json:"total"`
+			NextAfter *int64 `json:"next_after"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode: %v: %s", err, rec.Body)
+		}
+		if body.Total != nil {
+			t.Errorf("limit %d page %d total %d, want null", limit, page, *body.Total)
+		}
+		for _, r := range body.Rows {
+			seqs = append(seqs, r.Seq)
+		}
+		if body.NextAfter == nil {
+			return seqs
+		}
+		path = "/audit?request_id=shared&limit=" + strconv.Itoa(limit) + "&after=" + strconv.FormatInt(*body.NextAfter, 10)
+	}
+	t.Fatalf("limit %d: next_after never null", limit)
+	return nil
+}
+
+// A store of the app's own that ignores TenantID hands back pages of other
+// tenants' rows; the scoped reader drops them but keeps the cursor, so a
+// caller walking next_after gets each of its rows once, through empty pages.
+func TestTenantScope_AuditCursorWalksPastOtherTenantsPages(t *testing.T) {
+	initAuditTenants(t, looseAudit{fileSQLiteStore(t, filepath.Join(t.TempDir(), "a.db"), "audit_walk")}, 3, 10)
+	h := NewReader(WithoutAuth(), WithTenantScope(func(*http.Request) (string, bool) { return "tenant-a", true }))
+	for _, limit := range []int{1, 2, 5, 20} {
+		seqs := walkAudit(t, h, limit)
+		seen := map[int64]bool{}
+		for _, s := range seqs {
+			seen[s] = true
+		}
+		if len(seqs) != 3 || len(seen) != 3 {
+			t.Errorf("limit %d: rows %v, want tenant-a's 3 once each", limit, seqs)
+		}
+	}
 }
 
 // auditTotals reads /audit, /correlate and /audit/doctor for request_id

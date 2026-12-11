@@ -549,23 +549,22 @@ export function reader(opts = {}) {
 				since,
 				until,
 			};
-			const rows = scope(
-				await s.query({
-					...filters,
-					limit,
-					offset,
-					afterSeq: after ?? 0,
-				}),
-				tenant,
-			);
+			const page = await s.query({
+				...filters,
+				limit,
+				offset,
+				afterSeq: after ?? 0,
+			});
 			const total = await countOrNull(s, filters, tenant);
-			// Rows are newest first, so next_after is the smallest seq.
+			// Rows are newest first, so next_after is the smallest seq. It
+			// comes from the store's page before the scope filter: a page of
+			// only other tenants' rows is empty but not the end.
 			return {
-				rows,
+				rows: scope(page, tenant),
 				total,
 				limit,
 				offset,
-				next_after: rows.length ? rows.at(-1).monotonic_seq : null,
+				next_after: page.length ? page.at(-1).monotonic_seq : null,
 				completeness,
 			};
 		};

@@ -955,21 +955,23 @@ func (e *Engine) handleAudit(w http.ResponseWriter, r *http.Request) {
 		e.serverError(w, r, err)
 		return
 	}
-	rows = scopeAuditRows(rows, tenant)
-	out := make([]map[string]any, 0, len(rows))
-	for _, row := range rows {
-		out = append(out, rowToMap(row))
-	}
 	// Both offset paging (total, limit, offset) and cursor paging
 	// (next_after, the smallest seq on this page, passed back as ?after=)
 	// are reported. total is null when it can't be counted, meaning "may
-	// have more"; len(rows) would be capped at limit.
-	total := scopedAuditTotal(r.Context(), store, f, tenant)
+	// have more"; len(rows) would be capped at limit. next_after comes from
+	// the store's page before the scope filter: a page of only other
+	// tenants' rows is empty but not the end.
 	var nextAfter *int64
 	if len(rows) > 0 {
 		v := rows[len(rows)-1].MonotonicSeq
 		nextAfter = &v
 	}
+	rows = scopeAuditRows(rows, tenant)
+	out := make([]map[string]any, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, rowToMap(row))
+	}
+	total := scopedAuditTotal(r.Context(), store, f, tenant)
 	writeJSON(w, map[string]any{
 		"rows":         out,
 		"total":        total,

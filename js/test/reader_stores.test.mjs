@@ -525,21 +525,30 @@ class LooseAuditStore extends SqliteStore {
     }
 }
 
+// na audit rows of tenant-a, then nb newer ones of tenant-b, all with
+// request id shared and detail note shared; one engine per tenant on one
+// node, so the seq cursor orders them.
+async function fillShared(store, na, nb, engines) {
+    await captureLines(async () => {
+        for (const [tenantId, n] of [['tenant-a', na], ['tenant-b', nb]]) {
+            const e = new Engine();
+            engines.push(e);
+            e.init({ serviceId: 'svc', nodeId: 'n', tenantId, auditStore: store, auditStoreFailureStrategy: 'raise' });
+            for (let i = 0; i < n; i++) {
+                await withRequestID('shared', () => e.emit({ code: 'PGR_EVENT', target: 't', detail: { note: 'shared' } }));
+            }
+            await e.flush();
+        }
+    });
+}
+
 describe('scoped audit totals', () => {
     // 2 audit rows of tenant-a, then 3 of tenant-b, all with request id
     // shared; then /audit, /correlate (limit 1) and /audit/doctor for it.
     async function reads(store, tenantScope) {
         const engines = [];
         try {
-            await captureLines(async () => {
-                for (const [tenantId, n] of [['tenant-a', 2], ['tenant-b', 3]]) {
-                    const e = new Engine();
-                    engines.push(e);
-                    e.init({ serviceId: 'svc', nodeId: `n-${tenantId}`, tenantId, auditStore: store, auditStoreFailureStrategy: 'raise' });
-                    for (let i = 0; i < n; i++) await withRequestID('shared', () => e.emit({ code: 'PGR_EVENT', target: 't' }));
-                    await e.flush();
-                }
-            });
+            await fillShared(store, 2, 3, engines);
             const out = {};
             const read = async (opts) => serve(reader({ auth: 'none', engine: engines[0], ...opts }), async (get) => {
                 const a = (await get('/audit?request_id=shared&limit=10')).body;
@@ -573,5 +582,40 @@ describe('scoped audit totals', () => {
         const { scoped } = await reads(new SqliteStore(':memory:'), () => 'tenant-a');
         assert.deepEqual([scoped.rows, scoped.tenants], [2, ['tenant-a']]);
         assert.deepEqual(scoped.totals, { audit: 2, correlate: 2, truncated: true, doctor: 2 });
+    });
+});
+
+describe('a scoped /audit cursor over a store that ignores the tenant', () => {
+    // A store of the app's own that ignores tenantId hands back pages of
+    // other tenants' rows; the scoped reader drops them but keeps the
+    // cursor, so a caller walking next_after gets each of its rows once,
+    // through empty pages.
+    test('walks past other tenants\' pages to every caller row', async () => {
+        const store = new LooseAuditStore(':memory:');
+        const engines = [];
+        try {
+            await fillShared(store, 3, 10, engines);
+            const h = reader({ auth: 'none', engine: engines[0], tenantScope: () => 'tenant-a' });
+            await serve(h, async (get) => {
+                for (const limit of [1, 2, 5, 20]) {
+                    const seqs = [];
+                    let path = `/audit?request_id=shared&limit=${limit}`;
+                    for (let page = 0; ; page++) {
+                        assert.ok(page < 100, `limit ${limit}: next_after never null`);
+                        const r = await get(path);
+                        assert.ok(!r.text.includes('tenant-b'), r.text);
+                        assert.equal(r.body.total, null);
+                        seqs.push(...r.body.rows.map((x) => x.monotonic_seq));
+                        if (r.body.next_after === null) break;
+                        path = `/audit?request_id=shared&limit=${limit}&after=${r.body.next_after}`;
+                    }
+                    assert.equal(seqs.length, 3, `limit ${limit}: ${seqs}`);
+                    assert.equal(new Set(seqs).size, 3, `limit ${limit}: ${seqs}`);
+                }
+            });
+        } finally {
+            for (const e of engines) await e.resetForTests();
+            await store.close();
+        }
     });
 });

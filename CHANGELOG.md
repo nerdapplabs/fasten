@@ -175,7 +175,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - Rust: under a tenant scope the reader takes audit counts from fasten's
   own stores only: with an `AuditStore` of your own, the scoped `/audit`
   `total`, the `/correlate` audit total and its `truncated`, and the
-  `/audit/doctor` store `rows` are null.
+  `/audit/doctor` store `rows` are null. The scoped `/audit` `next_after`
+  pages on past a page that holds none of the caller's rows.
 
 ### Changed: Swift redaction, codes and queue run in fasten-core
 
@@ -302,7 +303,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - JS: under a tenant scope the reader takes audit counts from fasten's own
   stores only: with an audit store of your own, or one whose `count` you
   override, the scoped `/audit` `total`, the `/correlate` audit total and
-  its `truncated`, and the `/audit/doctor` store `rows` are null.
+  its `truncated`, and the `/audit/doctor` store `rows` are null. The
+  scoped `/audit` `next_after` pages on past a page that holds none of the
+  caller's rows.
 
 ### Changed: Go redaction, catalog and queue run in fasten-core
 
@@ -392,7 +395,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   even from an `AuditRepository` of your own that ignores `TenantID`, and
   takes audit counts from fasten's own stores only: with a repository of
   your own, the scoped `/audit` `total`, the `/correlate` audit total and
-  its `truncated`, and the `/audit/doctor` store `rows` are null.
+  its `truncated`, and the `/audit/doctor` store `rows` are null. The
+  scoped `/audit` `next_after` pages on past a page that holds none of the
+  caller's rows.
 - Go: `Meta` has `DeclaredUnused`, the catalog's `declared_unused`, as
   in the other SDKs.
 
@@ -469,7 +474,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   takes audit counts from fasten's own stores only: with a store of your
   own, or one whose `count` you override, the scoped `/audit` `total`, the
   `/correlate` audit total and its `truncated`, and the `/audit/doctor`
-  store `rows` are null.
+  store `rows` are null. The scoped `/audit` `next_after` pages on past a
+  page that holds none of the caller's rows.
 
 ### Added: an option to send fasten's output lines somewhere other than stdout
 

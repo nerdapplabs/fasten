@@ -1073,13 +1073,15 @@ fn route_audit(ctx: &Ctx<'_>, p: &Params, tenant: Option<&str>, out: &mut Out) -
         offset: offset.unsigned_abs(),
         after_seq: after.map_or(0, i64::unsigned_abs),
     };
-    let rows = scope_audit(store.query(&q)?, tenant);
-    let total = ctx.reader.count_or_null(store.as_ref(), &q, tenant);
+    let page = store.query(&q)?;
     // The cursor is the last row's seq: rows are newest first by timestamp,
     // then seq, and the next page keeps rows with a lower seq. With rows
     // from several nodes, or a clock step back, that is not the page's
-    // lowest seq.
-    let next_after = rows.last().map(|r| r.monotonic_seq);
+    // lowest seq. It comes from the store's page before the scope filter:
+    // a page of only other tenants' rows is empty but not the end.
+    let next_after = page.last().map(|r| r.monotonic_seq);
+    let rows = scope_audit(page, tenant);
+    let total = ctx.reader.count_or_null(store.as_ref(), &q, tenant);
     let rows: Vec<Value> = rows.iter().map(|r| audit_json(r, out)).collect();
     Ok(json!({
         "rows": rows, "total": total, "limit": limit, "offset": offset,

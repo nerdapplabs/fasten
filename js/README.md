@@ -599,8 +599,10 @@ front of the reader sees the same path the reader matches.
 - `limit` is 1 to 1000 (default 100; `/search` 1 to 200, default 50).
   `offset` and `after` must be integers up to 2^53 - 1. A bad value is a
   422 with `{"detail": "..."}`. A repeated parameter takes its last value.
-- `/audit` returns `total`, `limit`, `offset` and `next_after`, the lowest
-  `monotonic_seq` on the page: pass it back as `after=` for the next page.
+- `/audit` returns `total`, `limit`, `offset` and `next_after`, the
+  `monotonic_seq` of the last row the store returned: pass it back as
+  `after=` for the next page until it is `null`. Under a tenant scope a
+  page may hold none of the caller's rows and still not be the last.
 - `since` and `until` take RFC 3339 in any offset and are compared in the
   canonical form.
 - Search is on when the reader's `searchEnabled` option says so; without
