@@ -855,14 +855,17 @@ func (c *coreStream) search(q, since, until string, limit int) ([]map[string]any
 	return payloads(text)
 }
 
-func (c *coreStream) upgrade() (TenantUpgrade, error) {
-	p, err := c.acquire()
-	if err != nil {
+// coreUpgrade runs fasten-core's tenant upgrade of table, on a connection
+// of its own.
+func coreUpgrade(backend, connstr, table string, stream Stream) (TenantUpgrade, error) {
+	if err := noNUL("the store location or table name", connstr, table); err != nil {
 		return TenantUpgrade{}, err
 	}
-	defer c.mu.RUnlock()
+	var cs cstrings
+	defer cs.free()
+	b, c, t, s := cs.of(backend), cs.of(connstr), cs.of(table), cs.of(string(stream))
 	text, err := jsonOut(func(out, cerr **C.char) C.FastenErrorCode {
-		return C.fasten_stream_upgrade(p, out, cerr)
+		return C.fasten_stream_upgrade(b, c, t, s, out, cerr)
 	})
 	if err != nil {
 		return TenantUpgrade{}, err

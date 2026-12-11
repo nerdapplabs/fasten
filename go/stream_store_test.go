@@ -260,13 +260,16 @@ func TestStreamStore_UpgradeTenantColumnFillsAnOldTable(t *testing.T) {
 	must(t, db.Close())
 	s := fileStreamStore(t, path, "api_log")
 	t1 := map[string]string{"tenant_id": "t1"}
-	if n, err := s.CountMatching(t1, "", ""); err != nil || n != 0 {
-		t.Fatalf("before the upgrade: %d, %v; want 0", n, err)
+	if _, err := s.CountMatching(t1, "", ""); err == nil || !strings.Contains(err.Error(), "run the tenant upgrade") {
+		t.Fatalf("before the upgrade: %v; want the tenant upgrade error", err)
 	}
-	got, err := s.UpgradeTenantColumn()
+	got, err := UpgradeTenantColumn("sqlite:///"+path, "", StreamAPI)
 	must(t, err)
 	if want := (TenantUpgrade{Filled: 1, IndexBuilt: true}); got != want {
 		t.Fatalf("UpgradeTenantColumn() = %+v, want %+v", got, want)
+	}
+	if _, err := UpgradeTenantColumn(path, "syslog", StreamSys); err == nil || !strings.Contains(err.Error(), "table syslog does not exist") {
+		t.Fatalf("a missing table: %v", err)
 	}
 	if n, err := s.CountMatching(t1, "", ""); err != nil || n != 1 {
 		t.Fatalf("after the upgrade: %d, %v; want 1", n, err)

@@ -181,10 +181,16 @@ per pushed row. With WAL there is no fsync per commit, but it is still a
 disk write per row.
 
 A table created before `tenant_id` gains the column, empty, when a store
-opens it. Once every writer of the table runs this version, call
-`UpgradeTenantColumn()` on its store once: it fills the column from each
-row's payload and builds its index, and until then older rows match no
-tenant scope. Running it again is safe.
+opens it for writing. Until the table is upgraded, a tenant-scoped read of
+it fails ("run the tenant upgrade") rather than miss older rows. Once
+every writer of the table runs this version, call
+`fasten.UpgradeTenantColumn(dsn, table, stream)` once (`table` "" takes the
+DSN's `?table=`, else `api_log` or `syslog`): on a connection of its own
+it fills the column from each row's payload and builds its index, and
+stores already open serve tenant reads once it is done. Running it again
+is safe. On PostgreSQL its first run needs the table's owner (a re-run
+needs SELECT and UPDATE) and a direct connection, not a pooler in
+transaction mode.
 
 ## Stores from the environment
 
