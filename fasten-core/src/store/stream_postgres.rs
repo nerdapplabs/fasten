@@ -67,8 +67,9 @@ fn reconnect(dsn: &str, readonly: bool) -> Result<pg::Client, Error> {
 
 impl PostgresStreamStore {
     /// Connect to `dsn` and create the schema, `stream`'s table and its
-    /// indexes if absent. A table that exists gains a column or index it
-    /// lacks but the `tenant_id` index, which its owner builds with
+    /// indexes if absent. A table that exists gains a column it lacks, with
+    /// `tenant_id` filled from each row's payload, and an index it lacks but
+    /// the `tenant_id` one, which its owner builds with
     /// `CREATE INDEX CONCURRENTLY`. `table` is a name or `schema.name`.
     /// `sslmode` is handled as for the audit store.
     pub fn connect(dsn: &str, table: &str, stream: Stream) -> Result<Self, Error> {
@@ -226,6 +227,44 @@ fn missing(
     Ok(Missing { table: false, columns, indexes })
 }
 
+/// Copy each row's `tenant_id` from its payload into the column just added,
+/// as an insert lifts it: a string without a NUL, else NULL. The payloads
+/// are read here, not cast in SQL, so one that is not JSON, or holds a
+/// `\u0000` that `jsonb` refuses, cannot fail the open.
+fn backfill_tenant_id(tx: &mut pg::Transaction<'_>, table: &str) -> Result<(), Error> {
+    const BATCH: i64 = 1000;
+    let select = format!(
+        "SELECT seq::bigint, payload FROM {table} \
+         WHERE seq > $1 AND strpos(payload, '\"tenant_id\"') > 0 ORDER BY seq LIMIT {BATCH}"
+    );
+    let update = format!(
+        "UPDATE {table} SET tenant_id = v.t FROM unnest($1::bigint[], $2::text[]) AS v(s, t) WHERE seq = v.s"
+    );
+    let mut after = i64::MIN;
+    loop {
+        let rows = tx.query(select.as_str(), &[&after])?;
+        let (mut seqs, mut tenants) = (Vec::new(), Vec::new());
+        for r in &rows {
+            let seq: i64 = r.get(0);
+            after = seq;
+            let tenant = super::stream::parse_payload(r.get(1))
+                .ok()
+                .and_then(|row| super::stream::lifted_text(&row, "tenant_id"))
+                .filter(|t| !t.contains('\0'));
+            if let Some(t) = tenant {
+                seqs.push(seq);
+                tenants.push(t);
+            }
+        }
+        if !seqs.is_empty() {
+            tx.execute(update.as_str(), &[&seqs, &tenants])?;
+        }
+        if rows.len() < usize::try_from(BATCH).unwrap_or(usize::MAX) {
+            return Ok(());
+        }
+    }
+}
+
 fn bootstrap(
     client: &mut pg::Client,
     stream: Stream,
@@ -266,6 +305,9 @@ fn create_missing(
     // `public.t`) takes another lock and may have just added it.
     for stmt in add_columns_sql(stream, table, true, |c| m.table || !m.columns.contains(&c)) {
         tx.batch_execute(&stmt)?;
+    }
+    if !m.table && m.columns.contains(&"tenant_id") {
+        backfill_tenant_id(&mut tx, table)?;
     }
     for (stmt, index) in indexes.iter().zip(stream.indexes()) {
         if m.table || m.indexes.contains(&index.suffix) {
@@ -473,9 +515,9 @@ mod tests {
             .get(0)
     }
 
-    /// A table created without `tenant_id` gains it on a writable open, and
-    /// a tenant-scoped read matches on the column. The tenant index is not
-    /// built on an existing table.
+    /// A table created without `tenant_id` gains it on a writable open,
+    /// filled from each row's payload, and a tenant-scoped read matches on
+    /// the column. The tenant index is not built on an existing table.
     #[test]
     fn an_old_table_gains_tenant_id_and_a_tenant_read_uses_it() {
         let Some(dsn) = dsn() else { return };
@@ -499,13 +541,13 @@ mod tests {
         s.insert(&row(json!({ "request_id": "a", "tenant_id": "t1" }))).unwrap();
         s.insert(&row(json!({ "request_id": "b", "tenant_id": "t2" }))).unwrap();
         let got: Vec<Value> = s.query(&t1, 10).unwrap().into_iter().map(|r| r["request_id"].clone()).collect();
-        assert_eq!(got, [json!("a")]);
-        assert_eq!(s.count_matching(&t1).unwrap(), 1);
+        assert_eq!(got, [json!("a"), json!("nul"), json!("old")]);
+        assert_eq!(s.count_matching(&t1).unwrap(), 3);
         let r = admin.query_one(&format!("SELECT tenant_id FROM {table} WHERE request_id = 'b'") as &str, &[]).unwrap();
         assert_eq!(r.get::<_, Option<String>>(0).as_deref(), Some("t2"));
         let unset: i64 =
             admin.query_one(&format!("SELECT COUNT(*) FROM {table} WHERE tenant_id IS NULL") as &str, &[]).unwrap().get(0);
-        assert_eq!(unset, 4);
+        assert_eq!(unset, 2, "a payload that is not JSON, or whose tenant_id is no string, leaves it NULL");
         assert_eq!(tenant_indexes(&mut admin, &table), 0);
         let fresh = uniq("new_api");
         drop(PostgresStreamStore::connect(&dsn, &fresh, Stream::Api).unwrap());

@@ -45,15 +45,17 @@ impl rusqlite::ToSql for StreamParam {
 impl SqliteStreamStore {
     /// Open the database at `path` (a file path, a `file:` URI or
     /// `":memory:"`) and create `stream`'s table and its indexes if absent,
-    /// adding a column a table created before it lacks. A new file is created owner-only on Unix. `table` must match
-    /// `^[A-Za-z_][A-Za-z0-9_]*$`: `SQLite` takes no schema here.
+    /// adding a column or index a table created before it lacks, with
+    /// `tenant_id` filled from each row's payload. A new file is created
+    /// owner-only on Unix. `table` must match `^[A-Za-z_][A-Za-z0-9_]*$`:
+    /// `SQLite` takes no schema here.
     pub fn open(path: &str, table: &str, stream: Stream, wal: bool) -> Result<Self, Error> {
         if table.contains('.') {
             return Err(Error::InvalidTableName(table.to_owned()));
         }
         let ddl = ddl(stream, table, table, false)?;
         super::sqlite::create_owner_only(path);
-        let conn = super::sqlite::opened(Connection::open(path))?;
+        let mut conn = super::sqlite::opened(Connection::open(path))?;
         super::sqlite::register_fold(&conn)?;
         conn.busy_timeout(super::sqlite::BUSY_TIMEOUT)?;
         if wal && path != ":memory:" {
@@ -64,14 +66,25 @@ impl SqliteStreamStore {
             return Err(Error::Store("no CREATE TABLE for the stream table".into()));
         };
         conn.execute_batch(create)?;
-        let have = super::sqlite::SqliteStore::table_columns(&conn, table)?;
-        for stmt in add_columns_sql(stream, table, false, |c| have.iter().any(|h| h.eq_ignore_ascii_case(c))) {
-            if let Err(e) = conn.execute_batch(&stmt) {
-                // Another opener may have added it meanwhile.
-                if !e.to_string().contains("duplicate column name") {
-                    return Err(e.into());
-                }
+        if !add_columns_sql(stream, table, false, has_column(&conn, table)?).is_empty() {
+            // IMMEDIATE takes the write lock first, so openers upgrading the
+            // table together add each column once.
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let has = has_column(&tx, table)?;
+            let backfill = !has("tenant_id");
+            for stmt in add_columns_sql(stream, table, false, &has) {
+                tx.execute_batch(&stmt)?;
             }
+            if backfill {
+                tx.execute(
+                    &format!(
+                        "UPDATE {table} SET tenant_id = json_extract(payload, '$.tenant_id') \
+                         WHERE json_valid(payload) AND json_type(payload, '$.tenant_id') = 'text'"
+                    ),
+                    [],
+                )?;
+            }
+            tx.commit()?;
         }
         for stmt in indexes {
             conn.execute_batch(stmt)?;
@@ -121,6 +134,12 @@ impl SqliteStreamStore {
         let texts = stmt.query_map(refs.as_slice(), |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(texts)
     }
+}
+
+/// Whether the table has a column, by name, ignoring case.
+fn has_column(conn: &Connection, table: &str) -> Result<impl Fn(&str) -> bool, Error> {
+    let have = super::sqlite::SqliteStore::table_columns(conn, table)?;
+    Ok(move |c: &str| have.iter().any(|h| h.eq_ignore_ascii_case(c)))
 }
 
 impl StreamStore for SqliteStreamStore {
@@ -206,9 +225,13 @@ mod tests {
         assert!(matches!(s.count_matching(&f), Err(Error::BadFilter(_))));
     }
 
-    /// A table created without `tenant_id` gains it, and its index, on a
-    /// writable open; a read-only open of one without it refuses a tenant
-    /// filter.
+    /// The api table as a store before `tenant_id` created it.
+    const OLD_API: &str = "CREATE TABLE api_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT, timestamp TEXT,
+        level TEXT, service_id TEXT, event TEXT, method TEXT, path TEXT, status INTEGER, payload TEXT NOT NULL);";
+
+    /// A table created without `tenant_id` gains it, filled from each row's
+    /// payload, and its index, on a writable open; a read-only open of one
+    /// without it refuses a tenant filter.
     #[test]
     fn an_old_table_gains_tenant_id_and_a_tenant_read_uses_it() {
         let path = std::env::temp_dir().join(format!("fasten-tenant-{}.db", std::process::id()));
@@ -216,11 +239,12 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         Connection::open(&path)
             .unwrap()
-            .execute_batch(
-                "CREATE TABLE api_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT, timestamp TEXT, level TEXT,
-                    service_id TEXT, event TEXT, method TEXT, path TEXT, status INTEGER, payload TEXT NOT NULL);
-                 INSERT INTO api_log (request_id, payload) VALUES ('old', '{\"request_id\": \"old\", \"tenant_id\": \"t1\"}');",
-            )
+            .execute_batch(&format!(
+                "{OLD_API}
+                 INSERT INTO api_log (request_id, payload) VALUES ('old', '{{\"request_id\": \"old\", \"tenant_id\": \"t1\"}}');
+                 INSERT INTO api_log (request_id, payload) VALUES ('bad', 'not json \"tenant_id\"');
+                 INSERT INTO api_log (request_id, payload) VALUES ('num', '{{\"tenant_id\": 1}}');"
+            ))
             .unwrap();
         let ro = SqliteStreamStore::open_readonly(&path, "api_log", Stream::Api).unwrap();
         let t1 = StreamFilter { tenant_id: Some("t1".into()), ..Default::default() };
@@ -231,17 +255,58 @@ mod tests {
         s.insert(&row(json!({"request_id": "b", "tenant_id": "t2"}))).unwrap();
         let got: Vec<String> =
             s.query(&t1, 10).unwrap().iter().map(|r| r["request_id"].as_str().unwrap().to_owned()).collect();
-        assert_eq!(got, ["a"], "a row stored before the column has it NULL");
-        assert_eq!(s.count_matching(&t1).unwrap(), 1);
+        assert_eq!(got, ["a", "old"]);
+        assert_eq!(s.count_matching(&t1).unwrap(), 2);
         let c = Connection::open(&path).unwrap();
         let tenant: Option<String> =
             c.query_row("SELECT tenant_id FROM api_log WHERE request_id = 'b'", [], |r| r.get(0)).unwrap();
         assert_eq!(tenant.as_deref(), Some("t2"));
+        let unset: i64 = c.query_row("SELECT COUNT(*) FROM api_log WHERE tenant_id IS NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(unset, 2, "a payload that is not JSON, or whose tenant_id is no string, leaves it NULL");
         let plan: String = c
             .query_row("EXPLAIN QUERY PLAN SELECT payload FROM api_log WHERE tenant_id = 't1'", [], |r| r.get(3))
             .unwrap();
         assert!(plan.contains("idx_api_log_tnt"), "{plan}");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Stores opening one old table together each succeed, and the table
+    /// gains one `tenant_id`, filled once.
+    #[test]
+    fn stores_upgrading_one_old_table_together_all_open() {
+        let dir = std::env::temp_dir().join(format!("fasten-upgrade-race-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for round in 0..5 {
+            let path = dir.join(format!("r{round}.db")).to_str().unwrap().to_string();
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(&format!(
+                "PRAGMA journal_mode=WAL; {OLD_API}
+                 INSERT INTO api_log (request_id, payload) VALUES ('old', '{{\"tenant_id\": \"t1\"}}');"
+            ))
+            .unwrap();
+            drop(c);
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(20));
+            let handles: Vec<_> = (0..20)
+                .map(|_| {
+                    let (path, barrier) = (path.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        SqliteStreamStore::open(&path, "api_log", Stream::Api, true).map(drop)
+                    })
+                })
+                .collect();
+            let failed: Vec<String> =
+                handles.into_iter().filter_map(|h| h.join().unwrap().err()).map(|e| e.to_string()).collect();
+            assert!(failed.is_empty(), "round {round}: {} of 20 opens failed: {:?}", failed.len(), failed);
+            let c = Connection::open(&path).unwrap();
+            let n: i64 = c
+                .query_row("SELECT COUNT(*) FROM pragma_table_info('api_log') WHERE name = 'tenant_id'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 1);
+            let t: String = c.query_row("SELECT tenant_id FROM api_log", [], |r| r.get(0)).unwrap();
+            assert_eq!(t, "t1");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

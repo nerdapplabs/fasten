@@ -1391,8 +1391,12 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   that loses its connection fails rather than running again, so its count
   is never a second run's.
 - fasten-core: api and sys tables have an indexed `tenant_id` column,
-  filled from the row and added to an existing table when a store opens it
-  for writing, and stream filters take `tenant_id`. On PostgreSQL, opening
+  filled from the row, and stream filters take `tenant_id`. A store opening
+  an existing table for writing adds the column and fills it from each
+  row's payload, in the transaction that adds it, so a tenant-scoped read
+  finds the rows stored before. A row an older fasten writes to the table
+  afterwards has `tenant_id` NULL and no tenant-scoped read finds it, so
+  upgrade every writer of a table together. On PostgreSQL, opening
   an existing table builds no `tenant_id` index, which would hold off every
   writer while it ran; build it with
   `CREATE INDEX CONCURRENTLY idx_<table>_tnt ON <table>(tenant_id)`.
