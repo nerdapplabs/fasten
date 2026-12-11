@@ -486,8 +486,9 @@ app.use(apiLogger({ skip: ['/healthz'] }));   // Express; see below for node:htt
 ```
 
 - The tables are the Python and Go stream tables (`seq`, the lifted
-  `request_id`, `timestamp`, `level`, `service_id`, `event` columns, on the
-  api table also `method`, `path`, `status`, and the whole row as JSON in
+  `request_id`, `timestamp`, `level`, `service_id`, `event` and `tenant_id`
+  columns, on the api table also `method`, `path`, `status`, and the whole
+  row as JSON in
   `payload`), so any SDK reads what another wrote. `table` is required, so
   api rows cannot land in the syslog table, and so is `stream`, `'api'` or
   `'sys'`, which decides the columns. `SqliteStreamStore` from `fasten-sdk/store/stream_sqlite`
@@ -654,11 +655,12 @@ rows are matched on their `tenant_id` field, and rows without one are left
 out; the SDK does not add one to the rows it writes, so add `tenant_id` to
 the fields you log for a scoped reader to show them.
 
-Under a scope, `/correlate` fetches up to `limit` api and sys rows for the
-request id and keeps the tenant's. A stream store cannot count by tenant,
-so a scoped caller's api and sys `totals` count its own rows, as Python and
-Go do, and `truncated` is `false`; raise `limit` to be sure of seeing them
-all. On
+Under a scope, `/correlate` asks the stream stores for up to `limit` of the
+tenant's api and sys rows, filtered on their `tenant_id` column before the
+limit, and counts the tenant's rows, so `totals` and `truncated` cover the
+caller's rows only. A stream store of your own must match `tenantId` in
+`query` and `countMatching`; for one that ignores it, which the reader
+finds by counting a tenant no row has, `totals` are the rows returned. On
 `/search` the api and sys `counts` are the rows returned after the scope:
 other tenants' rows within the window can leave fewer than `limit`.
 

@@ -110,7 +110,7 @@ The runtime layout:
 
 **Mitigations in place:**
 
-- The `tenant_id` column is part of the row schema and is stored in the audit table. The `query()` / `count()` methods accept `tenant_id` as a filter.
+- The `tenant_id` column is part of the row schema and is stored in the audit table, and in the api and sys tables, which a tenant-scoped read filters on. The `query()` / `count()` methods accept `tenant_id` as a filter.
 - The reader accepts a `tenant_scope` hook (`router(tenant_scope=...)` in Python, `NewReader(WithAuth(mw), WithTenantScope(...))` in Go, `reader({ auth, tenantScope })` in JS, `Reader::builder().tenant_scope(...)` in Rust) that resolves the caller's tenant from the authenticated request. When it is set, every reader endpoint ignores any caller-supplied `?tenant_id=` and scopes results to the resolved tenant. `enforce_tenant_isolation=True` (Go: `EnforceTenantIsolation()`, JS: `enforceTenantIsolation: true`, Rust: `.enforce_tenant_isolation()`) refuses to build the reader without the hook.
 - In JS and Rust the reader applies the tenant scope to every row it returns: audit rows from `/audit`, `/correlate` and `/search` are checked against the tenant after the store's `tenantId` filter, as sys and api rows and `/topology` rows are, so a custom store that ignores `tenantId` does not widen a read.
 - Adopters can also enforce per-tenant filtering in their own auth dependency by extracting the tenant from the authenticated identity and passing it explicitly to `fasten.audit_store().query(tenant_id=...)` (JS: `store.query({ tenantId })`).

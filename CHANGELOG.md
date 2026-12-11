@@ -215,7 +215,7 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `insert`; its `Sealer`, bound to the row the engine built, seals that row
   in fasten-core, so a change the store makes to the row is not sealed.
 - Swift: `Meta` has `highVolume` and `declaredUnused`, the catalog's
-  flags, as in Python and JS.
+  flags, as in the other SDKs.
 
 ### Changed: JS redaction, catalog and audit queue run in fasten-core
 
@@ -358,7 +358,7 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   counting a tenant no row has, `/correlate` totals are the caller's rows
   in the response, never another tenant's count.
 - Go: `Meta` has `DeclaredUnused`, the catalog's `declared_unused`, as
-  in Python and JS.
+  in the other SDKs.
 
 ### Changed: Python's redaction, code catalog and audit queue run in fasten-core
 
@@ -1046,8 +1046,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - C++: `init()` logs `audit_chain_unavailable` (error) when no audit sink
   is set, or a sink from `set_audit_sink()` that is not a bundled store's,
   since those rows are not sealed.
-- C++: `Meta` has `declared_unused`, the catalog's flag, as in Python and
-  JS.
+- C++: `Meta` has `declared_unused`, the catalog's flag, as in the other
+  SDKs.
 
 ### Changed: Swift builds its rows and checks its catalog through fasten-core
 
@@ -1388,7 +1388,7 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   as `(SQLSTATE 54000)`.
 - fasten-core: a PostgreSQL error from the server carries its message, as
   `postgres: db error: <message>`.
-- fasten-core: **Breaking:** `fasten_stream_open` and
+- **Breaking:** fasten-core: `fasten_stream_open` and
   `fasten_stream_open_readonly` take the stream, `"api"` or `"sys"`, after
   the table. A sys table has no `method`, `path` or `status` columns, and a
   read filter on one is refused; a sys table that has them still opens and
@@ -1415,11 +1415,12 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   filled from the row, and stream filters take `tenant_id`. A store opening
   an existing table for writing adds the column and fills it from each
   row's payload, in the transaction that adds it, so a tenant-scoped read
-  finds the rows stored before. A row an older fasten writes to the table
-  afterwards has `tenant_id` NULL and no tenant-scoped read finds it, so
-  upgrade every writer of a table together. On PostgreSQL, opening
-  an existing table builds no `tenant_id` index, which would hold off every
-  writer while it ran; build it with
+  finds the rows stored before; that transaction holds the table's lock,
+  so upgrade a large table at a quiet time. A row an older fasten writes
+  to the table afterwards has `tenant_id` NULL and no tenant-scoped read
+  finds it, so upgrade every writer of a table together. On PostgreSQL,
+  opening an existing table builds no `tenant_id` index, which would hold
+  off every writer while it ran; build it with
   `CREATE INDEX CONCURRENTLY idx_<table>_tnt ON <table>(tenant_id)`.
 
 ### Added: an option to redact card numbers sent as numbers

@@ -2138,7 +2138,12 @@ FastenErrorCode fasten_queue_close(
 typedef struct FastenStreamStore FastenStreamStore;
 
 /**
- * Open a stream table, creating it and its indexes if absent.
+ * Open a stream table, creating it and its indexes if absent. A table that
+ * exists gains a column it lacks, and an index it lacks but, on
+ * PostgreSQL, the tenant_id one, which its owner builds with
+ * CREATE INDEX CONCURRENTLY. A PostgreSQL table that needs none of that is
+ * opened without DDL; one that does, opened by a role that may not run it,
+ * fails with FASTEN_ERR_BACKEND and an error naming what the table lacks.
  *
  * @param backend       "sqlite" or "postgres".
  * @param connstr       A file path (or ":memory:") for SQLite, a DSN for
@@ -2148,9 +2153,8 @@ typedef struct FastenStreamStore FastenStreamStore;
  * @param stream        "api" or "sys": the stream the table holds, which
  *                      decides its columns. A sys table has no method, path
  *                      or status; one created with them keeps them NULL.
- *                      A table created without tenant_id gains it and its
- *                      index here; a read-only open of one refuses a
- *                      tenant_id filter.
+ *                      A table created without tenant_id gains it here,
+ *                      filled from each row's payload.
  *                      Anything else is FASTEN_ERR_NULL_ARG.
  * @param options_json  NULL, or a JSON object, as for fasten_store_connect():
  *                      {"wal": false} for SQLite, {"pool_size": n} for
@@ -2161,7 +2165,9 @@ typedef struct FastenStreamStore FastenStreamStore;
  *
  * @return FASTEN_OK, or FASTEN_ERR_BAD_TABLE for a table name the store
  *         refuses, FASTEN_ERR_BAD_BACKEND for an unknown backend,
- *         FASTEN_ERR_BACKEND when the database cannot be opened.
+ *         FASTEN_ERR_NULL_ARG for a NULL or non-UTF-8 argument or an
+ *         unknown stream, FASTEN_ERR_BAD_JSON for options it does not
+ *         take, FASTEN_ERR_BACKEND when the database cannot be opened.
  *
  * A PostgreSQL store holds up to its pool size of connections, each opened
  * again when found closed. A read or count that loses its connection runs
@@ -2194,6 +2200,9 @@ FastenErrorCode fasten_stream_open(
  * fasten_store_connect_readonly(). PostgreSQL: the session is set to
  * default_transaction_read_only, and the store refuses writes itself as
  * well. The table is found along the search_path.
+ *
+ * A table created without tenant_id opens without it, and a tenant_id
+ * filter on it is refused, as on a column a sys table lacks.
  *
  * Arguments, ownership and result as for fasten_stream_open(), without
  * options: a missing table, or one the role may not read, is
@@ -2240,8 +2249,10 @@ FastenErrorCode fasten_stream_insert(
  *                       integer), "since" and "until" (timestamp text,
  *                       inclusive; a row without a timestamp compares as
  *                       ""). An empty string is no filter; any other key,
- *                       or "method", "path" or "status" on a sys table, is
- *                       FASTEN_ERR_BAD_JSON. On PostgreSQL a value holding
+ *                       "method", "path" or "status" on a sys table, or
+ *                       "tenant_id" on a table opened read-only without
+ *                       that column, is FASTEN_ERR_BAD_JSON. On PostgreSQL
+ *                       a value holding
  *                       a NUL matches no row.
  * @param limit          0 for no limit.
  * @param out_rows_json  Non-null; set to a JSON array of the rows as stored.
