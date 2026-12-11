@@ -184,6 +184,28 @@ void correlate() {
     assert(has(r.body, "evt-cb") && !has(r.body, "evt-a0"));
     assert(has(r.body, "\"totals\":{\"audit\":null,"));
     assert(has(r.body, "\"truncated\":{\"audit\":null,"));
+
+    // On a scoped mount, a plain callback's rows of other tenants are
+    // dropped, and a scoped callback gets the caller's tenant.
+    fasten::reader::set_audit_query([](const std::string&, const std::string&,
+                                       const std::string&, int) {
+        return std::vector<fasten::Row>{audit_row("evt-cb-a", "req-1", "tenant-a"),
+                                        audit_row("evt-cb-b", "req-1", "tenant-b")};
+    });
+    r = get(scoped, "/correlate", {{"request_id", "req-1"}}, "k", "tenant-a");
+    assert(has(r.body, "evt-cb-a") && !has(r.body, "evt-cb-b"));
+    assert(has(r.body, "\"counts\":{\"audit\":1,"));
+    std::string seen;
+    fasten::reader::set_scoped_audit_query([&seen](const std::string&, const std::string&,
+                                                   const std::string&, const std::string& t, int) {
+        seen = t;
+        return std::vector<fasten::Row>{audit_row("evt-cb-" + t, "req-1", t)};
+    });
+    r = get(scoped, "/correlate", {{"request_id", "req-1"}, {"tenant_id", "tenant-b"}}, "k", "tenant-a");
+    assert(seen == "tenant-a");
+    assert(has(r.body, "evt-cb-tenant-a") && !has(r.body, "evt-cb-tenant-b"));
+    r = get(server, "/correlate", {{"request_id", "req-1"}});
+    assert(seen.empty());
     fasten::detail_::globals().reset_for_tests();
     assert(has(fasten::reader::handle_audit({}).body, "\"warning\""));
     std::cout << "correlate: PASS\n";
