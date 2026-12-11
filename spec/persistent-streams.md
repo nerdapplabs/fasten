@@ -196,6 +196,12 @@ can report `totals` next to `counts`. `counts < totals` means the result was
 truncated. This is the per-response signal and is independent of the
 durability class (§6).
 
+Under a tenant scope the totals count the caller's rows only. A reader
+first counts the request id for a tenant no row has
+(`fasten.no-such-tenant`): a store that counts any row for it ignores the
+tenant filter, and its totals are then the caller's rows in the response,
+so they never disclose another tenant's count.
+
 ### §4.3 Canonical UTC timestamp form (writer obligation)
 
 Every timestamp fasten writes MUST render as **RFC 3339 with a fixed six-digit
