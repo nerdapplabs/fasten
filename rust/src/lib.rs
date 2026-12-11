@@ -45,7 +45,8 @@ pub use fasten_core::store::{AuditQuery, AuditSearch, Source};
 
 pub mod streams;
 pub use streams::{
-    is_sentinel, mint_sentinel, stream_store_from_dsn, StreamFilter, StreamKind, StreamRow, StreamStore, TenantUpgrade,
+    is_sentinel, mint_sentinel, stream_store_from_dsn, upgrade_tenant_column, StreamFilter, StreamKind, StreamRow, StreamStore,
+    TenantUpgrade,
 };
 
 pub mod reader;

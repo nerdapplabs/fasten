@@ -572,6 +572,40 @@ pub fn stream_store_from_dsn(dsn: &str, default_table: &str, stream: StreamKind)
     open_stream_store("stream DSN", dsn, default_table, stream)
 }
 
+/// Upgrade a table of `stream` created before `tenant_id`: add the column
+/// if it lacks it, fill it from each row's payload in batches that each
+/// commit, until a pass fills nothing, then build its index. `dsn` is in
+/// the forms of [`crate::parse_dsn`]; `table` names the table, or when
+/// empty the DSN's `?table=` does, else `api_log` or `syslog`. It runs on a
+/// connection of its own, never a store's; a missing table or SQLite file
+/// is an error and nothing is created. Until it has built the index, a
+/// store refuses a tenant-scoped read of the table, since rows not yet
+/// filled would be missed. Upgrade every writer of the table first. It
+/// blocks until done; running it again is safe.
+///
+/// On PostgreSQL the index is built with CREATE INDEX CONCURRENTLY, and
+/// upgrades of one table wait for each other up to 60 s on a session lock,
+/// so use a direct connection rather than a pooler in transaction mode.
+/// The first run, which adds the column and builds the index, needs the
+/// table's owner; a run with both present needs SELECT and UPDATE. On
+/// SQLite the index build holds off writers in every process while it
+/// runs.
+pub fn upgrade_tenant_column(dsn: &str, table: &str, stream: StreamKind) -> Result<TenantUpgrade, Error> {
+    let default_table = if stream == StreamKind::Api { "api_log" } else { "syslog" };
+    let parsed = crate::parse_dsn(dsn, default_table).map_err(|e| Error::InvalidConfig(format!("stream DSN: {e}")))?;
+    let (backend, connstr, named) = match &parsed {
+        crate::Dsn::Postgres { url, table } => ("postgres", url.as_str(), table.as_str()),
+        crate::Dsn::Sqlite { path, table, .. } => ("sqlite", path.as_str(), table.as_str()),
+    };
+    let table = if table.is_empty() { named } else { table };
+    let run = || fasten_core::store::stream::upgrade_tenant_column(backend, connstr, table, stream);
+    #[cfg(feature = "store-postgres")]
+    let done = crate::pg_runtime::off_runtime(run);
+    #[cfg(not(feature = "store-postgres"))]
+    let done = run();
+    done.map_err(|e| Error::StreamStore(e.to_string()))
+}
+
 /// [`stream_store_from_dsn`], with errors starting with `label`, such as
 /// the variable the DSN came from.
 pub(crate) fn open_stream_store(

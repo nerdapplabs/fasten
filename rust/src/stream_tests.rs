@@ -344,10 +344,14 @@ fn upgrade_tenant_column_fills_an_old_table() {
         .unwrap();
     let s = crate::PostgresStreamStore::new(&dsn, &table, crate::StreamKind::Api).unwrap();
     let t1 = StreamFilter { tenant_id: Some("t1".into()), ..Default::default() };
-    assert_eq!(s.count_matching(&t1).unwrap(), 0);
-    let got = s.upgrade_tenant_column().unwrap();
+    let err = s.count_matching(&t1).unwrap_err().to_string();
+    assert!(err.contains("run the tenant upgrade"), "{err}");
+    // The table from the DSN, as FASTEN_API_DSN names it.
+    let got = crate::upgrade_tenant_column(&format!("{dsn}{}table={table}", if dsn.contains('?') { '&' } else { '?' }), "", crate::StreamKind::Api).unwrap();
     assert_eq!((got.filled, got.skipped, got.index_built), (1, 0, true));
     assert_eq!(s.count_matching(&t1).unwrap(), 1);
+    let again = crate::upgrade_tenant_column(&dsn, &table, crate::StreamKind::Api).unwrap();
+    assert_eq!((again.filled, again.index_built), (0, false));
 }
 
 /// A sys store's table has no method, path or status: the payload keeps

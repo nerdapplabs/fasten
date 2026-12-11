@@ -187,14 +187,14 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `total`, the `/correlate` audit total and its `truncated`, and the
   `/audit/doctor` store `rows` are null. The scoped `/audit` `next_after`
   pages on past a page that holds none of the caller's rows.
-- **Breaking:** Rust: api and sys rows stored before a table had
-  `tenant_id` match no tenant scope until
-  `upgrade_tenant_column()` runs on its `PostgresStreamStore` or
-  `SqliteStreamStore`. Opening the table adds the column, empty. To
-  upgrade: first upgrade every writer of the table, then call
-  `upgrade_tenant_column()` once; it fills the column from each payload,
-  builds the index and returns a `TenantUpgrade` with the rows filled and
-  skipped. Running it again is safe.
+- **Breaking:** Rust: opening a table created before `tenant_id` for
+  writing adds the column, empty, and a tenant-scoped read of the table
+  fails ("run the tenant upgrade") until `fasten::upgrade_tenant_column(dsn,
+  table, stream)` has run on it. To upgrade: first upgrade every writer of
+  the table, then run it once; on a connection of its own it fills the
+  column from each payload, builds the index and returns a `TenantUpgrade`
+  with the rows filled, the rows skipped (left without a tenant) and
+  whether it built the index. Running it again is safe.
 
 ### Changed: Swift redaction, codes and queue run in fasten-core
 
