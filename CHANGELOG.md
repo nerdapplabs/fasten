@@ -1381,8 +1381,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   read filter on one is refused; a sys table that has them still opens and
   takes rows, leaving them NULL.
 - fasten-core: a PostgreSQL log store runs no DDL on a table that already
-  has its columns and indexes, so a writer role needs only SELECT and
-  INSERT on it and USAGE on its `seq` sequence.
+  has its columns and indexes, wherever on the `search_path` it is found,
+  so a writer role needs only SELECT and INSERT on it and USAGE on its
+  `seq` sequence.
 - Rust: `PostgresStreamStore` runs on fasten-core's store and holds up to
   4 connections. Its errors read as fasten-core's: a database error as
   `stream store: postgres: db error: <message>`, a failed reconnect as

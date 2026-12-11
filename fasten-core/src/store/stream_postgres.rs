@@ -173,9 +173,12 @@ fn up_to_date(client: &mut pg::Client, stream: Stream, bare: &str, schema: Optio
     if !super::stream::missing_columns(stream, true, |c| types.iter().any(|(n, _)| n == c)).is_empty() {
         return Ok(false);
     }
+    // The table as an unqualified name finds it, along the search_path.
     let names: Vec<String> = client
         .query(
-            "SELECT indexname::text FROM pg_indexes WHERE schemaname = COALESCE($1, current_schema()) AND tablename = $2",
+            "SELECT i.relname::text FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid \
+             WHERE x.indrelid = to_regclass(CASE WHEN $1::text IS NULL THEN quote_ident($2) \
+                                           ELSE quote_ident($1) || '.' || quote_ident($2) END)",
             &[&schema, &bare],
         )?
         .iter()
@@ -373,7 +376,7 @@ mod tests {
         let wrote = PostgresStreamStore::connect(&as_role(&dsn, &role, "pw"), &table, Stream::Sys)
             .and_then(|s| s.insert(&row(json!({ "request_id": "limited", "event": "x" }))));
         let n: i64 = admin.query_one(&format!("SELECT COUNT(*) FROM {table} WHERE request_id = 'limited'") as &str, &[]).unwrap().get(0);
-        admin.batch_execute(&format!("DROP SCHEMA {schema} CASCADE; DROP ROLE {role}")).unwrap();
+        admin.batch_execute(&format!("DROP SCHEMA {schema} CASCADE; DROP OWNED BY {role}; DROP ROLE {role}")).unwrap();
         assert!(wrote.is_ok(), "{wrote:?}");
         assert_eq!(n, 1);
     }
@@ -431,6 +434,42 @@ mod tests {
             .query_one("SELECT COUNT(*) FROM pg_indexes WHERE tablename = $1 AND indexdef LIKE '%(tenant_id)'", &[&table])
             .unwrap()
             .get(0);
+        assert_eq!(n, 1);
+    }
+
+    /// A role granted SELECT and INSERT on `table`, USAGE on `schema` and on
+    /// its seq sequence, and `search_path`.
+    fn limited_role(admin: &mut pg::Client, schema: &str, table: &str, search_path: &str) -> String {
+        let role = uniq("writer");
+        admin
+            .batch_execute(&format!(
+                "CREATE ROLE {role} LOGIN PASSWORD 'pw';
+                 ALTER ROLE {role} SET search_path = {search_path};
+                 GRANT USAGE ON SCHEMA {schema} TO {role};
+                 GRANT SELECT, INSERT ON {schema}.{table} TO {role};
+                 GRANT USAGE ON SEQUENCE {schema}.{table}_seq_seq TO {role};"
+            ))
+            .unwrap();
+        role
+    }
+
+    /// A complete table in a schema later on the `search_path` opens without
+    /// DDL for a role that may only read and insert.
+    #[test]
+    fn a_complete_table_later_on_the_search_path_opens_without_ddl() {
+        let Some(dsn) = dsn() else { return };
+        let schema = uniq("cx");
+        let mut admin = connect_client(&dsn).unwrap();
+        admin.batch_execute(&format!("CREATE SCHEMA {schema}")).unwrap();
+        let table = uniq("later");
+        drop(PostgresStreamStore::connect(&dsn, &format!("{schema}.{table}"), Stream::Api).unwrap());
+        let role = limited_role(&mut admin, &schema, &table, &format!("public, {schema}"));
+        let wrote = PostgresStreamStore::connect(&as_role(&dsn, &role, "pw"), &table, Stream::Api)
+            .and_then(|s| s.insert(&row(json!({ "request_id": "limited" }))));
+        let n: i64 =
+            admin.query_one(&format!("SELECT COUNT(*) FROM {schema}.{table}") as &str, &[]).unwrap().get(0);
+        admin.batch_execute(&format!("DROP SCHEMA {schema} CASCADE; DROP OWNED BY {role}; DROP ROLE {role}")).unwrap();
+        assert!(wrote.is_ok(), "{wrote:?}");
         assert_eq!(n, 1);
     }
 
