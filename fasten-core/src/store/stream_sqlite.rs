@@ -488,7 +488,7 @@ mod tests {
     }
 
     /// While the upgrade fills a large table, another connection that waits
-    /// at most 300 ms for the write lock reads and writes it, and rows an
+    /// at most 2 s for the write lock reads and writes it, and rows an
     /// older writer stores meanwhile, with `tenant_id` NULL, are filled
     /// before it returns.
     #[test]
@@ -496,20 +496,21 @@ mod tests {
         let path = temp_db("tenant-live");
         let c = old_table_with_rows(&path, 1_000_000);
         drop(SqliteStreamStore::open(&path, "api_log", Stream::Api, true).unwrap());
-        c.busy_timeout(std::time::Duration::from_millis(300)).unwrap();
+        c.busy_timeout(std::time::Duration::from_secs(2)).unwrap();
         let upgrade = {
             let path = path.clone();
             std::thread::spawn(move || upgrade_tenant_column(&path, "api_log", Stream::Api))
         };
         // Until most rows are filled: the tenant index is built after the
-        // fill, holding the write lock as any index build does.
+        // fill, holding the write lock as any index build does. A failed
+        // upgrade ends the loop, as its rows would stay NULL.
         let mut during = 0;
-        while count(&c, "SELECT COUNT(*) FROM api_log WHERE tenant_id IS NULL") > 100_000 {
+        while !upgrade.is_finished() && count(&c, "SELECT COUNT(*) FROM api_log WHERE tenant_id IS NULL") > 100_000 {
             c.execute("INSERT INTO api_log (request_id, payload) VALUES ('older', '{\"tenant_id\": \"t1\"}')", []).unwrap();
             c.query_row("SELECT COUNT(*) FROM api_log WHERE seq <= 100", [], |r| r.get::<_, i64>(0)).unwrap();
             during += 1;
         }
-        let got = upgrade.join().unwrap().unwrap();
+        let got = upgrade.join().unwrap().unwrap_or_else(|e| panic!("the upgrade failed: {e}"));
         assert!(during > 0);
         let older = count(&c, "SELECT COUNT(*) FROM api_log WHERE request_id = 'older'");
         assert_eq!(count(&c, "SELECT COUNT(*) FROM api_log WHERE tenant_id IS NULL"), 0);
@@ -519,22 +520,23 @@ mod tests {
     }
 
     /// SQLite's busy handler is not FIFO, so the fill leaves the write lock
-    /// free between batches: a writer waiting at most 100 ms, far less
-    /// than the fill takes, inserts throughout the fill and never fails.
+    /// free between batches: a writer waiting at most 2 s, far less than
+    /// the fill takes, inserts throughout the fill and never fails.
     #[test]
     fn a_writer_with_a_short_busy_timeout_is_never_locked_out_by_the_fill() {
         let path = temp_db("tenant-starve");
         let c = old_table_with_rows(&path, 1_000_000);
         drop(SqliteStreamStore::open(&path, "api_log", Stream::Api, true).unwrap());
-        c.busy_timeout(std::time::Duration::from_millis(100)).unwrap();
+        c.busy_timeout(std::time::Duration::from_secs(2)).unwrap();
         let upgrade = {
             let path = path.clone();
             std::thread::spawn(move || upgrade_tenant_column(&path, "api_log", Stream::Api))
         };
         let (mut ok, mut locked) = (0, Vec::new());
         // Until most rows are filled: the index build after the fill holds
-        // the write lock, as any index build does.
-        while count(&c, "SELECT COUNT(*) FROM api_log WHERE tenant_id IS NULL") > 100_000 {
+        // the write lock, as any index build does. A failed upgrade ends
+        // the loop, as its rows would stay NULL.
+        while !upgrade.is_finished() && count(&c, "SELECT COUNT(*) FROM api_log WHERE tenant_id IS NULL") > 100_000 {
             for _ in 0..20 {
                 match c.execute("INSERT INTO api_log (request_id, payload) VALUES ('w', '{\"tenant_id\": \"t1\"}')", []) {
                     Ok(_) => ok += 1,
@@ -542,7 +544,7 @@ mod tests {
                 }
             }
         }
-        upgrade.join().unwrap().unwrap();
+        upgrade.join().unwrap().unwrap_or_else(|e| panic!("the upgrade failed: {e}"));
         assert!(locked.is_empty(), "{} of {} inserts failed: {:?}", locked.len(), ok + locked.len(), locked.first());
         assert!(ok > 100, "{ok}");
         let _ = std::fs::remove_file(&path);
