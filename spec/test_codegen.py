@@ -6,6 +6,7 @@ Run: python3 -m unittest spec/test_codegen.py
 """
 from __future__ import annotations
 
+import collections
 import pathlib
 import sys
 import tempfile
@@ -314,69 +315,69 @@ class RepoErrorCodes(unittest.TestCase):
                 self.assertEqual(codegen.check_error_codes(), 1)
 
 
-# (file, literal, why the SDK keeps it). Each entry must still occur.
+# (file, literal, how many times it occurs there, why the SDK keeps it).
 LOGIC_ALLOWLIST = [
-    ("python/fasten/engine.py", "audit_sync_fallback_failed",
+    ("python/fasten/engine.py", "audit_sync_fallback_failed", 1,
      "inline store with no queue: no core queue exists to report it (spec V-9, V-12)"),
-    ("go/engine.go", "audit_sync_fallback_failed",
+    ("go/engine.go", "audit_sync_fallback_failed", 1,
      "storeFailed, an inline store outside any queue: no core queue exists to report it"),
-    ("js/src/index.js", "audit_sync_fallback_failed",
+    ("js/src/index.js", "audit_sync_fallback_failed", 1,
      "inline store when no queue takes the row: no core queue exists to report it"),
-    ("swift/Sources/Fasten/Engine.swift", "audit_sync_fallback_failed",
+    ("swift/Sources/Fasten/Engine.swift", "audit_sync_fallback_failed", 1,
      "storeInline after the queue closed: no core queue exists to report it"),
-    ("cpp/include/fasten.hpp", "audit_sync_fallback_failed",
+    ("cpp/include/fasten.hpp", "audit_sync_fallback_failed", 2,
      "queue mode with no queue: no core queue exists to report it"),
-    ("rust/src/engine.rs", "audit_sync_fallback_failed",
+    ("rust/src/engine.rs", "audit_sync_fallback_failed", 1,
      "store_unqueued: no core queue exists to report it"),
-    ("go/engine.go", "audit_drain_abandoned",
+    ("go/engine.go", "audit_drain_abandoned", 1,
      "storeRefused: a row no queue took, with no core queue to report it"),
-    ("go/engine.go", "audit_drain_stored_inline",
+    ("go/engine.go", "audit_drain_stored_inline", 1,
      "storeRefused: a row no queue took, with no core queue to report it"),
-    ("python/fasten/engine.py", "audit_drain_fork_during_insert",
+    ("python/fasten/engine.py", "audit_drain_fork_during_insert", 1,
      "fork handling exists only in the host; fasten-core has no fork hook"),
-    ("python/fasten/engine.py", "audit_drain_reinstall_failed",
+    ("python/fasten/engine.py", "audit_drain_reinstall_failed", 1,
      "reopening the queue after fork failed: no core queue exists in the child"),
-    ("python/fasten/redact.py", "_redact_failed",
+    ("python/fasten/redact.py", "_redact_failed", 1,
      "_NO_CORE_MARKER: the marker when libfasten_core cannot be loaded"),
-    ("python/fasten/redact.py", "<unredactable>",
+    ("python/fasten/redact.py", "<unredactable>", 1,
      "_NO_CORE_MARKER: the marker when libfasten_core cannot be loaded"),
-    ("cpp/include/fasten.hpp", "_truncated",
+    ("cpp/include/fasten.hpp", "_truncated", 2,
      "is_core_marker_/field_json_value_: Fields hold strings, so core's marker is typed back"),
-    ("cpp/include/fasten.hpp", "_truncated_bytes",
+    ("cpp/include/fasten.hpp", "_truncated_bytes", 2,
      "is_core_marker_/field_json_value_: Fields hold strings, so core's marker is typed back"),
-    ("cpp/include/fasten.hpp", "_redact_failed",
+    ("cpp/include/fasten.hpp", "_redact_failed", 2,
      "is_core_marker_/field_json_value_: Fields hold strings, so core's marker is typed back"),
-    ("python/fasten/codes.py", "retention_class: RetentionClass = RetentionClass.MEDIUM",
+    ("python/fasten/codes.py", "retention_class: RetentionClass = RetentionClass.MEDIUM", 1,
      "public Meta dataclass default; core applies the catalog rules on register"),
-    ("swift/Sources/Fasten/Codes.swift", "retentionClass: RetentionClass = .medium",
+    ("swift/Sources/Fasten/Codes.swift", "retentionClass: RetentionClass = .medium", 1,
      "public Meta init default; core applies the catalog rules on register"),
-    ("cpp/include/fasten.hpp", "retention_class = Retention::Medium",
+    ("cpp/include/fasten.hpp", "retention_class = Retention::Medium", 1,
      "public Meta struct default; core applies the catalog rules on register"),
-    ("cpp/include/fasten.hpp", "retention_class = Retention::Long",
+    ("cpp/include/fasten.hpp", "retention_class = Retention::Long", 1,
      "declares fasten's own audit_row_redacted code, which core registers"),
-    ("rust/src/lib.rs", "duplicate code",
+    ("rust/src/lib.rs", "duplicate code", 1,
      "Error::DuplicateCode display text for core's refusal"),
-    ("python/fasten/shim/stdlib.py", "_truncated",
+    ("python/fasten/shim/stdlib.py", "_truncated", 1,
      "_keep_envelope: a caller's own redactor runs in Python, where core's envelope "
      "option cannot reach it, so its marker gets the sys envelope here"),
-    ("python/fasten/shim/stdlib.py", "_redact_failed",
+    ("python/fasten/shim/stdlib.py", "_redact_failed", 1,
      "_keep_envelope: a caller's own redactor runs in Python, where core's envelope "
      "option cannot reach it, so its marker gets the sys envelope here"),
-    ("js/src/audit_queue.js", "audit_drain_dead_letter",
+    ("js/src/audit_queue.js", "audit_drain_dead_letter", 1,
      "_event counts core's dead-letter events for close()'s result"),
-    ("swift/Sources/Fasten/QueueDrainer.swift", "audit_drain_dead_letter",
+    ("swift/Sources/Fasten/QueueDrainer.swift", "audit_drain_dead_letter", 1,
      "handle counts core's dead-letter events for close's result"),
-    ("swift/Sources/Fasten/Engine.swift", "audit_drain_install_incomplete",
+    ("swift/Sources/Fasten/Engine.swift", "audit_drain_install_incomplete", 1,
      "retire: a re-init that drops the queue has no replacing core queue to report it"),
-    ("cpp/include/fasten.hpp", "audit_drain_dead_letter",
+    ("cpp/include/fasten.hpp", "audit_drain_dead_letter", 1,
      "the pump counts core's dead-letter events for dead_lettered()"),
-    ("cpp/include/fasten.hpp", "audit_queue_events_dropped",
+    ("cpp/include/fasten.hpp", "audit_queue_events_dropped", 1,
      "stored_items_dropped_ reads core's event to count the stored rows it dropped"),
-    ("cpp/include/fasten.hpp", "<unredactable>",
+    ("cpp/include/fasten.hpp", "<unredactable>", 1,
      "warn_sink_failure_: stderr text when core's redacted error is not text"),
-    ("rust/src/engine.rs", "audit_drain_lost_at_stop",
+    ("rust/src/engine.rs", "audit_drain_lost_at_stop", 1,
      "queue_sys_line reads core's event to tell the caller a row is lost"),
-    ("rust/src/engine.rs", "audit_drain_dead_letter",
+    ("rust/src/engine.rs", "audit_drain_dead_letter", 1,
      "queue_sys_line reads core's event to tell the caller a row is lost"),
 ]
 
@@ -386,21 +387,56 @@ class SdkLogicInCore(unittest.TestCase):
     implements, past LOGIC_ALLOWLIST."""
 
     def test_no_core_logic_in_sdk_source(self) -> None:
-        found = codegen.logic_findings()
-        allowed = {(f, lit) for f, lit, _ in LOGIC_ALLOWLIST}
-        extra = [f"{f}:{line}: {rule}: {lit!r}" for f, line, rule, lit in found
-                 if (f, lit) not in allowed]
-        self.assertEqual(extra, [], "SDK source repeats fasten-core logic; move it to "
-                         "fasten-core or allowlist it with the reason")
-
-    def test_allowlist_entries_still_occur(self) -> None:
-        seen = {(f, lit) for f, _, _, lit in codegen.logic_findings()}
-        stale = [(f, lit) for f, lit, _ in LOGIC_ALLOWLIST if (f, lit) not in seen]
-        self.assertEqual(stale, [], "remove allowlist entries that no longer occur")
+        self.assertEqual(allowlist_violations(codegen.logic_findings()), [],
+                         "SDK source repeats fasten-core logic; move it to fasten-core "
+                         "or allowlist it with the reason")
 
     def test_allowlist_has_no_duplicates(self) -> None:
-        keys = [(f, lit) for f, lit, _ in LOGIC_ALLOWLIST]
+        keys = [(f, lit) for f, lit, _, _ in LOGIC_ALLOWLIST]
         self.assertEqual(len(keys), len(set(keys)))
+
+    def test_another_occurrence_in_an_allowlisted_file_fails(self) -> None:
+        found = codegen.logic_findings()
+        f, lit, _, _ = LOGIC_ALLOWLIST[0]
+        self.assertNotEqual(allowlist_violations(found + [(f, 1, "planted", lit)]), [])
+
+    def test_planted_core_logic_fails_the_check(self) -> None:
+        tree = codegen.logic_findings()
+        for path, text in [
+            ("go/redact.go", 'var jwt = regexp.MustCompile(`eyJ[A-Za-z0-9_\\-]+`)\n'),
+            ("python/fasten/redact.py", 'AWS = re.compile(r"ASIA[A-Z0-9]{16}")\n'),
+            ("js/src/redact.js", 'const AWS = /AKIA[A-Z0-9]{16}/;\n'),
+            ("rust/src/redact.rs", 'const PEM: &str = r"-----BEGIN (?:RSA |EC |)PRIVATE";\n'),
+            ("swift/Sources/Fasten/Redact.swift", 'let r = "***JWT***"\n'),
+            ("cpp/include/fasten.hpp", "inline bool luhn_ok(const std::string& d) { return true; }\n"),
+            ("go/card.go", "func cardPrefix(d string) bool { return true }\n"),
+            ("js/src/keys.js", 'const KEY = /api[_-]?key/i;\n'),
+            ("python/fasten/auth.py", 'BEARER = re.compile(r"Bearer[ \\t]+(\\S{16,})")\n'),
+            ("go/tokens.go", 'var gh = regexp.MustCompile(`(?:ghp|gho)_[A-Za-z0-9]{36}`)\n'),
+            ("rust/src/keys.rs", 'const S: &str = r"sk_live_[A-Za-z0-9]{24,}";\n'),
+            ("js/src/slack.js", 'const SLACK = /xox[abposr]-[A-Za-z0-9-]{10,}/;\n'),
+            ("go/ring.go", 'v := os.Getenv("FASTEN_RING_MAX_BYTES")\n'),
+            ("python/fasten/ring.py", 'v = os.environ.get("FASTEN_RING_MAX_BYTES")\n'),
+            ("cpp/include/detail.hpp", 'auto v = std::getenv("FASTEN_MAX_DETAIL_BYTES");\n'),
+        ]:
+            with self.subTest(path=path), tempfile.TemporaryDirectory() as d:
+                root = pathlib.Path(d)
+                (root / path).parent.mkdir(parents=True)
+                (root / path).write_text(text)
+                planted = codegen.logic_findings(root)
+                self.assertEqual([f for f, _, _, _ in planted], [path])
+                self.assertEqual(len(allowlist_violations(tree + planted)), 1)
+
+
+def allowlist_violations(found: list[tuple[str, int, str, str]]) -> list[str]:
+    """Findings past LOGIC_ALLOWLIST, and entries that occur another number
+    of times than they list."""
+    allowed = {(f, lit): n for f, lit, n, _ in LOGIC_ALLOWLIST}
+    seen = collections.Counter((f, lit) for f, _, _, lit in found)
+    out = [f"{f}:{line}: {rule}: {lit!r}" for f, line, rule, lit in found if (f, lit) not in allowed]
+    out += [f"{f}: {lit!r} occurs {seen[(f, lit)]} times, allowlisted {n}"
+            for (f, lit), n in allowed.items() if seen[(f, lit)] != n]
+    return out
 
 
 class StripSource(unittest.TestCase):
