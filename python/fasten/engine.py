@@ -206,8 +206,8 @@ class _Queue:
     unstored: int = 0           # core's unstored_total, as last read
     failed_inline: int = 0      # refused rows the inline store did not store
     reporting: int = 0          # sys items taken and not yet written
-    # Rows stored or unstored (core's counts) as of the latest take that
-    # found no item waiting: every event of those rows has been taken.
+    # Core's finished_total as of the latest take that found no item
+    # waiting: every event of those rows has been taken.
     empty_done: int = -1
     # The thread fasten-core counts as the pump: the last one in
     # fasten_queue_next.
@@ -887,10 +887,10 @@ class Engine:
     def _await_events(self, q: _Queue, deadline: float) -> bool:
         """Wait, until ``deadline``, for the events of the rows stored or
         unstored so far, such as a recovery, and their sealed lines to be
-        written. Core queues each event before it counts the row. They are
-        taken here only while the pump is held up in a store call: taken
-        beside the pump, they could be written out of order. False if the
-        deadline passed first."""
+        written. Core counts a row in ``finished_total`` once its events are
+        queued. They are taken here only while the pump is held up in a
+        store call: taken beside the pump, they could be written out of
+        order. False if the deadline passed first."""
         done = self._done_count(q)
         if done is None or threading.current_thread() is q.pump:
             return True
@@ -915,7 +915,7 @@ class Engine:
             stats = _ffi.queue_stats(q.id)
         except RuntimeError:
             return None
-        return int(stats.get("drained_total", 0)) + int(stats.get("unstored_total", 0))
+        return int(stats.get("finished_total", 0))
 
     def _flush_queue(self, q: _Queue, timeout: float) -> bool:
         try:

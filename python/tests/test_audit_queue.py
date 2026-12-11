@@ -566,6 +566,15 @@ def test_v10_dead_letter_reaches_the_sys_stream(tmp_path):
     assert "audit_drain_dead_letter" in _sys_events()
 
 
+def test_dead_letter_marks_the_engine_degraded(tmp_path):
+    store = FlakyStore(str(tmp_path / "a.db"), fail=10**6)
+    _init(store, queue_drain_max_attempts=1)
+    fasten.emit(code="USER_CREATED", target="u-1")
+    assert fasten.flush(timeout=2.0)
+    assert "audit_drain_dead_letter" in _sys_events()
+    assert _default.audit_write_swallowed()
+
+
 def test_v11_drain_state_events_fire_in_order(tmp_path):
     store = FlakyStore(str(tmp_path / "a.db"), fail=5)
     _init(store, queue_retry_initial_ms=10, queue_retry_max_ms=20)
