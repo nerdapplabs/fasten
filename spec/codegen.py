@@ -800,7 +800,7 @@ def check_error_codes() -> int:
 
 
 # fasten-core implements redaction, the catalog rules and the audit queue
-# for every SDK (P0-7). logic_findings() lists the places in an SDK's own
+# for every SDK. logic_findings() lists the places in an SDK's own
 # source that still carry that logic: test_codegen.py fails on any not in
 # its allowlist, or past the count an entry lists. Comments, docstrings, generated blocks and tests are left
 # out, so a doc comment or a test fixture never counts.
