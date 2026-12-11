@@ -1,6 +1,7 @@
 // @ts-check
 // Stores opened from a DSN, for FASTEN_AUDIT_DSN, FASTEN_API_DSN and
 // FASTEN_SYSLOG_DSN. The DSN forms are the Python SDK's.
+import { upgradeTable } from "./core.js";
 import { PostgresStore } from "./postgres.js";
 import { SqliteStore } from "./sqlite.js";
 import { PostgresStreamStore } from "./stream_postgres.js";
@@ -109,6 +110,53 @@ export function auditStoreFromDsn(dsn) {
 		table: _param(d.query, "table", "audit_log"),
 		wal: d.query.get("wal") !== "false",
 	});
+}
+
+/**
+ * Upgrade a table of `stream` created before tenant_id: add the column if
+ * the table lacks it, fill it from each row's payload in batches that each
+ * commit, until a pass fills nothing, then build its index. `dsn` takes the
+ * forms of FASTEN_API_DSN; `table` names the table, or when absent the
+ * DSN's ?table= does, else api_log or syslog. It runs on a connection of its
+ * own, never a store's, so a store's inserts are not held behind it; a
+ * missing table or SQLite file rejects and nothing is created. Until it has
+ * built the index, a store rejects a tenant-scoped query or count of the
+ * table, since rows not yet filled would be missed. Upgrade every writer of
+ * the table first. It resolves once done; running it again is safe.
+ *
+ * On PostgreSQL the index is built with CREATE INDEX CONCURRENTLY, and
+ * upgrades of one table wait for each other up to 60 s on a session lock,
+ * so use a direct connection rather than a pooler in transaction mode. The
+ * first run, which adds the column and builds the index, needs the table's
+ * owner; a run with both present needs SELECT and UPDATE. On SQLite the
+ * index build holds off writers in every process while it runs.
+ * @param {{ dsn: string, table?: string, stream: "api" | "sys" }} opts
+ * @returns {Promise<{ filled: number, skipped: number, indexBuilt: boolean }>}
+ */
+export async function upgradeTenantColumn({ dsn, table, stream }) {
+	if (stream !== "api" && stream !== "sys") {
+		throw new Error(
+			`fasten: stream must be "api" or "sys", not ${JSON.stringify(stream)}`,
+		);
+	}
+	const def = stream === "api" ? "api_log" : "syslog";
+	const d = _checked(dsn, "stream");
+	if (d.scheme === "postgres" || d.scheme === "postgresql") {
+		const { conn, table: named } = _postgres(dsn, def);
+		return upgradeTable("postgres", conn, table || named, stream);
+	}
+	const path = _sqlitePath(d);
+	if (!path) {
+		throw new Error(
+			"fasten: the stream DSN has no path. Use sqlite:///./streams.db",
+		);
+	}
+	return upgradeTable(
+		"sqlite",
+		path,
+		table || _param(d.query, "table", def),
+		stream,
+	);
 }
 
 /**

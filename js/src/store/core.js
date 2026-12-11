@@ -634,20 +634,24 @@ export class CoreStreamStore extends CoreHandle {
 		const cutoff = cutoffTS("stream", before);
 		return this._use((h, n) => call(n.streamPurge, h, cutoff));
 	}
+}
 
-	/**
-	 * Upgrade a table created before tenant_id: add the column if the table
-	 * lacks it, fill it from each row's payload in batches that each commit,
-	 * until a pass fills nothing, then build its index (on PostgreSQL
-	 * concurrently). Until it has run, rows stored before the column existed
-	 * match no tenant scope. Upgrade every writer of the table first. It
-	 * resolves once done; running it again, or alongside another upgrade, is
-	 * safe.
-	 * @returns {Promise<{ filled: number, skipped: number, indexBuilt: boolean }>}
-	 */
-	async upgradeTenantColumn() {
-		const text = await this._use((h, n) => call(n.streamUpgrade, h));
-		const { filled, skipped, index_built } = JSON.parse(text);
-		return { filled, skipped, indexBuilt: index_built };
-	}
+/**
+ * fasten-core's tenant upgrade of `table`, on a connection of its own.
+ * @param {"sqlite" | "postgres"} backend
+ * @param {string} connstr
+ * @param {string} table
+ * @param {"api" | "sys"} stream
+ * @returns {Promise<{ filled: number, skipped: number, indexBuilt: boolean }>}
+ */
+export async function upgradeTable(backend, connstr, table, stream) {
+	const text = await call(
+		native().streamUpgrade,
+		backend,
+		connstr,
+		table,
+		stream,
+	);
+	const { filled, skipped, index_built } = JSON.parse(text);
+	return { filled, skipped, indexBuilt: index_built };
 }

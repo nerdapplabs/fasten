@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, statSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Engine, apiLogger, currentRequestID, isSentinel, mintSentinel, withRequestID } from '../src/index.js';
+import { Engine, apiLogger, currentRequestID, isSentinel, mintSentinel, upgradeTenantColumn, withRequestID } from '../src/index.js';
 import { SqliteStreamStore } from '../src/store/stream_sqlite.js';
 import { MAX_PENDING, REPORT_EVERY_MS, Ring, Stream } from '../src/streams.js';
 import { MemoryStreamStore, captureLines } from './reader_fixtures.mjs';
@@ -675,17 +675,39 @@ describe('SqliteStreamStore', () => {
         await s.close();
     });
 
+    const OLD_API = `CREATE TABLE api_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT, timestamp TEXT,
+        level TEXT, service_id TEXT, event TEXT, method TEXT, path TEXT, status INTEGER, payload TEXT NOT NULL);`;
+
     test('upgradeTenantColumn fills tenant_id on a table created before it', async () => {
         dir = mkdtempSync(join(tmpdir(), 'fasten-stream-'));
         const path = join(dir, 'old.db');
-        sqliteExec(path, `CREATE TABLE api_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT, timestamp TEXT,
-            level TEXT, service_id TEXT, event TEXT, method TEXT, path TEXT, status INTEGER, payload TEXT NOT NULL);
-            INSERT INTO api_log (payload) VALUES ('{"tenant_id": "t1"}');`);
+        sqliteExec(path, `${OLD_API} INSERT INTO api_log (payload) VALUES ('{"tenant_id": "t1"}');`);
         const s = new SqliteStreamStore(path, { stream: 'api', table: 'api_log' });
-        assert.equal(await s.countMatching({ tenantId: 't1' }), 0);
-        assert.deepEqual(await s.upgradeTenantColumn(), { filled: 1, skipped: 0, indexBuilt: true });
+        await assert.rejects(s.countMatching({ tenantId: 't1' }), /run the tenant upgrade/);
+        assert.deepEqual(await upgradeTenantColumn({ dsn: `sqlite:///${path}`, stream: 'api' }), { filled: 1, skipped: 0, indexBuilt: true });
         assert.equal(await s.countMatching({ tenantId: 't1' }), 1);
-        assert.deepEqual(await s.upgradeTenantColumn(), { filled: 0, skipped: 0, indexBuilt: false });
+        assert.deepEqual(await upgradeTenantColumn({ dsn: path, table: 'api_log', stream: 'api' }), { filled: 0, skipped: 0, indexBuilt: false });
+        await assert.rejects(upgradeTenantColumn({ dsn: path, stream: 'sys' }), /table syslog does not exist/);
+        await s.close();
+    });
+
+    test('an insert while upgradeTenantColumn runs is not held for it', async () => {
+        dir = mkdtempSync(join(tmpdir(), 'fasten-stream-'));
+        const path = join(dir, 'big.db');
+        sqliteExec(path, `PRAGMA journal_mode=WAL; ${OLD_API}
+            WITH RECURSIVE g(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM g WHERE n < 1000000)
+            INSERT INTO api_log (payload) SELECT '{"tenant_id": "t' || (n % 3) || '"}' FROM g;`);
+        const s = new SqliteStreamStore(path, { stream: 'api', table: 'api_log' });
+        await s.count();
+        let done = false;
+        const upgrade = upgradeTenantColumn({ dsn: path, stream: 'api' }).then((r) => { done = true; return r; });
+        await new Promise((r) => setTimeout(r, 50));
+        const started = Date.now();
+        await s.insert({ request_id: 'during', tenant_id: 't1' });
+        const took = Date.now() - started;
+        assert.equal(done, false, `the upgrade ended before the insert returned, after ${took} ms`);
+        assert.ok(took < 2000, `the insert waited ${took} ms`);
+        assert.equal((await upgrade).filled, 1000000);
         await s.close();
     });
 

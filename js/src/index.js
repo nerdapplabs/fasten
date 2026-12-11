@@ -40,7 +40,11 @@ import {
 	unredactableMarker,
 } from "./core.js";
 import { CoreError } from "./native.js";
-import { auditStoreFromDsn, streamStoreFromDsn } from "./store/dsn.js";
+import {
+	auditStoreFromDsn,
+	streamStoreFromDsn,
+	upgradeTenantColumn,
+} from "./store/dsn.js";
 import { isSentinel, mintSentinel, Stream } from "./streams.js";
 
 // --- Correlation context --------------------------------------------------
@@ -62,7 +66,7 @@ export function withRequestID(requestId, fn) {
 	return als.run({ requestId }, fn);
 }
 
-export { isSentinel, mintSentinel };
+export { isSentinel, mintSentinel, upgradeTenantColumn };
 
 // A request id from outside (an HTTP header) is used only when it is 1 to
 // 128 letters, digits, ".", "_" and "-", and does not look like a sentinel

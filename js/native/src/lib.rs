@@ -107,7 +107,14 @@ extern "C" {
         err: Out,
     ) -> Code;
     fn fasten_stream_purge(store: *mut c_void, before: *const c_char, deleted: *mut u64, err: Out) -> Code;
-    fn fasten_stream_upgrade(store: *mut c_void, out: Out, err: Out) -> Code;
+    fn fasten_stream_upgrade(
+        backend: *const c_char,
+        connstr: *const c_char,
+        table: *const c_char,
+        stream: *const c_char,
+        out: Out,
+        err: Out,
+    ) -> Code;
 }
 
 /// `FASTEN_ERR_NULL_ARG`, for an argument that cannot cross: a string with a
@@ -741,9 +748,11 @@ pub fn stream_search(h: BigInt, q: String, since: String, until: Option<String>,
 }
 
 #[napi]
-pub fn stream_upgrade(h: BigInt) -> Job {
-    let h = Lease::take(&h);
-    job(move || text(|o, e| unsafe { fasten_stream_upgrade(h.raw(), o, e) }))
+pub fn stream_upgrade(backend: String, connstr: String, table: String, stream: String) -> Job {
+    job(move || {
+        let (b, c, t, s) = (cs(&backend)?, cs(&connstr)?, cs(&table)?, cs(&stream)?);
+        text(|o, e| unsafe { fasten_stream_upgrade(b.as_ptr(), c.as_ptr(), t.as_ptr(), s.as_ptr(), o, e) })
+    })
 }
 
 #[napi]

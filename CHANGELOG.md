@@ -324,13 +324,14 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   its `truncated`, and the `/audit/doctor` store `rows` are null. The
   scoped `/audit` `next_after` pages on past a page that holds none of the
   caller's rows.
-- **Breaking:** JS: api and sys rows stored before a table had
-  `tenant_id` match no tenant scope until `upgradeTenantColumn()` runs on
-  its `SqliteStreamStore` or `PostgresStreamStore`. Opening the table adds
-  the column, empty. To upgrade: first upgrade every writer of the table,
-  then call `upgradeTenantColumn()` once; it fills the column from each
-  payload, builds the index and resolves to `{ filled, skipped,
-  indexBuilt }`. Running it again is safe.
+- **Breaking:** JS: opening a table created before `tenant_id` for
+  writing adds the column, empty, and a tenant-scoped query or count of
+  the table rejects ("run the tenant upgrade") until
+  `upgradeTenantColumn({ dsn, table, stream })` has run on it. To upgrade:
+  first upgrade every writer of the table, then call it once; on a
+  connection of its own it fills the column from each payload, builds the
+  index and resolves to `{ filled, skipped, indexBuilt }`, `skipped` being
+  the rows left without a tenant. Running it again is safe.
 
 ### Changed: Go redaction, catalog and queue run in fasten-core
 

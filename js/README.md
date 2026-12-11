@@ -494,10 +494,17 @@ app.use(apiLogger({ skip: ['/healthz'] }));   // Express; see below for node:htt
   `'sys'`, which decides the columns. `SqliteStreamStore` from `fasten-sdk/store/stream_sqlite`
   is the same on SQLite (WAL, file created 0600).
 - A table created before `tenant_id` gains the column, empty, when a store
-  opens it. Once every writer of the table runs this version, call
-  `await store.upgradeTenantColumn()` once: it fills the column from each
-  row's payload and builds its index, and until then older rows match no
-  tenant scope. Running it again is safe.
+  opens it for writing. Until the table is upgraded, a tenant-scoped read
+  of it rejects ("run the tenant upgrade") rather than miss older rows.
+  Once every writer of the table runs this version, call
+  `await upgradeTenantColumn({ dsn, table, stream })` from `fasten-sdk`
+  once (`table` absent takes the DSN's `?table=`, else `api_log` or
+  `syslog`): on a connection of its own, so a store's inserts are not held
+  behind it, it fills the column from each row's payload and builds its
+  index, and stores already open serve tenant reads once it is done.
+  Running it again is safe. On PostgreSQL its first run needs the table's
+  owner (a re-run needs SELECT and UPDATE) and a direct connection, not a
+  pooler in transaction mode.
 - `PostgresStreamStore` and `PostgresStore` take a connection string (a pg
   `Pool` is refused) and `poolSize` (at most 64). No store opens its
   database until `init()` or its first call, which creates the table;

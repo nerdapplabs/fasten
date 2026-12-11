@@ -314,6 +314,27 @@ export type SentinelKind = "boot" | "sched" | "bg" | "lib" | "orphan";
 export function mintSentinel(kind: SentinelKind, serviceId?: string): string;
 export function isSentinel(requestId: unknown): boolean;
 
+/**
+ * Upgrade a table of `stream` created before tenant_id: add the column if
+ * the table lacks it, fill it from each row's payload in batches that each
+ * commit, until a pass fills nothing, then build its index. `dsn` takes the
+ * forms of FASTEN_API_DSN; `table` names the table, or when absent the
+ * DSN's ?table= does, else api_log or syslog. It runs on a connection of
+ * its own, never a store's; a missing table or SQLite file rejects and
+ * nothing is created. Until it has built the index, a store rejects a
+ * tenant-scoped query or count of the table. Upgrade every writer of the
+ * table first. Resolves with the rows filled, the rows skipped (left
+ * without a tenant) and whether it built the index. Running it again is
+ * safe. On PostgreSQL the first run needs the table's owner (a re-run
+ * needs SELECT and UPDATE) and a direct connection, not a pooler in
+ * transaction mode.
+ */
+export function upgradeTenantColumn(opts: {
+	dsn: string;
+	table?: string;
+	stream: "api" | "sys";
+}): Promise<{ filled: number; skipped: number; indexBuilt: boolean }>;
+
 export class Engine {
 	init(opts?: InitOptions): void;
 	emit(input: EmitInput): Row | Promise<Row>;

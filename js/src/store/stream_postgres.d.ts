@@ -45,21 +45,6 @@ export class PostgresStreamStore implements StreamStore {
 	/** before is a Date or a timestamp in any offset, canonicalised. */
 	purge(opts: { before: Date | string }): Promise<number>;
 	/**
-	 * Upgrade a table created before tenant_id: add the column if the table
-	 * lacks it, fill it from each row's payload in batches that each commit,
-	 * until a pass fills nothing, then build its index (on PostgreSQL
-	 * concurrently). Until it has run, rows stored before the column existed
-	 * match no tenant scope. Upgrade every writer of the table first.
-	 * Resolves once done with the rows filled, the rows left without one
-	 * whose payload mentions tenant_id but gives no string for it, and
-	 * whether it built the index. Running it again is safe.
-	 */
-	upgradeTenantColumn(): Promise<{
-		filled: number;
-		skipped: number;
-		indexBuilt: boolean;
-	}>;
-	/**
 	 * Store the rows already queued, then close once the calls running
 	 * return; a later insert or call rejects.
 	 */
