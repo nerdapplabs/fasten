@@ -234,6 +234,8 @@ export interface StreamFilter {
 	method?: string | null;
 	path?: string | null;
 	status?: number | string | null;
+	/** The row's tenant_id; a stream store matches it on its own column. */
+	tenantId?: string | null;
 	since?: string | null;
 	until?: string | null;
 }

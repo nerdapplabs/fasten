@@ -600,7 +600,7 @@ describe('SqliteStreamStore', () => {
         await assert.rejects(s.countMatching({ method: 'GET' }), /syslog has no method column/);
         await s.close();
         assert.deepEqual(sqliteExec(path, "SELECT name FROM pragma_table_info('syslog')").map((r) => r.name),
-            ['seq', 'request_id', 'timestamp', 'level', 'service_id', 'event', 'payload']);
+            ['seq', 'request_id', 'timestamp', 'level', 'service_id', 'event', 'tenant_id', 'payload']);
     });
 
     test('creates the file owner-only', async () => {

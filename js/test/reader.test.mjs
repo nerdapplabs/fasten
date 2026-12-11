@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { Engine, register } from '../src/index.js';
 import { reader, requireBearer } from '../src/reader.js';
 import { MemoryAuditStore, MemoryStreamStore, captureLines, serve } from './reader_fixtures.mjs';
+import { SqliteStreamStore } from '../src/store/stream_sqlite.js';
 
 delete process.env.FASTEN_SEARCH_ENABLED;
 delete process.env.FASTEN_PERSIST_STREAMS;
@@ -733,11 +734,12 @@ describe('the reader applies the tenant scope to every row it returns', () => {
             const all = await get('/correlate?request_id=req-a');
             assert.deepEqual(all.body.totals, { audit: 2, api: 1, sys: 1 });
             assert.deepEqual(all.body.truncated, { audit: false, api: false, sys: false });
-            // Two sys rows carry req-a, the newest without a tenant: with a
-            // limit of 1 the caller's own row is not fetched.
+            // Two sys rows carry req-a, the newest without a tenant: the
+            // tenant filter runs before the limit, so a limit of 1 fetches
+            // the caller's own row.
             const one = await get('/correlate?request_id=req-a&limit=1');
-            assert.equal(one.body.counts.sys, 0);
-            assert.equal(one.body.totals.sys, 0);
+            assert.equal(one.body.counts.sys, 1);
+            assert.equal(one.body.totals.sys, 1);
             assert.equal(one.body.truncated.sys, false);
             assert.equal(one.body.truncated.audit, true);
             // The stream fields are the same for a request id with rows
@@ -895,3 +897,29 @@ describe('reader options', () => {
 });
 
 after(() => {});
+
+describe('a scoped stream read filters on the tenant_id column', () => {
+    test('before its limit, with totals of the caller\'s rows', async () => {
+        const { engine } = await setup();
+        const sys = new SqliteStreamStore(':memory:', { table: 'syslog', stream: 'sys' });
+        const api = new SqliteStreamStore(':memory:', { table: 'api_log', stream: 'api' });
+        await sys.insert({ event: 'mine', request_id: 'req-a', tenant_id: 'tenant-a', timestamp: ts(1) });
+        await api.insert({ method: 'GET', path: '/a', request_id: 'req-a', tenant_id: 'tenant-a', timestamp: ts(1) });
+        for (let i = 0; i < 3; i++) {
+            await sys.insert({ event: 'other', request_id: 'req-a', tenant_id: 'tenant-b', timestamp: ts(2) });
+            await api.insert({ method: 'GET', path: '/b', request_id: 'req-a', tenant_id: 'tenant-b', timestamp: ts(2) });
+        }
+        const scoped = reader({ auth: 'none', engine, streams: { sys, api }, tenantScope: () => 'tenant-a' });
+        await serve(scoped, async (get) => {
+            for (const path of ['/sys?limit=1', '/api?limit=1']) {
+                assert.deepEqual((await get(path)).body.rows.map((r) => r.tenant_id), ['tenant-a'], path);
+            }
+            const c = await get('/correlate?request_id=req-a&limit=1');
+            assert.deepEqual([c.body.totals.api, c.body.totals.sys], [1, 1]);
+            assert.deepEqual(c.body.api.map((r) => r.tenant_id), ['tenant-a']);
+            assert.deepEqual(c.body.sys.map((r) => r.tenant_id), ['tenant-a']);
+        });
+        await sys.close();
+        await api.close();
+    });
+});

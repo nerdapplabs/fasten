@@ -45,6 +45,7 @@ export const FILTER_COLUMNS = Object.freeze({
 	event: "event",
 	method: "method",
 	path: "path",
+	tenantId: "tenant_id",
 });
 
 /** `row` as payload text: JSON, with a BigInt as its digits. */

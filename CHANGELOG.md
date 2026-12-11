@@ -262,6 +262,11 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `stream`, `'api'` or `'sys'`, in their options. A sys table has no
   `method`, `path` or `status` columns, and a sys store query or count
   filtering on one rejects.
+- JS: a reader with a tenant scope filters api and sys reads on the
+  `tenant_id` column before the limit, so another tenant's newer rows do
+  not crowd out the caller's, and `/correlate` totals count the caller's
+  rows. `StreamFilter` has `tenantId`, which a stream store of your own
+  must match.
 
 ### Changed: Go redaction, catalog and queue run in fasten-core
 

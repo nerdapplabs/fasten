@@ -430,6 +430,7 @@ export function reader(opts = {}) {
 				requestId: q.get("request_id"),
 				serviceId: q.get("service_id"),
 				event: q.get("event"),
+				tenantId: tenant,
 				since,
 				until,
 			});
@@ -470,6 +471,7 @@ export function reader(opts = {}) {
 				path: q.get("path"),
 				requestId: q.get("request_id"),
 				status: status === null || status === "" ? null : Number(status),
+				tenantId: tenant,
 				since: _windowTS("since", q.get("since")),
 				until: _windowTS("until", q.get("until")),
 			});
@@ -575,19 +577,15 @@ export function reader(opts = {}) {
 					truncated[name] = false;
 					continue;
 				}
-				const fetched = await streams[name].query({ limit, requestId: rid });
-				const rows = scope(fetched, tenant);
+				const filter = { requestId: rid, tenantId: tenant };
+				const rows = scope(
+					await streams[name].query({ limit, ...filter }),
+					tenant,
+				);
 				out[name] = rows;
 				counts[name] = rows.length;
-				if (tenant === null) {
-					totals[name] = await streams[name].countMatching({ requestId: rid });
-					truncated[name] = counts[name] < totals[name];
-				} else {
-					// Stream counts cannot take a tenant, so a scoped caller's
-					// totals count its own rows, as Python and Go do.
-					totals[name] = rows.length;
-					truncated[name] = false;
-				}
+				totals[name] = await streams[name].countMatching(filter);
+				truncated[name] = counts[name] < totals[name];
 			}
 			const { api, sys } = out;
 			return {
@@ -852,8 +850,10 @@ export function reader(opts = {}) {
 	}
 }
 
-// sys and api rows carry tenant_id in the payload, not a column, so they
-// are filtered here. A row without one is left out of a scoped read.
+// A search has no tenant filter, so its sys and api rows are scoped here; a
+// query filters on the tenant_id column before its limit, and this only
+// guards a store of the app's own that ignores the filter. A row without a
+// tenant_id is left out of a scoped read.
 function scope(rows, tenant) {
 	if (tenant === null) return rows;
 	return rows.filter((r) => r?.tenant_id === tenant);
