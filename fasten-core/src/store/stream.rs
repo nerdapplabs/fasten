@@ -251,6 +251,13 @@ pub trait StreamStore: Send + Sync {
     /// canonical form. Rows without a timestamp are kept.
     fn purge(&self, before: &str) -> Result<u64, Error>;
 
+    /// Give a table created before `tenant_id` the column, fill it from
+    /// each row's payload, and build its index; see [`TenantUpgrade`]. It
+    /// blocks until done and may be run again at any time, alongside
+    /// writers, readers and another upgrade. A store opened read-only
+    /// refuses it.
+    fn upgrade_tenant_column(&self) -> Result<TenantUpgrade, Error>;
+
     /// [`StreamStore::payloads`], decoded.
     fn query(&self, filter: &StreamFilter, limit: u32) -> Result<Vec<StreamRow>, Error> {
         decode(&self.payloads(filter, limit)?)
@@ -260,6 +267,87 @@ pub trait StreamStore: Send + Sync {
     fn search(&self, q: &str, since: &str, until: Option<&str>, limit: u32) -> Result<Vec<StreamRow>, Error> {
         decode(&self.search_payloads(q, since, until, limit)?)
     }
+}
+
+/// What [`StreamStore::upgrade_tenant_column`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct TenantUpgrade {
+    /// Rows whose `tenant_id` it filled from their payload.
+    pub filled: u64,
+    /// Rows left without one whose payload mentions `tenant_id` but gives
+    /// no string for it: a payload that is not JSON, a value that is not a
+    /// string, or on `PostgreSQL` one holding a NUL.
+    pub skipped: u64,
+    /// Whether it built the `tenant_id` index.
+    pub index_built: bool,
+}
+
+/// One table, as a tenant fill reads and writes it.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) trait TenantFill {
+    fn last_seq(&mut self) -> Result<Option<i64>, Error>;
+    /// The highest `seq` of the next [`FILL_BATCH`] rows after `after`.
+    fn window_end(&mut self, after: i64) -> Result<Option<i64>, Error>;
+    /// `(seq, payload)` of each row in `(after, end]` without a
+    /// `tenant_id` whose payload mentions one.
+    fn unfilled(&mut self, after: i64, end: i64) -> Result<Vec<(i64, String)>, Error>;
+    /// Set each row's `tenant_id` that is still NULL; how many it set.
+    fn set(&mut self, seqs: &[i64], tenants: &[String]) -> Result<u64, Error>;
+}
+
+/// Rows a fill batch spans, by `seq`.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) const FILL_BATCH: i64 = 1000;
+
+/// Passes over the table a fill makes before it gives up on rows that keep
+/// arriving without a `tenant_id`.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+const FILL_PASSES: usize = 5;
+
+/// Fill `tenant_id` from each payload, as an insert lifts it (a string
+/// that `keep` accepts), pass after pass until one fills nothing, so rows
+/// an older writer stored meanwhile are filled too. The filled and skipped
+/// counts.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn fill_tenants(t: &mut impl TenantFill, table: &str, keep: impl Fn(&str) -> bool) -> Result<(u64, u64), Error> {
+    let mut filled = 0;
+    for _ in 0..FILL_PASSES {
+        let (n, skipped) = fill_pass(t, &keep)?;
+        filled += n;
+        if n == 0 {
+            return Ok((filled, skipped));
+        }
+    }
+    Err(Error::Store(format!(
+        "{table}: rows without tenant_id kept arriving over {FILL_PASSES} passes ({filled} filled): an older \
+         fasten still writes to it; upgrade every writer, then run the upgrade again"
+    )))
+}
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+fn fill_pass(t: &mut impl TenantFill, keep: &impl Fn(&str) -> bool) -> Result<(u64, u64), Error> {
+    let Some(last) = t.last_seq()? else { return Ok((0, 0)) };
+    let (mut filled, mut skipped) = (0, 0);
+    let mut after = i64::MIN;
+    while after < last {
+        let Some(end) = t.window_end(after)? else { break };
+        let end = end.min(last);
+        let (mut seqs, mut tenants) = (Vec::new(), Vec::new());
+        for (seq, payload) in t.unfilled(after, end)? {
+            match parse_payload(&payload).ok().and_then(|r| lifted_text(&r, "tenant_id")).filter(|v| keep(v)) {
+                Some(v) => {
+                    seqs.push(seq);
+                    tenants.push(v);
+                }
+                None => skipped += 1,
+            }
+        }
+        if !seqs.is_empty() {
+            filled += t.set(&seqs, &tenants)?;
+        }
+        after = end;
+    }
+    Ok((filled, skipped))
 }
 
 fn decode(texts: &[String]) -> Result<Vec<StreamRow>, Error> {
@@ -347,6 +435,9 @@ pub(crate) fn present(stream: Stream, has: impl Fn(&str) -> bool) -> Vec<&'stati
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) fn check_filter(lifted: &[&str], table: &str, filter: &StreamFilter) -> Result<(), Error> {
     match filter.columns().into_iter().find(|c| !lifted.contains(c)) {
+        Some("tenant_id") => Err(Error::BadFilter(format!(
+            "{table} has no tenant_id column to filter on until its tenant upgrade runs"
+        ))),
         Some(c) => Err(Error::BadFilter(format!("{table} has no {c} column to filter on"))),
         None => Ok(()),
     }

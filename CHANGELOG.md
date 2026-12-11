@@ -1438,15 +1438,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   so a writer role needs only SELECT and INSERT on it and USAGE on its
   `seq` sequence. Opening for writing a table that still needs DDL, with a
   role that may not run it, fails with an error naming the table and the
-  columns and indexes it lacks. To upgrade such a table its owner opens it
-  once for writing, or runs `ALTER TABLE <table> ADD COLUMN tenant_id TEXT`
-  and builds each index the error names with `CREATE INDEX CONCURRENTLY`,
-  as `CREATE INDEX CONCURRENTLY idx_<table>_tnt ON <table>(tenant_id)`.
-  The fill is left to the store: an `UPDATE` that casts payloads to
-  `jsonb` stops at the first one that is not JSON or holds `\u0000`, which
-  the store skips. Until a fill has finished, which marks the column with
-  the comment `fasten: filled from each payload`, each writable open by a
-  role that owns the table resumes it; another role leaves it.
+  columns and indexes it lacks; its owner opens it once for writing, or
+  runs `fasten_stream_upgrade`.
 - Rust: `PostgresStreamStore` runs on fasten-core's store and holds up to
   4 connections. Its errors read as fasten-core's: a database error as
   `stream store: postgres: db error: <message>`, a failed reconnect as
@@ -1454,20 +1447,23 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   that loses its connection fails rather than running again, so its count
   is never a second run's.
 - fasten-core: api and sys tables have an indexed `tenant_id` column,
-  filled from the row, and stream filters take `tenant_id`. A store opening
-  an existing table for writing commits the new column on its own, then
-  fills it from each row's payload in batches of 1000 rows that each
-  commit, so the table stays readable and writable throughout. On
-  PostgreSQL the fill runs after the open returns, on a connection of its
-  own, and a tenant-scoped read finds older rows as the fill reaches them;
-  on SQLite the open returns once the fill is done and the `tenant_id`
-  index is built. A fill that stops early resumes on a later writable
-  open, and a finished one is not run again. A row an older fasten writes
-  to the table afterwards has `tenant_id` NULL and no tenant-scoped read
-  finds it, so upgrade every writer of a table together. On PostgreSQL,
-  opening an existing table builds no `tenant_id` index, which would hold
-  off every writer while it ran; build it with
-  `CREATE INDEX CONCURRENTLY idx_<table>_tnt ON <table>(tenant_id)`.
+  filled from the row, and stream filters take `tenant_id`. Opening an
+  existing table for writing adds the column, empty, and nothing else: no
+  fill and no `tenant_id` index. On PostgreSQL adding it waits at most 2 s
+  for a lock a long query or transaction holds on the table; past that the
+  open fails, saying so, and opening again once the lock is gone succeeds.
+- **Breaking:** fasten-core: rows stored before a table had `tenant_id`
+  match no tenant-scoped read until `fasten_stream_upgrade` runs on it. To
+  upgrade a table: first upgrade every writer of it, so none stores rows
+  without the column; then run `fasten_stream_upgrade`, which fills each
+  row's `tenant_id` from its payload in batches of 1000 rows that each
+  commit, so the table stays readable and writable, and then builds the
+  `tenant_id` index (on PostgreSQL with `CREATE INDEX CONCURRENTLY`). It
+  blocks until done, skips payloads that are not JSON or give no string
+  `tenant_id`, and returns what it filled, skipped and built. Running it
+  again is safe, and so is running it from two places at once. On
+  PostgreSQL it needs SELECT and UPDATE on the table, and the table's owner
+  when the column or index is missing.
 
 ### Added: an option to redact card numbers sent as numbers
 

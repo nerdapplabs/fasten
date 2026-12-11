@@ -299,6 +299,26 @@ pub unsafe extern "C" fn fasten_stream_purge(
     finish(r, |n| *out_deleted = n, out_err)
 }
 
+/// Give a table created before `tenant_id` the column, fill it from each
+/// row's payload and build its index, and set `out_summary_json` to
+/// `{"filled": n, "skipped": n, "index_built": bool}`. Blocks until done;
+/// safe to run again, and alongside writers, readers and another upgrade.
+#[no_mangle]
+pub unsafe extern "C" fn fasten_stream_upgrade(
+    handle: *mut FastenStreamHandle,
+    out_summary_json: *mut *mut c_char,
+    out_err: *mut *mut c_char,
+) -> FastenErrorCode {
+    let r = guarded(|| {
+        let h = enter(handle)?;
+        if out_summary_json.is_null() {
+            return Err(Error::NullArg);
+        }
+        Ok(serde_json::to_string(&h.store.upgrade_tenant_column()?)?)
+    });
+    finish(r, |json| set_error(out_summary_json, &json), out_err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::payload_array;

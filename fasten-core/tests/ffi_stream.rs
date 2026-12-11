@@ -28,6 +28,7 @@ extern "C" {
     fn fasten_stream_search(store: *mut FastenStreamStore, q: *const c_char, since: *const c_char, until: *const c_char, limit: u32, out_rows_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_stream_search_json(store: *mut FastenStreamStore, search_json: *const c_char, out_rows_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_stream_purge(store: *mut FastenStreamStore, before: *const c_char, out_deleted: *mut u64, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_stream_upgrade(store: *mut FastenStreamStore, out_summary_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_store_free_str(s: *mut c_char);
 }
 
@@ -124,6 +125,12 @@ impl Store {
     fn search_json(&self, search: &str) -> Result<Vec<Value>, (FastenErrorCode, String)> {
         let (mut out, mut err) = (null_mut(), null_mut());
         let rc = unsafe { fasten_stream_search_json(self.0, cs(search).as_ptr(), &mut out, &mut err) };
+        if rc == FastenErrorCode::Ok { Ok(serde_json::from_str(&take(out)).unwrap()) } else { Err((rc, take(err))) }
+    }
+
+    fn upgrade(&self) -> Result<Value, (FastenErrorCode, String)> {
+        let (mut out, mut err) = (null_mut(), null_mut());
+        let rc = unsafe { fasten_stream_upgrade(self.0, &mut out, &mut err) };
         if rc == FastenErrorCode::Ok { Ok(serde_json::from_str(&take(out)).unwrap()) } else { Err((rc, take(err))) }
     }
 
@@ -573,5 +580,32 @@ fn readonly_open_reads_refuses_writes_and_creates_nothing() {
         let mut c = fasten_core::store::postgres::connect_client(&dsn).unwrap();
         let n: i64 = c.query_one("SELECT COUNT(*) FROM pg_namespace WHERE nspname = $1", &[&schema]).unwrap().get(0);
         assert_eq!(n, 0, "no schema created");
+    }
+}
+
+/// The upgrade fills `tenant_id` on a table created without it and says
+/// what it did; a read-only store refuses it.
+#[test]
+fn upgrade_fills_tenant_id_and_reports_it() {
+    for (backend, connstr) in backends() {
+        let table = uniq("upgrade_api");
+        exec(
+            backend,
+            &connstr,
+            &format!(
+                "CREATE TABLE {table} (seq INTEGER PRIMARY KEY, request_id TEXT, timestamp TEXT, level TEXT, service_id TEXT, \
+                 event TEXT, method TEXT, path TEXT, status INTEGER, payload TEXT NOT NULL)"
+            ),
+        );
+        exec(backend, &connstr, &format!("INSERT INTO {table} (seq, payload) VALUES (1, '{{\"tenant_id\": \"t1\"}}')"));
+        let s = open(backend, &connstr, &table, None).unwrap();
+        assert_eq!(s.count(Some(r#"{"tenant_id": "t1"}"#)).unwrap(), 0, "{backend}");
+        assert_eq!(s.upgrade().unwrap(), json!({"filled": 1, "skipped": 0, "index_built": true}), "{backend}");
+        assert_eq!(s.count(Some(r#"{"tenant_id": "t1"}"#)).unwrap(), 1, "{backend}");
+        let ro = open_readonly(backend, &connstr, &table).unwrap();
+        assert_eq!(ro.upgrade().unwrap_err().0, FastenErrorCode::ErrBackend, "{backend}");
+        let mut err = null_mut();
+        assert_eq!(unsafe { fasten_stream_upgrade(s.0, null_mut(), &mut err) }, FastenErrorCode::ErrNullArg, "{backend}");
+        take(err);
     }
 }

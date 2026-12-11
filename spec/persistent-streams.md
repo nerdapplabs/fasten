@@ -121,17 +121,44 @@ stream, which decides the table it creates.
 
 A stream leaves the columns it does not populate `NULL`. A `sys` table
 created with `method`, `path` and `status` still opens and takes rows; those
-columns stay `NULL`. A table created without `tenant_id` gains it when a
-store opens it for writing. The column commits on its own, and each
-earlier row's is then filled from its payload (its `tenant_id` when that
-is a string, else `NULL`) in batches of rows by `seq` that each commit, so
-the table stays readable and writable. On PostgreSQL the fill runs after
-the open returns, on a connection of its own, and only for a role that owns
-the table; when it finishes it sets the column's comment to
-`fasten: filled from each payload`, and a writable open fills a column
-without that comment. On SQLite the open fills while the table has no
-`tenant_id` index, then builds it.
-A read filter on a column the stream's table does not have is refused.
+columns stay `NULL`. A read filter on a column the stream's table does not
+have is refused.
+
+#### Upgrading a table created without `tenant_id`
+
+Opening such a table for writing adds the column, `NULL` in every existing
+row, and does nothing else: no fill, no `tenant_id` index. On PostgreSQL
+the `ADD COLUMN` waits at most 2 s for the table's lock (`lock_timeout`),
+so a long query or transaction on the table cannot queue every later
+query behind it; past that the open fails, naming the cause, and a later
+open adds it.
+
+Rows stored before the column existed match no tenant scope until the
+store's upgrade call (`fasten_stream_upgrade` in the C ABI) runs. The
+procedure is two steps: upgrade every writer of the table, so none stores
+rows without the column, then run the upgrade call once. The call:
+
+1. adds the column if it is missing, with the same 2 s lock wait, tried
+   up to 5 times;
+2. fills `tenant_id` where it is `NULL` from the row's payload, as an
+   insert lifts it (a string; on PostgreSQL without a NUL), in batches of
+   1000 rows by `seq` that each commit, so readers never wait and a writer
+   waits for one batch's row locks at most; a payload that is not JSON or
+   gives no string is skipped;
+3. repeats the fill until a pass over the table fills nothing, so rows an
+   older writer stored meanwhile are filled too, and fails after 5 passes
+   that still fill rows;
+4. builds `idx_<table>_tnt`: on PostgreSQL with
+   `CREATE INDEX CONCURRENTLY`, first dropping one a failed build left
+   invalid; on SQLite with `CREATE INDEX`, which holds off writers while it
+   runs.
+
+It blocks until done and returns the rows filled, the rows skipped, and
+whether it built the index. Running it again is safe. On PostgreSQL two
+upgrades of one table, under any of its names, run one after the other
+(an advisory lock on the table's OID, taken by polling). It needs SELECT
+and UPDATE on the table, and the table's owner when the column or index is
+missing; an error names the privilege it lacked.
 
 A tenant-scoped read (a reader with a tenant scope) filters on the
 `tenant_id` column, so the index serves it and the read's limit and count
@@ -146,10 +173,10 @@ An index MUST exist on every lifted column of the table: `request_id`,
 - `request_id` (correlation) and `timestamp` (windows and retention) are
   mandatory.
 - The others back structured discovery (§3).
-- All are created with `IF NOT EXISTS` at bootstrap. On PostgreSQL,
-  opening a table that already exists builds no `tenant_id` index: on a
-  large table CREATE INDEX would hold off every writer while it ran, so its
-  owner builds it with `CREATE INDEX CONCURRENTLY`.
+- All are created with `IF NOT EXISTS` at bootstrap. Opening a table that
+  already exists builds no `tenant_id` index: on a large table CREATE INDEX
+  would hold off every writer while it ran, so the upgrade call (§2.1)
+  builds it.
 - On PostgreSQL, a table that has every column and every index but that one
   is opened without DDL, so a writer role needs only SELECT and INSERT on
   it and USAGE on its `seq` sequence. Opening for writing a table that
