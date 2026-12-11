@@ -648,6 +648,27 @@ fn audit_json(r: &ChainRow, out: &mut Out) -> Value {
 /// query filters on the `tenant_id` column before its limit, and this only
 /// guards a [`crate::StreamStore`] of the app's own that ignores the
 /// filter. A row without a `tenant_id` is left out of a scoped read.
+/// A tenant id no row has, to find a stream store that ignores the tenant
+/// filter. Were a real tenant to have it, its totals would only stop at the
+/// limit.
+const NO_TENANT: &str = "fasten.no-such-tenant";
+
+/// How many rows matching `f` the caller may see. A store that counts a row
+/// for a tenant no row has ignores the tenant filter, so its counts span
+/// every tenant: the total is then the `kept` rows scoped here, which never
+/// tells the caller of another tenant's rows but does not show rows past
+/// the limit.
+fn scoped_total(stream: &StreamRef<'_>, f: &StreamFilter, kept: u64) -> Result<u64, Error> {
+    if f.tenant_id.is_none() {
+        return stream.count_matching(f);
+    }
+    let probe = StreamFilter { tenant_id: Some(NO_TENANT.into()), ..f.clone() };
+    if stream.count_matching(&probe)? > 0 {
+        return Ok(kept);
+    }
+    Ok(stream.count_matching(f)?.max(kept))
+}
+
 fn scope_rows(rows: Vec<StreamRow>, tenant: Option<&str>) -> Vec<StreamRow> {
     match tenant {
         None => rows,
@@ -1064,7 +1085,7 @@ fn route_correlate(ctx: &Ctx<'_>, p: &Params, tenant: Option<&str>, out: &mut Ou
         let rows = scope_rows(stream.query(&f, limit)?, tenant);
         let n = rows.len() as u64;
         counts.insert(name.into(), json!(n));
-        let total = stream.count_matching(&f)?;
+        let total = scoped_total(&stream, &f, n)?;
         totals.insert(name.into(), json!(total));
         truncated.insert(name.into(), json!(n < total));
         out_rows.insert(name.into(), rows_json(rows));

@@ -837,3 +837,78 @@ fn search_ignores_case_beyond_ascii() {
         assert_eq!(env.sys.search("Über", "", None, 0).unwrap().len(), 2, "{}", b.label());
     }
 }
+
+/// A stream store of the app's own that ignores `tenant_id`.
+struct LooseStream(Arc<dyn StreamStore>);
+
+fn untenanted(f: &StreamFilter) -> StreamFilter {
+    StreamFilter { tenant_id: None, ..f.clone() }
+}
+
+impl StreamStore for LooseStream {
+    fn insert(&self, row: &StreamRow) -> Result<(), Error> {
+        self.0.insert(row)
+    }
+    fn query(&self, f: &StreamFilter, limit: u32) -> Result<Vec<StreamRow>, Error> {
+        self.0.query(&untenanted(f), limit)
+    }
+    fn count_matching(&self, f: &StreamFilter) -> Result<u64, Error> {
+        self.0.count_matching(&untenanted(f))
+    }
+    fn search(&self, q: &str, since: &str, until: Option<&str>, limit: u32) -> Result<Vec<StreamRow>, Error> {
+        self.0.search(q, since, until, limit)
+    }
+    fn purge(&self, before: chrono::DateTime<chrono::Utc>) -> Result<u64, Error> {
+        self.0.purge(before)
+    }
+}
+
+/// `a` sys and api rows of t1, then `b` of t2, all with request id shared.
+fn log_shared(engine: &Engine, a: usize, b: usize) {
+    for (tenant, n) in [("t1", a), ("t2", b)] {
+        for _ in 0..n {
+            log_both(engine, "rid-shared", Some(tenant), "x");
+        }
+    }
+}
+
+/// (counts, totals) of api and sys for a scoped /correlate.
+fn correlate_counts(r: &Reader, limit: u32) -> [Value; 4] {
+    let c = get_ok(r, &format!("/correlate?request_id=rid-shared&limit={limit}"));
+    [c["counts"]["api"].clone(), c["counts"]["sys"].clone(), c["totals"]["api"].clone(), c["totals"]["sys"].clone()]
+}
+
+/// A store that ignores `tenant_id` counts every tenant's rows; the scoped
+/// /correlate totals are the caller's rows it returned, never that count.
+#[test]
+fn correlate_totals_from_a_store_that_ignores_the_tenant_do_not_leak() {
+    let b = &backends()[0];
+    let env = setup(b, None);
+    log_shared(env.engine, 2, 3);
+    env.flush();
+    let api: Arc<dyn StreamStore> = Arc::new(LooseStream(Arc::clone(&env.api)));
+    let sys: Arc<dyn StreamStore> = Arc::new(LooseStream(Arc::clone(&env.sys)));
+    let builder = || env.builder().api_store(Some(Arc::clone(&api))).syslog_store(Some(Arc::clone(&sys)));
+    let r = builder().tenant_scope(|_| Some("t1".into())).build().unwrap();
+    for (limit, kept) in [(1, 0), (4, 1), (10, 2)] {
+        assert_eq!(correlate_counts(&r, limit), [json!(kept), json!(kept), json!(kept), json!(kept)], "limit {limit}");
+    }
+    assert_eq!(correlate_counts(&builder().build().unwrap(), 1)[2], json!(5));
+}
+
+/// With no store, the ring applies the tenant filter, so the scoped totals
+/// count the caller's rows past the limit.
+#[test]
+fn ring_only_correlate_totals_count_the_callers_rows() {
+    let engine = leak(Engine::new());
+    engine.init(crate::Config { service_id: uniq("svc"), node_id: "n".into(), ..Default::default() }).unwrap();
+    log_shared(engine, 2, 3);
+    let r = Reader::builder().auth(Auth::None).engine(engine).tenant_scope(|_| Some("t1".into())).build().unwrap();
+    let c = get_ok(&r, "/correlate?request_id=rid-shared&limit=1");
+    assert_eq!(
+        [c["counts"]["api"].clone(), c["counts"]["sys"].clone(), c["totals"]["api"].clone(), c["totals"]["sys"].clone()],
+        [json!(1), json!(1), json!(2), json!(2)],
+        "{c}"
+    );
+    assert_eq!((c["truncated"]["api"].clone(), c["truncated"]["sys"].clone()), (json!(true), json!(true)));
+}
