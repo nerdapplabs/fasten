@@ -120,3 +120,28 @@ def test_a_new_sys_table_has_its_columns(tmp_path):
     cols = [r[1] for r in sqlite3.connect(path).execute("PRAGMA table_info(syslog)")]
     assert cols == ["seq", "request_id", "timestamp", "level", "service_id", "event",
                     "tenant_id", "payload"]
+
+
+def test_upgrade_tenant_column_upgrades_the_table_a_postgres_dsn_names():
+    """fasten.upgrade_tenant_column takes the table from the DSN's ?table=."""
+    dsn = os.getenv("FASTEN_TEST_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("FASTEN_TEST_POSTGRES_DSN not set")
+    import psycopg
+
+    import fasten
+    table = "upgrade_api_" + uuid.uuid4().hex[:10]
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(
+            f"CREATE TABLE {table} (seq BIGSERIAL PRIMARY KEY, request_id TEXT, timestamp TEXT,"
+            " level TEXT, service_id TEXT, event TEXT, method TEXT, path TEXT, status INTEGER,"
+            " payload TEXT NOT NULL)")
+        conn.execute(f"""INSERT INTO {table} (payload) VALUES ('{{"tenant_id": "t1"}}')""")
+    try:
+        named = f"{dsn}{'&' if '?' in dsn else '?'}table={table}"
+        assert fasten.upgrade_tenant_column(named, None, "api") == {
+            "filled": 1, "skipped": 0, "index_built": True}
+        assert fasten.upgrade_tenant_column(named, None, "api")["index_built"] is False
+    finally:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(f"DROP TABLE IF EXISTS {table}")

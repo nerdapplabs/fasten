@@ -90,3 +90,30 @@ func TestEnvSyslogDSN_PostgresDefaultTable(t *testing.T) {
 		t.Fatal("the Postgres sys store is still open after Close")
 	}
 }
+
+// UpgradeTenantColumn upgrades the Postgres table the DSN's ?table= names.
+func TestEnvDSN_PostgresUpgradeTenantColumn(t *testing.T) {
+	dsn := pgDSN(t)
+	db := pgDB(t)
+	table := uniqueTable("upgrade_api")
+	t.Cleanup(func() { dropTable(t, db, table) })
+	if _, err := db.Exec(`CREATE TABLE ` + table + ` (seq BIGSERIAL PRIMARY KEY, request_id TEXT, timestamp TEXT,
+		level TEXT, service_id TEXT, event TEXT, method TEXT, path TEXT, status INTEGER, payload TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO ` + table + ` (payload) VALUES ('{"tenant_id": "t1"}')`); err != nil {
+		t.Fatal(err)
+	}
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	got, err := UpgradeTenantColumn(dsn+sep+"table="+table, "", StreamAPI)
+	if want := (TenantUpgrade{Filled: 1, IndexBuilt: true}); err != nil || got != want {
+		t.Fatalf("UpgradeTenantColumn() = %+v, %v; want %+v", got, err, want)
+	}
+	again, err := UpgradeTenantColumn(dsn+sep+"table="+table, "", StreamAPI)
+	if err != nil || again != (TenantUpgrade{}) {
+		t.Fatalf("again: %+v, %v", again, err)
+	}
+}

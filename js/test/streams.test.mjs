@@ -691,7 +691,7 @@ describe('SqliteStreamStore', () => {
         await s.close();
     });
 
-    test('an insert while upgradeTenantColumn runs is not held for it', async () => {
+    test('an insert while upgradeTenantColumn fills waits for one batch at most', async () => {
         dir = mkdtempSync(join(tmpdir(), 'fasten-stream-'));
         const path = join(dir, 'big.db');
         sqliteExec(path, `PRAGMA journal_mode=WAL; ${OLD_API}
@@ -701,7 +701,12 @@ describe('SqliteStreamStore', () => {
         await s.count();
         let done = false;
         const upgrade = upgradeTenantColumn({ dsn: path, stream: 'api' }).then((r) => { done = true; return r; });
-        await new Promise((r) => setTimeout(r, 50));
+        // Until the fill has begun and is not yet over.
+        const filled = () => sqliteExec(path, 'SELECT COUNT(*) AS n FROM api_log WHERE tenant_id IS NOT NULL')[0].n;
+        for (let n = filled(); n === 0 || n >= 1000000; n = filled()) {
+            assert.equal(done, false, 'the upgrade ended before the fill was seen');
+            await new Promise((r) => setTimeout(r, 5));
+        }
         const started = Date.now();
         await s.insert({ request_id: 'during', tenant_id: 't1' });
         const took = Date.now() - started;

@@ -1356,3 +1356,21 @@ test('emit in queue mode survives backends terminated over and over, and loses n
     });
 });
 
+
+test('upgradeTenantColumn upgrades the table a Postgres DSN names', { skip }, async () => {
+    const { default: pg } = await import('pg');
+    const { upgradeTenantColumn } = await import('../src/index.js');
+    const admin = new pg.Pool({ connectionString: DSN });
+    const t = `upgrade_api_${randomUUID().replace(/-/g, '').slice(0, 10)}`;
+    try {
+        await admin.query(`CREATE TABLE ${t} (seq BIGSERIAL PRIMARY KEY, request_id TEXT, timestamp TEXT,
+            level TEXT, service_id TEXT, event TEXT, method TEXT, path TEXT, status INTEGER, payload TEXT NOT NULL)`);
+        await admin.query(`INSERT INTO ${t} (payload) VALUES ('{"tenant_id": "t1"}')`);
+        const named = `${DSN}${DSN.includes('?') ? '&' : '?'}table=${t}`;
+        assert.deepEqual(await upgradeTenantColumn({ dsn: named, stream: 'api' }), { filled: 1, skipped: 0, indexBuilt: true });
+        assert.equal((await upgradeTenantColumn({ dsn: named, stream: 'api' })).indexBuilt, false);
+    } finally {
+        await admin.query(`DROP TABLE IF EXISTS ${t}`);
+        await admin.end();
+    }
+});
