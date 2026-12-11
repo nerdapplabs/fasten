@@ -41,9 +41,13 @@ type auditQueue struct {
 	// sealed line is written: the id is gone and nothing more will be
 	// written.
 	done chan struct{}
-	// unstored is the last unstored_total the pump read; once done is
-	// closed it is the queue's final count.
+	// unstored is the rows the pump knows to be unstored: the larger of
+	// the last unstored_total it read and reported, the rows the events it
+	// took report dead-lettered or lost. Once done is closed it is the
+	// queue's final count.
 	unstored atomic.Int64
+	// reported is the pump's own count of those events.
+	reported int64
 
 	nexts atomic.Int64 // fasten_queue_next calls made
 	// replaced are the queues this one replaced, directly or through the
@@ -78,8 +82,8 @@ const (
 	pumpReportEvery = 10 * time.Second
 )
 
-// coreQueueNext and coreQueueFlush are fasten_queue_next and
-// fasten_queue_flush; tests replace them to make a call fail.
+// coreQueueNext, coreQueueFlush and coreQueueStats are fasten_queue_next,
+// fasten_queue_flush and fasten_queue_stats_json; tests replace them.
 var (
 	coreQueueNext = func(id, waitMs uint64) (string, error) {
 		return jsonOut(func(out, cerr **C.char) C.FastenErrorCode {
@@ -92,6 +96,11 @@ var (
 			return C.fasten_queue_flush(C.uint64_t(id), C.uint64_t(ms), &drained, cerr)
 		})
 		return drained != 0, err
+	}
+	coreQueueStats = func(id uint64) (string, error) {
+		return jsonOut(func(out, cerr **C.char) C.FastenErrorCode {
+			return C.fasten_queue_stats_json(C.uint64_t(id), out, cerr)
+		})
 	}
 )
 
@@ -350,7 +359,7 @@ func settleResult(err error) map[string]any {
 }
 
 // sysLine puts a queue event on the sys stream (spec drainer-conformance
-// §4), and marks the store degraded when core counts another row unstored.
+// §4), and marks the store degraded when another row is unstored.
 func (q *auditQueue) sysLine(line []byte) {
 	var fields map[string]any
 	if err := json.Unmarshal(line, &fields); err != nil {
@@ -363,7 +372,15 @@ func (q *auditQueue) sysLine(line []byte) {
 		delete(fields, k)
 	}
 	q.engine.sysLogTo(q.out, level, event, fields)
-	if n := q.unstoredTotal(); n > q.unstored.Load() {
+	// Core sends a dead-letter or lost-at-stop event before it counts the
+	// row, so unstored_total read here can lack it; the count covers the
+	// events a full outbox dropped.
+	n := q.unstoredTotal()
+	if event == "audit_drain_dead_letter" || event == "audit_drain_lost_at_stop" {
+		q.reported++
+		n = max(n, q.reported)
+	}
+	if n > q.unstored.Load() {
 		q.unstored.Store(n)
 		q.engine.markWriteLost(q.store, q.gen)
 	}
@@ -455,9 +472,7 @@ func (q *auditQueue) flush(timeout time.Duration) bool {
 }
 
 func (q *auditQueue) statsJSON() (string, error) {
-	return jsonOut(func(out, cerr **C.char) C.FastenErrorCode {
-		return C.fasten_queue_stats_json(q.id, out, cerr)
-	})
+	return coreQueueStats(uint64(q.id))
 }
 
 // stats returns the queue stats, or nil once the queue is gone.

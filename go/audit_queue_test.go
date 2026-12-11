@@ -2,6 +2,7 @@ package fasten
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -388,6 +389,58 @@ func TestQueuePanickingStoreIsAFailedInsert(t *testing.T) {
 	if !Default.auditWriteSwallowed.Load() {
 		t.Fatal("a dead-lettered row must mark the engine degraded")
 	}
+}
+
+// countsLate makes unstored_total read as fasten-core's stats do between a
+// row's dead-letter or lost-at-stop event and its count: without the row.
+func countsLate(t *testing.T) {
+	orig := coreQueueStats
+	t.Cleanup(func() { coreQueueStats = orig })
+	coreQueueStats = func(id uint64) (string, error) {
+		text, err := orig(id)
+		if err != nil {
+			return text, err
+		}
+		var s map[string]any
+		if err := json.Unmarshal([]byte(text), &s); err != nil {
+			return "", err
+		}
+		s["unstored_total"] = 0
+		b, err := json.Marshal(s)
+		return string(b), err
+	}
+}
+
+func TestQueueRowReportedBeforeItIsCountedMarksDegraded(t *testing.T) {
+	t.Run("dead-lettered", func(t *testing.T) {
+		registerTestCodes(t)
+		countsLate(t)
+		resetGlobals(t)
+		initQueue(t, newFlakyStore(t, math.MaxInt32), Config{QueueDrainMaxAttempts: 2})
+		emitN(t, 1)
+		Flush(2 * time.Second)
+		if len(sysEvents(t, "audit_drain_dead_letter")) != 1 {
+			t.Fatal("want one audit_drain_dead_letter")
+		}
+		if !Default.auditWriteSwallowed.Load() {
+			t.Fatal("a dead-lettered row must mark the engine degraded")
+		}
+	})
+	t.Run("lost at stop", func(t *testing.T) {
+		registerTestCodes(t)
+		countsLate(t)
+		resetGlobals(t)
+		initQueue(t, newFlakyStore(t, math.MaxInt32), Config{QueueRetryInitial: 10 * time.Second, QueueRetryMax: 10 * time.Second})
+		emitN(t, 1)
+		waitInBackoff(t)
+		Default.uninstallDrainer()
+		if len(sysEvents(t, "audit_drain_lost_at_stop")) != 1 {
+			t.Fatal("want one audit_drain_lost_at_stop")
+		}
+		if !Default.auditWriteSwallowed.Load() {
+			t.Fatal("a row lost at stop must mark the engine degraded")
+		}
+	})
 }
 
 func TestQueueFlushWaitsForARetiringDrainer(t *testing.T) {

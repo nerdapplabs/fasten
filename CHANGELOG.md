@@ -328,6 +328,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   sealed lines, are written.
 - Go: `Flush` is false when fasten-core's flush of the queue fails, and
   writes fasten-core's error code to stderr.
+- Go: each row the queue dead-letters or loses at stop marks the audit
+  store degraded and counts in `Close`'s result, whether or not
+  fasten-core's stats count it yet when the pump takes its event.
 - Go: the queue's pump keeps taking after a failed take while the queue is
   open, trying again after 100 ms, and writes fasten-core's error code to
   stderr at most once every 10 seconds, so the rows behind it are still
