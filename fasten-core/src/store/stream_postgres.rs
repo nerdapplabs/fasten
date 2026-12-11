@@ -1057,12 +1057,37 @@ mod tests {
     #[test]
     fn an_upgrade_error_carries_no_password() {
         let Some(dsn) = dsn() else { return };
-        let wrong = dsn.replacen("fasten:fasten@", "fasten:s3cretPW@", 1);
-        assert_ne!(wrong, dsn, "the test DSN names user fasten with password fasten");
-        for bad in [wrong.as_str(), "postgres://app:s3cretPW@127.0.0.1:1/app?connect_timeout=2", "postgres://app:s3cretPW@db:notaport/app"] {
+        let mut bad = vec!["postgres://app:s3cretPW@127.0.0.1:1/app?connect_timeout=2".to_owned(), "postgres://app:s3cretPW@db:notaport/app".to_owned()];
+        match with_password(&dsn, "s3cretPW") {
+            Some(wrong) => bad.push(wrong),
+            None => eprintln!("the test DSN is not a URL with a password: no wrong-password case"),
+        }
+        for bad in &bad {
             let err = upgrade_tenant_column(bad, "api_log", Stream::Api).unwrap_err().to_string();
             assert!(!err.contains("s3cretPW"), "{err}");
         }
+    }
+
+    /// A URL DSN with its password replaced by `password`, or None for one
+    /// without a password or not in URL form.
+    fn with_password(dsn: &str, password: &str) -> Option<String> {
+        dsn.parse::<pg::Config>().ok()?.get_password()?;
+        let (scheme, rest) = dsn.split_once("://")?;
+        let end = rest.find(['/', '?']).unwrap_or(rest.len());
+        let (user, host) = rest[..end].rsplit_once('@')?;
+        let (user, _) = user.split_once(':')?;
+        let swapped = format!("{scheme}://{user}:{password}@{host}{}", &rest[end..]);
+        let config = swapped.parse::<pg::Config>().ok()?;
+        (config.get_password() == Some(password.as_bytes())).then_some(swapped)
+    }
+
+    #[test]
+    fn a_dsn_password_is_swapped_through_the_parsed_url() {
+        let swap = |d: &str| with_password(d, "s3cretPW");
+        assert_eq!(swap("postgres://u:p%40w@h:5432/db?sslmode=disable").as_deref(), Some("postgres://u:s3cretPW@h:5432/db?sslmode=disable"));
+        assert_eq!(swap("postgresql://fasten:%66asten@h/db").as_deref(), Some("postgresql://fasten:s3cretPW@h/db"));
+        assert_eq!(swap("postgres://u@h/db"), None);
+        assert_eq!(swap("host=h user=u password=p"), None);
     }
 
     /// An upgrade whose session ends partway through the fill leaves the
