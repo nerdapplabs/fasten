@@ -1383,7 +1383,15 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - fasten-core: a PostgreSQL log store runs no DDL on a table that already
   has its columns and indexes, wherever on the `search_path` it is found,
   so a writer role needs only SELECT and INSERT on it and USAGE on its
-  `seq` sequence.
+  `seq` sequence. Opening for writing a table that still needs DDL, with a
+  role that may not run it, fails with an error naming the table and the
+  columns and indexes it lacks. To upgrade such a table its owner runs
+  `ALTER TABLE <table> ADD COLUMN tenant_id TEXT`, then
+  `UPDATE <table> SET tenant_id = payload::jsonb->>'tenant_id' WHERE jsonb_typeof(payload::jsonb->'tenant_id') = 'string'`
+  (or opens it once for writing as the owner, which does both and skips a
+  payload that is not JSON), then builds each index the error names with
+  `CREATE INDEX CONCURRENTLY`, as
+  `CREATE INDEX CONCURRENTLY idx_<table>_tnt ON <table>(tenant_id)`.
 - Rust: `PostgresStreamStore` runs on fasten-core's store and holds up to
   4 connections. Its errors read as fasten-core's: a database error as
   `stream store: postgres: db error: <message>`, a failed reconnect as

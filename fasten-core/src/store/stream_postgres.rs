@@ -180,6 +180,21 @@ impl Missing {
     fn is_nothing(&self) -> bool {
         !self.table && self.columns.is_empty() && self.indexes.is_empty()
     }
+
+    /// What the table lacks, for an error.
+    fn describe(&self, bare: &str) -> String {
+        let mut parts = Vec::new();
+        if !self.columns.is_empty() {
+            let s = if self.columns.len() > 1 { "s" } else { "" };
+            parts.push(format!("column{s} {}", self.columns.join(", ")));
+        }
+        if !self.indexes.is_empty() {
+            let s = if self.indexes.len() > 1 { "es" } else { "" };
+            let names: Vec<String> = self.indexes.iter().map(|i| super::object_name("idx", bare, i, true)).collect();
+            parts.push(format!("index{s} {}", names.join(", ")));
+        }
+        parts.join(" and ")
+    }
 }
 
 /// An index a writable open builds only with the table: on a large existing
@@ -273,10 +288,26 @@ fn bootstrap(
     schema: Option<&str>,
     ddl: &[String],
 ) -> Result<(), Error> {
-    if missing(client, stream, bare, schema)?.is_nothing() {
+    let probe = missing(client, stream, bare, schema)?;
+    if probe.is_nothing() {
         return Ok(());
     }
-    create_missing(client, stream, table, bare, schema, ddl)
+    let created = create_missing(client, stream, table, bare, schema, ddl);
+    match created {
+        Err(Error::Postgres(e)) if e.code() == Some(&pg::error::SqlState::INSUFFICIENT_PRIVILEGE) => {
+            let why = e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_owned());
+            Err(Error::Store(if probe.table {
+                format!("table {table} does not exist and this role may not create it: {why}")
+            } else {
+                format!(
+                    "{table} lacks {}, which opening it for writing adds, and this role may not: {why}; \
+                     have the table's owner add them, or open it read-only",
+                    probe.describe(&bare.to_lowercase())
+                )
+            }))
+        }
+        other => other,
+    }
 }
 
 fn create_missing(
@@ -611,6 +642,31 @@ mod tests {
         admin.batch_execute(&format!("DROP SCHEMA {schema} CASCADE; DROP OWNED BY {role}; DROP ROLE {role}")).unwrap();
         assert!(wrote.is_ok(), "{wrote:?}");
         assert_eq!(n, 1);
+    }
+
+    /// A role that may only read and insert, opening a table that lacks a
+    /// column for writing, is told what the table lacks.
+    #[test]
+    fn a_limited_role_on_an_incomplete_table_is_told_what_it_lacks() {
+        let Some(dsn) = dsn() else { return };
+        let table = uniq("incomplete");
+        let mut admin = connect_client(&dsn).unwrap();
+        admin.batch_execute(&old_api(&table)).unwrap();
+        admin.batch_execute(&format!("CREATE INDEX idx_{table}_req ON {table}(request_id)")).unwrap();
+        let role = limited_role(&mut admin, "public", &table, "public");
+        let got = PostgresStreamStore::connect(&as_role(&dsn, &role, "pw"), &table, Stream::Api).map(drop);
+        let missing = PostgresStreamStore::connect(&as_role(&dsn, &role, "pw"), &uniq("absent"), Stream::Api).map(drop);
+        admin.batch_execute(&format!("DROP TABLE {table}; DROP OWNED BY {role}; DROP ROLE {role}")).unwrap();
+        let idx = ["ts", "lvl", "svc", "evt", "mth", "pth", "sts"].map(|s| format!("idx_{table}_{s}")).join(", ");
+        assert_eq!(
+            got.unwrap_err().to_string(),
+            format!(
+                "{table} lacks column tenant_id and indexes {idx}, which opening it for writing adds, and this role \
+                 may not: must be owner of table {table}; have the table's owner add them, or open it read-only"
+            )
+        );
+        let missing = missing.unwrap_err().to_string();
+        assert!(missing.contains("does not exist and this role may not create it: permission denied"), "{missing}");
     }
 
     /// A session the server ended while idle (a restart, an idle timeout)

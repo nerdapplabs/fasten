@@ -122,8 +122,9 @@ stream, which decides the table it creates.
 A stream leaves the columns it does not populate `NULL`. A `sys` table
 created with `method`, `path` and `status` still opens and takes rows; those
 columns stay `NULL`. A table created without `tenant_id` gains it when a
-store opens it for writing; its earlier rows keep the column `NULL`. A read
-filter on a column the stream's table does not have is refused.
+store opens it for writing, filled in the same transaction from each
+earlier row's payload: its `tenant_id` when that is a string, else `NULL`.
+A read filter on a column the stream's table does not have is refused.
 
 A tenant-scoped read (a reader with a tenant scope) filters on the
 `tenant_id` column, so the index serves it and the read's limit and count
@@ -138,9 +139,16 @@ An index MUST exist on every lifted column of the table: `request_id`,
 - `request_id` (correlation) and `timestamp` (windows and retention) are
   mandatory.
 - The others back structured discovery (§3).
-- All are created with `IF NOT EXISTS` at bootstrap. A table that already
-  has every column and index is opened without DDL, so a writer role needs
-  only SELECT and INSERT on it.
+- All are created with `IF NOT EXISTS` at bootstrap. On PostgreSQL,
+  opening a table that already exists builds no `tenant_id` index: on a
+  large table CREATE INDEX would hold off every writer while it ran, so its
+  owner builds it with `CREATE INDEX CONCURRENTLY`.
+- On PostgreSQL, a table that has every column and every index but that one
+  is opened without DDL, so a writer role needs only SELECT and INSERT on
+  it and USAGE on its `seq` sequence. Opening for writing a table that
+  needs DDL, with a role that may not run it, fails with an error naming
+  the table and the columns and indexes it lacks. A SQLite open always
+  runs its `IF NOT EXISTS` DDL.
 
 ---
 
