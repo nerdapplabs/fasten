@@ -288,10 +288,37 @@ sealed under canonical form `"2"`, which keeps `detail` out of the hash, so
 they can be redacted and still verify. A row sealed under form `"1"` by
 another SDK is left alone and counted on the sys stream.
 
+## Reader routes
+
+`fasten::reader::simplehttp::start()` and `mount()` serve these routes under
+the prefix, each through a `fasten::reader::handle_*` function that any
+other server can call. Responses are JSON; a bad parameter answers 400 or
+422 with `{"error": "..."}`.
+
+| Route | Handler | Serves |
+|---|---|---|
+| `/sys` | `handle_sys` | sys rows from the ring (`level`, `request_id`, `limit`) |
+| `/api` | `handle_api` | api rows from the ring (`method`, `path`, `request_id`, `limit`) |
+| `/audit` | `handle_audit` | audit rows (`request_id`, `code`, `domain`, `limit`) |
+| `/audit/doctor` | `handle_audit_doctor` | audit store, queue, rings, init settings, and a verify of this node's latest 50 rows |
+| `/correlate` | `handle_correlate` | the audit, api and sys rows of one `request_id`, with `counts`, `totals` and `truncated` |
+| `/search` | `handle_search` | free-text search (`q`, `since`, `until`, `streams`, `limit`) |
+| `/topology` | `handle_topology` | the nodes, services and tenants writing audit rows (`since`, `until`) |
+
+Audit rows come from the query callback set with `set_audit_query()` or
+`set_scoped_audit_query()`, else from the `SqliteStore` or `PostgresStore`
+set as the audit sink. `/search`, `/topology`, `/audit/doctor`'s count and
+chain check, and `/correlate`'s audit total read that store; a query
+callback has none of them. C++ keeps api and sys rows in memory only (the
+rings behind `query_api()` and `query_syslog()`), so their `completeness` is
+`"ring"`, `/correlate` reads them from the rings, and `/search` lists them in
+`errors`, as the other readers do for a stream with no store. `/search` and
+`/sys?q=` need `Config::search_enabled` or `FASTEN_SEARCH_ENABLED`.
+
 ## Reader authentication
 
 `fasten::reader::simplehttp::start(port, prefix, auth)` and `mount()` serve
-`/sys`, `/api` and `/audit`, and need an auth function: it gets the request
+every reader route, and need an auth function: it gets the request
 headers and returns whether the caller may read. An empty function throws
 `std::invalid_argument`; `fasten::reader::simplehttp::no_auth()` serves the
 routes to any caller, for a port only a trusted network can reach. Routes
@@ -336,7 +363,8 @@ LD_LIBRARY_PATH=$PWD/../fasten-core/target/release \
 ctest suites: `pii_in_detail_smoke`, `queue_row_columns_smoke`,
 `drainer_conformance_smoke`, `queue_pump_smoke`, `row_fields_smoke`,
 `shutdown_order_smoke`,
-`reader_scope_smoke`, `redact_substring_smoke`, `redact_env_keys_smoke`,
+`reader_scope_smoke`, `reader_no_auth_smoke`, `reader_routes_smoke`,
+`redact_substring_smoke`, `redact_env_keys_smoke`,
 `redact_invalid_utf8_smoke`, `redact_conformance_smoke`,
 `shim_spdlog_smoke`, `shim_glog_smoke`, and, when their dependencies are
 found, `sqlite_store_smoke`, `pii_redaction_smoke`, `postgres_store_smoke`,

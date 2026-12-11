@@ -33,7 +33,7 @@ The runtime layout:
 
 **Trust boundary 1, process and store:** The audit store is trusted infrastructure. A compromised store (for example a shared Postgres server another tenant can write to) is outside fasten's threat model. fasten assumes the adopter controls the store.
 
-**Trust boundary 2, caller and reader endpoints:** The reader routes (`/audit`, `/audit/doctor`, `/correlate`, `/search`, `/sys`, `/api`, `/topology` in Python, Go and JS; `/sys`, `/api`, `/audit` in C++; all under the mount prefix) return raw audit data. Each reader needs an authentication choice when it is built, and the adopter supplies the authentication (section 2.3). An unauthenticated mount on a network interface is a misconfiguration.
+**Trust boundary 2, caller and reader endpoints:** The reader routes (`/audit`, `/audit/doctor`, `/correlate`, `/search`, `/sys`, `/api`, `/topology` in Python, Go, JS, Rust and C++, all under the mount prefix) return raw audit data. Each reader needs an authentication choice when it is built, and the adopter supplies the authentication (section 2.3). An unauthenticated mount on a network interface is a misconfiguration.
 
 **Trust boundary 3, emit and row content:** `fasten.emit()` accepts a `detail` dict from the adopter. The SDK redacts it before the row is written, but the adopter controls which keys and values go in. fasten does not check application-level correctness; it only removes recognisable secret shapes.
 
