@@ -305,11 +305,14 @@ inline Response server_error(const std::string& path, const std::exception* e) {
     return {500, "{\"error\":\"internal error\"}"};
 }
 
-// spec persistent-streams §6: "store" when audit rows have a store,
-// "store-degraded" once the queue has dead-lettered a row, else "ring".
-// api and sys are always "ring": C++ keeps them in memory only.
-inline std::string audit_completeness() {
-    if (!audit_query_fn() && !scoped_audit_query_fn() && !engine_store()) return "ring";
+// spec persistent-streams §6: "store" when audit rows are read from a
+// store, "store-degraded" once the queue has dead-lettered a row, else
+// "ring". api and sys are always "ring": C++ keeps them in memory only.
+// /search reads the sink's store only, so a query callback alone is "ring"
+// there.
+inline std::string audit_completeness(bool callback_counts = true) {
+    const bool callback = callback_counts && (audit_query_fn() || scoped_audit_query_fn());
+    if (!callback && !engine_store()) return "ring";
     auto qs = fasten::queue_stats();
     return qs && qs->dead_lettered_total > 0 ? "store-degraded" : "store";
 }
@@ -653,7 +656,7 @@ inline Response search_rows(const Params& p, const std::string* tenant) {
     }
     if (!want[0] && !want[1] && !want[2]) want[0] = true;
 
-    const std::string audit_comp = want[2] ? audit_completeness() : "";
+    const std::string audit_comp = want[2] ? audit_completeness(false) : "";
     std::string completeness = "{", zero = "{";
     for (int k = 0; k < 3; ++k) {
         if (!want[k]) continue;

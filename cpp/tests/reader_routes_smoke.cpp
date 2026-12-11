@@ -267,6 +267,24 @@ void search() {
     assert(has(r.body, "search disabled") && has(r.body, "\"counts\":{\"audit\":0}"));
     r = get(server, "/sys", {{"q", "needle"}, {"since", since}});
     assert(has(r.body, "search disabled"));
+
+    // With no store to search, audit is "ring", whether or not a query
+    // callback is set.
+    fasten::detail_::globals().reset_for_tests();
+    fasten::Config on = off;
+    on.search_enabled = true;
+    fasten::init(on);
+    for (int k = 0; k < 2; ++k) {
+        if (k == 1) {
+            fasten::reader::set_audit_query([](const std::string&, const std::string&,
+                                               const std::string&, int) {
+                return std::vector<fasten::Row>{audit_row("evt-cb", "req-1", "tenant-a")};
+            });
+        }
+        r = get(server, "/search", {{"q", "needle"}, {"since", since}, {"streams", "audit"}});
+        assert(has(r.body, "\"counts\":{\"audit\":0},\"completeness\":{\"audit\":\"ring\"}"));
+        assert(has(r.body, "\"errors\":{\"audit\":"));
+    }
     fasten::detail_::globals().reset_for_tests();
     std::cout << "search: PASS\n";
 }
