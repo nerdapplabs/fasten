@@ -349,7 +349,12 @@ ring is full, the oldest entry is dropped.
 
 fasten-core's drainer and queues also report `lost_total` (rows reported
 with `audit_drain_lost_at_stop`) and `unstored_total` (`dead_lettered_total`
-plus `lost_total`), and a queue adds `events_dropped` (§11).
+plus `lost_total`), and a queue adds `events_dropped` (§11). A row
+counts in `dead_lettered_total` or `lost_total` before its
+`audit_drain_dead_letter` or `audit_drain_lost_at_stop` event goes out, so
+a host that reads the stats on the event sees it. `finished_total` counts
+the rows stored, dead-lettered or lost at stop whose events have gone out;
+fasten-core's flush waits on it in place of `drained_total`.
 
 ---
 
