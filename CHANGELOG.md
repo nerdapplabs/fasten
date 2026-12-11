@@ -303,6 +303,13 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   ring and fasten's own stores only: with a stream store of your own, or
   one whose `countMatching` you override, the api and sys totals and their
   `truncated` are null.
+- **Breaking:** JS: api and sys rows stored before a table had
+  `tenant_id` match no tenant scope until `upgradeTenantColumn()` runs on
+  its `SqliteStreamStore` or `PostgresStreamStore`. Opening the table adds
+  the column, empty. To upgrade: first upgrade every writer of the table,
+  then call `upgradeTenantColumn()` once; it fills the column from each
+  payload, builds the index and resolves to `{ filled, skipped,
+  indexBuilt }`. Running it again is safe.
 
 ### Changed: Go redaction, catalog and queue run in fasten-core
 

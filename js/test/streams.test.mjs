@@ -675,6 +675,20 @@ describe('SqliteStreamStore', () => {
         await s.close();
     });
 
+    test('upgradeTenantColumn fills tenant_id on a table created before it', async () => {
+        dir = mkdtempSync(join(tmpdir(), 'fasten-stream-'));
+        const path = join(dir, 'old.db');
+        sqliteExec(path, `CREATE TABLE api_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT, timestamp TEXT,
+            level TEXT, service_id TEXT, event TEXT, method TEXT, path TEXT, status INTEGER, payload TEXT NOT NULL);
+            INSERT INTO api_log (payload) VALUES ('{"tenant_id": "t1"}');`);
+        const s = new SqliteStreamStore(path, { stream: 'api', table: 'api_log' });
+        assert.equal(await s.countMatching({ tenantId: 't1' }), 0);
+        assert.deepEqual(await s.upgradeTenantColumn(), { filled: 1, skipped: 0, indexBuilt: true });
+        assert.equal(await s.countMatching({ tenantId: 't1' }), 1);
+        assert.deepEqual(await s.upgradeTenantColumn(), { filled: 0, skipped: 0, indexBuilt: false });
+        await s.close();
+    });
+
     // The stream DDL of Python's StreamStore (fasten/store/stream.py) and Go's
     // NewStreamStore (stream_store.go), as each runs it.
     const PY_STREAM_DDL = (t) => `
