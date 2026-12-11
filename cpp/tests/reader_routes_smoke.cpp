@@ -410,6 +410,48 @@ void degraded_after_dead_letter() {
     std::cout << "store-degraded after a dead letter: PASS\n";
 }
 
+// A sink the reader cannot read: each route that reads the store says so.
+void foreign_sink() {
+    sh::HttpServer server;
+    sh::mount(server, "/logs", key_ok);
+    const std::string why =
+        "the audit sink is not a SqliteStore or PostgresStore sink(); reader routes cannot read it";
+    fasten::SqliteStore store(":memory:");
+    auto inner = store.sink();
+    const fasten::AuditSink wrapped = [inner](const fasten::Row& r) { inner(r); };
+    const fasten::AllocatingAuditSink allocating = [](const fasten::Row& r, const fasten::Sealer&) {
+        return r;
+    };
+    for (int k = 0; k < 2; ++k) {
+        fasten::detail_::globals().reset_for_tests();
+        if (k == 0) {
+            fasten::set_audit_sink(wrapped);
+        } else {
+            fasten::set_allocating_audit_sink(allocating);
+        }
+        fasten::Config c;
+        c.service_id = "svc";
+        c.node_id = "node";
+        c.audit_store_failure_strategy = "raise";
+        c.search_enabled = true;
+        fasten::init(c);
+
+        auto r = get(server, "/audit", {});
+        assert(r.status == 200 && has(r.body, "\"rows\":[],\"warning\":\"" + why + "\""));
+        r = get(server, "/search", {{"q", "needle"}, {"since", "2000-01-01T00:00:00Z"}, {"streams", "audit"}});
+        assert(has(r.body, "\"errors\":{\"audit\":\"" + why + "\"}"));
+        r = get(server, "/topology", {});
+        assert(has(r.body, "\"error\":\"" + why + "\""));
+        r = get(server, "/audit/doctor", {});
+        assert(has(r.body, "\"store\":{\"kind\":null,\"reachable\":null,\"rows\":null,"
+                           "\"last_insert_at\":null,\"last_error\":null,\"reason\":\"" + why + "\"}"));
+        assert(has(r.body, "\"chain\":{\"verified\":null,\"breaks\":null,\"last_verified_at\":null,"
+                           "\"reason\":\"" + why + "\"}"));
+    }
+    fasten::detail_::globals().reset_for_tests();
+    std::cout << "foreign sink: PASS\n";
+}
+
 // A throw from the auth or tenant function, std::exception or not, answers
 // 500 and is logged without its message.
 void handler_throws() {
@@ -490,6 +532,7 @@ int main() {
     doctor_reads_by_seq();
     degraded_after_dead_letter();
     handler_throws();
+    foreign_sink();
     window_timestamps();
     return 0;
 }

@@ -229,6 +229,19 @@ private:
     const char* call_;
 };
 
+const char* const kForeignSink =
+    "the audit sink is not a SqliteStore or PostgresStore sink(); reader routes cannot read it";
+
+// True when an audit sink is set that the reader cannot read: one of the
+// caller's own, a wrapper around a bundled store's sink(), or one set with
+// set_allocating_audit_sink().
+inline bool foreign_sink() {
+    auto& g = fasten::detail_::globals();
+    std::lock_guard<std::mutex> lk(g.sink_mu);
+    if (g.audit_allocator) return true;
+    return g.audit_sink && !g.audit_sink.target<fasten::detail_::CoreAuditStore::CoreSink>();
+}
+
 inline std::string core_result(int32_t rc, char* out, char* err, const char* call) {
     std::string text = fasten::detail_::take_core_str_(out);
     std::string msg  = fasten::detail_::take_core_str_(err);
@@ -494,6 +507,9 @@ inline Response audit_rows(const Params& p, const std::string* tenant) {
     auto& plain  = audit_query_fn();
     auto* store  = scoped || plain ? nullptr : engine_store();
     if (!scoped && !plain && !store) {
+        if (foreign_sink()) {
+            return {200, "{\"rows\":[],\"warning\":" + fasten::detail_::json_str(kForeignSink) + "}"};
+        }
         return {200,
             "{\"rows\":[],"
             "\"warning\":\"call fasten::reader::set_audit_query() or set a SqliteStore or "
@@ -686,7 +702,8 @@ inline Response search_rows(const Params& p, const std::string* tenant) {
         auto* store = engine_store();
         if (!store) {
             add(counts, "audit", "0");
-            add(errors, "audit", "\"requires an audit store with a Search method\"");
+            add(errors, "audit", foreign_sink() ? fasten::detail_::json_str(kForeignSink)
+                                                : "\"requires an audit store with a Search method\"");
         } else {
             std::string query = "{\"q\":" + fasten::detail_::json_str(q) +
                                 ",\"since\":" + fasten::detail_::json_str(since) +
@@ -730,6 +747,7 @@ inline Response topology_rows(const Params& p, const std::string* tenant) {
     };
     auto* store = engine_store();
     if (!store) {
+        if (foreign_sink()) return empty(kForeignSink);
         if (audit_query_fn() || scoped_audit_query_fn()) {
             return empty("store does not support topology aggregation");
         }
@@ -812,23 +830,30 @@ inline Response doctor(const std::string* tenant) {
     const bool callback = audit_query_fn() || scoped_audit_query_fn();
     const auto id = fasten::detail_::globals().identity();
 
-    std::string kind = "null", rows = "null", last_error = "null";
-    bool reachable = false;
+    const bool foreign = !store && foreign_sink();
+    std::string kind = "null", rows = "null", last_error = "null", reachable = "false", why;
     if (store) {
         kind = json_str(store->kind());
         try {
             rows = std::to_string(store_count(*store, store_query({{"tenant_id", tenant ? *tenant : ""}})));
-            reachable = true;
+            reachable = "true";
         } catch (const std::exception& e) {
             last_error = json_str(doctor_error("store", e));
         }
     } else if (callback) {
         // A query callback has no count, so only its presence is known.
         kind = "\"audit_query\"";
-        reachable = true;
+        reachable = "true";
+    } else if (foreign) {
+        reachable = "null";
+        why = kForeignSink;
     }
 
     std::string chain = "{\"verified\":null,\"breaks\":null,\"last_verified_at\":null}";
+    if (foreign) {
+        chain = "{\"verified\":null,\"breaks\":null,\"last_verified_at\":null,\"reason\":" +
+                json_str(kForeignSink) + "}";
+    }
     if (store) {
         try {
             std::string sample;
@@ -867,8 +892,9 @@ inline Response doctor(const std::string* tenant) {
     auto qs = fasten::queue_stats();
     auto& g = fasten::detail_::globals();
     const bool active = !id.service_id.empty();
-    std::string js = "{\"store\":{\"kind\":" + kind + ",\"reachable\":" + bool_json(reachable) +
-                     ",\"rows\":" + rows + ",\"last_insert_at\":null,\"last_error\":" + last_error + "}";
+    std::string js = "{\"store\":{\"kind\":" + kind + ",\"reachable\":" + reachable +
+                     ",\"rows\":" + rows + ",\"last_insert_at\":null,\"last_error\":" + last_error +
+                     (why.empty() ? "" : ",\"reason\":" + json_str(why)) + "}";
     js += ",\"queue\":" + (qs ? queue_stats_json(*qs) : std::string("null"));
     js += ",\"transport\":{\"stdout_active\":" + bool_json(active) +
           ",\"syslog_ring_depth\":" + std::to_string(active ? g.syslog_ring.size() : 0) +
