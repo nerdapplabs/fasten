@@ -998,6 +998,24 @@ describe('scoped /correlate totals', () => {
         });
     });
 
+    test('from fasten\'s own store with countMatching set on the instance are null', async () => {
+        const { engine } = await setup();
+        const sys = new SqliteStreamStore(':memory:', { table: 'sys_inst', stream: 'sys' });
+        const api = new SqliteStreamStore(':memory:', { table: 'api_inst', stream: 'api' });
+        await pushShared({ sys: (r) => sys.insert(r), api: (r) => api.insert(r) }, 1, 1);
+        for (const s of [sys, api]) {
+            const own = s.countMatching.bind(s);
+            s.countMatching = ({ tenantId, ...f } = {}) => own(f);
+        }
+        const scoped = reader({ auth: 'none', engine, streams: { sys, api }, tenantScope: () => 'tenant-a' });
+        await serve(scoped, async (get) => {
+            const c = (await get('/correlate?request_id=shared&limit=10')).body;
+            assert.deepEqual([c.totals.api, c.totals.sys, c.truncated.api, c.truncated.sys], [null, null, null, null]);
+        });
+        await sys.close();
+        await api.close();
+    });
+
     test('from fasten\'s own stores are exact with a tenant named fasten.no-such-tenant', async () => {
         const { engine } = await setup();
         const sys = new SqliteStreamStore(':memory:', { table: 'sys_exact', stream: 'sys' });
