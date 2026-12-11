@@ -28,16 +28,19 @@ from __future__ import annotations
 
 import dataclasses
 import ipaddress
+import json
 import os
+import sys
 import threading
 from datetime import datetime
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
 from .. import audit_store as _active_audit_store
 from .. import persisted_streams as _active_persisted_streams
 from .. import redactor as _active_redactor
 from .. import search_enabled as _active_search_enabled
 from ..canonical_ts import canonical_now, canonical_ts
+from ..context import current_request_id
 
 # Imported at module level so FastAPI can resolve the string annotation
 # `request: Request`; otherwise it treats `request` as a query parameter.
@@ -69,10 +72,11 @@ def _served_on(scope: Mapping[str, Any]) -> tuple[str, bool]:
     return addr, not ip.is_loopback
 
 
-def _warn_no_auth_exposed() -> Any:
+def _warn_no_auth_exposed(transport_of: Callable[[], Any]) -> Any:
     """A dependency that writes reader_no_auth_exposed once, on the first
     request a router mounted with ``dependencies=[]`` serves on a
-    non-loopback address."""
+    non-loopback address. The line goes through the router's transport, or
+    straight to stderr when there is none."""
     lock = threading.Lock()
     warned = False
 
@@ -86,13 +90,23 @@ def _warn_no_auth_exposed() -> Any:
         with lock:
             if warned:
                 return
+            t = transport_of()
+            payload: dict[str, Any] = {
+                "level": "warn",
+                "event": "reader_no_auth_exposed",
+                "request_id": current_request_id(),
+                "service_id": getattr(t, "_service_id", "") or None,
+                "timestamp": canonical_now(),
+                "addr": addr,
+                "reason": "the router was mounted with dependencies=[] and serves a non-loopback "
+                          "address; any caller that reaches it reads the audit trail",
+            }
+            if t is not None:
+                t.write_drainer_syslog(payload)
+            else:
+                sys.stderr.write(json.dumps({"shape": "sys", **payload}, default=str) + "\n")
+                sys.stderr.flush()
             warned = True
-        from ..emitter import _default as _default_engine
-        _default_engine._drainer_sys_log("warn", "reader_no_auth_exposed", {
-            "addr": addr,
-            "reason": "the router was mounted with dependencies=[] and serves a non-loopback "
-                      "address; any caller that reaches it reads the audit trail",
-        })
 
     return check
 
@@ -167,7 +181,10 @@ def router(
             "single-tenant deployment."
         )
 
-    r = APIRouter(dependencies=list(dependencies) or [Depends(_warn_no_auth_exposed())])
+    def _transport() -> Any:
+        return transport if transport is not None else _active_transport()
+
+    r = APIRouter(dependencies=list(dependencies) or [Depends(_warn_no_auth_exposed(_transport))])
 
     def _resolve_tenant(request: "Request") -> Optional[str]:
         """Return the tenant scope for this request, or raise 401 when a
@@ -215,9 +232,6 @@ def router(
             "check": check, "error_type": type(e).__name__,
         })
         return f"{check} check failed; see the service log"
-
-    def _transport() -> Any:
-        return transport if transport is not None else _active_transport()
 
     def _search_on() -> bool:
         return search_enabled if search_enabled is not None else _active_search_enabled()

@@ -131,6 +131,45 @@ def test_router_with_auth_on_a_non_loopback_address_does_not_warn(capsys):
     assert _exposed_warnings("http://10.1.2.3:8000", [Depends(lambda: None)], capsys) == []
 
 
+def _standalone_warnings(transport, capsys) -> list[str]:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from fasten.reader.router import router
+    from fasten.store.sqlite import SQLiteStore
+
+    app = FastAPI()
+    app.include_router(router(dependencies=[], store=SQLiteStore(":memory:"), transport=transport),
+                       prefix="/logs")
+    client = TestClient(app, base_url="http://10.1.2.3:8000")
+    for _ in range(2):
+        client.get("/logs/topology")
+    return [line for line in capsys.readouterr().err.splitlines() if "reader_no_auth_exposed" in line]
+
+
+def test_standalone_no_auth_router_warns_through_its_own_transport(capsys):
+    pytest.importorskip("fastapi")
+    from fasten.transport.stdout import StdoutTransport
+
+    assert fasten.transport() is None
+    tr = StdoutTransport(service_id="svc")
+    err = _standalone_warnings(tr, capsys)
+    rows = tr._syslog.query(limit=1000, event="reader_no_auth_exposed")
+    assert len(err) == 1 and len(rows) == 1
+    assert rows[0]["level"] == "warn" and rows[0]["addr"] == "10.1.2.3:8000"
+    assert rows[0]["service_id"] == "svc"
+
+
+def test_no_auth_router_with_no_transport_warns_on_stderr(capsys):
+    pytest.importorskip("fastapi")
+    import json
+
+    assert fasten.transport() is None
+    err = _standalone_warnings(None, capsys)
+    assert len(err) == 1
+    line = json.loads(err[0])
+    assert line["level"] == "warn" and line["addr"] == "10.1.2.3:8000"
+
+
 def test_served_on_reads_ipv6_and_unix_sockets():
     pytest.importorskip("fastapi")
     from fasten.reader.router import _served_on
