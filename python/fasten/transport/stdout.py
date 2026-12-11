@@ -296,8 +296,9 @@ class StdoutTransport:
         stores do. A store of the app's own, or one whose ``count_matching``
         the app overrides, may not."""
         store = self._api_store if stream == "api" else self._syslog_store
-        own = getattr(type(store), "count_matching", None) is CoreStreamStore.count_matching
-        return store is None or own
+        # Off the instance, so one set on it is seen too.
+        count = getattr(store, "count_matching", None)
+        return store is None or getattr(count, "__func__", None) is CoreStreamStore.count_matching
 
     def write_audit(self, row: dict[str, Any]) -> None:
         """Write an audit row to the output. Storing it is the Engine's job. A

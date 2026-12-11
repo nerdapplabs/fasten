@@ -340,6 +340,27 @@ def test_correlate_totals_from_an_app_store_are_null_under_a_scope():
     assert unscoped["totals"]["api"] == 5
 
 
+def test_correlate_totals_are_null_when_count_matching_is_set_on_the_instance():
+    """An app that sets ``count_matching`` on fasten's own store, here to
+    drop ``tenant_id``, gets null scoped totals, as with a store of its own."""
+    stores = {k: StreamStore(":memory:", table=f"{k}_inst", stream=k) for k in ("api", "sys")}
+    for s in stores.values():
+        own = s.count_matching
+
+        def loose(own=own, **kw):
+            kw.pop("tenant_id", None)
+            return own(**kw)
+
+        s.count_matching = loose  # type: ignore[method-assign]
+    fasten.init(service_id="svc", node_id="n", api_store=stores["api"], syslog_store=stores["sys"])
+    _push_shared(fasten.transport(), 1, 1)
+    body = _client(tenant_scope=lambda _r: "tenant-a").get(
+        "/api/v1/logs/correlate?request_id=shared&limit=10").json()
+    for k in ("api", "sys"):
+        assert body["totals"][k] is None, body
+        assert body["truncated"][k] is None, body
+
+
 def test_correlate_totals_from_fasten_stores_are_exact():
     """fasten's own stores count by tenant, so the scoped totals are exact
     even when another tenant is named fasten.no-such-tenant."""
