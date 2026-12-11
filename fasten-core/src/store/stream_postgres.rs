@@ -250,7 +250,7 @@ fn backfill_tenant_id(tx: &mut pg::Transaction<'_>, table: &str) -> Result<(), E
     const BATCH: i64 = 1000;
     let select = format!(
         "SELECT seq::bigint, payload FROM {table} \
-         WHERE seq > $1 AND strpos(payload, '\"tenant_id\"') > 0 ORDER BY seq LIMIT {BATCH}"
+         WHERE seq > $1::bigint AND strpos(payload, '\"tenant_id\"') > 0 ORDER BY seq LIMIT {BATCH}"
     );
     let update = format!(
         "UPDATE {table} SET tenant_id = v.t FROM unnest($1::bigint[], $2::text[]) AS v(s, t) WHERE seq = v.s"
@@ -533,9 +533,10 @@ mod tests {
         assert!(PostgresStreamStore::connect_readonly(&dsn, &fresh, Stream::Api).is_err());
     }
 
-    /// The api table as a store before `tenant_id` created it.
+    /// The api table as a store before `tenant_id` created it, with an
+    /// INTEGER seq as a table made by hand may have.
     fn old_api(table: &str) -> String {
-        format!("CREATE TABLE {table} (seq BIGSERIAL PRIMARY KEY, request_id TEXT, timestamp TEXT, level TEXT, service_id TEXT, event TEXT, method TEXT, path TEXT, status INTEGER, payload TEXT NOT NULL);")
+        format!("CREATE TABLE {table} (seq SERIAL PRIMARY KEY, request_id TEXT, timestamp TEXT, level TEXT, service_id TEXT, event TEXT, method TEXT, path TEXT, status INTEGER, payload TEXT NOT NULL);")
     }
 
     /// How many indexes `table` has on `tenant_id`.
