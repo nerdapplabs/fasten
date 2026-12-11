@@ -663,8 +663,9 @@ Under a scope, `/correlate` asks the stream stores for up to `limit` of the
 tenant's api and sys rows, filtered on their `tenant_id` column before the
 limit, and counts the tenant's rows, so `totals` and `truncated` cover the
 caller's rows only. A stream store of your own must match `tenantId` in
-`query` and `countMatching`; for one that ignores it, which the reader
-finds by counting a tenant no row has, `totals` are the rows returned. On
+`query`; only the ring's and fasten's own stores' counts are trusted under
+a scope, so with a store of your own the api and sys `totals` and
+`truncated` are `null`. On
 `/search` the api and sys `counts` are the rows returned after the scope:
 other tenants' rows within the window can leave fewer than `limit`.
 
