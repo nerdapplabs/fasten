@@ -4,10 +4,14 @@ import { test, describe, before, after } from 'node:test';
 import http from 'node:http';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Engine, register } from '../src/index.js';
 import { reader, requireBearer } from '../src/reader.js';
 import { MemoryAuditStore, MemoryStreamStore, captureLines, serve } from './reader_fixtures.mjs';
 import { SqliteStreamStore } from '../src/store/stream_sqlite.js';
+import { sqliteExec } from './_sqlite_tool.mjs';
 
 delete process.env.FASTEN_SEARCH_ENABLED;
 delete process.env.FASTEN_PERSIST_STREAMS;
@@ -498,6 +502,36 @@ describe('tenant scope', () => {
             assert.equal(r.body.chain.reason, "chain break in this node's recent rows");
             assert.ok(!JSON.stringify(r.body).includes(c.store.rows[1].id));
         });
+    });
+
+    test('a tenant-scoped stream read before the tenant upgrade is a 503 naming the table and saying to run it', async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'fasten-reader-'));
+        const path = join(dir, 'old.db');
+        const cols = 'seq INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT, timestamp TEXT, level TEXT, service_id TEXT, event TEXT, method TEXT, path TEXT, status INTEGER, payload TEXT NOT NULL';
+        sqliteExec(path, `CREATE TABLE api_old (${cols}); CREATE TABLE sys_old (${cols});`);
+        const api = new SqliteStreamStore(path, { stream: 'api', table: 'api_old' });
+        const sys = new SqliteStreamStore(path, { stream: 'sys', table: 'sys_old' });
+        try {
+            const old = reader({ auth: 'none', engine: ctx.engine, streams: { api, sys }, tenantScope: () => 'tenant-a' });
+            const { err } = await captureLines(() => serve(old, async (get) => {
+                for (const p of ['/api', '/sys', '/correlate?request_id=req-a']) {
+                    const r = await get(p);
+                    assert.equal(r.status, 503, p);
+                    assert.match(r.body.detail, /run the tenant upgrade/);
+                    assert.match(r.body.detail, /(api|sys)_old/);
+                }
+            }));
+            const logged = err.filter((l) => l.includes('reader_tenant_upgrade_pending'));
+            assert.equal(logged.length, 3, JSON.stringify(err));
+            assert.ok(logged[0].includes('run the tenant upgrade'));
+            await serve(reader({ auth: 'none', engine: ctx.engine, streams: { api, sys } }), async (get) => {
+                assert.equal((await get('/api')).status, 200);
+            });
+        } finally {
+            await api.close();
+            await sys.close();
+            rmSync(dir, { recursive: true, force: true });
+        }
     });
 });
 

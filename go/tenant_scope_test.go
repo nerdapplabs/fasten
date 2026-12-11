@@ -2,6 +2,7 @@ package fasten
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -610,5 +611,42 @@ func TestTenantScope_SearchAndCorrelateFromALooseStoreAreScoped(t *testing.T) {
 		if limit == 20 && (len(matches) != 3 || len(audit) != 3) {
 			t.Errorf("limit 20: search %d correlate %d rows, want 3 each", len(matches), len(audit))
 		}
+	}
+}
+
+// Before a stream table's tenant upgrade, a tenant-scoped /api, /sys or
+// /correlate answers 503 naming the table and saying to run it, and logs
+// reader_tenant_upgrade_pending with the same text; an unscoped read is
+// served.
+func TestTenantScope_StreamReadsBeforeTheTenantUpgradeAre503(t *testing.T) {
+	resetGlobals(t)
+	path := filepath.Join(t.TempDir(), "old.db")
+	db, err := sql.Open("sqlite", path)
+	must(t, err)
+	for _, table := range []string{"api_old", "sys_old"} {
+		_, err = db.Exec(`CREATE TABLE ` + table + ` (seq INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT,
+			timestamp TEXT, level TEXT, service_id TEXT, event TEXT, method TEXT, path TEXT, status INTEGER,
+			payload TEXT NOT NULL)`)
+		must(t, err)
+	}
+	must(t, db.Close())
+	must(t, Init(Config{ServiceID: "svc", NodeID: "node",
+		APIStore: fileStreamStore(t, path, "api_old"), SyslogStore: fileStreamStore(t, path, "sys_old")}))
+	h := NewReader(WithoutAuth(), WithTenantScope(func(*http.Request) (string, bool) { return "tenant-a", true }))
+	for _, p := range []string{"/api", "/sys", "/correlate?request_id=r1"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		body := rec.Body.String()
+		if rec.Code != http.StatusServiceUnavailable || !strings.Contains(body, "run the tenant upgrade") || !strings.Contains(body, "_old") {
+			t.Errorf("%s: %d %q", p, rec.Code, body)
+		}
+	}
+	if _, code := getJSON(t, NewReader(WithoutAuth()), "/api"); code != http.StatusOK {
+		t.Errorf("unscoped /api: %d", code)
+	}
+	logged, err := GetTransport().QuerySyslog(50, StreamQuery{Event: "reader_tenant_upgrade_pending"})
+	must(t, err)
+	if len(logged) != 3 || !strings.Contains(logged[0]["error"].(string), "run the tenant upgrade") {
+		t.Errorf("sys lines: %v", logged)
 	}
 }

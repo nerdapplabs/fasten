@@ -509,3 +509,37 @@ def test_search_and_correlate_from_a_store_that_ignores_the_tenant_are_scoped(li
     assert corr.json()["totals"]["audit"] is None and corr.json()["truncated"]["audit"] is None
     if limit == 20:
         assert len(search_rows) == len(corr_rows) == 3, (search_rows, corr_rows)
+
+
+def test_stream_reads_before_the_tenant_upgrade_are_503(tmp_path):
+    """Before a stream table's tenant upgrade, a tenant-scoped /api, /sys
+    or /correlate answers 503 naming the table and saying to run it, and
+    logs reader_tenant_upgrade_pending with the same text; an unscoped read
+    is served."""
+    from unittest.mock import patch
+
+    from ._sqlite_tool import sqlite_script
+
+    path = tmp_path / "old.db"
+    cols = ("seq INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT, timestamp TEXT, level TEXT, "
+            "service_id TEXT, event TEXT, method TEXT, path TEXT, status INTEGER, payload TEXT NOT NULL")
+    sqlite_script(path, f"CREATE TABLE api_old ({cols}); CREATE TABLE sys_old ({cols});")
+    api_s = StreamStore(path, table="api_old", stream="api")
+    sys_s = StreamStore(path, table="sys_old", stream="sys")
+    try:
+        fasten.init(service_id="svc", node_id="n", api_store=api_s, syslog_store=sys_s)
+        c = _client(tenant_scope=lambda _r: "tenant-a")
+        with patch.object(fasten.emitter._default, "_drainer_sys_log") as log:
+            for p, params in (("api", {}), ("sys", {}), ("correlate", {"request_id": "r1"})):
+                resp = c.get(f"/api/v1/logs/{p}", params=params)
+                assert resp.status_code == 503, (p, resp.text)
+                assert "run the tenant upgrade" in resp.json()["detail"]
+                assert "_old" in resp.text
+        logged = [a for a in (call.args for call in log.call_args_list)
+                  if a[1] == "reader_tenant_upgrade_pending"]
+        assert len(logged) == 3, logged
+        assert "run the tenant upgrade" in logged[0][2]["error"]
+        assert _client().get("/api/v1/logs/api").status_code == 200
+    finally:
+        api_s.close()
+        sys_s.close()

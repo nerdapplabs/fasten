@@ -26,6 +26,7 @@ The store and transport come from the default Engine at request time unless
 """
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import ipaddress
 import json
@@ -33,7 +34,7 @@ import os
 import sys
 import threading
 from datetime import datetime
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Iterator, Mapping, Optional
 
 from .. import audit_store as _active_audit_store
 from .. import persisted_streams as _active_persisted_streams
@@ -258,6 +259,23 @@ def router(
     def _store() -> Any:
         return store if store is not None else _active_audit_store()
 
+    @contextlib.contextmanager
+    def _tenant_upgrade_pending(request: "Request") -> Iterator[None]:
+        """Turn a stream store's refusal of a tenant-scoped read, before its
+        table's tenant upgrade, into a 503 whose detail, and the
+        reader_tenant_upgrade_pending sys line, carry its message: it names
+        only the table and says to run the upgrade."""
+        try:
+            yield
+        except RuntimeError as e:
+            if "run the tenant upgrade" not in str(e):
+                raise
+            from ..emitter import _default as _default_engine
+            _default_engine._drainer_sys_log("error", "reader_tenant_upgrade_pending", {
+                "path": request.url.path, "error": str(e),
+            })
+            raise HTTPException(status_code=503, detail=str(e)) from None
+
     def _check_failed(check: str, e: Exception) -> str:
         """Log a failed doctor check by error type and return the fixed text
         the response carries. Driver messages can quote SQL, row values and
@@ -383,16 +401,17 @@ def router(
                 }
             return {"rows": _scope_stream_rows(rows, tenant),
                     "completeness": {"sys": _source("sys")}}
-        rows = t.query_syslog(
-            limit=limit,
-            level=level,
-            request_id=request_id,
-            service_id=service_id,
-            event=event,
-            tenant_id=tenant,
-            since=since,
-            until=until,
-        )
+        with _tenant_upgrade_pending(request):
+            rows = t.query_syslog(
+                limit=limit,
+                level=level,
+                request_id=request_id,
+                service_id=service_id,
+                event=event,
+                tenant_id=tenant,
+                since=since,
+                until=until,
+            )
         return {"rows": _scope_stream_rows(rows, tenant),
                 "completeness": {"sys": _source("sys")}}
 
@@ -425,16 +444,19 @@ def router(
                 "completeness": {"api": _source("api")},
                 "error": "transport not initialised — call fasten.init() first",
             }
-        rows = t.query_api(
-            limit=limit,
-            method=method,
-            path=path,
-            request_id=request_id,
-            status=status,
-            tenant_id=tenant,
-            since=_parse_window_ts("since", since),
-            until=_parse_window_ts("until", until),
-        )
+        since = _parse_window_ts("since", since)
+        until = _parse_window_ts("until", until)
+        with _tenant_upgrade_pending(request):
+            rows = t.query_api(
+                limit=limit,
+                method=method,
+                path=path,
+                request_id=request_id,
+                status=status,
+                tenant_id=tenant,
+                since=since,
+                until=until,
+            )
         return {"rows": _scope_stream_rows(rows, tenant),
                 "completeness": {"api": _source("api")}}
 
@@ -522,28 +544,27 @@ def router(
                 s.query(limit=limit, request_id=request_id, tenant_id=tenant), tenant)]
             if s is not None else []
         )
-        api = _scope_stream_rows(
-            t.query_api(limit=limit, request_id=request_id, tenant_id=tenant)
-            if t is not None else [],
-            tenant,
-        )
-        sys = _scope_stream_rows(
-            t.query_syslog(limit=limit, request_id=request_id, tenant_id=tenant)
-            if t is not None else [],
-            tenant,
-        )
+        with _tenant_upgrade_pending(request):
+            api = _scope_stream_rows(
+                t.query_api(limit=limit, request_id=request_id, tenant_id=tenant)
+                if t is not None else [],
+                tenant,
+            )
+            sys = _scope_stream_rows(
+                t.query_syslog(limit=limit, request_id=request_id, tenant_id=tenant)
+                if t is not None else [],
+                tenant,
+            )
+            api_total = (_scoped_total(t, "api", request_id, tenant, len(api))
+                         if t is not None else 0)
+            sys_total = (_scoped_total(t, "sys", request_id, tenant, len(sys))
+                         if t is not None else 0)
         audit_total = (
             _audit_total(s, tenant, request_id=request_id, tenant_id=tenant)
             if s is not None else None
         )
         counts = {"audit": len(audit), "api": len(api), "sys": len(sys)}
-        totals = {
-            "audit": audit_total,
-            "api": _scoped_total(t, "api", request_id, tenant, len(api))
-            if t is not None else 0,
-            "sys": _scoped_total(t, "sys", request_id, tenant, len(sys))
-            if t is not None else 0,
-        }
+        totals = {"audit": audit_total, "api": api_total, "sys": sys_total}
         # None when the total is unknown (an audit store without count(), or
         # a store of the app's own under a scope).
         def _trunc(k: str) -> Optional[bool]:

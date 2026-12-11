@@ -264,6 +264,16 @@ store returned none. A page may hold none of the caller's rows and still
 not be the last, so a client follows `next_after` until it is `null` and
 sees each of its rows once.
 
+### §4.2 Tenant-scoped reads before the tenant upgrade
+
+A tenant-scoped `/api`, `/sys` or `/correlate` on a stream table whose
+tenant upgrade (§2.1) has not finished MUST answer 503, not 500 and not
+rows that miss the unfilled ones. The response body (a plain-text body in
+Go, `detail` elsewhere) carries the store's refusal, which names only the
+table and says to run the tenant upgrade; the reader also writes it as a
+`reader_tenant_upgrade_pending` sys line at `error`, with `path` and
+`error`. An unscoped read of the table is served as before.
+
 ### §4.3 Canonical UTC timestamp form (writer obligation)
 
 Every timestamp fasten writes MUST render as **RFC 3339 with a fixed six-digit

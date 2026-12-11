@@ -356,6 +356,14 @@ fn bad_request(detail: impl Into<String>) -> HttpError {
 
 impl From<Error> for HttpError {
     fn from(e: Error) -> Self {
+        // A stream store refusing a tenant-scoped read before its table's
+        // tenant upgrade: the message names only the table and says to run
+        // the upgrade.
+        if let Error::StreamStore(m) = &e {
+            if m.contains("run the tenant upgrade") {
+                return HttpError { status: 503, detail: m.clone(), error_type: None };
+            }
+        }
         HttpError { status: 500, detail: "internal error".into(), error_type: Some(crate::retention::error_type(&e)) }
     }
 }
@@ -879,6 +887,8 @@ impl Reader {
                 if let Some(error_type) = e.error_type {
                     // Type only: driver errors can quote SQL, row values and the host.
                     self.log("reader_query_failed", json!({ "path": path, "error_type": error_type }));
+                } else if e.status == 503 {
+                    self.log("reader_tenant_upgrade_pending", json!({ "path": path, "error": e.detail }));
                 }
                 Response::detail(e.status, &e.detail)
             }

@@ -1080,3 +1080,46 @@ fn ring_only_correlate_totals_count_the_callers_rows() {
     );
     assert_eq!((c["truncated"]["api"].clone(), c["truncated"]["sys"].clone()), (json!(true), json!(true)));
 }
+
+/// Before a stream table's tenant upgrade, a tenant-scoped /api, /sys or
+/// /correlate answers 503 naming the table and saying to run it, and logs
+/// reader_tenant_upgrade_pending with the same text; an unscoped read is
+/// served.
+#[test]
+#[cfg(feature = "store-postgres")]
+fn stream_reads_before_the_tenant_upgrade_are_503() {
+    use crate::pg_test_support::{client, dsn, table, DropTable};
+    let Some(dsn) = dsn() else { return };
+    let (api, sys) = (table("api_old"), table("sys_old"));
+    let _drop = (DropTable(dsn.clone(), api.clone()), DropTable(dsn.clone(), sys.clone()));
+    for t in [&api, &sys] {
+        client(&dsn)
+            .batch_execute(&format!(
+                "CREATE TABLE {t} (seq BIGSERIAL PRIMARY KEY, request_id TEXT, timestamp TEXT, level TEXT, service_id TEXT, \
+                 event TEXT, method TEXT, path TEXT, status INTEGER, payload TEXT NOT NULL)"
+            ))
+            .unwrap();
+    }
+    let open = |t: &str, k| -> Arc<dyn StreamStore> { Arc::new(crate::PostgresStreamStore::new(&dsn, t, k).unwrap()) };
+    let service = uniq("svc");
+    let engine = leak(Engine::new());
+    engine.init(crate::Config { service_id: service.clone(), node_id: "n".into(), ..Default::default() }).unwrap();
+    let builder = || {
+        Reader::builder()
+            .auth(Auth::None)
+            .engine(engine)
+            .api_store(Some(open(&api, crate::StreamKind::Api)))
+            .syslog_store(Some(open(&sys, crate::StreamKind::Sys)))
+    };
+    let r = builder().tenant_scope(|_| Some("t1".into())).build().unwrap();
+    for path in ["/api", "/sys", "/correlate?request_id=r1"] {
+        let res = r.handle(&Request::new("GET", path));
+        assert_eq!(res.status, 503, "{path}: {}", res.body);
+        assert!(res.body.contains("run the tenant upgrade") && res.body.contains("_old_"), "{}", res.body);
+    }
+    let logged: Vec<Value> =
+        sys_events("reader_tenant_upgrade_pending").into_iter().filter(|l| l["service_id"] == service.as_str()).collect();
+    assert_eq!(logged.len(), 3, "{logged:?}");
+    assert!(logged[0]["error"].as_str().unwrap().contains("run the tenant upgrade"));
+    assert_eq!(builder().build().unwrap().handle(&Request::new("GET", "/api")).status, 200);
+}

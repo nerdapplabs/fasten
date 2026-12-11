@@ -187,14 +187,17 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `total`, the `/correlate` audit total and its `truncated`, and the
   `/audit/doctor` store `rows` are null. The scoped `/audit` `next_after`
   pages on past a page that holds none of the caller's rows.
-- **Breaking:** Rust: opening a table created before `tenant_id` for
-  writing adds the column, empty, and a tenant-scoped read of the table
-  fails ("run the tenant upgrade") until `fasten::upgrade_tenant_column(dsn,
-  table, stream)` has run on it. To upgrade: first upgrade every writer of
-  the table, then run it once; on a connection of its own it fills the
-  column from each payload, builds the index and returns a `TenantUpgrade`
-  with the rows filled, the rows skipped (left without a tenant) and
-  whether it built the index. Running it again is safe.
+- **Breaking:** Rust: opening a table created before `tenant_id` for writing
+  adds the column, empty, and a tenant-scoped read of the table fails ("run
+  the tenant upgrade") until `fasten::upgrade_tenant_column(dsn, table,
+  stream)` has run on it. To upgrade: first upgrade every writer of the
+  table, then run it once; on a connection of its own it fills the column
+  from each payload, builds the index and returns a `TenantUpgrade` with the
+  rows filled, the rows skipped (left without a tenant) and whether it built
+  the index. Running it again is safe. Under a tenant scope the reader
+  answers `/api`, `/sys` and `/correlate` on such a table with a 503 whose
+  body carries that message (it names only the table), logged as a
+  `reader_tenant_upgrade_pending` sys line.
 
 ### Changed: Swift redaction, codes and queue run in fasten-core
 
@@ -324,14 +327,17 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   its `truncated`, and the `/audit/doctor` store `rows` are null. The
   scoped `/audit` `next_after` pages on past a page that holds none of the
   caller's rows.
-- **Breaking:** JS: opening a table created before `tenant_id` for
-  writing adds the column, empty, and a tenant-scoped query or count of
-  the table rejects ("run the tenant upgrade") until
-  `upgradeTenantColumn({ dsn, table, stream })` has run on it. To upgrade:
-  first upgrade every writer of the table, then call it once; on a
-  connection of its own it fills the column from each payload, builds the
-  index and resolves to `{ filled, skipped, indexBuilt }`, `skipped` being
-  the rows left without a tenant. Running it again is safe.
+- **Breaking:** JS: opening a table created before `tenant_id` for writing
+  adds the column, empty, and a tenant-scoped query or count of the table
+  rejects ("run the tenant upgrade") until `upgradeTenantColumn({ dsn,
+  table, stream })` has run on it. To upgrade: first upgrade every writer of
+  the table, then call it once; on a connection of its own it fills the
+  column from each payload, builds the index and resolves to `{ filled,
+  skipped, indexBuilt }`, `skipped` being the rows left without a tenant.
+  Running it again is safe. Under a tenant scope the reader answers `/api`,
+  `/sys` and `/correlate` on such a table with a 503 whose body carries that
+  message (it names only the table), logged as a
+  `reader_tenant_upgrade_pending` sys line.
 
 ### Changed: Go redaction, catalog and queue run in fasten-core
 
@@ -424,15 +430,18 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   its `truncated`, and the `/audit/doctor` store `rows` are null. The
   scoped `/audit` `next_after` pages on past a page that holds none of the
   caller's rows.
-- **Breaking:** Go: opening a table created before `tenant_id` for
-  writing adds the column, empty, and a tenant-scoped query or count of
-  the table returns an error ("run the tenant upgrade") until
+- **Breaking:** Go: opening a table created before `tenant_id` for writing
+  adds the column, empty, and a tenant-scoped query or count of the table
+  returns an error ("run the tenant upgrade") until
   `fasten.UpgradeTenantColumn(dsn, table, stream)` has run on it. To
   upgrade: first upgrade every writer of the table, then call it once; on a
   connection of its own it fills the column from each payload, builds the
-  index and returns a `TenantUpgrade` with the rows filled, the rows
-  skipped (left without a tenant) and whether it built the index. Running
-  it again is safe.
+  index and returns a `TenantUpgrade` with the rows filled, the rows skipped
+  (left without a tenant) and whether it built the index. Running it again
+  is safe. Under a tenant scope the reader answers `/api`, `/sys` and
+  `/correlate` on such a table with a 503 whose body carries that message
+  (it names only the table), logged as a `reader_tenant_upgrade_pending` sys
+  line.
 - Go: `Meta` has `DeclaredUnused`, the catalog's `declared_unused`, as
   in the other SDKs.
 
@@ -512,16 +521,19 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   store `rows` are null. The scoped `/audit` `next_after` pages on past a
   page that holds none of the caller's rows.
 - **Breaking:** Python: opening a table created before `tenant_id` for
-  writing adds the column, empty, and a tenant-scoped query or count of
-  the table raises ("run the tenant upgrade") until the table is upgraded.
-  To upgrade: first upgrade every writer of the table, then run
-  `fasten upgrade-tenant-column --stream api` (and `sys`; the DSN comes from
+  writing adds the column, empty, and a tenant-scoped query or count of the
+  table raises ("run the tenant upgrade") until the table is upgraded. To
+  upgrade: first upgrade every writer of the table, then run `fasten
+  upgrade-tenant-column --stream api` (and `sys`; the DSN comes from
   `--dsn`, `FASTEN_API_DSN` or `FASTEN_SYSLOG_DSN`, the table from its
   `?table=`, else `api_log` or `syslog`), or call
-  `fasten.upgrade_tenant_column(dsn, table, stream)`. On a connection of
-  its own it fills the column from each payload, builds the index and
-  reports the rows filled, the rows skipped (left without a tenant) and
-  whether it built the index. Running it again is safe.
+  `fasten.upgrade_tenant_column(dsn, table, stream)`. On a connection of its
+  own it fills the column from each payload, builds the index and reports
+  the rows filled, the rows skipped (left without a tenant) and whether it
+  built the index. Running it again is safe. Under a tenant scope the reader
+  answers `/api`, `/sys` and `/correlate` on such a table with a 503 whose
+  body carries that message (it names only the table), logged as a
+  `reader_tenant_upgrade_pending` sys line.
 
 ### Added: an option to send fasten's output lines somewhere other than stdout
 
@@ -1555,30 +1567,33 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   fill and no `tenant_id` index. On PostgreSQL adding it waits at most 2 s
   for a lock a long query or transaction holds on the table; past that the
   open fails, saying so, and opening again once the lock is gone succeeds.
-- **Breaking:** fasten-core: a table created before `tenant_id` is
-  upgraded by `fasten_stream_upgrade(backend, connstr, table, stream, ...)`,
-  which takes the table, not a store, and opens a connection of its own.
-  Until it has built the table's `tenant_id` index, a store refuses a
-  `tenant_id` filter on the table (`FASTEN_ERR_BAD_JSON`, "run the tenant
-  upgrade") rather than miss the rows it has not filled; a store opened
-  before the upgrade serves such reads once it is done. To upgrade a
-  table: first upgrade every writer of it, so none stores rows without the
-  column; then run `fasten_stream_upgrade`. It adds the column if missing,
-  fills each row's `tenant_id` from its payload in batches of 1000 rows
-  that each commit, then builds the index with one more fill pass for the
-  rows an older writer stored meanwhile (on PostgreSQL, during the build),
-  and returns the rows filled (those included), the rows skipped (left without a tenant: not JSON or no string `tenant_id`,
-  rows that never named one included) and whether it built the index. A
-  missing table or SQLite file is an error and nothing is created. It
-  blocks until done, and running it again is safe. On PostgreSQL the index
-  is built with `CREATE INDEX CONCURRENTLY`, readers never wait and writers
-  wait for one batch at most; adding the column waits at most 2 s for the
-  table's lock, 5 times; upgrades of one table wait for each other up to
-  60 s on a session advisory lock, so it needs a direct connection rather
-  than a pooler in transaction mode. A run that adds the column or builds
-  or rebuilds the index needs the table's owner; once both exist, SELECT
-  and UPDATE suffice. On SQLite a writer waits for one fill batch at most,
-  and the index build holds off writers in every process while it runs.
+- **Breaking:** fasten-core: a table created before `tenant_id` is upgraded
+  by `fasten_stream_upgrade(backend, connstr, table, stream, ...)`, which
+  takes the table, not a store, and opens a connection of its own. Until it
+  has built the table's `tenant_id` index, a store refuses a `tenant_id`
+  filter on the table (`FASTEN_ERR_BAD_JSON`, "run the tenant upgrade")
+  rather than miss the rows it has not filled; a store opened before the
+  upgrade serves such reads once it is done. Each SDK's reader answers a
+  tenant-scoped `/api`, `/sys` or `/correlate` on such a table with a 503
+  that carries this message. To upgrade a table: first upgrade every writer
+  of it, so none stores rows without the column; then run
+  `fasten_stream_upgrade`. It adds the column if missing, fills each row's
+  `tenant_id` from its payload in batches of 1000 rows that each commit,
+  then builds the index with one more fill pass for the rows an older writer
+  stored meanwhile (on PostgreSQL, during the build), and returns the rows
+  filled (those included), the rows skipped (left without a tenant: not JSON
+  or no string `tenant_id`, rows that never named one included) and whether
+  it built the index. A missing table or SQLite file is an error and nothing
+  is created. It blocks until done, and running it again is safe. On
+  PostgreSQL the index is built with `CREATE INDEX CONCURRENTLY`, readers
+  never wait and writers wait for one batch at most; adding the column waits
+  at most 2 s for the table's lock, 5 times; upgrades of one table wait for
+  each other up to 60 s on a session advisory lock, so it needs a direct
+  connection rather than a pooler in transaction mode. A run that adds the
+  column or builds or rebuilds the index needs the table's owner; once both
+  exist, SELECT and UPDATE suffice. On SQLite a writer waits for one fill
+  batch at most, and the index build holds off writers in every process
+  while it runs.
 
 ### Added: an option to redact card numbers sent as numbers
 
