@@ -214,6 +214,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - JS: the sys and api rings drop their oldest rows while they hold more
   than `FASTEN_RING_MAX_BYTES` of row JSON (64 MiB unset), as well as past
   2000 rows.
+- JS: a reader built with `auth: "none"` writes a `reader_no_auth_exposed`
+  warning to the sys stream and stderr the first time it serves a request
+  on a non-loopback address.
 - JS: `close()` resolves false when a row is dead-lettered while it runs,
   as for a row lost at stop.
 - JS: a failed store insert in queue mode writes `fasten: audit row <id>

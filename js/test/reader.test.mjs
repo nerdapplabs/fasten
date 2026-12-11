@@ -74,6 +74,33 @@ describe('construction', () => {
         });
     });
 
+    test('"none" warns once on the first request served on a non-loopback address', async () => {
+        const { engine } = await setup();
+        const call = async (h, localAddress) => {
+            const res = { statusCode: 0, setHeader() {}, end() {} };
+            await h({ url: '/topology', method: 'GET', headers: {}, socket: { localAddress, localPort: 8000 } }, res);
+            return res.statusCode;
+        };
+        const warnings = async (auth, localAddress) => {
+            const h = reader({ auth, engine });
+            const { err } = await captureLines(async () => {
+                assert.equal(await call(h, localAddress), 200);
+                assert.equal(await call(h, localAddress), 200);
+            });
+            return err.map((l) => JSON.parse(l)).filter((r) => r.event === 'reader_no_auth_exposed');
+        };
+        const got = await warnings('none', '10.1.2.3');
+        assert.equal(got.length, 1);
+        assert.equal(got[0].level, 'warn');
+        assert.equal(got[0].addr, '10.1.2.3:8000');
+        assert.equal((await warnings('none', '::ffff:10.1.2.3')).length, 1);
+        assert.equal((await warnings('none', '2001:db8::1'))[0].addr, '[2001:db8::1]:8000');
+        for (const local of ['127.0.0.1', '127.9.9.9', '::1', '::ffff:127.0.0.1']) {
+            assert.deepEqual(await warnings('none', local), [], local);
+        }
+        assert.deepEqual(await warnings({ verify: () => true }, '10.1.2.3'), []);
+    });
+
     test('requireBearer reads the token from the environment', () => {
         delete process.env.FASTEN_READER_TOKEN;
         assert.throws(() => requireBearer(), /FASTEN_READER_TOKEN is unset or empty/);

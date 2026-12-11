@@ -10,6 +10,7 @@
  * The reader returns raw audit rows, so it needs an explicit auth choice.
  */
 import { createHash, timingSafeEqual } from "node:crypto";
+import { isIPv4, isIPv6 } from "node:net";
 import { errorType } from "./audit_queue.js";
 import { canonicalTS } from "./canonical_ts.js";
 import { bigintReplacer, canonicalTimestamp, verifyChain } from "./chain.js";
@@ -297,6 +298,24 @@ export function reader(opts = {}) {
 		}
 	};
 
+	// reader_no_auth_exposed goes out once, on the first request a reader
+	// built with auth "none" serves on a non-loopback address.
+	let warned = false;
+	const warnNoAuthExposed = (req) => {
+		const [addr, exposed] = _servedOn(req);
+		if (!exposed) return;
+		warned = true;
+		try {
+			engine._drainerSysLog("warn", "reader_no_auth_exposed", {
+				addr,
+				reason:
+					'the reader was built with auth "none" and serves a non-loopback address; any caller that reaches it reads the audit trail',
+			});
+		} catch {
+			// Logging must not turn a response into a crash.
+		}
+	};
+
 	const routes = {
 		"/sys": routeSys,
 		"/api": routeApi,
@@ -326,6 +345,7 @@ export function reader(opts = {}) {
 			res.setHeader?.("Allow", "GET");
 			return send(res, 405, { detail: "Method Not Allowed" });
 		}
+		if (check === null && !warned) warnNoAuthExposed(req);
 		try {
 			if (check && (await check(req)) !== true) {
 				return send(res, 401, { detail: "unauthenticated" });
@@ -874,6 +894,20 @@ function _params(sp) {
 		},
 		has: (name) => sp.has(name),
 	};
+}
+
+// The address req came in on (its socket's local address) and whether it
+// is not loopback (127.0.0.0/8 or ::1). No address is not judged.
+function _servedOn(req) {
+	const host = req.socket?.localAddress;
+	const port = req.socket?.localPort;
+	if (typeof host !== "string" || !host) return ["", false];
+	const v4 =
+		host.startsWith("::ffff:") && isIPv4(host.slice(7)) ? host.slice(7) : host;
+	const addr = isIPv6(host) ? `[${host}]:${port}` : `${host}:${port}`;
+	if (isIPv4(v4)) return [addr, !v4.startsWith("127.")];
+	if (isIPv6(host)) return [addr, host !== "::1"];
+	return [addr, false];
 }
 
 function send(res, status, body) {
