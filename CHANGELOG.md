@@ -1392,7 +1392,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   is never a second run's.
 - fasten-core: api and sys tables have an indexed `tenant_id` column,
   filled from the row and added to an existing table when a store opens it
-  for writing, and stream filters take `tenant_id`.
+  for writing, and stream filters take `tenant_id`. On PostgreSQL, opening
+  an existing table builds no `tenant_id` index, which would hold off every
+  writer while it ran; build it with
+  `CREATE INDEX CONCURRENTLY idx_<table>_tnt ON <table>(tenant_id)`.
 
 ### Added: an option to redact card numbers sent as numbers
 

@@ -17,10 +17,11 @@ use crate::validate::{split_table, validate_table_name};
 /// One stream's table in Postgres.
 ///
 /// The store holds up to its pool size of connections, opened as calls
-/// overlap. A connection found closed is opened again before the next call. A read that loses its connection (a socket error, a
-/// closed client, or SQLSTATE class 08 or 57 other than 57014) runs once more
-/// on a new one. An insert or purge is never run again: it may have
-/// committed, and a second purge would report another count, so it fails.
+/// overlap. A connection found closed is opened again before the next call.
+/// A read that loses its connection (a socket error, a closed client, or
+/// SQLSTATE class 08 or 57 other than 57014) runs once more on a new one.
+/// An insert or purge is never run again: it may have committed, and a
+/// second purge would report another count, so it fails.
 pub struct PostgresStreamStore {
     dsn: String,
     table: String,
@@ -66,8 +67,10 @@ fn reconnect(dsn: &str, readonly: bool) -> Result<pg::Client, Error> {
 
 impl PostgresStreamStore {
     /// Connect to `dsn` and create the schema, `stream`'s table and its
-    /// indexes if absent, adding a column a table created before it lacks. `table` is a name or `schema.name`. `sslmode` is
-    /// handled as for the audit store.
+    /// indexes if absent. A table that exists gains a column or index it
+    /// lacks but the `tenant_id` index, which its owner builds with
+    /// `CREATE INDEX CONCURRENTLY`. `table` is a name or `schema.name`.
+    /// `sslmode` is handled as for the audit store.
     pub fn connect(dsn: &str, table: &str, stream: Stream) -> Result<Self, Error> {
         Self::connect_pooled(dsn, table, stream, DEFAULT_POOL_SIZE)
     }
@@ -96,7 +99,7 @@ impl PostgresStreamStore {
 
     /// Open an existing stream table read-only: nothing is created or
     /// altered, and inserts and purges are refused, by the store and by the
-    /// session. A missing table, one without the stream columns, and one
+    /// session. A missing table, one without the stream's columns, and one
     /// this role may not read are errors. The table is found along the
     /// `search_path`.
     pub fn connect_readonly(dsn: &str, table: &str, stream: Stream) -> Result<Self, Error> {
@@ -163,16 +166,46 @@ impl PostgresStreamStore {
     }
 }
 
-/// Whether the table has every stream column and index, so opening it needs
-/// no DDL, and a role that may only read and insert can write to it.
-fn up_to_date(client: &mut pg::Client, stream: Stream, bare: &str, schema: Option<&str>) -> Result<bool, Error> {
+/// What opening a table for writing still has to create. A missing table
+/// lacks everything.
+struct Missing {
+    table: bool,
+    columns: Vec<&'static str>,
+    /// The suffixes of the indexes to build, in [`Stream::indexes`] order.
+    indexes: Vec<&'static str>,
+}
+
+impl Missing {
+    fn is_nothing(&self) -> bool {
+        !self.table && self.columns.is_empty() && self.indexes.is_empty()
+    }
+}
+
+/// An index a writable open builds only with the table: on a large existing
+/// table, CREATE INDEX would hold off every writer while it ran, so the
+/// table's owner builds it with CREATE INDEX CONCURRENTLY.
+const OPTIONAL_INDEXES: [&str; 1] = ["tnt"];
+
+/// What the table lacks of `stream`'s columns and indexes. With none, opening
+/// it needs no DDL, and a role that may only read and insert can write to it.
+fn missing(
+    client: &mut impl pg::GenericClient,
+    stream: Stream,
+    bare: &str,
+    schema: Option<&str>,
+) -> Result<Missing, Error> {
     // Unquoted identifiers fold to lower case.
     let bare = bare.to_lowercase();
     let schema = schema.map(str::to_lowercase);
     let types = column_types(client, &bare, schema.as_deref())?;
-    if !super::stream::missing_columns(stream, true, |c| types.iter().any(|(n, _)| n == c)).is_empty() {
-        return Ok(false);
+    if types.is_empty() {
+        return Ok(Missing {
+            table: true,
+            columns: stream.columns().iter().map(|c| c.name).collect(),
+            indexes: stream.indexes().iter().map(|i| i.suffix).collect(),
+        });
     }
+    let columns = super::stream::missing_columns(stream, true, |c| types.iter().any(|(n, _)| n == c));
     // The table as an unqualified name finds it, along the search_path.
     let names: Vec<String> = client
         .query(
@@ -184,10 +217,13 @@ fn up_to_date(client: &mut pg::Client, stream: Stream, bare: &str, schema: Optio
         .iter()
         .map(|r| r.get(0))
         .collect();
-    Ok(stream
+    let indexes = stream
         .indexes()
         .iter()
-        .all(|i| names.contains(&super::object_name("idx", &bare, i.suffix, true))))
+        .map(|i| i.suffix)
+        .filter(|s| !OPTIONAL_INDEXES.contains(s) && !names.contains(&super::object_name("idx", &bare, s, true)))
+        .collect();
+    Ok(Missing { table: false, columns, indexes })
 }
 
 fn bootstrap(
@@ -198,24 +234,43 @@ fn bootstrap(
     schema: Option<&str>,
     ddl: &[String],
 ) -> Result<(), Error> {
-    if up_to_date(client, stream, bare, schema)? {
+    if missing(client, stream, bare, schema)?.is_nothing() {
         return Ok(());
     }
+    create_missing(client, stream, table, bare, schema, ddl)
+}
+
+fn create_missing(
+    client: &mut pg::Client,
+    stream: Stream,
+    table: &str,
+    bare: &str,
+    schema: Option<&str>,
+    ddl: &[String],
+) -> Result<(), Error> {
     let mut tx = client.transaction()?;
     // Stores starting together on a new table race on CREATE TABLE.
     tx.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", &[&format!("fasten.bootstrap.{table}")])?;
-    if let Some(schema) = schema {
-        tx.batch_execute(&format!("CREATE SCHEMA IF NOT EXISTS {schema}"))?;
-    }
     let Some((create, indexes)) = ddl.split_first() else {
         return Err(Error::Store("no CREATE TABLE for the stream table".into()));
     };
-    tx.batch_execute(create)?;
-    for stmt in add_columns_sql(stream, table, true, |_| false) {
+    // Again under the lock: another opener may have done it meanwhile.
+    let m = missing(&mut tx, stream, bare, schema)?;
+    if m.table {
+        if let Some(schema) = schema {
+            tx.batch_execute(&format!("CREATE SCHEMA IF NOT EXISTS {schema}"))?;
+        }
+        tx.batch_execute(create)?;
+    }
+    // IF NOT EXISTS: an opener that names the table differently (`t`,
+    // `public.t`) takes another lock and may have just added it.
+    for stmt in add_columns_sql(stream, table, true, |c| m.table || !m.columns.contains(&c)) {
         tx.batch_execute(&stmt)?;
     }
-    for stmt in indexes {
-        tx.batch_execute(stmt)?;
+    for (stmt, index) in indexes.iter().zip(stream.indexes()) {
+        if m.table || m.indexes.contains(&index.suffix) {
+            tx.batch_execute(stmt)?;
+        }
     }
     Ok(tx.commit()?)
 }
@@ -405,8 +460,22 @@ mod tests {
         assert!(PostgresStreamStore::connect_readonly(&dsn, &fresh, Stream::Api).is_err());
     }
 
-    /// A table created without `tenant_id` gains it and its index on a
-    /// writable open, and a tenant-scoped read matches on the column.
+    /// The api table as a store before `tenant_id` created it.
+    fn old_api(table: &str) -> String {
+        format!("CREATE TABLE {table} (seq BIGSERIAL PRIMARY KEY, request_id TEXT, timestamp TEXT, level TEXT, service_id TEXT, event TEXT, method TEXT, path TEXT, status INTEGER, payload TEXT NOT NULL);")
+    }
+
+    /// How many indexes `table` has on `tenant_id`.
+    fn tenant_indexes(admin: &mut pg::Client, table: &str) -> i64 {
+        admin
+            .query_one("SELECT COUNT(*) FROM pg_indexes WHERE tablename = $1 AND indexdef LIKE '%(tenant_id)'", &[&table])
+            .unwrap()
+            .get(0)
+    }
+
+    /// A table created without `tenant_id` gains it on a writable open, and
+    /// a tenant-scoped read matches on the column. The tenant index is not
+    /// built on an existing table.
     #[test]
     fn an_old_table_gains_tenant_id_and_a_tenant_read_uses_it() {
         let Some(dsn) = dsn() else { return };
@@ -414,8 +483,12 @@ mod tests {
         let mut admin = connect_client(&dsn).unwrap();
         admin
             .batch_execute(&format!(
-                "CREATE TABLE {table} (seq BIGSERIAL PRIMARY KEY, request_id TEXT, timestamp TEXT, level TEXT, service_id TEXT, event TEXT, method TEXT, path TEXT, status INTEGER, payload TEXT NOT NULL);
-                 INSERT INTO {table} (request_id, payload) VALUES ('old', '{{\"request_id\": \"old\", \"tenant_id\": \"t1\"}}');"
+                "{}
+                 INSERT INTO {table} (request_id, payload) VALUES ('old', '{{\"request_id\": \"old\", \"tenant_id\": \"t1\"}}');
+                 INSERT INTO {table} (request_id, payload) VALUES ('nul', '{{\"request_id\": \"nul\", \"tenant_id\": \"t1\", \"x\": \"\\u0000\"}}');
+                 INSERT INTO {table} (request_id, payload) VALUES ('bad', 'not json \"tenant_id\"');
+                 INSERT INTO {table} (request_id, payload) VALUES ('num', '{{\"tenant_id\": 1}}');",
+                old_api(&table)
             ))
             .unwrap();
         let t1 = StreamFilter { tenant_id: Some("t1".into()), ..Default::default() };
@@ -430,11 +503,13 @@ mod tests {
         assert_eq!(s.count_matching(&t1).unwrap(), 1);
         let r = admin.query_one(&format!("SELECT tenant_id FROM {table} WHERE request_id = 'b'") as &str, &[]).unwrap();
         assert_eq!(r.get::<_, Option<String>>(0).as_deref(), Some("t2"));
-        let n: i64 = admin
-            .query_one("SELECT COUNT(*) FROM pg_indexes WHERE tablename = $1 AND indexdef LIKE '%(tenant_id)'", &[&table])
-            .unwrap()
-            .get(0);
-        assert_eq!(n, 1);
+        let unset: i64 =
+            admin.query_one(&format!("SELECT COUNT(*) FROM {table} WHERE tenant_id IS NULL") as &str, &[]).unwrap().get(0);
+        assert_eq!(unset, 4);
+        assert_eq!(tenant_indexes(&mut admin, &table), 0);
+        let fresh = uniq("new_api");
+        drop(PostgresStreamStore::connect(&dsn, &fresh, Stream::Api).unwrap());
+        assert_eq!(tenant_indexes(&mut admin, &fresh), 1);
     }
 
     /// A role granted SELECT and INSERT on `table`, USAGE on `schema` and on
@@ -451,6 +526,29 @@ mod tests {
             ))
             .unwrap();
         role
+    }
+
+    /// A table with every column, missing an index, gets it on a writable
+    /// open, but not the tenant index; a role that may only read and insert
+    /// then opens it without DDL.
+    #[test]
+    fn a_missing_index_is_built_but_not_the_tenant_index() {
+        let Some(dsn) = dsn() else { return };
+        let table = uniq("noidx");
+        let mut admin = connect_client(&dsn).unwrap();
+        drop(PostgresStreamStore::connect(&dsn, &table, Stream::Sys).unwrap());
+        admin.batch_execute(&format!("DROP INDEX idx_{table}_evt; DROP INDEX idx_{table}_tnt")).unwrap();
+        drop(PostgresStreamStore::connect(&dsn, &table, Stream::Sys).unwrap());
+        let has = |admin: &mut pg::Client, idx: &str| -> bool {
+            admin.query_one("SELECT to_regclass($1) IS NOT NULL", &[&idx]).unwrap().get(0)
+        };
+        assert!(has(&mut admin, &format!("idx_{table}_evt")));
+        assert!(!has(&mut admin, &format!("idx_{table}_tnt")));
+        let role = limited_role(&mut admin, "public", &table, "public");
+        let wrote = PostgresStreamStore::connect(&as_role(&dsn, &role, "pw"), &table, Stream::Sys)
+            .and_then(|s| s.insert(&row(json!({ "event": "limited", "tenant_id": "t1" }))));
+        admin.batch_execute(&format!("DROP TABLE {table}; DROP OWNED BY {role}; DROP ROLE {role}")).unwrap();
+        assert!(wrote.is_ok(), "{wrote:?}");
     }
 
     /// A complete table in a schema later on the `search_path` opens without
