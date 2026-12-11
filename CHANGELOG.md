@@ -6,6 +6,15 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed: a decimal written as a string is no longer read as a card number
+
+- fasten-core: the digits on either side of a decimal point are part of one
+  number, so `"7.611954372189463"` and a message that quotes it keep their
+  text. Before, about 3.5% of float strings, those whose fractional digits
+  start like a card and pass Luhn, came back as `***CC***`. A card followed
+  by a full stop and a space is still redacted. Every SDK gets the fix
+  through fasten-core; six cases in `spec/redact-conformance.json`.
+
 ### Added: fasten-core redaction settings, envelope and markers
 
 - fasten-core: `fasten_redact_opts` takes `"max_bytes": "env"`, which reads

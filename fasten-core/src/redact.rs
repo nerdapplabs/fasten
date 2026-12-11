@@ -109,16 +109,28 @@ fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+/// Whether the digit run ending at `end` continues past a decimal point
+/// ("7.6", read from the 7), or the one starting at `start` follows one.
+fn point_after(bytes: &[u8], end: usize) -> bool {
+    bytes.get(end) == Some(&b'.') && bytes.get(end + 1).is_some_and(u8::is_ascii_digit)
+}
+fn point_before(bytes: &[u8], start: usize) -> bool {
+    start >= 2 && bytes[start - 1] == b'.' && bytes[start - 2].is_ascii_digit()
+}
+
 /// Whether `s` holds a card number: a group of 13 to 19 digits, or groups in
 /// a card layout, that start with a card prefix and pass the Luhn check.
-/// Digits joined to a letter or `_` are part of an id and are skipped. A
+/// Digits joined to a letter or `_` are part of an id, and digits joined to
+/// others by a decimal point are part of a number; both are skipped. A
 /// layout is tried only where it starts or ends its run of digit groups,
 /// so a long list of 4-digit values is not read as cards in its middle.
 fn has_card(s: &str) -> bool {
     let bytes = s.as_bytes();
     for run in DIGIT_RUN_RE.find_iter(s) {
-        let open_start = run.start() == 0 || !is_word_byte(bytes[run.start() - 1]);
-        let open_end = run.end() == bytes.len() || !is_word_byte(bytes[run.end()]);
+        let open_start = (run.start() == 0 || !is_word_byte(bytes[run.start() - 1]))
+            && !point_before(bytes, run.start());
+        let open_end = (run.end() == bytes.len() || !is_word_byte(bytes[run.end()]))
+            && !point_after(bytes, run.end());
         let groups: Vec<&str> =
             run.as_str().split(is_group_sep).filter(|g| !g.is_empty()).collect();
         for i in 0..groups.len() {
@@ -1173,6 +1185,22 @@ mod tests {
                             \u{0661}\u{0661}\u{0661}\u{0661}\u{0661}\u{0661}\u{0661}\u{0661}";
         let out = Redactor::default().redact_value(&json!({"note": arabic_indic}));
         assert_eq!(out["note"], arabic_indic);
+    }
+
+    // A float's text, in Rust's and in exponent form, is never a card.
+    #[test]
+    fn float_strings_are_not_cards() {
+        let redactor = r();
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let f = (x >> 11) as f64 / (1u64 << 53) as f64 * 10f64.powi((x % 13) as i32);
+            for s in [format!("{f}"), format!("{f:e}"), format!("-{f}")] {
+                assert_eq!(redactor.redact_value(&json!(s)), json!(s), "{s}");
+            }
+        }
     }
 }
 
