@@ -270,3 +270,23 @@ def test_the_postgres_api_probe_connects_as_init_does(doctor_env, monkeypatch, c
     assert "api_dsn       postgres: " in out
     monkeypatch.setenv("FASTEN_API_DSN", full)
     assert "api_dsn       postgres (connected" in _run(capsys)
+
+
+@pytest.mark.skipif(not os.environ.get("FASTEN_TEST_POSTGRES_DSN"),
+                    reason="set FASTEN_TEST_POSTGRES_DSN")
+def test_the_postgres_syslog_probe_opens_a_sys_table():
+    # A sys table has no method, path or status, so it opens only as sys.
+    import uuid
+    from urllib.parse import urlencode, urlsplit, urlunsplit
+
+    from fasten.store.stream_postgres import PostgresStreamStore
+    full = os.environ["FASTEN_TEST_POSTGRES_DSN"]
+    table = f"doctor_sys_{uuid.uuid4().hex[:12]}"
+    store = PostgresStreamStore(full, table, stream="sys")
+    store.insert({"event": "e", "request_id": "r"})
+    store.close()
+    u = urlsplit(full)
+    dsn = urlunsplit(u._replace(query="&".join(filter(None, [u.query, urlencode({"table": table})]))))
+    assert _doctor._probe(dsn, True, "", "syslog") == 1
+    with pytest.raises(RuntimeError, match="not a log table"):
+        _doctor._probe(dsn, True, "", "api_log")

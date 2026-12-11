@@ -33,6 +33,24 @@ func TestEnvDSNAutoloadSQLite(t *testing.T) {
 	}
 }
 
+// FASTEN_API_DSN opens an api store, whose table has the status column a
+// reader's /api?status= filters on.
+func TestEnvAPIDSNOpensAnAPIStore(t *testing.T) {
+	registerTestCodes(t)
+	clearDSNEnv(t)
+	t.Cleanup(Default.ResetForTests)
+	t.Setenv("FASTEN_API_DSN", t.TempDir()+"/api.db")
+	must(t, Init(Config{ServiceID: "svc", NodeID: "node"}))
+	tr := GetTransport()
+	tr.PushAPI(APIRow{"method": "GET", "path": "/ok", "status": 200, "request_id": "r1"})
+	tr.PushAPI(APIRow{"method": "GET", "path": "/bad", "status": 500, "request_id": "r2"})
+	body, code := getJSON(t, NewReader(WithoutAuth()), "/api?status=500")
+	rows, _ := body["rows"].([]any)
+	if code != 200 || len(rows) != 1 || rows[0].(map[string]any)["path"] != "/bad" {
+		t.Fatalf("%d %v", code, body)
+	}
+}
+
 // OpenStreamStore accepts sqlite:/// URL DSNs and honours ?table= to
 // override the default table name, as the Python SDK does.
 func TestOpenStreamStore_SqliteURL(t *testing.T) {
