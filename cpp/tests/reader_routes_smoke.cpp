@@ -254,6 +254,51 @@ void search() {
     std::cout << "search: PASS\n";
 }
 
+void topology() {
+    sh::HttpServer server;
+    sh::mount(server, "/logs", key_ok);
+    fasten::detail_::globals().reset_for_tests();
+    auto r = get(server, "/topology", {});
+    assert(r.status == 200 && has(r.body, "\"error\":\"audit store not configured\""));
+    assert(has(r.body, "\"sources\":[],\"nodes\":0"));
+
+    fasten::SqliteStore store(":memory:");
+    seed(store);
+    auto other = audit_row("evt-c0", "req-3", "");
+    other.source_node_id = "node-2";
+    other.service_id = "svc-2";
+    store.insert(other);
+
+    r = get(server, "/topology", {});
+    assert(r.status == 200);
+    assert(has(r.body, "\"nodes\":2,\"services\":2,\"tenants\":2}"));
+    assert(has(r.body, "\"tenant_id\":\"tenant-a\"") && has(r.body, "\"rows\":3"));
+    assert(has(r.body, "\"first_seen\"") && has(r.body, "\"last_seen\""));
+
+    r = get(server, "/topology", {{"since", "2999-01-01T00:00:00Z"}});
+    assert(has(r.body, "\"sources\":[],\"nodes\":0,\"services\":0,\"tenants\":0}"));
+    r = get(server, "/topology", {{"until", "soon"}});
+    assert(r.status == 422 && has(r.body, "until must be RFC3339"));
+    assert(get(server, "/topology", {}, "wrong").status == 401);
+
+    sh::HttpServer scoped;
+    sh::mount(scoped, "/logs", key_ok, tenant_of);
+    r = get(scoped, "/topology", {}, "k", "tenant-b");
+    assert(has(r.body, "\"nodes\":1,\"services\":1,\"tenants\":1}"));
+    assert(has(r.body, "tenant-b") && !has(r.body, "tenant-a") && !has(r.body, "node-2"));
+    assert(get(scoped, "/topology", {}).status == 401);
+
+    fasten::reader::set_audit_query([](const std::string&, const std::string&,
+                                       const std::string&, int) {
+        return std::vector<fasten::Row>{};
+    });
+    fasten::detail_::globals().reset_for_tests();
+    r = get(server, "/topology", {});
+    assert(has(r.body, "store does not support topology aggregation"));
+    fasten::reader::set_audit_query({});
+    std::cout << "topology: PASS\n";
+}
+
 void window_timestamps() {
     namespace d = fasten::reader::detail_;
     const auto ok = [](const std::string& in, const std::string& want) {
@@ -283,6 +328,7 @@ int main() {
     audit_reads_the_sink_store();
     correlate();
     search();
+    topology();
     window_timestamps();
     return 0;
 }

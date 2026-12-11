@@ -92,12 +92,15 @@ inline void enforce_tenant_isolation(bool on = true);
 //   Audit matches come from the store set as the audit sink; api and sys
 //   have no store in C++, so each gets an entry in "errors".
 // /sys?q= answers as /search does for sys; /api refuses q= with a 400.
+// /topology: since, until (RFC 3339). Sources from the store set as the
+//   audit sink.
 
 inline Response handle_sys      (const Params& p);
 inline Response handle_api      (const Params& p);
 inline Response handle_audit    (const Params& p);
 inline Response handle_correlate(const Params& p);
 inline Response handle_search   (const Params& p);
+inline Response handle_topology (const Params& p);
 
 // Scoped to `tenant`; an empty tenant answers 401.
 inline Response handle_sys      (const Params& p, const std::string& tenant);
@@ -105,6 +108,7 @@ inline Response handle_api      (const Params& p, const std::string& tenant);
 inline Response handle_audit    (const Params& p, const std::string& tenant);
 inline Response handle_correlate(const Params& p, const std::string& tenant);
 inline Response handle_search   (const Params& p, const std::string& tenant);
+inline Response handle_topology (const Params& p, const std::string& tenant);
 
 namespace detail_ {
 
@@ -683,6 +687,57 @@ inline Response search_rows(const Params& p, const std::string* tenant) {
     return {200, js + "}"};
 }
 
+// Who writes to the audit store: one entry per (source_node_id,
+// service_id, tenant_id) with rows, first_seen and last_seen, and the
+// number of distinct nodes, services and tenants. A scoped caller sees its
+// own tenant's entries only.
+inline Response topology_rows(const Params& p, const std::string* tenant) {
+    const auto empty = [](const char* error) -> Response {
+        return {200, std::string("{\"sources\":[],\"nodes\":0,\"services\":0,\"tenants\":0,"
+                                 "\"error\":\"") + error + "\"}"};
+    };
+    auto* store = engine_store();
+    if (!store) {
+        if (audit_query_fn() || scoped_audit_query_fn()) {
+            return empty("store does not support topology aggregation");
+        }
+        return empty("audit store not configured");
+    }
+    std::string err, since, until;
+    if (!parse_window(p, "since", since, err) || !parse_window(p, "until", until, err)) {
+        return error_response(422, err);
+    }
+    std::vector<std::string> sources;
+    try {
+        char* out = nullptr;
+        char* cerr = nullptr;
+        const int32_t rc = fasten_store_sources(store->handle(), since.c_str(), until.c_str(),
+                                                &out, &cerr);
+        sources = fasten::detail_::json_array_objects_(core_result(rc, out, cerr, "store sources"));
+    } catch (const std::exception& e) {
+        return server_error("/topology", e);
+    }
+    if (tenant) {
+        sources.erase(std::remove_if(sources.begin(), sources.end(), [&](const std::string& s) {
+            return member_text(s, "tenant_id") != *tenant;
+        }), sources.end());
+    }
+    std::vector<std::string> nodes, services, tenants;
+    const auto note = [](std::vector<std::string>& seen, std::string v) {
+        if (std::find(seen.begin(), seen.end(), v) == seen.end()) seen.push_back(std::move(v));
+    };
+    for (auto& s : sources) {
+        note(nodes, member_text(s, "source_node_id"));
+        note(services, member_text(s, "service_id"));
+        auto t = member_text(s, "tenant_id");
+        if (!t.empty()) note(tenants, std::move(t));
+    }
+    return {200, "{\"sources\":" + json_array(sources) +
+                 ",\"nodes\":" + std::to_string(nodes.size()) +
+                 ",\"services\":" + std::to_string(services.size()) +
+                 ",\"tenants\":" + std::to_string(tenants.size()) + "}"};
+}
+
 } // namespace detail_
 
 inline Response handle_sys(const Params& p) {
@@ -710,6 +765,11 @@ inline Response handle_search(const Params& p) {
     return detail_::search_rows(p, nullptr);
 }
 
+inline Response handle_topology(const Params& p) {
+    if (detail_::isolation_enforced()) return detail_::unscoped();
+    return detail_::topology_rows(p, nullptr);
+}
+
 inline Response handle_sys(const Params& p, const std::string& tenant) {
     if (tenant.empty()) return detail_::unscoped();
     return detail_::sys_rows(p, &tenant);
@@ -733,6 +793,11 @@ inline Response handle_correlate(const Params& p, const std::string& tenant) {
 inline Response handle_search(const Params& p, const std::string& tenant) {
     if (tenant.empty()) return detail_::unscoped();
     return detail_::search_rows(p, &tenant);
+}
+
+inline Response handle_topology(const Params& p, const std::string& tenant) {
+    if (tenant.empty()) return detail_::unscoped();
+    return detail_::topology_rows(p, &tenant);
 }
 
 } // namespace reader

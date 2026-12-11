@@ -1041,6 +1041,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   which C++ keeps in memory only, are listed in `errors`. `/sys?q=` answers
   as `/search` does for sys, `/api?q=` is a 400, and `/sys` and `/api`
   carry `completeness`.
+- C++: the reader serves `/topology` (`handle_topology`): the nodes,
+  services and tenants writing to the store set as the audit sink.
 
 ### Changed: Swift builds its rows and checks its catalog through fasten-core
 
