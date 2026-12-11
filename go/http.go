@@ -265,9 +265,10 @@ func (e *Engine) resolveTenant(w http.ResponseWriter, r *http.Request) (string, 
 	return t, true
 }
 
-// scopeStreamRows post-filters sys/api rows by tenant. See the Python
-// _scope_stream_rows for the reasoning (tenant_id is a payload key,
-// not a lifted index column). scope="" is single-tenant mode.
+// scopeSyslogRows keeps the sys rows of tenant scope. A search has no
+// tenant filter, so its rows are scoped here; a query filters on the
+// tenant_id column and this only guards a StreamRepository that ignores
+// the key. scope="" is single-tenant mode.
 func scopeSyslogRows(rows []SyslogRow, scope string) []SyslogRow {
 	if scope == "" {
 		if rows == nil {
@@ -430,6 +431,7 @@ func (e *Engine) handleSys(w http.ResponseWriter, r *http.Request) {
 		RequestID: q.Get("request_id"),
 		ServiceID: q.Get("service_id"),
 		Event:     q.Get("event"),
+		TenantID:  tenant,
 		Since:     since,
 		Until:     until,
 	})
@@ -671,6 +673,7 @@ func (e *Engine) handleAPI(w http.ResponseWriter, r *http.Request) {
 		Path:      q.Get("path"),
 		RequestID: q.Get("request_id"),
 		Status:    q.Get("status"),
+		TenantID:  tenant,
 		Since:     since,
 		Until:     until,
 	})
@@ -736,33 +739,26 @@ func (e *Engine) handleCorrelate(w http.ResponseWriter, r *http.Request) {
 	sys := []SyslogRow{}
 	apiTotal, sysTotal := 0, 0
 	if e.xport.Load() != nil {
-		a, err := e.xport.Load().QueryAPI(limit, StreamQuery{RequestID: rid})
+		scoped := StreamQuery{RequestID: rid, TenantID: tenant}
+		a, err := e.xport.Load().QueryAPI(limit, scoped)
 		if err != nil {
 			e.serverError(w, r, err)
 			return
 		}
 		api = scopeAPIRows(a, tenant)
-		s, err := e.xport.Load().QuerySyslog(limit, StreamQuery{RequestID: rid})
+		s, err := e.xport.Load().QuerySyslog(limit, scoped)
 		if err != nil {
 			e.serverError(w, r, err)
 			return
 		}
 		sys = scopeSyslogRows(s, tenant)
-		// Stream count APIs don't take tenant_id; when a scope is active
-		// use the post-filter len to keep totals consistent with what
-		// the caller can actually see.
-		if tenant != "" {
-			apiTotal = len(api)
-			sysTotal = len(sys)
-		} else {
-			if apiTotal, err = e.xport.Load().CountAPI(StreamQuery{RequestID: rid}); err != nil {
-				e.serverError(w, r, err)
-				return
-			}
-			if sysTotal, err = e.xport.Load().CountSyslog(StreamQuery{RequestID: rid}); err != nil {
-				e.serverError(w, r, err)
-				return
-			}
+		if apiTotal, err = e.xport.Load().CountAPI(scoped); err != nil {
+			e.serverError(w, r, err)
+			return
+		}
+		if sysTotal, err = e.xport.Load().CountSyslog(scoped); err != nil {
+			e.serverError(w, r, err)
+			return
 		}
 	}
 

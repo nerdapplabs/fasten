@@ -268,3 +268,36 @@ func TestTenantScope_DoctorHidesTheBrokenRowFromAScopedCaller(t *testing.T) {
 		t.Errorf("scoped doctor must not report first_break_at; got %v", chain["first_break_at"])
 	}
 }
+
+// A scoped read filters on the tenant_id column before its limit, so the
+// newest rows of another tenant do not crowd the caller's out, and the
+// totals count the caller's rows only.
+func TestTenantScope_StreamReadsFilterBeforeTheLimit(t *testing.T) {
+	initSharedStore(t)
+	tr := GetTransport()
+	for i := 0; i < 3; i++ {
+		tr.PushSyslog(SyslogRow{"event": "auth", "tenant_id": "tenant-b", "request_id": "req-tenant-a",
+			"timestamp": "2026-08-22T11:00:00.000000Z"})
+		tr.PushAPI(APIRow{"method": "GET", "path": "/b", "status": 200, "tenant_id": "tenant-b",
+			"request_id": "req-tenant-a", "timestamp": "2026-08-22T11:00:00.000000Z"})
+	}
+	h := NewReader(WithoutAuth(), WithTenantScope(func(*http.Request) (string, bool) { return "tenant-a", true }))
+	for _, path := range []string{"/api?limit=1", "/sys?limit=1"} {
+		body, code := getJSON(t, h, path)
+		rows, _ := body["rows"].([]any)
+		if code != http.StatusOK || len(rows) != 1 || rows[0].(map[string]any)["tenant_id"] != "tenant-a" {
+			t.Fatalf("%s: %d %v", path, code, body)
+		}
+	}
+	body, _ := getJSON(t, h, "/correlate?request_id=req-tenant-a&limit=1")
+	totals := body["totals"].(map[string]any)
+	if totals["api"] != float64(1) || totals["sys"] != float64(1) {
+		t.Fatalf("totals %v", totals)
+	}
+	for _, s := range []string{"api", "sys"} {
+		rows := body[s].([]any)
+		if len(rows) != 1 || rows[0].(map[string]any)["tenant_id"] != "tenant-a" {
+			t.Fatalf("%s: %v", s, body[s])
+		}
+	}
+}

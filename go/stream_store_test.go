@@ -225,7 +225,7 @@ func TestStreamStore_SysTableHasNoAPIColumns(t *testing.T) {
 	for _, r := range rows {
 		cols = append(cols, fmt.Sprint(r[0]))
 	}
-	if want := "seq,request_id,timestamp,level,service_id,event,payload"; strings.Join(cols, ",") != want {
+	if want := "seq,request_id,timestamp,level,service_id,event,tenant_id,payload"; strings.Join(cols, ",") != want {
 		t.Fatalf("columns %v, want %s", cols, want)
 	}
 	got, err := s.Query(10, map[string]string{"status": "404"}, "", "")

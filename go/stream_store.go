@@ -10,7 +10,10 @@ import (
 )
 
 // StreamRepository is the store behind one ring-buffered stream (api or sys).
-// *StreamStore (SQLite) and *PostgresStreamStore implement it.
+// *StreamStore (SQLite) and *PostgresStreamStore implement it. Query and
+// CountMatching match each eq key against the row's field of that name;
+// the reader scopes a tenant with the "tenant_id" key, so a repository
+// must not ignore it.
 type StreamRepository interface {
 	Insert(row map[string]any) error
 	Query(limit int, eq map[string]string, since, until string) ([]map[string]any, error)
@@ -57,9 +60,9 @@ const (
 // filtering.
 func (s Stream) indexedFields() []string {
 	if s == StreamSys {
-		return []string{"request_id", "timestamp", "level", "service_id", "event"}
+		return []string{"request_id", "timestamp", "level", "service_id", "event", "tenant_id"}
 	}
-	return []string{"request_id", "timestamp", "level", "service_id", "event", "method", "path", "status"}
+	return []string{"request_id", "timestamp", "level", "service_id", "event", "method", "path", "status", "tenant_id"}
 }
 
 // NewStreamStore opens the stream table tableName in the SQLite file at

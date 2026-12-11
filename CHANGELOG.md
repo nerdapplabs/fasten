@@ -332,6 +332,11 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `NewPostgresStreamStore` take the `Stream` the store holds, `StreamAPI` or
   `StreamSys`, after the table name. A sys table has no `method`, `path` or
   `status` columns, and a sys store leaves those filter keys out.
+- Go: a reader with a tenant scope filters api and sys reads on the
+  `tenant_id` column before the limit, so another tenant's newer rows do
+  not crowd out the caller's, and `/correlate` totals count the caller's
+  rows.
+  `StreamQuery` has `TenantID`.
 
 ### Changed: Python's redaction, code catalog and audit queue run in fasten-core
 
