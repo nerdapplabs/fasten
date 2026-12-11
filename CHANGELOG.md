@@ -108,6 +108,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - Rust: the sys and api rings drop their oldest rows while they hold more
   than `FASTEN_RING_MAX_BYTES` of row JSON (64 MiB unset), as well as past
   2000 rows.
+- Rust: `Request` carries `local_addr` (`with_local_addr`). A reader built
+  with `Auth::None` writes a `reader_no_auth_exposed` warning to the sys
+  stream and stderr the first time it serves a request whose `local_addr`
+  is not loopback.
 - Rust: `close()` returns false when a row is dead-lettered while it runs,
   by its queue or one a re-init still retires, as for a row lost at stop.
 - Rust: a `detail` over `FASTEN_MAX_DETAIL_BYTES` (64 KiB by default)

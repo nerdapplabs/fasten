@@ -26,6 +26,35 @@ fn auth_is_required() {
 }
 
 #[test]
+fn a_reader_without_auth_warns_once_on_a_non_loopback_address() {
+    let engine = leak(Engine::new());
+    engine.init(crate::Config { service_id: uniq("svc"), node_id: "n".into(), ..Default::default() }).unwrap();
+    let warnings = |addr: &str| -> Vec<Value> {
+        sys_events("reader_no_auth_exposed").into_iter().filter(|v| v["addr"] == addr).collect()
+    };
+    let serve = |auth: Auth, addr: &str| {
+        let r = Reader::builder().auth(auth).engine(engine).build().unwrap();
+        for _ in 0..2 {
+            r.handle(&Request::new("GET", "/topology").with_local_addr(addr.parse().unwrap()));
+        }
+    };
+
+    serve(Auth::None, "10.9.8.7:8081");
+    let got = warnings("10.9.8.7:8081");
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0]["level"], "warn");
+
+    for addr in ["127.0.0.1:8082", "127.9.9.9:8082", "[::1]:8082", "[::ffff:127.0.0.1]:8082"] {
+        serve(Auth::None, addr);
+        assert!(warnings(addr).is_empty(), "{addr}");
+    }
+    serve(Auth::bearer("tok"), "10.9.8.6:8081");
+    assert!(warnings("10.9.8.6:8081").is_empty());
+    serve(Auth::verify(|_| true), "10.9.8.5:8081");
+    assert!(warnings("10.9.8.5:8081").is_empty());
+}
+
+#[test]
 fn require_bearer_reads_the_environment() {
     let name = uniq("FASTEN_TEST_READER_TOKEN");
     assert!(require_bearer(&name).is_err());

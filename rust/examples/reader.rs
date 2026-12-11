@@ -27,9 +27,13 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let reader = Reader::builder().auth(require_bearer("FASTEN_READER_TOKEN")?).prefix("/logs").build()?;
     let server = Server::http("127.0.0.1:8081")?;
+    let local = server.server_addr().to_ip();
     println!("listening on :8081");
     for req in server.incoming_requests() {
         let mut r = Request::new(&req.method().to_string(), req.url());
+        if let Some(addr) = local {
+            r = r.with_local_addr(addr);
+        }
         for h in req.headers() {
             r = r.with_header(h.field.as_str().as_str(), h.value.as_str());
         }
