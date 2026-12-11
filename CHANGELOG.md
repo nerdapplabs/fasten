@@ -1032,6 +1032,39 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   is set, or a sink from `set_audit_sink()` that is not a bundled store's,
   since those rows are not sealed.
 
+### Added: the C++ reader serves every reader route
+
+- C++: the reader serves `/correlate` (`handle_correlate`): the audit, api
+  and sys rows of one `request_id` with `counts`, `totals`, `truncated` and
+  `completeness`, as the other readers do.
+- C++: `/audit` reads the `SqliteStore` or `PostgresStore` set as the audit
+  sink when no query callback is set, with Go's filters (`source_node_id`,
+  `tenant_id`, `actor`, `target`, `since`, `until`), `offset` and `after`
+  paging, its 422 for a bad parameter, and `total`, `limit`, `offset`,
+  `next_after` and `completeness` in the body. A query callback answers 400
+  for the filters it cannot take, and its `total` and `next_after` are null.
+- C++: the reader serves `/search` (`handle_search`) when
+  `Config::search_enabled` or `FASTEN_SEARCH_ENABLED` turns search on:
+  audit matches come from the store set as the audit sink, and api and sys,
+  which C++ keeps in memory only, are listed in `errors`. `/sys?q=` answers
+  as `/search` does for sys, `/api?q=` is a 400, and `/sys` and `/api`
+  carry `completeness`.
+- C++: the reader serves `/topology` (`handle_topology`): the nodes,
+  services and tenants writing to the store set as the audit sink.
+- C++: the reader serves `/audit/doctor` (`handle_audit_doctor`): the
+  audit store's reachability and row count, the queue, the rings, the init
+  settings and a verify of this node's latest 50 rows by seq. A query
+  callback reports `reachable: null`, and before `init()` the chain check
+  is skipped (`no node id to check`).
+- C++: when the audit sink is not a `SqliteStore` or `PostgresStore`
+  `sink()` (a sink of your own, a wrapper, or `set_allocating_audit_sink()`),
+  `/audit`, `/search`, `/topology` and the doctor say the reader routes
+  cannot read it.
+- C++: a store error answers 500 `{"error":"internal error"}` and logs
+  `reader_query_failed` with the fasten-core call and its `rc`, never the
+  store's message. On the Simple-Web-Server adapter, a throw from the auth
+  function, the tenant function or a handler answers the same 500.
+
 ### Changed: Swift builds its rows and checks its catalog through fasten-core
 
 - Swift: `emit` builds its rows with `fasten_row_build`, `Fasten.register`
