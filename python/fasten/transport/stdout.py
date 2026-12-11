@@ -16,6 +16,7 @@ from typing import Any, Callable, Optional, TypedDict
 
 from ..context import is_sentinel, mint_sentinel
 from ..redact import Redactor
+from ..store.core import CoreStreamStore
 from ..store.ring import RingBuffer
 from ..store.stream import StreamStore
 
@@ -288,6 +289,15 @@ class StdoutTransport:
         if self._api_store is not None:
             return self._api_store.count_matching(**filters)
         return self._api.count(**filters)
+
+    def counts_by_tenant(self, stream: str) -> bool:
+        """Whether ``count_api`` (``stream`` "api") or ``count_syslog``
+        ("sys") honours ``tenant_id``: the ring and fasten's own stream
+        stores do. A store of the app's own, or one whose ``count_matching``
+        the app overrides, may not."""
+        store = self._api_store if stream == "api" else self._syslog_store
+        own = getattr(type(store), "count_matching", None) is CoreStreamStore.count_matching
+        return store is None or own
 
     def write_audit(self, row: dict[str, Any]) -> None:
         """Write an audit row to the output. Storing it is the Engine's job. A

@@ -321,7 +321,10 @@ def _push_shared(t, a: int, b: int) -> None:
             t.push_api({"method": "GET", "path": "/", "tenant_id": tid, "request_id": "shared"})
 
 
-def test_correlate_totals_from_a_store_that_ignores_the_tenant_do_not_leak():
+def test_correlate_totals_from_an_app_store_are_null_under_a_scope():
+    """A store of the app's own may count every tenant's rows, so under a
+    scope the api and sys totals, and their truncated, are None; the rows
+    stay scoped. Unscoped totals are the store's counts."""
     fasten.init(service_id="svc", node_id="n",
                 api_store=_LooseStore(":memory:", table="api_loose", stream="api"),
                 syslog_store=_LooseStore(":memory:", table="sys_loose", stream="sys"))
@@ -331,9 +334,27 @@ def test_correlate_totals_from_a_store_that_ignores_the_tenant_do_not_leak():
         body = c.get(f"/api/v1/logs/correlate?request_id=shared&limit={limit}").json()
         for k in ("api", "sys"):
             assert body["counts"][k] == kept, (limit, k, body)
-            assert body["totals"][k] == kept, (limit, k, body)
+            assert body["totals"][k] is None, (limit, k, body)
+            assert body["truncated"][k] is None, (limit, k, body)
     unscoped = _client().get("/api/v1/logs/correlate?request_id=shared&limit=1").json()
     assert unscoped["totals"]["api"] == 5
+
+
+def test_correlate_totals_from_fasten_stores_are_exact():
+    """fasten's own stores count by tenant, so the scoped totals are exact
+    even when another tenant is named fasten.no-such-tenant."""
+    fasten.init(service_id="svc", node_id="n",
+                api_store=StreamStore(":memory:", table="api_exact", stream="api"),
+                syslog_store=StreamStore(":memory:", table="sys_exact", stream="sys"))
+    t = fasten.transport()
+    t.push_syslog({"event": "e", "tenant_id": "fasten.no-such-tenant", "request_id": "shared"})
+    t.push_api({"method": "GET", "path": "/", "tenant_id": "fasten.no-such-tenant", "request_id": "shared"})
+    _push_shared(t, 2, 3)
+    body = _client(tenant_scope=lambda _r: "tenant-a").get(
+        "/api/v1/logs/correlate?request_id=shared&limit=1").json()
+    for k in ("api", "sys"):
+        assert body["counts"][k] == 1 and body["totals"][k] == 2, body
+        assert body["truncated"][k] is True, body
 
 
 def test_ring_only_correlate_totals_count_the_callers_rows():
