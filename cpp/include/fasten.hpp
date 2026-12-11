@@ -785,6 +785,17 @@ struct RingBuffer {
         sizes_.clear();
         bytes_ = 0;
     }
+
+    // Sets the byte cap and drops the oldest rows past it.
+    void set_max_bytes(uint64_t max_bytes) {
+        std::lock_guard<std::mutex> lk(mu_);
+        max_bytes_ = max_bytes;
+        while (!buf_.empty() && bytes_ > max_bytes_) {
+            buf_.pop_back();
+            bytes_ -= sizes_.back();
+            sizes_.pop_back();
+        }
+    }
 };
 
 }  // namespace detail_
@@ -2123,6 +2134,8 @@ inline void init(Config cfg = {}) {
         g.output           = cfg.output;
     }
     g.boot_over = false;
+    g.syslog_ring.set_max_bytes(fasten_ring_max_bytes());
+    g.api_ring.set_max_bytes(fasten_ring_max_bytes());
     install_drainer_(cfg);
     log_chain_unavailable_();
 }

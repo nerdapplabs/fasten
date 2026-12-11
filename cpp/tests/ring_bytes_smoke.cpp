@@ -35,5 +35,16 @@ int main() {
         for (int n = 0; n < 3; ++n) ring.push({{"event", "a\nb\x01\xc3\xa9"}, {"path", "/q?a=1&b=<x>"}});
         assert(ring.size() == c.second);
     }
+
+    // init() reads the cap again after a shutdown().
+    fasten::init("svc", "node");
+    fasten::shutdown();
+    setenv("FASTEN_RING_MAX_BYTES", "110", 1);
+    fasten::init("svc", "node");
+    auto& api = fasten::detail_::globals().api_ring;
+    for (int n = 0; n < 10; ++n) api.push({{"n", std::to_string(n)}, {"path", std::string(30, 'x')}});
+    assert(api.size() == 2);
+    fasten::shutdown();
+    unsetenv("FASTEN_RING_MAX_BYTES");
     return 0;
 }
