@@ -15,6 +15,7 @@ import { errorType } from "./audit_queue.js";
 import { canonicalTS } from "./canonical_ts.js";
 import { bigintReplacer, canonicalTimestamp, verifyChain } from "./chain.js";
 import { currentRequestID, defaultEngine } from "./index.js";
+import { countsByTenant } from "./store/core.js";
 
 const NOT_INITIALISED = "transport not initialised — call fasten.init() first";
 const NO_AUDIT_STORE = "audit store not initialised — call fasten.init() first";
@@ -180,6 +181,7 @@ function _storeStream(store) {
 			source: () => "ring",
 			query: () => [],
 			countMatching: () => 0,
+			countsByTenant: () => true,
 			search: () => null,
 			ring: { length: 0 },
 		};
@@ -188,6 +190,7 @@ function _storeStream(store) {
 		source: () => (store.degraded === true ? "store-degraded" : "store"),
 		query: (o) => store.query(o),
 		countMatching: (f) => store.countMatching(f),
+		countsByTenant: () => countsByTenant(store),
 		search: (o) => store.search(o),
 		ring: { length: 0 },
 	};
@@ -605,7 +608,8 @@ export function reader(opts = {}) {
 				out[name] = rows;
 				counts[name] = rows.length;
 				totals[name] = await scopedTotal(streams[name], filter, rows.length);
-				truncated[name] = counts[name] < totals[name];
+				truncated[name] =
+					totals[name] === null ? null : counts[name] < totals[name];
 			}
 			const { api, sys } = out;
 			return {
@@ -870,29 +874,22 @@ export function reader(opts = {}) {
 	}
 }
 
+/**
+ * How many rows matching `filter` the caller may see, or null when that is
+ * unknown: under a scope only the ring and fasten's own stores are trusted
+ * to count by tenant, so a store of the app's own, whose count may span
+ * every tenant, gives no total.
+ */
+async function scopedTotal(stream, filter, kept) {
+	if (filter.tenantId === null) return stream.countMatching(filter);
+	if (!stream.countsByTenant()) return null;
+	return Math.max(await stream.countMatching(filter), kept);
+}
+
 // A search has no tenant filter, so its sys and api rows are scoped here; a
 // query filters on the tenant_id column before its limit, and this only
 // guards a store of the app's own that ignores the filter. A row without a
 // tenant_id is left out of a scoped read.
-// A tenant id no row has, to find a stream store that ignores the tenant
-// filter. Were a real tenant to have it, its totals would only stop at the
-// limit.
-const NO_TENANT = "fasten.no-such-tenant";
-
-/**
- * How many rows matching `filter` the caller may see. A store that counts
- * a row for a tenant no row has ignores the tenant filter, so its counts
- * span every tenant: the total is then the `kept` rows scoped here, which
- * never tells the caller of another tenant's rows but does not show rows
- * past the limit.
- */
-async function scopedTotal(stream, filter, kept) {
-	if (filter.tenantId === null) return stream.countMatching(filter);
-	const probe = await stream.countMatching({ ...filter, tenantId: NO_TENANT });
-	if (probe > 0) return kept;
-	return Math.max(await stream.countMatching(filter), kept);
-}
-
 function scope(rows, tenant) {
 	if (tenant === null) return rows;
 	return rows.filter((r) => r?.tenant_id === tenant);

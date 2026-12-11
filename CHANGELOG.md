@@ -291,9 +291,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   on the `tenant_id` column before the limit, so another tenant's newer
   rows do not crowd out the caller's, and `/correlate` totals count the
   caller's rows. `StreamFilter` has `tenantId`, which a stream store of
-  your own must match. For one that ignores it, which the reader finds by
-  counting a tenant no row has, `/correlate` totals are the caller's rows
-  in the response, never another tenant's count.
+  your own must match. Under a scope, `/correlate` totals come from the
+  ring and fasten's own stores only: with a stream store of your own, or
+  one whose `countMatching` you override, the api and sys totals and their
+  `truncated` are null.
 
 ### Changed: Go redaction, catalog and queue run in fasten-core
 

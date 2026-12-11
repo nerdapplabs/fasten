@@ -441,7 +441,9 @@ describe('tenant scope', () => {
         await serve(h, async (get) => {
             const r = await get('/correlate?request_id=req-b', A);
             assert.deepEqual(r.body.counts, { audit: 0, api: 0, sys: 0 });
-            assert.deepEqual(r.body.totals, { audit: 0, api: 0, sys: 0 });
+            // The test's stream stores are the app's own, so their scoped
+            // totals are null.
+            assert.deepEqual(r.body.totals, { audit: 0, api: null, sys: null });
             const own = await get('/correlate?request_id=req-a', A);
             assert.deepEqual(own.body.counts, { audit: 2, api: 1, sys: 1 });
         });
@@ -756,7 +758,13 @@ describe('the reader applies the tenant scope to every row it returns', () => {
 
     test('a scoped caller\'s /correlate totals count its own rows, as Python and Go do', async () => {
         const ctx = await setup();
-        const h = reader({ auth: 'none', engine: ctx.engine, streams: { sys: ctx.sys, api: ctx.api }, tenantScope: () => 'tenant-a' });
+        // fasten's own stores, whose counts the reader trusts under a scope,
+        // holding setup()'s stream rows.
+        const sys = new SqliteStreamStore(':memory:', { table: 'syslog', stream: 'sys' });
+        const api = new SqliteStreamStore(':memory:', { table: 'api_log', stream: 'api' });
+        for (const r of (await ctx.sys.query({ limit: 100 })).reverse()) await sys.insert(r);
+        for (const r of (await ctx.api.query({ limit: 100 })).reverse()) await api.insert(r);
+        const h = reader({ auth: 'none', engine: ctx.engine, streams: { sys, api }, tenantScope: () => 'tenant-a' });
         await serve(h, async (get) => {
             const all = await get('/correlate?request_id=req-a');
             assert.deepEqual(all.body.totals, { audit: 2, api: 1, sys: 1 });
@@ -779,6 +787,8 @@ describe('the reader applies the tenant scope to every row it returns', () => {
                 assert.deepEqual(other, none, `limit ${limit}`);
             }
         });
+        await sys.close();
+        await api.close();
     });
 });
 
@@ -970,7 +980,7 @@ async function pushShared(push, a, b) {
 }
 
 describe('scoped /correlate totals', () => {
-    test('from a store that ignores the tenant are the caller\'s rows returned', async () => {
+    test('from a store of the app\'s own are null', async () => {
         const { engine } = await setup();
         const sys = new LooseStreamStore();
         const api = new LooseStreamStore();
@@ -979,12 +989,30 @@ describe('scoped /correlate totals', () => {
         await serve(scoped, async (get) => {
             for (const [limit, kept] of [[1, 0], [4, 1], [10, 2]]) {
                 const c = (await get(`/correlate?request_id=shared&limit=${limit}`)).body;
-                assert.deepEqual([c.counts.api, c.counts.sys, c.totals.api, c.totals.sys], [kept, kept, kept, kept], `limit ${limit}`);
+                assert.deepEqual([c.counts.api, c.counts.sys], [kept, kept], `limit ${limit}`);
+                assert.deepEqual([c.totals.api, c.totals.sys, c.truncated.api, c.truncated.sys], [null, null, null, null], `limit ${limit}`);
             }
         });
         await serve(reader({ auth: 'none', engine, streams: { sys, api } }), async (get) => {
             assert.equal((await get('/correlate?request_id=shared&limit=1')).body.totals.api, 5);
         });
+    });
+
+    test('from fasten\'s own stores are exact with a tenant named fasten.no-such-tenant', async () => {
+        const { engine } = await setup();
+        const sys = new SqliteStreamStore(':memory:', { table: 'sys_exact', stream: 'sys' });
+        const api = new SqliteStreamStore(':memory:', { table: 'api_exact', stream: 'api' });
+        await sys.insert({ event: 'e', request_id: 'shared', tenant_id: 'fasten.no-such-tenant' });
+        await api.insert({ method: 'GET', path: '/', request_id: 'shared', tenant_id: 'fasten.no-such-tenant' });
+        await pushShared({ sys: (r) => sys.insert(r), api: (r) => api.insert(r) }, 2, 3);
+        const scoped = reader({ auth: 'none', engine, streams: { sys, api }, tenantScope: () => 'tenant-a' });
+        await serve(scoped, async (get) => {
+            const c = (await get('/correlate?request_id=shared&limit=1')).body;
+            assert.deepEqual([c.counts.api, c.counts.sys, c.totals.api, c.totals.sys], [1, 1, 2, 2]);
+            assert.deepEqual([c.truncated.api, c.truncated.sys], [true, true]);
+        });
+        await sys.close();
+        await api.close();
     });
 
     test('from the ring count the caller\'s rows past the limit', async () => {

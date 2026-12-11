@@ -520,6 +520,18 @@ function streamFilter(f = /** @type {any} */ ({})) {
 	return JSON.stringify(out);
 }
 
+/**
+ * Whether a stream's counts honour tenantId: the ring's (no store) and
+ * fasten's own stores' do. A store of the app's own, or one whose
+ * countMatching the app overrides, may not.
+ * @param {any} store
+ */
+export function countsByTenant(store) {
+	return (
+		!store || store.countMatching === CoreStreamStore.prototype.countMatching
+	);
+}
+
 /** A stream table in fasten-core: SqliteStreamStore and PostgresStreamStore. */
 export class CoreStreamStore extends CoreHandle {
 	/**
