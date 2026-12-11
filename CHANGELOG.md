@@ -295,6 +295,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   ring and fasten's own stores only: with a stream store of your own, or
   one whose `countMatching` you override, the api and sys totals and their
   `truncated` are null.
+- JS: under a tenant scope the reader takes audit counts from fasten's own
+  stores only: with an audit store of your own, or one whose `count` you
+  override, the scoped `/audit` `total`, the `/correlate` audit total and
+  its `truncated`, and the `/audit/doctor` store `rows` are null.
 
 ### Changed: Go redaction, catalog and queue run in fasten-core
 
