@@ -67,7 +67,8 @@ using AuditQueryFn = std::function<
         const std::string& domain,
         int                limit)>;
 
-// Same as AuditQueryFn, with the caller's tenant ("" when not scoped).
+// Same as AuditQueryFn, with the tenant to read: the caller's, else
+// /audit's ?tenant_id= when not scoped, else "".
 using ScopedAuditQueryFn = std::function<
     std::vector<fasten::Row>(
         const std::string& request_id,
@@ -90,7 +91,14 @@ inline void enforce_tenant_isolation(bool on = true);
 // Params (limit defaults to 100, clamped to 1..1000):
 //   /sys:   level, request_id, limit
 //   /api:   method, path, request_id, limit
-//   /audit: request_id, code, domain, limit
+// /audit: request_id, code, domain, source_node_id, tenant_id, actor,
+//   target, since, until (RFC 3339), limit (1..1000, default 100), offset,
+//   after (a monotonic_seq cursor, at least 1); a bad limit, offset, after,
+//   since or until answers 422. Answers rows, total, limit, offset,
+//   next_after (the smallest seq on the page, passed back as after=) and
+//   completeness. A query callback takes request_id, code, domain and the
+//   tenant only, so the other filters answer 400 there, and total and
+//   next_after are null.
 // /correlate: request_id (required, else 400), limit (1..1000, default 100;
 //   anything else answers 422). The audit, api and sys rows of one request,
 //   with counts, totals, truncated and completeness. api and sys come from
@@ -212,6 +220,30 @@ inline bool parse_limit(const Params& p, int def, int max, int& out, std::string
     return true;
 }
 
+// ?offset= or ?after=: empty gives 0, and anything but a non-negative
+// 64-bit integer is the message for a 422.
+inline bool parse_non_neg(const Params& p, const char* name, int64_t& out, std::string& err) {
+    const auto s = param(p, name);
+    out = 0;
+    if (s.empty()) return true;
+    const size_t digits = s[0] == '+' || s[0] == '-' ? 1 : 0;
+    long long n = 0;
+    bool ok = digits < s.size() && s.find_first_not_of("0123456789", digits) == std::string::npos;
+    if (ok) {
+        try { n = std::stoll(s); } catch (const std::out_of_range&) { ok = false; }
+    }
+    if (!ok) {
+        err = std::string(name) + " must be a non-negative integer";
+        return false;
+    }
+    if (n < 0) {
+        err = std::string(name) + " must be non-negative";
+        return false;
+    }
+    out = n;
+    return true;
+}
+
 // The SqliteStore or PostgresStore set as the audit sink, or null. It must
 // outlive the sink, as for set_audit_sink().
 inline fasten::detail_::CoreAuditStore* engine_store() {
@@ -255,16 +287,23 @@ inline std::string core_result(int32_t rc, char* out, char* err, const char* cal
     return text;
 }
 
-// A query object for fasten_store_read: the non-empty strings, then limit.
+// A query object for fasten_store_read: the non-empty strings, then the
+// numbers above 0.
 inline std::string store_query(const std::vector<std::pair<const char*, std::string>>& text,
-                               int limit = 0) {
+                               int limit = 0, int64_t offset = 0, int64_t after_seq = 0) {
     std::string js = "{";
     for (auto& kv : text) {
         if (kv.second.empty()) continue;
         if (js.size() > 1) js += ',';
         js += fasten::detail_::json_str(kv.first) + ":" + fasten::detail_::json_str(kv.second);
     }
-    if (limit > 0) js += std::string(js.size() > 1 ? "," : "") + "\"limit\":" + std::to_string(limit);
+    for (const auto& kv : {std::make_pair("limit", static_cast<int64_t>(limit)),
+                           std::make_pair("offset", offset),
+                           std::make_pair("after_seq", after_seq)}) {
+        if (kv.second <= 0) continue;
+        if (js.size() > 1) js += ',';
+        js += std::string("\"") + kv.first + "\":" + std::to_string(kv.second);
+    }
     return js + "}";
 }
 
@@ -514,8 +553,11 @@ inline Response api_rows(const Params& p, const std::string* tenant) {
 }
 
 // Audit rows from the query callback when one is set, else from the
-// engine's store. Rows of other tenants are dropped even if a callback
-// returned them.
+// engine's store, with Go's filters, paging and body. The tenant read is
+// the caller's scope, else ?tenant_id=; rows of other tenants are dropped
+// even if a callback returned them. A callback cannot count, skip or page,
+// so its total and next_after are null and it refuses the filters it
+// cannot take.
 inline Response audit_rows(const Params& p, const std::string* tenant) {
     auto& scoped = scoped_audit_query_fn();
     auto& plain  = audit_query_fn();
@@ -529,24 +571,64 @@ inline Response audit_rows(const Params& p, const std::string* tenant) {
             "\"warning\":\"call fasten::reader::set_audit_query() or set a SqliteStore or "
             "PostgresStore as the audit sink to enable this endpoint\"}"};
     }
-    auto rid   = param(p, "request_id");
-    auto code  = param(p, "code");
-    auto dom   = param(p, "domain");
-    auto limit = clamp(param_int(p, "limit", 100), 1, 1000);
+    int limit = 0;
+    int64_t offset = 0, after = 0;
+    std::string err, since, until;
+    if (!parse_limit(p, 100, 1000, limit, err) || !parse_non_neg(p, "offset", offset, err) ||
+        !parse_window(p, "since", since, err) || !parse_window(p, "until", until, err) ||
+        !parse_non_neg(p, "after", after, err)) {
+        return error_response(422, err);
+    }
+    if (!param(p, "after").empty() && after == 0) {
+        return error_response(422, "after must be >= 1 (MonotonicSeq starts at 1; 0 is not a "
+                                   "valid cursor)");
+    }
+    const auto rid  = param(p, "request_id");
+    const auto code = param(p, "code");
+    const auto dom  = param(p, "domain");
+    const auto tid  = tenant ? *tenant : param(p, "tenant_id");
+    const auto tail = [&](const std::string& total, const std::string& next_after) {
+        return ",\"total\":" + total + ",\"limit\":" + std::to_string(limit) +
+               ",\"offset\":" + std::to_string(offset) + ",\"next_after\":" + next_after +
+               ",\"completeness\":{\"audit\":" +
+               fasten::detail_::json_str(audit_completeness()) + "}}";
+    };
     try {
         if (store) {
-            return {200, "{\"rows\":" + json_array(store_read(*store, store_query(
-                {{"request_id", rid}, {"code", code}, {"domain", dom},
-                 {"tenant_id", tenant ? *tenant : ""}}, limit))) + "}"};
+            const std::vector<std::pair<const char*, std::string>> f = {
+                {"request_id", rid}, {"code", code}, {"domain", dom},
+                {"source_node_id", param(p, "source_node_id")}, {"tenant_id", tid},
+                {"actor", param(p, "actor")}, {"target", param(p, "target")},
+                {"since", since}, {"until", until}};
+            const auto rows = store_read(*store, store_query(f, limit, offset, after));
+            const auto total = store_count(*store, store_query(f));
+            std::string next_after = "null";
+            if (!rows.empty()) {
+                const auto seq = fasten::detail_::json_member_(rows.back(), "monotonic_seq");
+                if (!seq.empty()) next_after = seq;
+            }
+            return {200, "{\"rows\":" + json_array(rows) + tail(std::to_string(total), next_after)};
+        }
+        std::string refused;
+        for (const char* name : {"source_node_id", "actor", "target", "since", "until",
+                                 "offset", "after"}) {
+            if (param(p, name).empty()) continue;
+            if (!refused.empty()) refused += ", ";
+            refused += name;
+        }
+        if (!refused.empty()) {
+            return error_response(400, "the audit query callback filters by request_id, code, "
+                "domain and tenant_id only; " + refused + " need a SqliteStore or "
+                "PostgresStore as the audit sink");
         }
         std::vector<fasten::Row> rows = scoped
-            ? scoped(rid, code, dom, tenant ? *tenant : "", limit)
+            ? scoped(rid, code, dom, tid, limit)
             : plain(rid, code, dom, limit);
         std::vector<std::string> out;
         for (auto& r : rows) {
-            if (!tenant || r.tenant_id == *tenant) out.push_back(r.to_json());
+            if (tid.empty() || r.tenant_id == tid) out.push_back(r.to_json());
         }
-        return {200, "{\"rows\":" + json_array(out) + "}"};
+        return {200, "{\"rows\":" + json_array(out) + tail("null", "null")};
     } catch (const std::exception& e) {
         return server_error("/audit", &e);
     }

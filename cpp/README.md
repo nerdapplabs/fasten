@@ -299,14 +299,16 @@ other server can call. Responses are JSON, `{"error": "..."}` on a 4xx or
 |---|---|---|---|
 | `/sys` | `handle_sys` | sys rows from the ring (`level`, `request_id`, `limit`) | with `q=`: 400 beside a structured filter, 422 for a bad `limit`, `since` or `until` |
 | `/api` | `handle_api` | api rows from the ring (`method`, `path`, `request_id`, `limit`) | 400 for `q=` |
-| `/audit` | `handle_audit` | audit rows (`request_id`, `code`, `domain`, `limit`) | 500 when the store or callback fails |
+| `/audit` | `handle_audit` | audit rows (`request_id`, `code`, `domain`, `source_node_id`, `tenant_id`, `actor`, `target`, `since`, `until`, `limit`, `offset`, `after`) with `total`, `limit`, `offset`, `next_after` and `completeness` | 400 for a filter a query callback cannot take, 422 for a bad `limit`, `offset`, `after`, `since` or `until`, 500 when the store or callback fails |
 | `/audit/doctor` | `handle_audit_doctor` | audit store, queue, rings, init settings, and a verify of this node's latest 50 rows by seq | none: a failed check is reported in the body |
 | `/correlate` | `handle_correlate` | the audit, api and sys rows of one `request_id`, with `counts`, `totals` and `truncated` | 400 without `request_id`, 422 for a bad `limit`, 500 when the store or callback fails |
 | `/search` | `handle_search` | free-text search (`q`, `since`, `until`, `streams`, `limit`) | 400 for an unknown stream, 422 for a bad `limit`, `since` or `until`, 500 when the store fails |
 | `/topology` | `handle_topology` | the nodes, services and tenants writing audit rows (`since`, `until`) | 422 for a bad `since` or `until`, 500 when the store fails |
 
-`limit` on `/sys`, `/api` and `/audit` is clamped to 1..1000 rather than
-refused. `/search` without `q=` or `since=`, or with search off, and
+`limit` on `/sys` and `/api` is clamped to 1..1000 rather than refused.
+`/audit` pages by `offset` or by `after`, a `monotonic_seq` cursor: pass
+back `next_after`, the smallest seq on the page, to read the rows below it.
+Under a scope its `?tenant_id=` is ignored. `/search` without `q=` or `since=`, or with search off, and
 `/topology` with no store answer 200 with an `"error"` member. Every route
 answers 401 when the auth function refuses the caller or the tenant is
 empty. On the Simple-Web-Server adapter a throw from the auth function, the
@@ -317,9 +319,12 @@ call and its `rc`, never the store's message.
 `/audit` and `/correlate` read the query callback set with
 `set_audit_query()` or `set_scoped_audit_query()`, else the `SqliteStore` or
 `PostgresStore` set as the audit sink. `/search`, `/topology` and the
-doctor read that store even when a callback is set, and `/correlate`'s audit
-total comes from it only when no callback is set; a callback cannot be
-counted, searched or probed, so the doctor reports it as `reachable: null`.
+doctor read that store even when a callback is set, and the audit totals of
+`/audit` and `/correlate` come from it only when no callback is set; a
+callback cannot be counted, searched or probed, so those totals are null and
+the doctor reports it as `reachable: null`. A callback gets `request_id`,
+`code`, `domain`, `limit` and, for `set_scoped_audit_query()`, the tenant,
+so `/audit` answers 400 for its other filters and for `offset` and `after`.
 When the audit sink is a sink of your own, a wrapper around a store's
 `sink()`, or one from `set_allocating_audit_sink()`, the routes that read the
 store say they cannot read it. The store must outlive the reader server, as

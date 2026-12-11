@@ -129,13 +129,122 @@ void audit_reads_the_sink_store() {
         return n;
     };
     assert(rows(get(server, "/audit", {{"limit", "2"}}).body) == 2);
-    assert(get(server, "/audit", {{"code", "OTHER"}}).body == "{\"rows\":[]}");
+    assert(has(get(server, "/audit", {{"code", "OTHER"}}).body, "{\"rows\":[],\"total\":0,"));
     assert(rows(get(server, "/audit", {{"code", "ORDER_PLACED"}}).body) == 4);
     assert(rows(get(server, "/audit", {{"domain", ""}}).body) == 4);
     assert(rows(get(server, "/audit", {{"domain", "orders"}}).body) == 4);
-    assert(get(server, "/audit", {{"domain", "billing"}}).body == "{\"rows\":[]}");
+    assert(has(get(server, "/audit", {{"domain", "billing"}}).body, "{\"rows\":[],\"total\":0,"));
     fasten::detail_::globals().reset_for_tests();
     std::cout << "audit from the sink store: PASS\n";
+}
+
+size_t count_of(const std::string& body, const std::string& s) {
+    size_t n = 0;
+    for (auto at = body.find(s); at != std::string::npos; at = body.find(s, at + 1)) ++n;
+    return n;
+}
+
+// The value of a top-level number or null member of a /audit body.
+std::string member(const std::string& body, const std::string& key) {
+    const auto at = body.rfind("\"" + key + "\":");
+    assert(at != std::string::npos);
+    const auto from = at + key.size() + 3;
+    return body.substr(from, body.find_first_of(",}", from) - from);
+}
+
+// /audit takes Go's filters, paging and validation, and answers its body.
+void audit_filters_and_paging() {
+    fasten::SqliteStore store(":memory:");
+    seed(store);
+    auto x1 = audit_row("evt-x1", "req-9", "tenant-a");
+    x1.actor = "bob";
+    auto x2 = audit_row("evt-x2", "req-9", "tenant-a");
+    x2.target = "order-2";
+    auto x3 = audit_row("evt-x3", "req-9", "tenant-a");
+    x3.source_node_id = "node-2";
+    auto x4 = audit_row("evt-x4", "req-9", "tenant-c");
+    x4.timestamp = "2001-01-01T00:00:00.000000Z";
+    for (auto* r : {&x1, &x2, &x3, &x4}) store.insert(*r);
+    sh::HttpServer server;
+    sh::mount(server, "/logs", key_ok);
+    const auto ids = [](const std::string& body) { return count_of(body, "\"origin_id\":"); };
+
+    auto r = get(server, "/audit", {{"tenant_id", "tenant-b"}});
+    assert(r.status == 200 && ids(r.body) == 1 && has(r.body, "evt-b0"));
+    assert(member(r.body, "total") == "1");
+    for (const auto& c : std::vector<std::pair<std::string, std::string>>{
+             {"actor", "bob"}, {"target", "order-2"}, {"source_node_id", "node-2"}}) {
+        r = get(server, "/audit", {{c.first, c.second}});
+        assert(ids(r.body) == 1 && member(r.body, "total") == "1");
+    }
+    assert(has(get(server, "/audit", {{"actor", "bob"}}).body, "evt-x1"));
+    assert(has(get(server, "/audit", {{"target", "order-2"}}).body, "evt-x2"));
+    assert(has(get(server, "/audit", {{"source_node_id", "node-2"}}).body, "evt-x3"));
+    r = get(server, "/audit", {{"until", "2002-01-01T00:00:00+01:00"}});
+    assert(ids(r.body) == 1 && has(r.body, "evt-x4"));
+    r = get(server, "/audit", {{"since", "2002-01-01T00:00:00Z"}});
+    assert(ids(r.body) == 7 && !has(r.body, "evt-x4"));
+
+    r = get(server, "/audit", {{"limit", "2"}});
+    assert(ids(r.body) == 2);
+    assert(has(r.body, "\"total\":8,\"limit\":2,\"offset\":0,\"next_after\":"));
+    assert(has(r.body, ",\"completeness\":{\"audit\":\"store\"}}"));
+    r = get(server, "/audit", {{"offset", "7"}});
+    assert(ids(r.body) == 1 && has(r.body, "evt-x4") && has(r.body, "\"offset\":7,"));
+    assert(member(get(server, "/audit", {{"offset", "8"}}).body, "next_after") == "null");
+
+    // after= pages on by seq: the walk reads each row once.
+    std::string seen, after;
+    for (int page = 0; page < 10; ++page) {
+        SimpleWeb::CaseInsensitiveMultimap q = {
+            {"tenant_id", "tenant-a"}, {"source_node_id", "node"}, {"limit", "2"}};
+        if (!after.empty()) q.emplace("after", after);
+        r = get(server, "/audit", q);
+        assert(member(r.body, "total") == "5");
+        after = member(r.body, "next_after");
+        if (after == "null") break;
+        seen += r.body;
+    }
+    assert(after == "null" && ids(seen) == 5);
+    for (const char* id : {"evt-a0", "evt-a1", "evt-a2", "evt-x1", "evt-x2"}) {
+        assert(count_of(seen, std::string("\"") + id + "\"") == 2);
+    }
+    assert(ids(get(server, "/audit", {{"after", "2"}}).body) < 8);
+
+    // Under a scope, ?tenant_id= is ignored and total counts the caller's.
+    sh::HttpServer scoped;
+    sh::mount(scoped, "/logs", key_ok, tenant_of);
+    r = get(scoped, "/audit", {{"tenant_id", "tenant-b"}}, "k", "tenant-a");
+    assert(ids(r.body) == 6 && !has(r.body, "evt-b0") && member(r.body, "total") == "6");
+
+    for (const auto& c : std::vector<std::pair<std::string, std::string>>{
+             {"limit", "0"}, {"limit", "1001"}, {"limit", "x"}, {"offset", "-1"},
+             {"offset", "x"}, {"offset", "99999999999999999999"}, {"after", "0"},
+             {"after", "-3"}, {"after", "1.5"}, {"since", "yesterday"},
+             {"until", "2026-02-30T00:00:00Z"}}) {
+        r = get(server, "/audit", {{c.first, c.second}});
+        assert(r.status == 422 && has(r.body, "{\"error\":\"" + c.first + " must be"));
+    }
+    assert(has(get(server, "/audit", {{"offset", "-1"}}).body, "offset must be non-negative"));
+    assert(has(get(server, "/audit", {{"offset", "x"}}).body,
+               "offset must be a non-negative integer"));
+    assert(has(get(server, "/audit", {{"after", "0"}}).body, "after must be >= 1"));
+
+    // A query callback cannot count or page, and refuses what it cannot take.
+    fasten::reader::set_audit_query([](const std::string&, const std::string&,
+                                       const std::string&, int) {
+        return std::vector<fasten::Row>{audit_row("evt-cb-a", "req-1", "tenant-a"),
+                                        audit_row("evt-cb-b", "req-1", "tenant-b")};
+    });
+    r = get(server, "/audit", {{"tenant_id", "tenant-b"}, {"limit", "5"}});
+    assert(r.status == 200 && has(r.body, "evt-cb-b") && !has(r.body, "evt-cb-a"));
+    assert(has(r.body, "\"total\":null,\"limit\":5,\"offset\":0,\"next_after\":null,"
+                       "\"completeness\":{\"audit\":\"store\"}}"));
+    r = get(server, "/audit", {{"actor", "bob"}, {"after", "3"}});
+    assert(r.status == 400 && has(r.body, "actor, after need a SqliteStore"));
+    assert(get(server, "/audit", {{"limit", "0"}}).status == 422);
+    fasten::detail_::globals().reset_for_tests();
+    std::cout << "audit filters and paging: PASS\n";
 }
 
 void correlate() {
@@ -608,6 +717,7 @@ void window_timestamps() {
 
 int main() {
     audit_reads_the_sink_store();
+    audit_filters_and_paging();
     correlate();
     search();
     topology();

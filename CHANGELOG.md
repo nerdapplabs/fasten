@@ -1036,8 +1036,13 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 - C++: the reader serves `/correlate` (`handle_correlate`): the audit, api
   and sys rows of one `request_id` with `counts`, `totals`, `truncated` and
-  `completeness`, as the other readers do. `/audit` reads the `SqliteStore`
-  or `PostgresStore` set as the audit sink when no query callback is set.
+  `completeness`, as the other readers do.
+- C++: `/audit` reads the `SqliteStore` or `PostgresStore` set as the audit
+  sink when no query callback is set, with Go's filters (`source_node_id`,
+  `tenant_id`, `actor`, `target`, `since`, `until`), `offset` and `after`
+  paging, its 422 for a bad parameter, and `total`, `limit`, `offset`,
+  `next_after` and `completeness` in the body. A query callback answers 400
+  for the filters it cannot take, and its `total` and `next_after` are null.
 - C++: the reader serves `/search` (`handle_search`) when
   `Config::search_enabled` or `FASTEN_SEARCH_ENABLED` turns search on:
   audit matches come from the store set as the audit sink, and api and sys,
