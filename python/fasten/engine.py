@@ -163,8 +163,8 @@ def _store_key(store: Any) -> Any:
     return ("object", id(store))
 
 
-def _stream_store_from_dsn(dsn: str, default_table: str) -> Any:
-    """Build an api/sys stream store from a DSN.
+def _stream_store_from_dsn(dsn: str, default_table: str, stream: str) -> Any:
+    """Build the store of ``stream`` from a DSN.
 
     ``postgres://`` and ``postgresql://`` give a PostgresStreamStore;
     ``sqlite:///path`` or a bare path gives a SQLite StreamStore. Any other
@@ -174,7 +174,7 @@ def _stream_store_from_dsn(dsn: str, default_table: str) -> Any:
     scheme = _check_dsn_scheme(dsn, "stream", "streams.db")
     if scheme in ("postgres", "postgresql"):
         from .store.stream_postgres import PostgresStreamStore
-        return PostgresStreamStore.from_dsn(dsn, default_table)
+        return PostgresStreamStore.from_dsn(dsn, default_table, stream)
     from .store.sqlite import sqlite_dsn_params, sqlite_dsn_path
     from .store.stream import StreamStore
 
@@ -184,7 +184,7 @@ def _stream_store_from_dsn(dsn: str, default_table: str) -> Any:
         raise ValueError(
             "fasten: the stream DSN has no path. Use sqlite:///./streams.db"
         )
-    return StreamStore(path=path, table=q.get("table", default_table),
+    return StreamStore(path=path, table=q.get("table", default_table), stream=stream,
                        wal=q.get("wal", "true") != "false")
 
 
@@ -416,13 +416,13 @@ class Engine:
         if resolved_api_store is None:
             dsn = os.environ.get("FASTEN_API_DSN")
             if dsn:
-                resolved_api_store = _stream_store_from_dsn(dsn, "api_log")
+                resolved_api_store = _stream_store_from_dsn(dsn, "api_log", "api")
 
         resolved_syslog_store = syslog_store
         if resolved_syslog_store is None:
             dsn = os.environ.get("FASTEN_SYSLOG_DSN")
             if dsn:
-                resolved_syslog_store = _stream_store_from_dsn(dsn, "syslog")
+                resolved_syslog_store = _stream_store_from_dsn(dsn, "syslog", "sys")
 
         # fasten-core resolves the redaction settings over the environment.
         overrides: dict[str, Any] = {}

@@ -184,7 +184,7 @@ def test_close_waits_for_a_running_call(tmp_path):
 
 @pytest.mark.parametrize("open_store", [
     lambda: SQLiteStore(":memory:", table="x;drop"),
-    lambda: StreamStore(":memory:", "a.b"),
+    lambda: StreamStore(":memory:", "a.b", stream="sys"),
 ])
 def test_a_table_name_the_store_refuses_is_a_value_error(open_store):
     with pytest.raises(ValueError):
@@ -201,7 +201,7 @@ def test_a_read_with_limit_0_returns_no_rows(store):
     assert store.search(q="a@b", since="1970-01-01T00:00:00.000000Z", limit=0) == []
     assert store.chain_tail("node-1", 0) == []
     assert len(store.query(limit=1)) == 1
-    streams = StreamStore(":memory:", "api_log")
+    streams = StreamStore(":memory:", "api_log", stream="api")
     streams.insert({"timestamp": "2026-01-01T00:00:00.000000Z", "event": "e"})
     assert streams.query(limit=0) == []
     assert streams.search(q="e", since="1970-01-01T00:00:00.000000Z", limit=0) == []

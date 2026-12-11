@@ -123,7 +123,8 @@ def _configure(lib: ctypes.CDLL) -> None:
         ("fasten_store_sources", [vp, c_char_p, c_char_p, out, err]),
         ("fasten_store_chain_tail", [vp, c_char_p, u32, out, err]),
         ("fasten_store_chain_tips", [vp, out, err]),
-        ("fasten_stream_open", [c_char_p, c_char_p, c_char_p, c_char_p, ctypes.POINTER(vp), err]),
+        ("fasten_stream_open",
+         [c_char_p, c_char_p, c_char_p, c_char_p, c_char_p, ctypes.POINTER(vp), err]),
         ("fasten_stream_insert", [vp, c_char_p, err]),
         ("fasten_stream_query", [vp, c_char_p, u32, out, err]),
         ("fasten_stream_count", [vp, c_char_p, ctypes.POINTER(u64), err]),
@@ -139,7 +140,7 @@ def _configure(lib: ctypes.CDLL) -> None:
 
     lib.fasten_stream_open_readonly.restype  = c_int
     lib.fasten_stream_open_readonly.argtypes = [
-        c_char_p, c_char_p, c_char_p, ctypes.POINTER(vp), ctypes.POINTER(c_char_p)]
+        c_char_p, c_char_p, c_char_p, c_char_p, ctypes.POINTER(vp), ctypes.POINTER(c_char_p)]
 
     lib.fasten_store_chain_rows.restype  = c_int
     lib.fasten_store_chain_rows.argtypes = [
@@ -380,14 +381,16 @@ def store_close(handle: ctypes.c_void_p) -> None:
 
 
 def open_handle(export: str, backend: str, connstr: str, table: str,
-                options: Optional[dict[str, Any]] = None) -> ctypes.c_void_p:
-    """A handle from ``fasten_store_connect`` or ``fasten_stream_open``. The
-    error's ``rc`` tells a refused table name (ERR_BAD_TABLE) from a failed
-    open."""
+                options: Optional[dict[str, Any]] = None,
+                stream: Optional[str] = None) -> ctypes.c_void_p:
+    """A handle from ``fasten_store_connect`` or, with ``stream``,
+    ``fasten_stream_open``. The error's ``rc`` tells a refused table name
+    (ERR_BAD_TABLE) from a failed open."""
     handle = ctypes.c_void_p(None)
     opts = json.dumps(options).encode() if options else None
+    names = (stream.encode(),) if stream is not None else ()
     _call_no_out(getattr(get_lib(), export), backend.encode(), connstr.encode(),
-                 table.encode(), opts, ctypes.byref(handle))
+                 table.encode(), *names, opts, ctypes.byref(handle))
     return handle
 
 
@@ -456,12 +459,14 @@ def store_open_readonly(backend: str, connstr: str, table: str) -> ctypes.c_void
     return handle
 
 
-def stream_open_readonly(backend: str, connstr: str, table: str) -> ctypes.c_void_p:
-    """A read-only handle on an existing stream table; close it with
-    stream_close. Raises RuntimeError when it cannot be opened."""
+def stream_open_readonly(backend: str, connstr: str, table: str, stream: str) -> ctypes.c_void_p:
+    """A read-only handle on an existing table of ``stream`` ("api" or
+    "sys"); close it with stream_close. Raises RuntimeError when it cannot be
+    opened."""
     handle = ctypes.c_void_p(None)
     _call_no_out(get_lib().fasten_stream_open_readonly,
-                 backend.encode(), connstr.encode(), table.encode(), ctypes.byref(handle))
+                 backend.encode(), connstr.encode(), table.encode(), stream.encode(),
+                 ctypes.byref(handle))
     return handle
 
 

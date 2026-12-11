@@ -139,7 +139,7 @@ def test_engine_init_spawns_purger_thread_for_configured_stream():
     fasten.init(
         service_id="svc", node_id="n",
         audit_store=SQLiteStore(":memory:"),
-        syslog_store=StreamStore(":memory:", table="syslog"),
+        syslog_store=StreamStore(":memory:", table="syslog", stream="sys"),
         audit_store_failure_strategy="raise",
         retention_syslog="7d",
     )
@@ -154,7 +154,7 @@ def test_engine_init_no_retention_spawns_no_thread():
     fasten.init(
         service_id="svc", node_id="n",
         audit_store=SQLiteStore(":memory:"),
-        syslog_store=StreamStore(":memory:", table="syslog"),
+        syslog_store=StreamStore(":memory:", table="syslog", stream="sys"),
         audit_store_failure_strategy="raise",
     )
     from fasten.emitter import _default as eng
@@ -169,7 +169,7 @@ def test_engine_reinit_stops_previous_purgers(monkeypatch):
     fasten.init(
         service_id="svc", node_id="n",
         audit_store=SQLiteStore(":memory:"),
-        syslog_store=StreamStore(":memory:", table="s1"),
+        syslog_store=StreamStore(":memory:", table="s1", stream="sys"),
         audit_store_failure_strategy="raise",
         retention_syslog="1h",
     )
@@ -180,7 +180,7 @@ def test_engine_reinit_stops_previous_purgers(monkeypatch):
     fasten.init(
         service_id="svc", node_id="n",
         audit_store=SQLiteStore(":memory:"),
-        syslog_store=StreamStore(":memory:", table="s2"),
+        syslog_store=StreamStore(":memory:", table="s2", stream="sys"),
         audit_store_failure_strategy="raise",
         retention_syslog="1h",
     )
@@ -199,7 +199,7 @@ def test_engine_reads_retention_from_env(monkeypatch):
     fasten.init(
         service_id="svc", node_id="n",
         audit_store=SQLiteStore(":memory:"),
-        syslog_store=StreamStore(":memory:", table="env_syslog"),
+        syslog_store=StreamStore(":memory:", table="env_syslog", stream="sys"),
         audit_store_failure_strategy="raise",
     )
     from fasten.emitter import _default as eng

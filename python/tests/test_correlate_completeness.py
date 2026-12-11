@@ -34,7 +34,7 @@ def _init(**stores):
 
 def test_correlate_mixed_durability_classes(monkeypatch, capsys):
     """audit=store, api=store-degraded and sys=ring in one response."""
-    api = StreamStore(":memory:", table="api_mix")
+    api = StreamStore(":memory:", table="api_mix", stream="api")
     _init(api_store=api)  # audit store-backed; no sys store -> ring
     # Degrade the api stream with a persist failure.
     def _boom(row):

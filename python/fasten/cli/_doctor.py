@@ -85,7 +85,8 @@ def _probe(dsn: str, is_postgres: bool, sqlite_path: str, default_table: str,
                     core_ffi.call_json("fasten_store_read", handle, b'{"limit":1}')))
             finally:
                 core_ffi.store_close(handle)
-        handle = core_ffi.stream_open_readonly("postgres", conninfo, table)
+        stream = "api" if default_table == "api_log" else "sys"
+        handle = core_ffi.stream_open_readonly("postgres", conninfo, table, stream)
         try:
             return len(json.loads(core_ffi.call_json("fasten_stream_query", handle, b"{}", 1)))
         finally:

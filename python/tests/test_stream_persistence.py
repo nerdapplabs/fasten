@@ -34,7 +34,7 @@ def _init_with_streams(**stores):
 # StreamStore
 
 def test_streamstore_roundtrip_and_filter():
-    s = StreamStore(":memory:", table="api_log")
+    s = StreamStore(":memory:", table="api_log", stream="api")
     s.insert({"method": "POST", "path": "/v1/checkout", "status": 502, "request_id": "r-A"})
     s.insert({"method": "GET", "path": "/v1/health", "status": 200, "request_id": "r-B"})
 
@@ -51,7 +51,7 @@ def test_streamstore_roundtrip_and_filter():
 
 def test_streamstore_survives_beyond_ring_capacity():
     """The ring drops old rows; the store keeps them."""
-    s = StreamStore(":memory:", table="syslog")
+    s = StreamStore(":memory:", table="syslog", stream="sys")
     for i in range(5000):
         s.insert({"level": "info", "event": f"e{i}", "request_id": f"r-{i}"})
     assert s.count() == 5000
@@ -62,7 +62,7 @@ def test_streamstore_survives_beyond_ring_capacity():
 # Through init and the reader
 
 def test_api_persisted_reports_store_and_serves_from_store():
-    _init_with_streams(api_store=StreamStore(":memory:", table="api_log"))
+    _init_with_streams(api_store=StreamStore(":memory:", table="api_log", stream="api"))
     assert fasten.persisted_streams() == frozenset({"audit", "api"})
 
     t = fasten.transport()
@@ -75,7 +75,7 @@ def test_api_persisted_reports_store_and_serves_from_store():
 
 def test_sys_persisted_depth_beyond_ring():
     """sys persisted: a request_id older than the ring window is still found."""
-    _init_with_streams(syslog_store=StreamStore(":memory:", table="syslog"))
+    _init_with_streams(syslog_store=StreamStore(":memory:", table="syslog", stream="sys"))
     t = fasten.transport()
     for i in range(3000):  # > default ring maxlen (2000)
         t.push_syslog({"level": "error", "event": "db.timeout", "request_id": f"r-{i}"})
@@ -99,7 +99,7 @@ def test_unpersisted_streams_stay_ring():
 
 def test_write_through_keeps_ring_and_store_in_sync():
     """A push lands in both the ring and the store."""
-    store = StreamStore(":memory:", table="api_log")
+    store = StreamStore(":memory:", table="api_log", stream="api")
     _init_with_streams(api_store=store)
     t = fasten.transport()
     t.push_api({"method": "GET", "path": "/y", "request_id": "r-7"})
@@ -112,7 +112,7 @@ def test_drainer_self_reports_persist_like_any_syslog_push(capsys):
     """Drainer events are persisted like any syslog push. With a syslog store
     attached, reads come only from the store, so they would otherwise be
     missing from the reader API."""
-    _init_with_streams(syslog_store=StreamStore(":memory:", table="syslog"))
+    _init_with_streams(syslog_store=StreamStore(":memory:", table="syslog", stream="sys"))
     t = fasten.transport()
 
     t.write_drainer_syslog({"level": "error", "event": "audit_enqueue_failed"})

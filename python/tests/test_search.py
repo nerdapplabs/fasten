@@ -28,7 +28,7 @@ def _init(search=False, with_store=True):
     fasten.init(
         service_id="svc", node_id="node",
         audit_store=SQLiteStore(":memory:"),
-        syslog_store=StreamStore(":memory:", table="syslog") if with_store else None,
+        syslog_store=StreamStore(":memory:", table="syslog", stream="sys") if with_store else None,
         audit_store_failure_strategy="raise",
         search_enabled=search,
     )
@@ -180,8 +180,8 @@ def test_search_api_stream():
     fasten.init(
         service_id="svc", node_id="n",
         audit_store=SQLiteStore(":memory:"),
-        api_store=StreamStore(":memory:", table="api_search"),
-        syslog_store=StreamStore(":memory:", table="sys_search"),
+        api_store=StreamStore(":memory:", table="api_search", stream="api"),
+        syslog_store=StreamStore(":memory:", table="sys_search", stream="sys"),
         audit_store_failure_strategy="raise",
         search_enabled=True,
     )
@@ -220,8 +220,8 @@ def test_search_all_three_streams_fan_out():
     fasten.init(
         service_id="svc", node_id="n",
         audit_store=SQLiteStore(":memory:"),
-        api_store=StreamStore(":memory:", table="api_all"),
-        syslog_store=StreamStore(":memory:", table="sys_all"),
+        api_store=StreamStore(":memory:", table="api_all", stream="api"),
+        syslog_store=StreamStore(":memory:", table="sys_all", stream="sys"),
         audit_store_failure_strategy="raise",
         search_enabled=True,
     )

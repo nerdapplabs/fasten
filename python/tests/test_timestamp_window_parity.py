@@ -12,7 +12,7 @@ from fasten.store.stream import StreamStore
 
 def _both_with_none_timestamp():
     ring = RingBuffer(maxlen=10)
-    store = StreamStore(":memory:", table="win")
+    store = StreamStore(":memory:", table="win", stream="sys")
     for sink in (ring.push, store.insert):
         sink({"request_id": "r-none", "timestamp": None, "event": "x"})
         sink({"request_id": "r-real", "timestamp": "2026-08-11T00:00:00Z", "event": "y"})

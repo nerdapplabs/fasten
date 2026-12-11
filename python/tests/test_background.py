@@ -51,7 +51,7 @@ def test_go_inherits_parent_request_id():
 
 
 def test_background_sys_log_is_correlatable_end_to_end():
-    syslog_store = StreamStore(":memory:", table="syslog")
+    syslog_store = StreamStore(":memory:", table="syslog", stream="sys")
     fasten.init(
         service_id="svc", node_id="node",
         audit_store=SQLiteStore(":memory:"),

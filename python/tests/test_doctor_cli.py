@@ -85,7 +85,7 @@ def test_api_dsn_probes_the_path_the_stream_store_opens(
         doctor_env, monkeypatch, capsys, tmp_path, form):
     from fasten.engine import _stream_store_from_dsn
     dsn = form.format(tmp_path)
-    store = _stream_store_from_dsn(dsn, "api_log")
+    store = _stream_store_from_dsn(dsn, "api_log", "api")
     monkeypatch.setenv("FASTEN_API_DSN", dsn)
     out = _run(capsys)
     assert f"api_dsn       sqlite {store._path} (connected" in out
@@ -258,12 +258,12 @@ def test_the_postgres_api_probe_connects_as_init_does(doctor_env, monkeypatch, c
 
     from fasten.store.stream_postgres import PostgresStreamStore
     full = os.environ["FASTEN_TEST_POSTGRES_DSN"]
-    PostgresStreamStore(full, "api_log").close()
+    PostgresStreamStore(full, "api_log", stream="api").close()
     u = urlsplit(full)
     bare = urlunsplit(u._replace(netloc=f"{u.username}@{u.hostname}:{u.port}"))
     monkeypatch.setenv("PGPASSWORD", u.password)
     with pytest.raises(RuntimeError):
-        PostgresStreamStore.from_dsn(bare, "api_log")
+        PostgresStreamStore.from_dsn(bare, "api_log", "api")
     monkeypatch.setenv("FASTEN_API_DSN", bare)
     out = _run(capsys)
     assert "api_dsn       postgres (connected" not in out

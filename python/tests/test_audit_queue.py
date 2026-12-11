@@ -1207,7 +1207,7 @@ class BlockingSyslogStore(StreamStore):
     """Syslog store whose inserts hang once ``armed`` is set."""
 
     def __init__(self):
-        super().__init__(":memory:", table="syslog")
+        super().__init__(":memory:", table="syslog", stream="sys")
         self.armed = threading.Event()
         self.release = threading.Event()
         self.events: list = []
@@ -1444,7 +1444,7 @@ def test_close_returns_false_when_a_racing_emit_fails_inline(tmp_path, monkeypat
 
 def test_lost_at_stop_left_out_of_the_syslog_store_degrades_it(tmp_path):
     store = HangingStore(str(tmp_path / "a.db"))
-    _init(store, syslog_store=StreamStore(":memory:", table="syslog"))
+    _init(store, syslog_store=StreamStore(":memory:", table="syslog", stream="sys"))
     try:
         fasten.emit(code="USER_CREATED", target="u-1")
         _wait_for_attempts(store, 1)
@@ -1646,7 +1646,7 @@ class Syslog(StreamStore):
             time.sleep(0.01)
         return super().insert(row)
 
-syslog = Syslog({db!r} + ".sys", table="syslog")
+syslog = Syslog({db!r} + ".sys", table="syslog", stream="sys")
 fasten.init(service_id="svc", node_id="node", audit_store=Store({db!r}), syslog_store=syslog)
 for i in range(3):
     fasten.emit(code="USER_CREATED", target=f"u-{{i}}")

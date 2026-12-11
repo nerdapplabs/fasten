@@ -78,12 +78,13 @@ class _CoreHandle:
     _open: str
 
     def __init__(self, backend: str, connstr: str, table: str,
-                 options: Optional[dict[str, Any]] = None) -> None:
+                 options: Optional[dict[str, Any]] = None,
+                 stream: Optional[str] = None) -> None:
         self._table = table
         # Failed inserts the caller dropped (see note_write_failure). Any
         # makes the reader report "store-degraded"; it never resets.
         self._write_failures = 0
-        self._open_args = (backend, connstr, table, options)
+        self._open_args = (backend, connstr, table, options, stream)
         self._closed = False
         self._calls = 0     # calls inside core; close waits for them
         self._idle = threading.Condition()
@@ -358,10 +359,16 @@ class CoreAuditStore(_CoreHandle):
 
 class CoreStreamStore(_CoreHandle):
     """An api or sys stream table in a fasten-core stream store. A row is
-    stored with its JSON text as given and read back unchanged."""
+    stored with its JSON text as given and read back unchanged. ``stream``,
+    ``"api"`` or ``"sys"``, decides the table's columns: a sys table has no
+    ``method``, ``path`` or ``status``, and a filter on one raises."""
 
     _prefix = "fasten_stream_"
     _open = "fasten_stream_open"
+
+    def __init__(self, backend: str, connstr: str, table: str, stream: str,
+                 options: Optional[dict[str, Any]] = None) -> None:
+        super().__init__(backend, connstr, table, options, stream)
 
     def insert(self, row: dict[str, Any]) -> None:
         """Store one row."""

@@ -46,8 +46,8 @@ def _init_shared_store(path: str = ":memory:"):
     deployment where each tenant's process has its own Engine.tenant_id
     but all write into the shared physical store."""
     audit = SQLiteStore(path)
-    api_s = StreamStore(":memory:", table="api_shared")
-    sys_s = StreamStore(":memory:", table="sys_shared")
+    api_s = StreamStore(":memory:", table="api_shared", stream="api")
+    sys_s = StreamStore(":memory:", table="sys_shared", stream="sys")
     for tid, rid, marker in (("tenant-a", "req-a1", "aliceA@corp"),
                              ("tenant-b", "req-b1", "bobB@corp")):
         fasten.init(

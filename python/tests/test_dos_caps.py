@@ -171,8 +171,8 @@ def _client_search_enabled():
     fasten.init(
         service_id="svc", node_id="n",
         audit_store=SQLiteStore(":memory:"),
-        api_store=StreamStore(":memory:", table="api_dos"),
-        syslog_store=StreamStore(":memory:", table="sys_dos"),
+        api_store=StreamStore(":memory:", table="api_dos", stream="api"),
+        syslog_store=StreamStore(":memory:", table="sys_dos", stream="sys"),
         audit_store_failure_strategy="raise",
         search_enabled=True,
     )

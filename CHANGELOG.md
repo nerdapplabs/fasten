@@ -372,6 +372,10 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   work, instead of waking at least once a second.
 - **Breaking:** Python: a codes file that declares a code twice fails to
   load.
+- **Breaking:** Python: `StreamStore`, `PostgresStreamStore` and
+  `PostgresStreamStore.from_dsn` take the `stream` the store holds, `"api"`
+  or `"sys"`, after the table. A sys table has no `method`, `path` or
+  `status` columns, and a sys store query or count filtering on one raises.
 
 ### Added: an option to send fasten's output lines somewhere other than stdout
 

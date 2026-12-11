@@ -11,10 +11,11 @@ from .core import CoreStreamStore
 
 
 class PostgresStreamStore(CoreStreamStore):
-    """One stream's table. It holds up to ``pool_size`` connections
-    (fasten-core's default, 4, when None)."""
+    """One stream's table, ``stream`` being ``"api"`` or ``"sys"``. It holds
+    up to ``pool_size`` connections (fasten-core's default, 4, when None)."""
 
-    def __init__(self, dsn: str, table: str, pool_size: Optional[int] = None) -> None:
+    def __init__(self, dsn: str, table: str, stream: str,
+                 pool_size: Optional[int] = None) -> None:
         # No default table, so api rows can't end up in the syslog table by
         # accident.
         if not table:
@@ -23,11 +24,11 @@ class PostgresStreamStore(CoreStreamStore):
                 "(no default: pass \"api_log\" / \"syslog\" explicitly to "
                 "avoid api rows landing in the syslog table)."
             )
-        super().__init__("postgres", dsn, table,
+        super().__init__("postgres", dsn, table, stream,
                          {"pool_size": pool_size} if pool_size is not None else None)
 
     @classmethod
-    def from_dsn(cls, dsn: str, default_table: str) -> "PostgresStreamStore":
+    def from_dsn(cls, dsn: str, default_table: str, stream: str) -> "PostgresStreamStore":
         """Build a store from ``postgres[ql]://...?table=X``. ``table`` is
         removed before connecting, since fasten-core's DSN parser rejects unknown
         parameters;
@@ -36,4 +37,4 @@ class PostgresStreamStore(CoreStreamStore):
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         table = q.pop("table", default_table)
         pg_dsn = urlunparse(u._replace(query=urlencode(q)))
-        return cls(dsn=pg_dsn, table=table)
+        return cls(dsn=pg_dsn, table=table, stream=stream)

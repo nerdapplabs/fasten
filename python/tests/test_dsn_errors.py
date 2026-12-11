@@ -8,7 +8,7 @@ from ._sqlite_tool import sqlite_exec
 
 def test_unsupported_stream_scheme_error_omits_dsn():
     with pytest.raises(ValueError) as e:
-        _stream_store_from_dsn("postgresql+asyncpg://app:s3cret@db/audit", "sys")
+        _stream_store_from_dsn("postgresql+asyncpg://app:s3cret@db/audit", "sys", "sys")
     assert "s3cret" not in str(e.value)
     assert "postgresql+asyncpg" in str(e.value)
 
@@ -19,17 +19,17 @@ def test_sqlite_dsn_without_path_error_omits_dsn():
     assert "s3cret" not in str(e.value)
 
 
-@pytest.mark.parametrize("cls_path", [
-    "fasten.store.postgres:PostgresStore",
-    "fasten.store.stream_postgres:PostgresStreamStore",
+@pytest.mark.parametrize("cls_path, args", [
+    ("fasten.store.postgres:PostgresStore", ()),
+    ("fasten.store.stream_postgres:PostgresStreamStore", ("sys",)),
 ])
-def test_unparsable_postgres_dsn_error_omits_dsn(cls_path):
+def test_unparsable_postgres_dsn_error_omits_dsn(cls_path, args):
     pytest.importorskip("psycopg")
     import importlib
     mod, name = cls_path.split(":")
     cls = getattr(importlib.import_module(mod), name)
     with pytest.raises((ValueError, RuntimeError)) as e:
-        cls("postgresql://app:pa%ss@db/audit", "audit_log")
+        cls("postgresql://app:pa%ss@db/audit", "audit_log", *args)
     assert "pa%ss" not in str(e.value) and "app" not in str(e.value)
     assert "db/audit" not in str(e.value)
 
@@ -64,7 +64,7 @@ def test_dsn_errors_name_a_scheme_only_when_the_dsn_has_one(name, monkeypatch, t
                                        ("a;b.db?table=t", "a;b.db")])
 def test_sqlite_forms_without_slashes_still_open(tmp_path, monkeypatch, dsn, file):
     monkeypatch.chdir(tmp_path)
-    store = _stream_store_from_dsn(dsn, "syslog")
+    store = _stream_store_from_dsn(dsn, "syslog", "sys")
     assert store.count() == 0
     assert (tmp_path / file).exists()
 
@@ -134,7 +134,7 @@ def test_a_postgres_scheme_in_any_case_opens_postgres(no_dsn_env, monkeypatch, t
             fasten.emit(code="USER_CREATED", target="u-1")
             fasten.close()
             _default.reset_for_tests()
-            store = _stream_store_from_dsn(f"{scheme}://{rest}{sep}table={api}", "api_log")
+            store = _stream_store_from_dsn(f"{scheme}://{rest}{sep}table={api}", "api_log", "api")
             assert isinstance(store, PostgresStreamStore)
             store.insert({"level": "info", "event": "ok", "service_id": "svc",
                           "timestamp": "2026-08-01T00:00:00Z", "request_id": "r-1"})

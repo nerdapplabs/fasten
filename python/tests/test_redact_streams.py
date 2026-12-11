@@ -26,8 +26,8 @@ def _init(with_stream_store: bool = False):
         "audit_store_failure_strategy": "raise",
     }
     if with_stream_store:
-        kwargs["syslog_store"] = StreamStore(":memory:", table="sys_redact")
-        kwargs["api_store"] = StreamStore(":memory:", table="api_redact")
+        kwargs["syslog_store"] = StreamStore(":memory:", table="sys_redact", stream="sys")
+        kwargs["api_store"] = StreamStore(":memory:", table="api_redact", stream="api")
         kwargs["persist_streams"] = ["sys", "api"]
     fasten.init(**kwargs)
 
