@@ -13,7 +13,7 @@ from fasten.store.stream import StreamStore
 
 
 def _sqlite():
-    return StreamStore(":memory:", table="s_" + uuid.uuid4().hex[:10])
+    return StreamStore(":memory:", table="s_" + uuid.uuid4().hex[:10], stream="sys")
 
 
 def _postgres():
@@ -21,7 +21,7 @@ def _postgres():
     if not dsn:
         pytest.skip("FASTEN_TEST_POSTGRES_DSN not set")
     from fasten.store.stream_postgres import PostgresStreamStore
-    return PostgresStreamStore(dsn=dsn, table="sst_" + uuid.uuid4().hex[:10])
+    return PostgresStreamStore(dsn=dsn, table="sst_" + uuid.uuid4().hex[:10], stream="sys")
 
 
 @pytest.fixture(params=["sqlite", "postgres"])
@@ -101,3 +101,47 @@ def test_degraded_flag(store):
     assert store.degraded is False
     store.note_write_failure()
     assert store.degraded is True
+
+
+def test_a_sys_table_has_no_api_columns(store):
+    store.insert({"event": "e", "method": "GET", "status": 200, "request_id": "r"})
+    assert store.query(limit=10)[0]["status"] == 200
+    for f in ({"status": 200}, {"method": "GET"}, {"path": "/"}):
+        with pytest.raises(RuntimeError, match="has no"):
+            store.query(limit=10, **f)
+        with pytest.raises(RuntimeError, match="has no"):
+            store.count_matching(**f)
+
+
+def test_a_new_sys_table_has_its_columns(tmp_path):
+    import sqlite3
+    path = tmp_path / "s.db"
+    StreamStore(path, "syslog", stream="sys").close()
+    cols = [r[1] for r in sqlite3.connect(path).execute("PRAGMA table_info(syslog)")]
+    assert cols == ["seq", "request_id", "timestamp", "level", "service_id", "event",
+                    "tenant_id", "payload"]
+
+
+def test_upgrade_tenant_column_upgrades_the_table_a_postgres_dsn_names():
+    """fasten.upgrade_tenant_column takes the table from the DSN's ?table=."""
+    dsn = os.getenv("FASTEN_TEST_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("FASTEN_TEST_POSTGRES_DSN not set")
+    import psycopg
+
+    import fasten
+    table = "upgrade_api_" + uuid.uuid4().hex[:10]
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(
+            f"CREATE TABLE {table} (seq BIGSERIAL PRIMARY KEY, request_id TEXT, timestamp TEXT,"
+            " level TEXT, service_id TEXT, event TEXT, method TEXT, path TEXT, status INTEGER,"
+            " payload TEXT NOT NULL)")
+        conn.execute(f"""INSERT INTO {table} (payload) VALUES ('{{"tenant_id": "t1"}}')""")
+    try:
+        named = f"{dsn}{'&' if '?' in dsn else '?'}table={table}"
+        assert fasten.upgrade_tenant_column(named, None, "api") == {
+            "filled": 1, "skipped": 0, "index_built": True}
+        assert fasten.upgrade_tenant_column(named, None, "api")["index_built"] is False
+    finally:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(f"DROP TABLE IF EXISTS {table}")

@@ -19,8 +19,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         node_id: "host-01".into(),
         search_enabled: true,
         audit_store: Some(Arc::new(fasten::SqliteStore::open("demo.db", "audit_log")?)),
-        api_store: Some(Arc::new(fasten::SqliteStreamStore::open("demo.db", "api_log")?)),
-        syslog_store: Some(Arc::new(fasten::SqliteStreamStore::open("demo.db", "syslog")?)),
+        api_store: Some(Arc::new(fasten::SqliteStreamStore::open("demo.db", "api_log", fasten::StreamKind::Api)?)),
+        syslog_store: Some(Arc::new(fasten::SqliteStreamStore::open("demo.db", "syslog", fasten::StreamKind::Sys)?)),
         ..Default::default()
     })?;
     fasten::log::info("reader_demo_started", serde_json::json!({}));

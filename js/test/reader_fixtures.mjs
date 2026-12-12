@@ -116,6 +116,7 @@ export class MemoryStreamStore {
             && (!f.method || r.method === f.method)
             && (!f.path || r.path === f.path)
             && (f.status == null || r.status === f.status)
+            && (!f.tenantId || r.tenant_id === f.tenantId)
             && (!f.since || (r.timestamp ?? '') >= f.since)
             && (!f.until || (r.timestamp ?? '') <= f.until));
     }

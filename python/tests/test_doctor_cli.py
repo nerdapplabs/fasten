@@ -85,7 +85,7 @@ def test_api_dsn_probes_the_path_the_stream_store_opens(
         doctor_env, monkeypatch, capsys, tmp_path, form):
     from fasten.engine import _stream_store_from_dsn
     dsn = form.format(tmp_path)
-    store = _stream_store_from_dsn(dsn, "api_log")
+    store = _stream_store_from_dsn(dsn, "api_log", "api")
     monkeypatch.setenv("FASTEN_API_DSN", dsn)
     out = _run(capsys)
     assert f"api_dsn       sqlite {store._path} (connected" in out
@@ -258,15 +258,35 @@ def test_the_postgres_api_probe_connects_as_init_does(doctor_env, monkeypatch, c
 
     from fasten.store.stream_postgres import PostgresStreamStore
     full = os.environ["FASTEN_TEST_POSTGRES_DSN"]
-    PostgresStreamStore(full, "api_log").close()
+    PostgresStreamStore(full, "api_log", stream="api").close()
     u = urlsplit(full)
     bare = urlunsplit(u._replace(netloc=f"{u.username}@{u.hostname}:{u.port}"))
     monkeypatch.setenv("PGPASSWORD", u.password)
     with pytest.raises(RuntimeError):
-        PostgresStreamStore.from_dsn(bare, "api_log")
+        PostgresStreamStore.from_dsn(bare, "api_log", "api")
     monkeypatch.setenv("FASTEN_API_DSN", bare)
     out = _run(capsys)
     assert "api_dsn       postgres (connected" not in out
     assert "api_dsn       postgres: " in out
     monkeypatch.setenv("FASTEN_API_DSN", full)
     assert "api_dsn       postgres (connected" in _run(capsys)
+
+
+@pytest.mark.skipif(not os.environ.get("FASTEN_TEST_POSTGRES_DSN"),
+                    reason="set FASTEN_TEST_POSTGRES_DSN")
+def test_the_postgres_syslog_probe_opens_a_sys_table():
+    # A sys table has no method, path or status, so it opens only as sys.
+    import uuid
+    from urllib.parse import urlencode, urlsplit, urlunsplit
+
+    from fasten.store.stream_postgres import PostgresStreamStore
+    full = os.environ["FASTEN_TEST_POSTGRES_DSN"]
+    table = f"doctor_sys_{uuid.uuid4().hex[:12]}"
+    store = PostgresStreamStore(full, table, stream="sys")
+    store.insert({"event": "e", "request_id": "r"})
+    store.close()
+    u = urlsplit(full)
+    dsn = urlunsplit(u._replace(query="&".join(filter(None, [u.query, urlencode({"table": table})]))))
+    assert _doctor._probe(dsn, True, "", "syslog") == 1
+    with pytest.raises(RuntimeError, match="not a log table"):
+        _doctor._probe(dsn, True, "", "api_log")

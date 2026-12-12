@@ -413,7 +413,7 @@ fn a_failed_reconnect_leaves_out_the_driver_message() {
     let (store, app, _drop) = store(&as_role, "rec_reconnect");
     let stream_app = table("rec_stream");
     let streams =
-        crate::PostgresStreamStore::new(&with_param(&as_role, &format!("application_name={stream_app}")), &stream_app)
+        crate::PostgresStreamStore::new(&with_param(&as_role, &format!("application_name={stream_app}")), &stream_app, crate::StreamKind::Sys)
             .unwrap();
     let users: Vec<String> = admin
         .query("SELECT usename::text FROM pg_stat_activity WHERE application_name IN ($1, $2)", &[&app, &stream_app])

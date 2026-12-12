@@ -30,12 +30,18 @@ public struct Meta: Sendable {
     public let description:    String
     public let emitter:        String
     public let retentionClass: RetentionClass
+    /// The catalog's `high_volume` flag, held with the code as in the other
+    /// SDKs.
+    public let highVolume:     Bool
     /// The row's detail holds personal data. `emit` replaces it with
     /// `{"_redacted": "***", "_pii_in_detail": true}` plus the keys in
     /// `detailPassthroughKeys`, and `Fasten.redactExpired` redacts stored rows.
     /// `register` makes such a code short retention, with a warning on
     /// stderr when another class was given.
     public let piiInDetail:    Bool
+    /// The catalog's `declared_unused` flag, held with the code as in the
+    /// other SDKs.
+    public let declaredUnused: Bool
     /// Detail keys kept when `piiInDetail` is set.
     public let detailPassthroughKeys: [String]
 
@@ -48,7 +54,9 @@ public struct Meta: Sendable {
         description:    String,
         emitter:        String,
         retentionClass: RetentionClass = .medium,
+        highVolume:     Bool           = false,
         piiInDetail:    Bool           = false,
+        declaredUnused: Bool           = false,
         detailPassthroughKeys: [String] = []
     ) {
         self.id             = id
@@ -59,7 +67,9 @@ public struct Meta: Sendable {
         self.description    = description
         self.emitter        = emitter
         self.retentionClass = retentionClass
+        self.highVolume     = highVolume
         self.piiInDetail    = piiInDetail
+        self.declaredUnused = declaredUnused
         self.detailPassthroughKeys = detailPassthroughKeys
     }
 }
@@ -90,9 +100,24 @@ final class CodeRegistry: @unchecked Sendable {
         [
             "id": m.id, "domain": m.domain, "category": m.category, "action": m.action,
             "severity": m.severity.rawValue, "description": m.description, "emitter": m.emitter,
-            "retention_class": m.retentionClass.rawValue, "pii_in_detail": m.piiInDetail,
+            "retention_class": m.retentionClass.rawValue, "high_volume": m.highVolume,
+            "pii_in_detail": m.piiInDetail, "declared_unused": m.declaredUnused,
             "detail_passthrough_keys": m.detailPassthroughKeys,
         ]
+    }
+
+    /// The code's Meta as fasten-core holds it, or nil when not registered.
+    func meta(_ code: Code) -> Meta? {
+        guard let text = metaJSON(code), let m = parseJSON(text) as? [String: Any] else { return nil }
+        let str = { (k: String) in m[k] as? String ?? "" }
+        let flag = { (k: String) in m[k] as? Bool ?? false }
+        return Meta(
+            id: str("id"), domain: str("domain"), category: str("category"), action: str("action"),
+            severity: Severity(rawValue: str("severity")) ?? .info, description: str("description"),
+            emitter: str("emitter"), retentionClass: RetentionClass(rawValue: str("retention_class")) ?? .medium,
+            highVolume: flag("high_volume"), piiInDetail: flag("pii_in_detail"),
+            declaredUnused: flag("declared_unused"),
+            detailPassthroughKeys: m["detail_passthrough_keys"] as? [String] ?? [])
     }
 
     /// The code's Meta as fasten-core holds it, or nil when not registered.

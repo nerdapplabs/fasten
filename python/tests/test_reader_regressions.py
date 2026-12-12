@@ -63,11 +63,11 @@ def test_api_q_rejected_sys_only():
 def test_stream_store_from_dsn_preserves_absolute_path(tmp_path):
     from fasten.engine import _stream_store_from_dsn
     abs_db = tmp_path / "streams.db"
-    s = _stream_store_from_dsn(f"sqlite:///{abs_db}", "api_log")  # 3 slashes + abs = 4
+    s = _stream_store_from_dsn(f"sqlite:///{abs_db}", "api_log", "api")  # 3 slashes + abs = 4
     got = getattr(s, "path", getattr(s, "_path", None))
     assert got == str(abs_db), f"absolute path not preserved: {got!r}"
     # relative form stays relative
-    s2 = _stream_store_from_dsn("sqlite:///rel.db", "api_log")
+    s2 = _stream_store_from_dsn("sqlite:///rel.db", "api_log", "api")
     assert getattr(s2, "path", getattr(s2, "_path", None)) == "rel.db"
 
 
@@ -110,7 +110,7 @@ def test_stream_store_dsn_rejects_unknown_schemes():
         "redis://host/0",                 # completely unrelated
     ):
         with _pytest.raises(ValueError, match="scheme"):
-            _stream_store_from_dsn(dsn, "api_log")
+            _stream_store_from_dsn(dsn, "api_log", "api")
 
 
 def test_stamp_request_id_non_string_becomes_sentinel():

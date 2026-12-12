@@ -3,6 +3,7 @@
 import { errorType } from "./audit_queue.js";
 import { bigintReplacer, bigintReviver } from "./chain.js";
 import { mintSentinelId, ringMaxBytes } from "./core.js";
+import { countsByTenant } from "./store/core.js";
 
 export const SENTINEL_KINDS = Object.freeze([
 	"boot",
@@ -45,6 +46,7 @@ export const FILTER_COLUMNS = Object.freeze({
 	event: "event",
 	method: "method",
 	path: "path",
+	tenantId: "tenant_id",
 });
 
 /** `row` as payload text: JSON, with a BigInt as its digits. */
@@ -281,6 +283,10 @@ export class Stream {
 
 	countMatching(filters) {
 		return (this.store ?? this.ring).countMatching(filters);
+	}
+
+	countsByTenant() {
+		return countsByTenant(this.store);
 	}
 
 	// Search covers stored history only: null without a store.

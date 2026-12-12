@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 
-pub use fasten_core::store::stream::{StreamFilter, StreamRow};
+pub use fasten_core::store::stream::{Stream as StreamKind, StreamFilter, StreamRow, TenantUpgrade};
 
 use crate::Error;
 
@@ -46,7 +46,8 @@ pub fn is_sentinel(request_id: &str) -> bool {
 ///
 /// [`crate::SqliteStreamStore`] and [`crate::PostgresStreamStore`]
 /// implement it. Reads return rows newest first; every filter is an exact
-/// match.
+/// match. The reader scopes a tenant with `tenant_id`, so a store must not
+/// ignore it.
 pub trait StreamStore: Send + Sync {
     /// Store one row. Called from the stream's writer thread, one row at a
     /// time in push order. Must not be run again after a lost connection,
@@ -80,6 +81,14 @@ pub trait StreamStore: Send + Sync {
 
     /// Whether a write to this store has failed and been dropped.
     fn degraded(&self) -> bool {
+        false
+    }
+
+    /// Whether `count_matching` honours `tenant_id`, which fasten's own
+    /// stores declare. Under a tenant scope the reader's `/correlate` api
+    /// and sys totals are null for any other store.
+    #[doc(hidden)]
+    fn counts_by_tenant(&self) -> bool {
         false
     }
 }
@@ -319,6 +328,12 @@ impl Stream {
         }
     }
 
+    /// Whether [`Stream::count_matching`] honours `tenant_id`: the ring's
+    /// does, a store's when it says so.
+    pub(crate) fn counts_by_tenant(&self) -> bool {
+        self.store.as_ref().is_none_or(|s| s.counts_by_tenant())
+    }
+
     /// Search covers stored history only: `None` without a store.
     pub(crate) fn search(&self, q: &str, since: &str, until: Option<&str>, limit: u32) -> Option<Result<Vec<StreamRow>, Error>> {
         self.store.as_ref().map(|s| s.search(q, since, until, limit))
@@ -548,27 +563,66 @@ impl Drop for StreamPurger {
 
 /// A stream store for `dsn`, in the forms of [`crate::parse_dsn`]: a
 /// [`crate::PostgresStreamStore`] or a [`crate::SqliteStreamStore`], on
-/// `default_table` (`api_log` or `syslog`) unless the DSN names one. Every
+/// `default_table` (`api_log` or `syslog`) unless the DSN names one, with
+/// the columns of `stream`. Every
 /// error is [`Error::InvalidConfig`] and names the scheme at most: a DSN
 /// that does not parse, a scheme whose store feature is not built in, or a
 /// store that cannot be opened.
-pub fn stream_store_from_dsn(dsn: &str, default_table: &str) -> Result<Arc<dyn StreamStore>, Error> {
-    open_stream_store("stream DSN", dsn, default_table)
+pub fn stream_store_from_dsn(dsn: &str, default_table: &str, stream: StreamKind) -> Result<Arc<dyn StreamStore>, Error> {
+    open_stream_store("stream DSN", dsn, default_table, stream)
+}
+
+/// Upgrade a table of `stream` created before `tenant_id`: add the column
+/// if it lacks it, fill it from each row's payload in batches that each
+/// commit, until a pass fills nothing, then build its index. `dsn` is in
+/// the forms of [`crate::parse_dsn`]; `table` names the table, or when
+/// empty the DSN's `?table=` does, else `api_log` or `syslog`. It runs on a
+/// connection of its own, never a store's; a missing table or SQLite file
+/// is an error and nothing is created. Until it has built the index, a
+/// store refuses a tenant-scoped read of the table, since rows not yet
+/// filled would be missed. Upgrade every writer of the table first. It
+/// blocks until done; running it again is safe.
+///
+/// On PostgreSQL the index is built with CREATE INDEX CONCURRENTLY, and
+/// upgrades of one table wait for each other up to 60 s on a session lock,
+/// so use a direct connection rather than a pooler in transaction mode.
+/// A run that adds the column or builds or rebuilds the index needs the
+/// table's owner; once both exist, SELECT and UPDATE suffice. On SQLite
+/// the index build holds off writers in every process while it runs.
+pub fn upgrade_tenant_column(dsn: &str, table: &str, stream: StreamKind) -> Result<TenantUpgrade, Error> {
+    let default_table = if stream == StreamKind::Api { "api_log" } else { "syslog" };
+    let parsed = crate::parse_dsn(dsn, default_table).map_err(|e| Error::InvalidConfig(format!("stream DSN: {e}")))?;
+    let (backend, connstr, named) = match &parsed {
+        crate::Dsn::Postgres { url, table } => ("postgres", url.as_str(), table.as_str()),
+        crate::Dsn::Sqlite { path, table, .. } => ("sqlite", path.as_str(), table.as_str()),
+    };
+    let table = if table.is_empty() { named } else { table };
+    let run = || fasten_core::store::stream::upgrade_tenant_column(backend, connstr, table, stream);
+    #[cfg(feature = "store-postgres")]
+    let done = crate::pg_runtime::off_runtime(run);
+    #[cfg(not(feature = "store-postgres"))]
+    let done = run();
+    done.map_err(|e| Error::StreamStore(e.to_string()))
 }
 
 /// [`stream_store_from_dsn`], with errors starting with `label`, such as
 /// the variable the DSN came from.
-pub(crate) fn open_stream_store(label: &str, dsn: &str, default_table: &str) -> Result<Arc<dyn StreamStore>, Error> {
+pub(crate) fn open_stream_store(
+    label: &str,
+    dsn: &str,
+    default_table: &str,
+    stream: StreamKind,
+) -> Result<Arc<dyn StreamStore>, Error> {
     let parsed = crate::parse_dsn(dsn, default_table).map_err(|e| Error::InvalidConfig(format!("{label}: {e}")))?;
     crate::dsn::check_openable(label, &parsed)?;
     #[cfg(any(feature = "store-postgres", feature = "store-sqlite"))]
     let failed = |e: Error| crate::dsn::open_failed(label, &parsed, &e);
     match &parsed {
         #[cfg(feature = "store-postgres")]
-        crate::Dsn::Postgres { url, table } => Ok(Arc::new(crate::PostgresStreamStore::new(url, table).map_err(failed)?)),
+        crate::Dsn::Postgres { url, table } => Ok(Arc::new(crate::PostgresStreamStore::new(url, table, stream).map_err(failed)?)),
         #[cfg(feature = "store-sqlite")]
         crate::Dsn::Sqlite { path, table, wal } => {
-            Ok(Arc::new(crate::SqliteStreamStore::open_with(path, table, *wal).map_err(failed)?))
+            Ok(Arc::new(crate::SqliteStreamStore::open_with(path, table, stream, *wal).map_err(failed)?))
         }
         #[allow(unreachable_patterns)]
         other => Err(crate::dsn::feature_missing(label, other)),
@@ -593,7 +647,7 @@ mod tests {
     #[cfg(feature = "store-sqlite")]
     #[test]
     fn a_push_after_close_does_not_mark_the_store() {
-        let store: Arc<dyn StreamStore> = Arc::new(crate::SqliteStreamStore::open(":memory:", "syslog").unwrap());
+        let store: Arc<dyn StreamStore> = Arc::new(crate::SqliteStreamStore::open(":memory:", "syslog", crate::StreamKind::Sys).unwrap());
         let stream = Stream::new("sys", Some(store.clone()));
         assert!(stream.close(Instant::now() + Duration::from_secs(5)));
         stream.push(StreamRow::new());
@@ -641,9 +695,9 @@ mod tests {
 
     #[test]
     fn unsupported_scheme_is_refused_without_quoting_the_dsn() {
-        let err = stream_store_from_dsn("mysql://user:secret@h/db", "syslog").err().unwrap().to_string();
+        let err = stream_store_from_dsn("mysql://user:secret@h/db", "syslog", crate::StreamKind::Sys).err().unwrap().to_string();
         assert!(err.contains("'mysql'") && !err.contains("secret"), "{err}");
-        let err = stream_store_from_dsn("sqlite://", "syslog").err().unwrap().to_string();
+        let err = stream_store_from_dsn("sqlite://", "syslog", crate::StreamKind::Sys).err().unwrap().to_string();
         assert!(err.contains("no path"), "{err}");
     }
 }

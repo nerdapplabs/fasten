@@ -26,6 +26,7 @@ The store and transport come from the default Engine at request time unless
 """
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import ipaddress
 import json
@@ -33,7 +34,7 @@ import os
 import sys
 import threading
 from datetime import datetime
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Iterator, Mapping, Optional
 
 from .. import audit_store as _active_audit_store
 from .. import persisted_streams as _active_persisted_streams
@@ -41,6 +42,8 @@ from .. import redactor as _active_redactor
 from .. import search_enabled as _active_search_enabled
 from ..canonical_ts import canonical_now, canonical_ts
 from ..context import current_request_id
+from ..core_ffi import TenantUpgradePendingError
+from ..store.core import CoreAuditStore
 
 # Imported at module level so FastAPI can resolve the string annotation
 # `request: Request`; otherwise it treats `request` as a query parameter.
@@ -51,7 +54,6 @@ except ImportError:  # pragma: no cover  fastapi missing; router() raises anyway
 from .. import transport as _active_transport
 
 _UNSET: Any = object()
-
 
 def _served_on(scope: Mapping[str, Any]) -> tuple[str, bool]:
     """The address an ASGI request was served on (``scope["server"]``) and
@@ -204,23 +206,74 @@ def router(
     def _scope_stream_rows(
         rows: list[dict[str, Any]], scope: Optional[str],
     ) -> list[dict[str, Any]]:
-        """Post-filter sys/api stream rows by tenant. sys/api rows are
-        freeform dicts with an optional ``tenant_id`` key — not a lifted
-        index column — so we can't push this down to the store the way
-        we can for audit. Post-filter is defensive: rows without a
-        tenant_id are dropped when a scope is active (fail-closed:
-        undated-tenant rows are ambiguous, and returning them to a
-        scoped caller would leak). Scope=None (single-tenant mode)
-        returns rows unchanged.
-
-        This is the enforcement point for /logs/sys, /logs/api,
-        /correlate api+sys, and /search api+sys."""
+        """Keep the sys/api rows of tenant ``scope``. A search has no tenant
+        filter, so this scopes its rows; a query filters on the
+        ``tenant_id`` column before its limit, and this only guards a store
+        of the app's own that ignores the filter. Rows without a tenant_id
+        are dropped when a scope is active (fail-closed). Scope=None
+        (single-tenant mode) returns rows unchanged."""
         if scope is None:
             return rows
         return [r for r in rows if r.get("tenant_id") == scope]
 
+    def _scoped_total(
+        t: Any, stream: str, request_id: str, scope: Optional[str], kept: int,
+    ) -> Optional[int]:
+        """How many ``stream`` rows of ``request_id`` the caller may see, or
+        None when that is unknown: under a scope only the ring and fasten's
+        own stores are trusted to count by tenant, so a store of the app's
+        own, whose count may span every tenant, gives no total."""
+        count = t.count_api if stream == "api" else t.count_syslog
+        if scope is None:
+            return int(count(request_id=request_id))
+        if not t.counts_by_tenant(stream):
+            return None
+        return max(count(request_id=request_id, tenant_id=scope), kept)
+
+    def _scope_audit_rows(rows: list[Any], scope: Optional[str]) -> list[Any]:
+        """Keep the audit rows of tenant ``scope``, for an audit store of the
+        app's own that ignores the tenant filter."""
+        if scope is None:
+            return rows
+        return [r for r in rows if r.tenant_id == scope]
+
+    def _counts_by_tenant(s: Any) -> bool:
+        """Whether the audit store's ``count`` honours ``tenant_id``: fasten's
+        own stores' does. A store of the app's own, or one whose ``count``
+        the app overrides on the class or the instance, may not."""
+        m = getattr(s, "count", None)
+        return (getattr(m, "__func__", None) is CoreAuditStore.count
+                and getattr(m, "__self__", None) is s)
+
+    def _audit_total(s: Any, scope: Optional[str], **filters: Any) -> Optional[int]:
+        """The store's count of rows matching ``filters``, or None when that
+        is unknown: the store has no count() or it fails, or under a scope
+        it is not one of fasten's own, so its count may span every tenant.
+        A 500 would lose the rows."""
+        if not hasattr(s, "count") or (scope is not None and not _counts_by_tenant(s)):
+            return None
+        try:
+            return int(s.count(**filters))
+        except Exception:  # noqa: BLE001
+            return None
+
     def _store() -> Any:
         return store if store is not None else _active_audit_store()
+
+    @contextlib.contextmanager
+    def _tenant_upgrade_pending(request: "Request") -> Iterator[None]:
+        """Turn a fasten stream store's refusal of a tenant-scoped read,
+        before its table's tenant upgrade (TenantUpgradePendingError), into
+        a 503 whose detail, and the reader_tenant_upgrade_pending sys line,
+        carry its fixed message, which names only the table."""
+        try:
+            yield
+        except TenantUpgradePendingError as e:
+            from ..emitter import _default as _default_engine
+            _default_engine._drainer_sys_log("error", "reader_tenant_upgrade_pending", {
+                "path": request.url.path, "error": str(e),
+            })
+            raise HTTPException(status_code=503, detail=str(e)) from None
 
     def _check_failed(check: str, e: Exception) -> str:
         """Log a failed doctor check by error type and return the fixed text
@@ -347,15 +400,17 @@ def router(
                 }
             return {"rows": _scope_stream_rows(rows, tenant),
                     "completeness": {"sys": _source("sys")}}
-        rows = t.query_syslog(
-            limit=limit,
-            level=level,
-            request_id=request_id,
-            service_id=service_id,
-            event=event,
-            since=since,
-            until=until,
-        )
+        with _tenant_upgrade_pending(request):
+            rows = t.query_syslog(
+                limit=limit,
+                level=level,
+                request_id=request_id,
+                service_id=service_id,
+                event=event,
+                tenant_id=tenant,
+                since=since,
+                until=until,
+            )
         return {"rows": _scope_stream_rows(rows, tenant),
                 "completeness": {"sys": _source("sys")}}
 
@@ -388,15 +443,19 @@ def router(
                 "completeness": {"api": _source("api")},
                 "error": "transport not initialised — call fasten.init() first",
             }
-        rows = t.query_api(
-            limit=limit,
-            method=method,
-            path=path,
-            request_id=request_id,
-            status=status,
-            since=_parse_window_ts("since", since),
-            until=_parse_window_ts("until", until),
-        )
+        since = _parse_window_ts("since", since)
+        until = _parse_window_ts("until", until)
+        with _tenant_upgrade_pending(request):
+            rows = t.query_api(
+                limit=limit,
+                method=method,
+                path=path,
+                request_id=request_id,
+                status=status,
+                tenant_id=tenant,
+                since=since,
+                until=until,
+            )
         return {"rows": _scope_stream_rows(rows, tenant),
                 "completeness": {"api": _source("api")}}
 
@@ -440,20 +499,16 @@ def router(
             actor=actor, target=target,
             since=since, until=until,
         )
-        rows = s.query(limit=limit, offset=offset, after_seq=(after or 0), **filters)
-        # total is None if the store has no count() or it fails. len(rows)
-        # would be wrong (it is capped at limit), and a 500 would lose the
-        # rows. Go's handleAudit does the same.
-        total: int | None = None
-        if hasattr(s, "count"):
-            try:
-                total = s.count(**filters)
-            except Exception:  # noqa: BLE001
-                total = None
+        page = s.query(limit=limit, offset=offset, after_seq=(after or 0), **filters)
         # Offset paging (total/limit/offset) and cursor paging (next_after)
         # are both returned. Rows are newest first, so next_after is the
-        # smallest monotonic_seq; pass it back as ?after=.
-        next_after = rows[-1].monotonic_seq if rows else None
+        # smallest monotonic_seq; pass it back as ?after=. It comes from the
+        # store's page before the scope filter: a page of only other
+        # tenants' rows is empty but not the end.
+        next_after = page[-1].monotonic_seq if page else None
+        rows = _scope_audit_rows(page, tenant)
+        # len(rows) is no total: it is capped at limit.
+        total = _audit_total(s, tenant, **filters)
         return {
             "rows": [dataclasses.asdict(row) for row in rows],
             "total": total,
@@ -484,38 +539,33 @@ def router(
         s = _store()
         t = _transport()
         audit = (
-            [dataclasses.asdict(row) for row in s.query(limit=limit, request_id=request_id,
-                                                       tenant_id=tenant)]
+            [dataclasses.asdict(row) for row in _scope_audit_rows(
+                s.query(limit=limit, request_id=request_id, tenant_id=tenant), tenant)]
             if s is not None else []
         )
-        api = _scope_stream_rows(
-            t.query_api(limit=limit, request_id=request_id) if t is not None else [],
-            tenant,
+        with _tenant_upgrade_pending(request):
+            api = _scope_stream_rows(
+                t.query_api(limit=limit, request_id=request_id, tenant_id=tenant)
+                if t is not None else [],
+                tenant,
+            )
+            sys = _scope_stream_rows(
+                t.query_syslog(limit=limit, request_id=request_id, tenant_id=tenant)
+                if t is not None else [],
+                tenant,
+            )
+            api_total = (_scoped_total(t, "api", request_id, tenant, len(api))
+                         if t is not None else 0)
+            sys_total = (_scoped_total(t, "sys", request_id, tenant, len(sys))
+                         if t is not None else 0)
+        audit_total = (
+            _audit_total(s, tenant, request_id=request_id, tenant_id=tenant)
+            if s is not None else None
         )
-        sys = _scope_stream_rows(
-            t.query_syslog(limit=limit, request_id=request_id) if t is not None else [],
-            tenant,
-        )
-        audit_total: int | None = None
-        if s is not None and hasattr(s, "count"):
-            try:
-                audit_total = s.count(request_id=request_id, tenant_id=tenant)
-            except Exception:  # noqa: BLE001
-                audit_total = None
         counts = {"audit": len(audit), "api": len(api), "sys": len(sys)}
-        # Stream count APIs don't take tenant_id; when a scope is active
-        # the totals for api/sys are the visible-after-post-filter len,
-        # not the unfiltered store count. Post-filter is a defensive
-        # over-count avoidance — the response truncated boolean below
-        # reads consistently with what the caller actually sees.
-        totals = {
-            "audit": audit_total,
-            "api": len(api) if tenant is not None
-            else (t.count_api(request_id=request_id) if t is not None else 0),
-            "sys": len(sys) if tenant is not None
-            else (t.count_syslog(request_id=request_id) if t is not None else 0),
-        }
-        # None when the total is unknown (audit store without count()).
+        totals = {"audit": audit_total, "api": api_total, "sys": sys_total}
+        # None when the total is unknown (an audit store without count(), or
+        # a store of the app's own under a scope).
         def _trunc(k: str) -> Optional[bool]:
             total = totals[k]
             return None if total is None else counts[k] < total
@@ -630,9 +680,12 @@ def router(
                     errors["audit"] = "requires an audit store with a search method"
                     counts["audit"] = 0
                     continue
-                # Tenant scope pushed into the store (SQL WHERE tenant_id=?),
-                # not post-filtered — the store now accepts it as a kwarg.
-                rows = s.search(q=q, since=since, until=until, limit=limit, tenant_id=tenant)
+                # Tenant scope pushed into the store (SQL WHERE tenant_id=?)
+                # and applied to its rows too, for a store of the app's own
+                # that ignores it.
+                rows = _scope_audit_rows(
+                    s.search(q=q, since=since, until=until, limit=limit, tenant_id=tenant),
+                    tenant)
                 counts["audit"] = len(rows)
                 for row in rows:
                     matches.append({
@@ -727,13 +780,12 @@ def router(
                 # custom store without count() get reachable=true and
                 # rows=null (good enough for the probe).
                 if hasattr(s, "count"):
-                    # Scoped. An unscoped count() here reported the GLOBAL row
-                    # total to a tenant-scoped caller — the data half of the
-                    # leak that resolving the tenant only half-closed.
-                    store_block["rows"] = (
-                        s.count(tenant_id=tenant) if tenant is not None
-                        else s.count()
-                    )
+                    # Scoped. A store of the app's own may count every
+                    # tenant's rows, so it is probed but a scoped caller does
+                    # not get its number.
+                    n = s.count(tenant_id=tenant) if tenant is not None else s.count()
+                    if tenant is None or _counts_by_tenant(s):
+                        store_block["rows"] = n
                 store_block["reachable"] = True
             except Exception as e:  # noqa: BLE001
                 store_block["reachable"] = False

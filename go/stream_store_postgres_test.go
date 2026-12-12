@@ -12,7 +12,7 @@ func TestPostgresStreamStore_Parity(t *testing.T) {
 	db := pgDB(t)
 	table := uniqueTable("sst")
 	t.Cleanup(func() { dropTable(t, db, table) })
-	s, err := NewPostgresStreamStore(pgDSN(t), table)
+	s, err := NewPostgresStreamStore(pgDSN(t), table, StreamAPI)
 	if err != nil {
 		t.Fatalf("NewPostgresStreamStore: %v", err)
 	}

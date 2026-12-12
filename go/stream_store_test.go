@@ -1,7 +1,9 @@
 package fasten
 
 import (
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -211,5 +213,70 @@ func TestParseStreamDSN_ErrorQuotesNoPartOfTheDSN(t *testing.T) {
 		if msg := err.Error(); strings.Contains(msg, "s3cret") || strings.Contains(msg, "pa%ss") || !strings.Contains(msg, "no path") {
 			t.Errorf("%q: error %q", dsn, msg)
 		}
+	}
+}
+
+// A sys store's table has no method, path or status, and a filter on one
+// is an error, as for any key that is not one of the stream's columns.
+func TestStreamStore_SysTableHasNoAPIColumns(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s.db")
+	s := fileStreamStore(t, path, "syslog")
+	must(t, s.Insert(map[string]any{"event": "e", "method": "GET", "status": 200, "request_id": "r"}))
+	rows := sqliteExec(t, path, "SELECT name FROM pragma_table_info('syslog')")
+	var cols []string
+	for _, r := range rows {
+		cols = append(cols, fmt.Sprint(r[0]))
+	}
+	if want := "seq,request_id,timestamp,level,service_id,event,tenant_id,payload"; strings.Join(cols, ",") != want {
+		t.Fatalf("columns %v, want %s", cols, want)
+	}
+	got, err := s.Query(10, nil, "", "")
+	must(t, err)
+	if len(got) != 1 || got[0]["method"] != "GET" {
+		t.Fatalf("rows %v", got)
+	}
+	for _, k := range []string{"status", "method", "timestamp", "nope"} {
+		if _, err := s.Query(10, map[string]string{k: "404"}, "", ""); err == nil || !strings.Contains(err.Error(), "no "+k+" column") {
+			t.Errorf("Query on %s: %v", k, err)
+		}
+		if _, err := s.CountMatching(map[string]string{k: "404"}, "", ""); err == nil {
+			t.Errorf("CountMatching on %s: no error", k)
+		}
+	}
+	if n, err := s.CountMatching(map[string]string{"status": ""}, "", ""); err != nil || n != 1 {
+		t.Errorf("an empty value is no filter: %d, %v", n, err)
+	}
+}
+
+// UpgradeTenantColumn fills tenant_id on a table created before it, so a
+// tenant-scoped read finds the older rows.
+func TestStreamStore_UpgradeTenantColumnFillsAnOldTable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	db, err := sql.Open("sqlite", path)
+	must(t, err)
+	_, err = db.Exec(`CREATE TABLE api_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT, timestamp TEXT,
+		level TEXT, service_id TEXT, event TEXT, method TEXT, path TEXT, status INTEGER, payload TEXT NOT NULL);
+		INSERT INTO api_log (payload) VALUES ('{"tenant_id": "t1"}');`)
+	must(t, err)
+	must(t, db.Close())
+	s := fileStreamStore(t, path, "api_log")
+	t1 := map[string]string{"tenant_id": "t1"}
+	var pending *TenantUpgradePendingError
+	if _, err := s.CountMatching(t1, "", ""); !errors.As(err, &pending) || pending.Table != "api_log" {
+		t.Fatalf("before the upgrade: %v; want a TenantUpgradePendingError for api_log", err)
+	}
+	if _, err := s.Query(10, t1, "", ""); !errors.As(err, &pending) {
+		t.Fatalf("a query before the upgrade: %v; want a TenantUpgradePendingError", err)
+	}
+	got, err := UpgradeTenantColumn("sqlite:///"+path, "", StreamAPI)
+	must(t, err)
+	if want := (TenantUpgrade{Filled: 1, IndexBuilt: true}); got != want {
+		t.Fatalf("UpgradeTenantColumn() = %+v, want %+v", got, want)
+	}
+	if _, err := UpgradeTenantColumn(path, "syslog", StreamSys); err == nil || !strings.Contains(err.Error(), "table syslog does not exist") {
+		t.Fatalf("a missing table: %v", err)
+	}
+	if n, err := s.CountMatching(t1, "", ""); err != nil || n != 1 {
+		t.Fatalf("after the upgrade: %d, %v; want 1", n, err)
 	}
 }

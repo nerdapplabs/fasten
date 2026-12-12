@@ -220,6 +220,9 @@ type Meta struct {
 	// DetailPassthroughKeys are the Detail keys kept when PiiInDetail is
 	// set. Empty means none.
 	DetailPassthroughKeys []string
+	// DeclaredUnused is the catalog's declared_unused flag, held with the
+	// code as in the other SDKs.
+	DeclaredUnused bool
 }
 
 // coreMeta is Meta in the JSON form fasten-core's catalog reads and
@@ -236,6 +239,7 @@ type coreMeta struct {
 	HighVolume            bool           `json:"high_volume"`
 	PiiInDetail           bool           `json:"pii_in_detail"`
 	DetailPassthroughKeys []string       `json:"detail_passthrough_keys,omitempty"`
+	DeclaredUnused        bool           `json:"declared_unused"`
 }
 
 // clearBothRegistries clears fasten-core's catalog and the catalog files
@@ -619,6 +623,10 @@ type Sealer func(prevHash string, monotonicSeq int64) (Row, error)
 // the Hash of its last sealed row, calls seal(prevHash, highest+1), stores
 // the row seal returns and returns it. A store without that method stores
 // rows unsealed, and Init logs audit_chain_unavailable.
+//
+// Under a tenant scope the reader keeps only the caller's rows and trusts
+// only fasten's own stores' counts: for a store of your own, the scoped
+// /audit and /correlate audit totals and the /audit/doctor rows are null.
 type AuditRepository interface {
 	Insert(ctx context.Context, row Row) error
 	Query(ctx context.Context, f Filter) ([]Row, error)

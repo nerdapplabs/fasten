@@ -288,7 +288,7 @@ impl SqliteStore {
     }
 
     /// The columns `table` has; none when it does not exist.
-    fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>, Error> {
+    pub(crate) fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>, Error> {
         let (schema, bare) = split_table(table);
         let mut stmt = conn.prepare("SELECT name FROM pragma_table_info(?1, ?2)")?;
         let have = stmt
@@ -1206,7 +1206,7 @@ mod tests {
     fn a_failed_open_leaves_out_the_path() {
         let path = "/no-such-dir/postgres:/u:pw@h/db";
         let audit = SqliteStore::open(path, "audit_log", false).err().unwrap().to_string();
-        let stream = crate::store::stream_sqlite::SqliteStreamStore::open(path, "api_log", false)
+        let stream = crate::store::stream_sqlite::SqliteStreamStore::open(path, "api_log", crate::store::stream::Stream::Api, false)
             .err()
             .unwrap()
             .to_string();

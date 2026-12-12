@@ -67,8 +67,8 @@ def test_since_until_window_on_api_ring():
 
 def test_filters_agree_between_store_and_ring():
     _init(
-        api_store=StreamStore(":memory:", table="api_log"),
-        syslog_store=StreamStore(":memory:", table="syslog"),
+        api_store=StreamStore(":memory:", table="api_log", stream="api"),
+        syslog_store=StreamStore(":memory:", table="syslog", stream="sys"),
     )
     _seed()
     c = _client()

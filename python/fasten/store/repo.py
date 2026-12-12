@@ -113,7 +113,11 @@ class AuditRepository(Protocol):
         # to this Protocol without it raises TypeError per request.
         tenant_id: str | None = None,
     ) -> int:
-        """Number of rows matching the same filters as query()."""
+        """Number of rows matching the same filters as query(). Under a
+        tenant scope the reader trusts only fasten's own stores' counts: for
+        a store of your own the scoped /audit and /correlate audit totals
+        and the /audit/doctor rows are None, and its rows are scoped by the
+        reader."""
         ...
 
     def sources(

@@ -19,8 +19,8 @@ struct FastenStreamStore {
 }
 
 extern "C" {
-    fn fasten_stream_open(backend: *const c_char, connstr: *const c_char, table: *const c_char, options_json: *const c_char, out_store: *mut *mut FastenStreamStore, out_err: *mut *mut c_char) -> FastenErrorCode;
-    fn fasten_stream_open_readonly(backend: *const c_char, connstr: *const c_char, table: *const c_char, out_store: *mut *mut FastenStreamStore, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_stream_open(backend: *const c_char, connstr: *const c_char, table: *const c_char, stream: *const c_char, options_json: *const c_char, out_store: *mut *mut FastenStreamStore, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_stream_open_readonly(backend: *const c_char, connstr: *const c_char, table: *const c_char, stream: *const c_char, out_store: *mut *mut FastenStreamStore, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_stream_close(store: *mut FastenStreamStore);
     fn fasten_stream_insert(store: *mut FastenStreamStore, row_json: *const c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_stream_query(store: *mut FastenStreamStore, filter_json: *const c_char, limit: u32, out_rows_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
@@ -28,6 +28,7 @@ extern "C" {
     fn fasten_stream_search(store: *mut FastenStreamStore, q: *const c_char, since: *const c_char, until: *const c_char, limit: u32, out_rows_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_stream_search_json(store: *mut FastenStreamStore, search_json: *const c_char, out_rows_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_stream_purge(store: *mut FastenStreamStore, before: *const c_char, out_deleted: *mut u64, out_err: *mut *mut c_char) -> FastenErrorCode;
+    fn fasten_stream_upgrade(backend: *const c_char, connstr: *const c_char, table: *const c_char, stream: *const c_char, out_summary_json: *mut *mut c_char, out_err: *mut *mut c_char) -> FastenErrorCode;
     fn fasten_store_free_str(s: *mut c_char);
 }
 
@@ -57,12 +58,21 @@ impl Drop for Store {
     }
 }
 
+/// The stream a test table holds: api for a table named for it, else sys.
+fn stream_of(table: &str) -> &'static str {
+    if table.contains("api") { "api" } else { "sys" }
+}
+
 fn open_code(backend: &str, connstr: &str, table: &str, options: Option<&str>) -> Result<Store, (FastenErrorCode, String)> {
+    open_stream(backend, connstr, table, stream_of(table), options)
+}
+
+fn open_stream(backend: &str, connstr: &str, table: &str, stream: &str, options: Option<&str>) -> Result<Store, (FastenErrorCode, String)> {
     let options = options.map(cs);
     // Not NULL: a failed open must set it to NULL.
     let (mut p, mut err) = (std::ptr::NonNull::dangling().as_ptr(), null_mut());
     let rc = unsafe {
-        fasten_stream_open(cs(backend).as_ptr(), cs(connstr).as_ptr(), cs(table).as_ptr(), options.as_ref().map_or(null(), |o| o.as_ptr()), &mut p, &mut err)
+        fasten_stream_open(cs(backend).as_ptr(), cs(connstr).as_ptr(), cs(table).as_ptr(), cs(stream).as_ptr(), options.as_ref().map_or(null(), |o| o.as_ptr()), &mut p, &mut err)
     };
     if rc == FastenErrorCode::Ok {
         assert!(!p.is_null());
@@ -155,7 +165,7 @@ fn backends() -> Vec<(&'static str, String)> {
 #[test]
 fn rows_round_trip_on_every_backend() {
     for (backend, connstr) in backends() {
-        let s = open(backend, &connstr, &uniq("syslog"), None).unwrap();
+        let s = open(backend, &connstr, &uniq("api_log"), None).unwrap();
         s.insert(r#"{"event": "a", "level": "info", "request_id": "r1", "timestamp": "2026-01-01T00:00:00.000000Z", "note": "100% sure"}"#).unwrap();
         s.insert(r#"{"event":"b","level":"warn","request_id":"r1","timestamp":"2026-01-02T00:00:00.000000Z","note":"é"}"#).unwrap();
         s.insert(r#"{"method": "GET", "path": "/x", "status": "404", "note": "no time"}"#).unwrap();
@@ -241,14 +251,51 @@ fn bad_input_is_refused_with_its_code() {
     assert!(msg.contains("unknown backend"), "{msg}");
 }
 
+/// The stream decides the table: a sys table has no method, path or status,
+/// a filter on one is refused, and a stream other than api or sys is.
+#[test]
+fn a_sys_table_has_no_api_columns() {
+    for (backend, connstr) in backends() {
+        let table = uniq("logs");
+        let s = open_stream(backend, &connstr, &table, "sys", None).unwrap();
+        s.insert(r#"{"event": "e", "method": "GET", "status": 200}"#).unwrap();
+        assert_eq!(s.query(None, 0)[0]["status"], 200, "{backend}: the payload keeps it");
+        for f in [r#"{"status": 200}"#, r#"{"method": "GET"}"#, r#"{"path": "/"}"#] {
+            let (code, msg) = s.count(Some(f)).unwrap_err();
+            assert_eq!(code, FastenErrorCode::ErrBadJson, "{backend}: {f}");
+            assert!(msg.starts_with(&format!("{table} has no ")), "{backend}: {msg}");
+        }
+        drop(s);
+        let cols: Vec<String> = match backend {
+            "sqlite" => {
+                let c = rusqlite::Connection::open(&connstr).unwrap();
+                let mut st = c.prepare(&format!("SELECT name FROM pragma_table_info('{table}')")).unwrap();
+                st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+            }
+            #[cfg(feature = "postgres")]
+            "postgres" => fasten_core::store::postgres::connect_client(&connstr)
+                .unwrap()
+                .query("SELECT column_name::text FROM information_schema.columns WHERE table_name = $1 ORDER BY ordinal_position", &[&table])
+                .unwrap()
+                .iter()
+                .map(|r| r.get(0))
+                .collect(),
+            _ => unreachable!(),
+        };
+        assert_eq!(cols, ["seq", "request_id", "timestamp", "level", "service_id", "event", "tenant_id", "payload"], "{backend}");
+        let (code, msg) = open_stream(backend, &connstr, &table, "audit", None).unwrap_err();
+        assert_eq!((code, msg.as_str()), (FastenErrorCode::ErrNullArg, r#"unknown stream "audit": expected "api" or "sys""#), "{backend}");
+    }
+}
+
 #[test]
 fn null_arguments_are_refused() {
     let (mut p, mut err) = (null_mut(), null_mut());
-    let rc = unsafe { fasten_stream_open(null(), null(), null(), null(), &mut p, &mut err) };
+    let rc = unsafe { fasten_stream_open(null(), null(), null(), null(), null(), &mut p, &mut err) };
     assert_eq!(rc, FastenErrorCode::ErrNullArg);
     assert!(p.is_null() && !take(err).is_empty());
     let mut err = null_mut();
-    let rc = unsafe { fasten_stream_open(cs("sqlite").as_ptr(), cs(":memory:").as_ptr(), cs("syslog").as_ptr(), null(), null_mut(), &mut err) };
+    let rc = unsafe { fasten_stream_open(cs("sqlite").as_ptr(), cs(":memory:").as_ptr(), cs("syslog").as_ptr(), cs("sys").as_ptr(), null(), null_mut(), &mut err) };
     assert_eq!(rc, FastenErrorCode::ErrNullArg);
     drop(take(err));
     let mut err = null_mut();
@@ -356,7 +403,7 @@ fn close_waits_for_a_running_stream_call() {
 #[test]
 fn a_row_the_database_always_refuses_is_rejected() {
     for (backend, connstr) in backends() {
-        let s = open(backend, &connstr, &uniq("syslog"), None).unwrap();
+        let s = open(backend, &connstr, &uniq("api_log"), None).unwrap();
         let mut x = 0x9e37_79b9_u32;
         let path: String = (0..20_000)
             .map(|_| {
@@ -410,7 +457,7 @@ fn search_json_takes_the_same_terms() {
 /// matches no row, through the JSON search and through the store itself.
 #[test]
 fn a_nul_in_the_search_term_matches_no_row() {
-    use fasten_core::store::stream::StreamStore;
+    use fasten_core::store::stream::{Stream, StreamStore};
     for (backend, connstr) in backends() {
         let table = uniq("syslog");
         let s = open(backend, &connstr, &table, None).unwrap();
@@ -419,9 +466,9 @@ fn a_nul_in_the_search_term_matches_no_row() {
             assert_eq!(s.search_json(q).unwrap(), Vec::<Value>::new(), "{backend}: {q}");
         }
         let store: Box<dyn StreamStore> = match backend {
-            "sqlite" => Box::new(fasten_core::store::stream_sqlite::SqliteStreamStore::open(&connstr, &table, true).unwrap()),
+            "sqlite" => Box::new(fasten_core::store::stream_sqlite::SqliteStreamStore::open(&connstr, &table, Stream::Sys, true).unwrap()),
             #[cfg(feature = "postgres")]
-            "postgres" => Box::new(fasten_core::store::stream_postgres::PostgresStreamStore::connect(&connstr, &table).unwrap()),
+            "postgres" => Box::new(fasten_core::store::stream_postgres::PostgresStreamStore::connect(&connstr, &table, Stream::Sys).unwrap()),
             _ => unreachable!(),
         };
         assert_eq!(store.search_payloads("école", "", None, 0).unwrap().len(), 1, "{backend}");
@@ -433,7 +480,9 @@ fn a_nul_in_the_search_term_matches_no_row() {
 
 fn open_readonly(backend: &str, connstr: &str, table: &str) -> Result<Store, (FastenErrorCode, String)> {
     let (mut p, mut err) = (std::ptr::NonNull::dangling().as_ptr(), null_mut());
-    let rc = unsafe { fasten_stream_open_readonly(cs(backend).as_ptr(), cs(connstr).as_ptr(), cs(table).as_ptr(), &mut p, &mut err) };
+    let rc = unsafe {
+        fasten_stream_open_readonly(cs(backend).as_ptr(), cs(connstr).as_ptr(), cs(table).as_ptr(), cs(stream_of(table)).as_ptr(), &mut p, &mut err)
+    };
     if rc == FastenErrorCode::Ok {
         assert!(!p.is_null());
         Ok(Store(p))
@@ -525,5 +574,42 @@ fn readonly_open_reads_refuses_writes_and_creates_nothing() {
         let mut c = fasten_core::store::postgres::connect_client(&dsn).unwrap();
         let n: i64 = c.query_one("SELECT COUNT(*) FROM pg_namespace WHERE nspname = $1", &[&schema]).unwrap().get(0);
         assert_eq!(n, 0, "no schema created");
+    }
+}
+
+fn upgrade(backend: &str, connstr: &str, table: &str) -> Result<Value, (FastenErrorCode, String)> {
+    let (mut out, mut err) = (null_mut(), null_mut());
+    let rc = unsafe {
+        fasten_stream_upgrade(cs(backend).as_ptr(), cs(connstr).as_ptr(), cs(table).as_ptr(), cs(stream_of(table)).as_ptr(), &mut out, &mut err)
+    };
+    if rc == FastenErrorCode::Ok { Ok(serde_json::from_str(&take(out)).unwrap()) } else { Err((rc, take(err))) }
+}
+
+/// The upgrade, given the table rather than a store, fills `tenant_id` on
+/// a table created without it and says what it did; until then a store
+/// refuses a tenant filter, and a missing table is refused.
+#[test]
+fn upgrade_fills_tenant_id_and_reports_it() {
+    for (backend, connstr) in backends() {
+        let table = uniq("upgrade_api");
+        exec(
+            backend,
+            &connstr,
+            &format!(
+                "CREATE TABLE {table} (seq INTEGER PRIMARY KEY, request_id TEXT, timestamp TEXT, level TEXT, service_id TEXT, \
+                 event TEXT, method TEXT, path TEXT, status INTEGER, payload TEXT NOT NULL)"
+            ),
+        );
+        exec(backend, &connstr, &format!("INSERT INTO {table} (seq, payload) VALUES (1, '{{\"tenant_id\": \"t1\"}}')"));
+        let s = open(backend, &connstr, &table, None).unwrap();
+        assert_eq!(s.count(Some(r#"{"tenant_id": "t1"}"#)).unwrap_err().0, FastenErrorCode::ErrTenantUpgradePending, "{backend}");
+        assert_eq!(upgrade(backend, &connstr, &table).unwrap(), json!({"filled": 1, "skipped": 0, "index_built": true}), "{backend}");
+        assert_eq!(s.count(Some(r#"{"tenant_id": "t1"}"#)).unwrap(), 1, "{backend}");
+        let missing = uniq("upgrade_api");
+        assert_eq!(upgrade(backend, &connstr, &missing).unwrap_err(), (FastenErrorCode::ErrBackend, format!("table {missing} does not exist")), "{backend}");
+        let mut err = null_mut();
+        let rc = unsafe { fasten_stream_upgrade(cs(backend).as_ptr(), cs(&connstr).as_ptr(), cs(&table).as_ptr(), cs("api").as_ptr(), null_mut(), &mut err) };
+        assert_eq!(rc, FastenErrorCode::ErrNullArg, "{backend}");
+        take(err);
     }
 }

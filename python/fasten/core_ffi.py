@@ -123,12 +123,14 @@ def _configure(lib: ctypes.CDLL) -> None:
         ("fasten_store_sources", [vp, c_char_p, c_char_p, out, err]),
         ("fasten_store_chain_tail", [vp, c_char_p, u32, out, err]),
         ("fasten_store_chain_tips", [vp, out, err]),
-        ("fasten_stream_open", [c_char_p, c_char_p, c_char_p, c_char_p, ctypes.POINTER(vp), err]),
+        ("fasten_stream_open",
+         [c_char_p, c_char_p, c_char_p, c_char_p, c_char_p, ctypes.POINTER(vp), err]),
         ("fasten_stream_insert", [vp, c_char_p, err]),
         ("fasten_stream_query", [vp, c_char_p, u32, out, err]),
         ("fasten_stream_count", [vp, c_char_p, ctypes.POINTER(u64), err]),
         ("fasten_stream_search", [vp, c_char_p, c_char_p, c_char_p, u32, out, err]),
         ("fasten_stream_purge", [vp, c_char_p, ctypes.POINTER(u64), err]),
+        ("fasten_stream_upgrade", [c_char_p, c_char_p, c_char_p, c_char_p, out, err]),
     ):
         fn = getattr(lib, name)
         fn.restype, fn.argtypes = c_int, args
@@ -139,7 +141,7 @@ def _configure(lib: ctypes.CDLL) -> None:
 
     lib.fasten_stream_open_readonly.restype  = c_int
     lib.fasten_stream_open_readonly.argtypes = [
-        c_char_p, c_char_p, c_char_p, ctypes.POINTER(vp), ctypes.POINTER(c_char_p)]
+        c_char_p, c_char_p, c_char_p, c_char_p, ctypes.POINTER(vp), ctypes.POINTER(c_char_p)]
 
     lib.fasten_store_chain_rows.restype  = c_int
     lib.fasten_store_chain_rows.argtypes = [
@@ -221,19 +223,20 @@ def _call_no_out(fn: Any, *args: Any) -> None:
 
 # ── FASTEN GENERATED ─ source: fasten-core/src/error.rs ─ run: python spec/codegen.py ──
 # FastenErrorCode in fasten-core/src/error.rs.
-OK                  = 0
-ERR_BACKEND         = 1
-ERR_BAD_TABLE       = 2
-ERR_BAD_JSON        = 3
-ERR_NULL_ARG        = 4
-ERR_BAD_BACKEND     = 5
-ERR_INVALID_KEY     = 6
-ERR_ID_MISMATCH     = 7
-ERR_DOMAIN_MISMATCH = 8
-ERR_DUPLICATE_CODE  = 9
-ERR_DRAINER_STOPPED = 10
-ERR_ROW_REJECTED    = 11
-ERR_UNKNOWN         = 99
+OK                         = 0
+ERR_BACKEND                = 1
+ERR_BAD_TABLE              = 2
+ERR_BAD_JSON               = 3
+ERR_NULL_ARG               = 4
+ERR_BAD_BACKEND            = 5
+ERR_INVALID_KEY            = 6
+ERR_ID_MISMATCH            = 7
+ERR_DOMAIN_MISMATCH        = 8
+ERR_DUPLICATE_CODE         = 9
+ERR_DRAINER_STOPPED        = 10
+ERR_ROW_REJECTED           = 11
+ERR_TENANT_UPGRADE_PENDING = 12
+ERR_UNKNOWN                = 99
 # Raised by fasten_register_codes; they map to AuditCatalogError.
 _CATALOG_CODES = frozenset({
     ERR_INVALID_KEY,
@@ -247,6 +250,19 @@ _CATALOG_CODES = frozenset({
 class RowRejectedError(ValueError):
     """The store refused the row itself (ERR_ROW_REJECTED): sending it again
     cannot succeed."""
+
+
+class TenantUpgradePendingError(RuntimeError):
+    """A fasten stream store refused a tenant-scoped read of ``table``
+    before the table's tenant upgrade finished, as rows it has not filled
+    would be missed (ERR_TENANT_UPGRADE_PENDING). The reader answers it
+    with a 503."""
+
+    def __init__(self, table: str) -> None:
+        super().__init__(f"{table} has not finished its tenant upgrade (no valid tenant_id index): "
+                         "run the tenant upgrade on it before a tenant-scoped read")
+        self.table = table
+        self.rc = ERR_TENANT_UPGRADE_PENDING
 
 
 def _rc_to_error(rc: int, msg: str) -> Exception:
@@ -388,14 +404,16 @@ def store_close(handle: ctypes.c_void_p) -> None:
 
 
 def open_handle(export: str, backend: str, connstr: str, table: str,
-                options: Optional[dict[str, Any]] = None) -> ctypes.c_void_p:
-    """A handle from ``fasten_store_connect`` or ``fasten_stream_open``. The
-    error's ``rc`` tells a refused table name (ERR_BAD_TABLE) from a failed
-    open."""
+                options: Optional[dict[str, Any]] = None,
+                stream: Optional[str] = None) -> ctypes.c_void_p:
+    """A handle from ``fasten_store_connect`` or, with ``stream``,
+    ``fasten_stream_open``. The error's ``rc`` tells a refused table name
+    (ERR_BAD_TABLE) from a failed open."""
     handle = ctypes.c_void_p(None)
     opts = json.dumps(options).encode() if options else None
+    names = (stream.encode(),) if stream is not None else ()
     _call_no_out(getattr(get_lib(), export), backend.encode(), connstr.encode(),
-                 table.encode(), opts, ctypes.byref(handle))
+                 table.encode(), *names, opts, ctypes.byref(handle))
     return handle
 
 
@@ -464,13 +482,22 @@ def store_open_readonly(backend: str, connstr: str, table: str) -> ctypes.c_void
     return handle
 
 
-def stream_open_readonly(backend: str, connstr: str, table: str) -> ctypes.c_void_p:
-    """A read-only handle on an existing stream table; close it with
-    stream_close. Raises RuntimeError when it cannot be opened."""
+def stream_open_readonly(backend: str, connstr: str, table: str, stream: str) -> ctypes.c_void_p:
+    """A read-only handle on an existing table of ``stream`` ("api" or
+    "sys"); close it with stream_close. Raises RuntimeError when it cannot be
+    opened."""
     handle = ctypes.c_void_p(None)
     _call_no_out(get_lib().fasten_stream_open_readonly,
-                 backend.encode(), connstr.encode(), table.encode(), ctypes.byref(handle))
+                 backend.encode(), connstr.encode(), table.encode(), stream.encode(),
+                 ctypes.byref(handle))
     return handle
+
+
+def stream_upgrade(backend: str, connstr: str, table: str, stream: str) -> str:
+    """fasten_stream_upgrade's summary JSON. Raises RuntimeError when the
+    upgrade fails."""
+    return _call_out_str(get_lib().fasten_stream_upgrade, backend.encode(), connstr.encode(),
+                         table.encode(), stream.encode())
 
 
 def stream_close(handle: ctypes.c_void_p) -> None:

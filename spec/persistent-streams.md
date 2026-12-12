@@ -94,41 +94,114 @@ comes back beside that marker the same way.
 
 ## §2 Table schema
 
-**One table per stream.** `api` and `sys` never share rows. The per-stream
-tables share one column set; there is no unified `events` table.
+**One table per stream.** `api` and `sys` never share rows, and each has its
+own column set; there is no unified `events` table. A store is opened for one
+stream, which decides the table it creates.
 
 - Default table names are `api_log` and `syslog`.
 - A DSN MAY override the name (`?table=…`), but the SDK MUST validate it as a
   bare SQL identifier: `^[A-Za-z_][A-Za-z0-9_]*$`, optionally with one
   `schema.` prefix on backends that support schemas.
 
-### §2.1 Columns (schema form `"1"`)
+### §2.1 Columns (schema form `"2"`)
 
-| Column | SQLite / Postgres | Meaning |
-|---|---|---|
-| `seq` | `INTEGER PK AUTOINCREMENT` / `BIGSERIAL PK` | monotonic insert order; the sort key |
-| `request_id` | `TEXT` | correlation id (§7: always non-empty) |
-| `timestamp` | `TEXT` | canonical UTC ISO-8601 string |
-| `level` | `TEXT` | `sys` only |
-| `service_id` | `TEXT` | emitting service |
-| `event` | `TEXT` | `sys` only (structured event name) |
-| `method` | `TEXT` | `api` only (HTTP method) |
-| `path` | `TEXT` | `api` only (HTTP path) |
-| `status` | `INTEGER` | `api` only (HTTP status) |
-| `payload` | `TEXT NOT NULL` | full JSON row (§1) |
+| Column | SQLite / Postgres | Table | Meaning |
+|---|---|---|---|
+| `seq` | `INTEGER PK AUTOINCREMENT` / `BIGSERIAL PK` | both | monotonic insert order; the sort key |
+| `request_id` | `TEXT` | both | correlation id (§7: always non-empty) |
+| `timestamp` | `TEXT` | both | canonical UTC ISO-8601 string |
+| `level` | `TEXT` | both | populated by `sys` |
+| `service_id` | `TEXT` | both | emitting service |
+| `event` | `TEXT` | both | populated by `sys` (structured event name) |
+| `method` | `TEXT` | `api` | HTTP method |
+| `path` | `TEXT` | `api` | HTTP path |
+| `status` | `INTEGER` | `api` | HTTP status |
+| `tenant_id` | `TEXT` | both | the row's tenant, for tenant-scoped reads |
+| `payload` | `TEXT NOT NULL` | both | full JSON row (§1) |
 
-A stream leaves the columns it does not populate `NULL`.
+A stream leaves the columns it does not populate `NULL`. A `sys` table
+created with `method`, `path` and `status` still opens and takes rows; those
+columns stay `NULL`. A read filter on a column the stream's table does not
+have is refused.
+
+#### Upgrading a table created without `tenant_id`
+
+Opening such a table for writing adds the column, `NULL` in every existing
+row, and does nothing else: no fill, no `tenant_id` index. On PostgreSQL
+the `ADD COLUMN` waits at most 2 s for the table's lock (`lock_timeout`),
+so a long query or transaction on the table cannot queue every later
+query behind it; past that the open fails, naming the cause, and a later
+open adds it.
+
+The upgrade is its own entry point, not a store open: each SDK has a
+function that takes the stream's DSN, table and stream
+(`fasten_stream_upgrade` in the C ABI) and opens a connection of its own.
+A missing table or SQLite file is an error; it creates nothing. The
+procedure is two steps: upgrade every writer of the table, so none stores
+rows without the column, then run the upgrade once. It:
+
+1. adds any column of the stream the table lacks, `tenant_id` among them
+   (on PostgreSQL with the same 2 s lock wait, tried up to 5 times);
+2. fills `tenant_id` where it is `NULL` from the row's payload, as an
+   insert lifts it (a string; on PostgreSQL without a NUL), in batches of
+   1000 rows by `seq` that each commit; on PostgreSQL readers never wait
+   and a writer waits for one batch's row locks at most; on SQLite each
+   batch then leaves the write lock free at least as long as it held it,
+   since SQLite's busy handler does not serve waiting writers in turn, so
+   a writer waits for one batch at most;
+3. repeats the fill until a pass over the table fills nothing, so rows an
+   older writer stored meanwhile are filled too, and fails after 5 passes
+   that still fill rows;
+4. builds `idx_<table>_tnt`: on PostgreSQL with
+   `CREATE INDEX CONCURRENTLY`, first dropping one a failed build left
+   invalid, then fills once more the rows an older writer stored during
+   the build, counting them as filled; on SQLite with `CREATE INDEX` in one
+   IMMEDIATE transaction with the check for it and a last fill pass, which
+   holds off writers in every process while it runs.
+
+It blocks until done and returns the rows filled, the rows skipped (left
+without a tenant: not JSON, or no string `tenant_id`, rows that never
+named one included) and whether it built the index. Running it again is
+safe. On PostgreSQL upgrades of one table, under any of its names, run one
+at a time on a session advisory lock keyed by the table's OID, which one
+waits up to 60 s for before failing with the pid holding it; a pooler in
+transaction mode can keep that lock, so the upgrade runs on a direct
+connection. On PostgreSQL a run that adds the column or builds or
+rebuilds the index needs the table's owner; once both exist, SELECT and
+UPDATE suffice. An error names the privilege it lacked.
+
+The valid tenant index marks the upgrade done. Until a table has it, a
+store refuses a `tenant_id` filter on the table (it would miss the rows
+not yet filled) with an error of its own kind
+(`FASTEN_ERR_TENANT_UPGRADE_PENDING` over the C ABI) that names the table
+and says to run the tenant upgrade; a store checks at open
+and again on a refused read, so one opened before the upgrade serves
+tenant reads once it is done. A table created with the column gets the
+index with it.
+
+A tenant-scoped read (a reader with a tenant scope) filters on the
+`tenant_id` column, so the index serves it and the read's limit and count
+apply to the tenant's rows. A row without a `tenant_id` matches no scope.
 
 ### §2.2 Indexes
 
-An index MUST exist on every lifted column that a read filters on:
-`request_id`, `timestamp`, `level`, `service_id`, `event`, `method`, `path`,
-`status`.
+An index MUST exist on every lifted column of the table: `request_id`,
+`timestamp`, `level`, `service_id`, `event` and `tenant_id` on both, and
+`method`, `path` and `status` on `api`.
 
 - `request_id` (correlation) and `timestamp` (windows and retention) are
   mandatory.
 - The others back structured discovery (§3).
-- All are created with `IF NOT EXISTS` at bootstrap.
+- All are created with `IF NOT EXISTS` at bootstrap. Opening a table that
+  already exists builds no `tenant_id` index: on a large table CREATE INDEX
+  would hold off every writer while it ran, so the upgrade call (§2.1)
+  builds it.
+- On PostgreSQL, a table that has every column and every index but that one
+  is opened without DDL, so a writer role needs only SELECT and INSERT on
+  it and USAGE on its `seq` sequence. Opening for writing a table that
+  needs DDL, with a role that may not run it, fails with an error naming
+  the table and the columns and indexes it lacks. A SQLite open always
+  runs its `IF NOT EXISTS` DDL.
 
 ---
 
@@ -138,10 +211,11 @@ Operators find a `request_id` from **structured fields** (target, actor, code,
 method, path, time) far more often than by pasting an id. Indexing those fields
 is cheap at write time and covers about 80% of discovery.
 
-The lifted set is:
+The lifted sets are:
 
 ```
-request_id, timestamp, level, service_id, event, method, path, status
+sys: request_id, timestamp, level, service_id, event, tenant_id
+api: request_id, timestamp, level, service_id, event, method, path, status, tenant_id
 ```
 
 
@@ -174,6 +248,38 @@ A capped read MUST expose an uncapped count alongside `query`, so `/correlate`
 can report `totals` next to `counts`. `counts < totals` means the result was
 truncated. This is the per-response signal and is independent of the
 durability class (§6).
+
+Under a tenant scope the totals count the caller's rows only, and a reader
+takes them only from the ring and from fasten's own stream and audit
+stores, which filter counts on the `tenant_id` column. For a store of the
+app's own, whose count may span every tenant, the scoped `totals` and
+their `truncated` are `null`, as for an audit store without a count, so
+they never disclose another tenant's count. The same holds for the audit
+`total` of `/audit` and the store `rows` of `/audit/doctor`. Unscoped
+totals are the store's counts.
+
+Under a tenant scope a reader keeps only the caller's rows of what an
+audit store returns, as a store of the app's own may ignore `tenant_id`.
+The `/audit` cursor `next_after` is the `monotonic_seq` of the last row
+the store returned for the page, kept or not, and is `null` only when the
+store returned none. A page may hold none of the caller's rows and still
+not be the last, so a client follows `next_after` until it is `null` and
+sees each of its rows once.
+
+### §4.2 Tenant-scoped reads before the tenant upgrade
+
+A reader that passes the tenant to the stream store (Go, Python, JS and
+Rust) MUST answer a tenant-scoped `/api`, `/sys` or `/correlate` on a
+stream table whose tenant upgrade (§2.1) has not finished with 503, not
+500 and not rows that miss the unfilled ones. The C++ reader reads
+without a tenant and keeps the caller's rows in memory, so it is never
+refused. The reader tells the refusal from any
+other store error by its kind, never by its text. The response body (a
+plain-text body in Go, `detail` elsewhere) carries the refusal's fixed
+message, which names only the table and says to run the tenant upgrade;
+the reader also writes it as a `reader_tenant_upgrade_pending` sys line at
+`error`, with `path` and `error`. Any other store error stays a 500 with a
+fixed body. An unscoped read of the table is served as before.
 
 ### §4.3 Canonical UTC timestamp form (writer obligation)
 
@@ -275,7 +381,7 @@ non-empty `request_id`.
 
 ## §8 Schema `canonical_form_id` rules
 
-The lifted-column set (§2.1) is **form `"1"`**. It is versioned so any future
+The lifted-column sets (§2.1) are **form `"2"`**. It is versioned so any future
 change is explicit and the same across languages:
 
 - The set of lifted columns and their order is fixed for a form id.
@@ -283,8 +389,8 @@ change is explicit and the same across languages:
   makes a **new form**. Form `"1"` is never quietly redefined.
 - Bootstrap DDL is additive. A later form migrates with `ADD COLUMN IF NOT
   EXISTS`, never with a destructive rewrite.
-- All SDKs MUST agree on the form-`"1"` column set, so a table written by one
-  SDK can be read by another.
+- All SDKs MUST agree on the form-`"2"` column sets, so a table written by
+  one SDK can be read by another.
 
 This is **not** the audit `canonical_form_id`. Stream rows are not hashed, so
 there is no tamper-evident form. These rules are about schema compatibility.
@@ -351,7 +457,7 @@ useful life than `audit`.
 **SQLite is the baseline for v1, and Postgres is a supported stream backend**
 in every SDK with a log store: each uses fasten-core's.
 
-- Postgres uses the same form-`"1"` schema (`BIGSERIAL seq`, `ILIKE` for `q=`).
+- Postgres uses the same form-`"2"` schema (`BIGSERIAL seq`, `ILIKE` for `q=`).
 - The backend is selected by the stream DSN scheme (`sqlite://…` or
   `postgres://…`). Go also takes a store the caller constructs through
   config, and opens one from `FASTEN_API_DSN` / `FASTEN_SYSLOG_DSN` when
@@ -361,7 +467,7 @@ in every SDK with a log store: each uses fasten-core's.
 
 The feature MUST behave the same in every SDK with a log store:
 
-- Same form-`"1"` columns and indexes (§2), so a table is portable.
+- Same form-`"2"` columns and indexes (§2), so a table is portable.
 - Same exact-match filters and lexicographic time windows (§4).
 - Same `store` / `ring` / `store-degraded` completeness values (§6).
 - Same sentinel invariant and namespaces (§7).

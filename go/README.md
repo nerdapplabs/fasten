@@ -173,9 +173,26 @@ source): if `counts` is less than `totals`, the response is truncated. Raise
 not a durable record, and `completeness` says so. `api` and `sys` are
 ring-only unless you attach a `StreamStore` via `Config.APIStore` /
 `Config.SyslogStore`, or set `FASTEN_API_DSN` / `FASTEN_SYSLOG_DSN` (see
-[Stores from the environment](#stores-from-the-environment)). Persistence is write-through: one synchronous INSERT
+[Stores from the environment](#stores-from-the-environment)). A stream store
+holds one stream, `fasten.StreamAPI` or `fasten.StreamSys`, which decides its
+table's columns: `fasten.NewStreamStore("streams.db", "syslog",
+fasten.StreamSys)`. Persistence is write-through: one synchronous INSERT
 per pushed row. With WAL there is no fsync per commit, but it is still a
 disk write per row.
+
+A table created before `tenant_id` gains the column, empty, when a store
+opens it for writing. Until the table is upgraded, a tenant-scoped query
+or count of it returns a `*TenantUpgradePendingError` rather than miss
+older rows. Once every writer of the table runs a fasten that writes
+`tenant_id`, call
+`fasten.UpgradeTenantColumn(dsn, table, stream)` once (`table` "" takes the
+DSN's `?table=`, else `api_log` or `syslog`): on a connection of its own
+it fills the column from each row's payload and builds its index, and
+stores already open serve tenant reads once it is done. Running it again
+is safe. On PostgreSQL a run that adds the column or builds or
+rebuilds the index needs the table's owner; once both exist, SELECT
+and UPDATE suffice. It needs a direct connection, not a pooler in
+transaction mode.
 
 ## Stores from the environment
 

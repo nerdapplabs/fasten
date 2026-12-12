@@ -28,6 +28,23 @@ const DEFAULT_POOL_SIZE = 4;
 // FastenErrorCode values the stores act on.
 const ERR_ROW_REJECTED = 11;
 const ERR_BAD_JSON = 3;
+const ERR_TENANT_UPGRADE_PENDING = 12;
+
+/**
+ * A fasten stream store refusing a tenant-scoped read of `table` before the
+ * table's tenant upgrade has finished, as rows it has not filled would be
+ * missed. The reader answers it with a 503.
+ */
+export class TenantUpgradePendingError extends Error {
+	/** @param {string} table */
+	constructor(table) {
+		super(
+			`${table} has not finished its tenant upgrade (no valid tenant_id index): run the tenant upgrade on it before a tenant-scoped read`,
+		);
+		this.name = "TenantUpgradePendingError";
+		this.table = table;
+	}
+}
 
 // Await a native call's [code, value]: the value, or an error with the code.
 // A row the store can never take is AuditRowRejectedError, which the drainer
@@ -70,13 +87,15 @@ class CoreHandle {
 	 * @param {string} connstr
 	 * @param {string} table
 	 * @param {Record<string, unknown> | null} options
+	 * @param {string} [stream] "api" or "sys", for a stream table
 	 */
-	constructor(kind, backend, connstr, table, options) {
+	constructor(kind, backend, connstr, table, options, stream) {
 		this._kind = kind;
 		this._args = [
 			backend,
 			connstr,
 			table,
+			...(kind === "stream" ? [stream] : []),
 			options ? JSON.stringify(options) : null,
 		];
 		/** @type {Promise<bigint> | null} */
@@ -518,16 +537,44 @@ function streamFilter(f = /** @type {any} */ ({})) {
 	return JSON.stringify(out);
 }
 
+/**
+ * Whether a stream's counts honour tenantId: the ring's (no store) and
+ * fasten's own stores' do. A store of the app's own, or one whose
+ * countMatching the app overrides, may not.
+ * @param {any} store
+ */
+export function countsByTenant(store) {
+	return (
+		!store || store.countMatching === CoreStreamStore.prototype.countMatching
+	);
+}
+
+/**
+ * Whether an audit store's count honours tenantId: fasten's own stores' does.
+ * A store of the app's own, or one whose count the app overrides, may not.
+ * @param {any} store
+ */
+export function auditCountsByTenant(store) {
+	return store?.count === CoreAuditStore.prototype.count;
+}
+
 /** A stream table in fasten-core: SqliteStreamStore and PostgresStreamStore. */
 export class CoreStreamStore extends CoreHandle {
 	/**
 	 * @param {string} backend
 	 * @param {string} connstr
 	 * @param {string} table
+	 * @param {"api" | "sys"} stream decides the table's columns: a sys
+	 *   table has no method, path or status, and a filter on one rejects.
 	 * @param {Record<string, unknown> | null} options
 	 */
-	constructor(backend, connstr, table, options) {
-		super("stream", backend, connstr, table, options);
+	constructor(backend, connstr, table, stream, options) {
+		if (stream !== "api" && stream !== "sys") {
+			throw new Error(
+				`fasten: a stream store's stream must be "api" or "sys", not ${JSON.stringify(stream)}`,
+			);
+		}
+		super("stream", backend, connstr, table, options, stream);
 		/** @type {Promise<unknown>} */
 		this._tail = Promise.resolve();
 		this._draining = false;
@@ -566,14 +613,28 @@ export class CoreStreamStore extends CoreHandle {
 	async query({ limit = 100, ...filters } = {}) {
 		const max = streamLimit(limit);
 		const f = streamFilter(filters);
-		const text = await this._use((h, n) => call(n.streamQuery, h, f, max));
+		const text = await this._use((h, n) =>
+			call(n.streamQuery, h, f, max),
+		).catch((err) => this._refused(err));
 		return parsePayload(text);
 	}
 
 	/** @param {Record<string, any>} [filters] @returns {Promise<number>} */
 	async countMatching(filters = {}) {
 		const f = streamFilter(filters);
-		return this._use((h, n) => call(n.streamCount, h, f));
+		return this._use((h, n) => call(n.streamCount, h, f)).catch((err) =>
+			this._refused(err),
+		);
+	}
+
+	// A read's error, with fasten-core's FASTEN_ERR_TENANT_UPGRADE_PENDING as
+	// TenantUpgradePendingError for this table.
+	/** @param {unknown} err @returns {never} */
+	_refused(err) {
+		if (err instanceof CoreError && err.code === ERR_TENANT_UPGRADE_PENDING) {
+			throw new TenantUpgradePendingError(this._args[2]);
+		}
+		throw err;
 	}
 
 	/** @returns {Promise<number>} */
@@ -604,4 +665,24 @@ export class CoreStreamStore extends CoreHandle {
 		const cutoff = cutoffTS("stream", before);
 		return this._use((h, n) => call(n.streamPurge, h, cutoff));
 	}
+}
+
+/**
+ * fasten-core's tenant upgrade of `table`, on a connection of its own.
+ * @param {"sqlite" | "postgres"} backend
+ * @param {string} connstr
+ * @param {string} table
+ * @param {"api" | "sys"} stream
+ * @returns {Promise<{ filled: number, skipped: number, indexBuilt: boolean }>}
+ */
+export async function upgradeTable(backend, connstr, table, stream) {
+	const text = await call(
+		native().streamUpgrade,
+		backend,
+		connstr,
+		table,
+		stream,
+	);
+	const { filled, skipped, index_built } = JSON.parse(text);
+	return { filled, skipped, indexBuilt: index_built };
 }

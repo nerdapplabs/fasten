@@ -309,3 +309,28 @@ func TestMetaJSONKeepsGoFieldNames(t *testing.T) {
 		t.Fatalf("round trip = %+v, %v", back, err)
 	}
 }
+
+// DeclaredUnused and HighVolume go to fasten-core with the code and come
+// back from it, from Register and from a catalog file.
+func TestMeta_DeclaredUnusedRoundTrips(t *testing.T) {
+	resetYAMLState(t)
+	if err := Register("probe", map[Code]Meta{
+		"PROBE_UNUSED": {Domain: "probe", Category: "c", Action: "a", DeclaredUnused: true, HighVolume: true},
+		"PROBE_USED":   {Domain: "probe", Category: "c", Action: "a"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if m, _ := metaOf("PROBE_UNUSED"); !m.DeclaredUnused || !m.HighVolume {
+		t.Fatalf("PROBE_UNUSED: %+v", m)
+	}
+	if m, _ := metaOf("PROBE_USED"); m.DeclaredUnused {
+		t.Fatalf("PROBE_USED: %+v", m)
+	}
+	path := writeYAML(t, "domain: yprobe\ncodes:\n  YPROBE_UNUSED:\n    category: c\n    action: a\n    severity: info\n    description: d\n    emitter: e\n    declared_unused: true\n")
+	if err := Load(path); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if m, _ := metaOf("YPROBE_UNUSED"); !m.DeclaredUnused {
+		t.Fatalf("YPROBE_UNUSED: %+v", m)
+	}
+}

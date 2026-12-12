@@ -22,6 +22,23 @@ final class CodesTests: FastenTestCase {
         XCTAssertEqual(store.all().count, 1)
     }
 
+    /// highVolume and declaredUnused reach fasten-core and come back from it.
+    func testMetaFlagsRoundTripThroughCore() {
+        Fasten.register("flag", codes: [
+            "FLAG_UNUSED": Meta(id: "FLAG_UNUSED", domain: "flag", category: "c", action: "a",
+                                description: "d", emitter: "t", highVolume: true, declaredUnused: true),
+            "FLAG_USED": Meta(id: "FLAG_USED", domain: "flag", category: "c", action: "a",
+                              description: "d", emitter: "t"),
+        ])
+        let unused = CodeRegistry.shared.meta("FLAG_UNUSED")
+        XCTAssertEqual(unused?.highVolume, true)
+        XCTAssertEqual(unused?.declaredUnused, true)
+        let used = CodeRegistry.shared.meta("FLAG_USED")
+        XCTAssertEqual(used?.highVolume, false)
+        XCTAssertEqual(used?.declaredUnused, false)
+        XCTAssertNil(CodeRegistry.shared.meta("FLAG_NONE"))
+    }
+
     func testUnknownCodeThrows() throws {
         let store = MemoryStore()
         try Fasten.configure(serviceID: "svc", nodeID: "node",

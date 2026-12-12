@@ -78,12 +78,13 @@ class _CoreHandle:
     _open: str
 
     def __init__(self, backend: str, connstr: str, table: str,
-                 options: Optional[dict[str, Any]] = None) -> None:
+                 options: Optional[dict[str, Any]] = None,
+                 stream: Optional[str] = None) -> None:
         self._table = table
         # Failed inserts the caller dropped (see note_write_failure). Any
         # makes the reader report "store-degraded"; it never resets.
         self._write_failures = 0
-        self._open_args = (backend, connstr, table, options)
+        self._open_args = (backend, connstr, table, options, stream)
         self._closed = False
         self._calls = 0     # calls inside core; close waits for them
         self._idle = threading.Condition()
@@ -358,10 +359,16 @@ class CoreAuditStore(_CoreHandle):
 
 class CoreStreamStore(_CoreHandle):
     """An api or sys stream table in a fasten-core stream store. A row is
-    stored with its JSON text as given and read back unchanged."""
+    stored with its JSON text as given and read back unchanged. ``stream``,
+    ``"api"`` or ``"sys"``, decides the table's columns: a sys table has no
+    ``method``, ``path`` or ``status``, and a filter on one raises."""
 
     _prefix = "fasten_stream_"
     _open = "fasten_stream_open"
+
+    def __init__(self, backend: str, connstr: str, table: str, stream: str,
+                 options: Optional[dict[str, Any]] = None) -> None:
+        super().__init__(backend, connstr, table, options, stream)
 
     def insert(self, row: dict[str, Any]) -> None:
         """Store one row."""
@@ -375,8 +382,8 @@ class CoreStreamStore(_CoreHandle):
     def query(
         self, *, limit: int = 100, level: str | None = None, request_id: str | None = None,
         service_id: str | None = None, method: str | None = None, path: str | None = None,
-        event: str | None = None, status: int | None = None, since: str | None = None,
-        until: str | None = None,
+        event: str | None = None, status: int | None = None, tenant_id: str | None = None,
+        since: str | None = None, until: str | None = None,
     ) -> list[dict[str, Any]]:
         """Up to ``limit`` rows, newest first. Every filter but ``since`` and
         ``until`` is an exact match; those bound the timestamp, inclusive."""
@@ -384,20 +391,32 @@ class CoreStreamStore(_CoreHandle):
             return []
         f = self._filter(dict(level=level, request_id=request_id, service_id=service_id,
                               method=method, path=path, event=event, status=status,
-                              since=since, until=until))
-        out: list[dict[str, Any]] = json.loads(self._call("query", f, limit))
+                              tenant_id=tenant_id, since=since, until=until))
+        out: list[dict[str, Any]] = json.loads(self._read(lambda: self._call("query", f, limit)))
         return out
+
+    def _read(self, run: Callable[[], _T]) -> _T:
+        """``run()``, with core's ERR_TENANT_UPGRADE_PENDING raised as
+        TenantUpgradePendingError for this table."""
+        try:
+            return run()
+        except RuntimeError as e:
+            if getattr(e, "rc", None) == _ffi.ERR_TENANT_UPGRADE_PENDING:
+                raise _ffi.TenantUpgradePendingError(self._table) from None
+            raise
 
     def count_matching(
         self, *, level: str | None = None, request_id: str | None = None,
         service_id: str | None = None, method: str | None = None, path: str | None = None,
-        event: str | None = None, status: int | None = None, since: str | None = None,
-        until: str | None = None,
+        event: str | None = None, status: int | None = None, tenant_id: str | None = None,
+        since: str | None = None, until: str | None = None,
     ) -> int:
         """Number of rows matching the same filters as query(), with no limit."""
-        return self._count("count", self._filter(dict(
+        f = self._filter(dict(
             level=level, request_id=request_id, service_id=service_id, method=method,
-            path=path, event=event, status=status, since=since, until=until)))
+            path=path, event=event, status=status, tenant_id=tenant_id, since=since,
+            until=until))
+        return self._read(lambda: self._count("count", f))
 
     def count(self) -> int:
         return self._count("count", None)
@@ -419,3 +438,50 @@ class CoreStreamStore(_CoreHandle):
         out: list[dict[str, Any]] = json.loads(self._call(
             "search", q.encode(), since.encode(), until.encode() if until else None, limit))
         return out
+
+
+def upgrade_tenant_column(dsn: str, table: Optional[str],
+                          stream: str) -> dict[str, Any]:
+    """Upgrade a table of ``stream`` (``"api"`` or ``"sys"``) created before
+    ``tenant_id``: add the column if the table lacks it, fill it from each
+    row's payload in batches that each commit, until a pass fills nothing,
+    then build its index. ``dsn`` takes the forms of ``FASTEN_API_DSN``;
+    ``table`` names the table, or when None the DSN's ``?table=`` does, else
+    ``api_log`` or ``syslog``. It runs on a connection of its own, never a
+    store's; a missing table or SQLite file raises RuntimeError and nothing
+    is created. Until it has built the index, a store refuses a
+    tenant-scoped query or count of the table, since rows not yet filled
+    would be missed. Upgrade every writer of the table first. It blocks
+    until done; running it again is safe.
+
+    On PostgreSQL the index is built with CREATE INDEX CONCURRENTLY, and
+    upgrades of one table wait for each other up to 60 s on a session lock,
+    so use a direct connection rather than a pooler in transaction mode. A
+    run that adds the column or builds or rebuilds the index needs the
+    table's owner; once both exist, SELECT and UPDATE suffice. On SQLite the
+    index build holds off writers in every process while it runs.
+
+    Returns ``{"filled": n, "skipped": n, "index_built": bool}``: rows
+    filled, rows left without a tenant (not JSON or no string
+    ``tenant_id``, rows that never named one included), and whether it
+    built the index."""
+    from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
+
+    from ..engine import _check_dsn_scheme
+    from .sqlite import sqlite_dsn_params, sqlite_dsn_path
+
+    if stream not in ("api", "sys"):
+        raise ValueError(f'fasten: stream must be "api" or "sys", not {stream!r}')
+    default = "api_log" if stream == "api" else "syslog"
+    if _check_dsn_scheme(dsn, "stream", "streams.db") in ("postgres", "postgresql"):
+        u = urlparse(dsn)
+        q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        named = q.pop("table", default)
+        backend, connstr = "postgres", urlunparse(u._replace(query=urlencode(q)))
+    else:
+        named = sqlite_dsn_params(dsn).get("table", default)
+        backend, connstr = "sqlite", sqlite_dsn_path(dsn)
+        if not connstr:
+            raise ValueError("fasten: the stream DSN has no path. Use sqlite:///./streams.db")
+    out: dict[str, Any] = json.loads(_ffi.stream_upgrade(backend, connstr, table or named, stream))
+    return out

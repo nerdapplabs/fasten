@@ -2152,13 +2152,26 @@ FastenErrorCode fasten_queue_close(
 typedef struct FastenStreamStore FastenStreamStore;
 
 /**
- * Open a stream table, creating it and its indexes if absent.
+ * Open a stream table, creating it and its indexes if absent. A table that
+ * exists gains a column it lacks, and an index it lacks but the tenant_id
+ * one, which fasten_stream_upgrade() builds. A PostgreSQL table that needs
+ * none of that is opened without DDL; one that does, opened by a role that
+ * may not run it, fails with FASTEN_ERR_BACKEND and an error naming what
+ * the table lacks. On PostgreSQL adding a column waits at most 2 s for the
+ * table's lock (a long query or transaction holds it), then the open fails
+ * with FASTEN_ERR_BACKEND.
  *
  * @param backend       "sqlite" or "postgres".
  * @param connstr       A file path (or ":memory:") for SQLite, a DSN for
  *                      PostgreSQL; sslmode as for fasten_store_connect().
  * @param table         A name, or for PostgreSQL also "schema.name"; the
  *                      schema is created if absent.
+ * @param stream        "api" or "sys": the stream the table holds, which
+ *                      decides its columns. A sys table has no method, path
+ *                      or status; one created with them keeps them NULL.
+ *                      A table created without tenant_id gains the
+ *                      column here, empty: fasten_stream_upgrade() fills
+ *                      it. Anything else is FASTEN_ERR_NULL_ARG.
  * @param options_json  NULL, or a JSON object, as for fasten_store_connect():
  *                      {"wal": false} for SQLite, {"pool_size": n} for
  *                      PostgreSQL.
@@ -2168,7 +2181,9 @@ typedef struct FastenStreamStore FastenStreamStore;
  *
  * @return FASTEN_OK, or FASTEN_ERR_BAD_TABLE for a table name the store
  *         refuses, FASTEN_ERR_BAD_BACKEND for an unknown backend,
- *         FASTEN_ERR_BACKEND when the database cannot be opened.
+ *         FASTEN_ERR_NULL_ARG for a NULL or non-UTF-8 argument or an
+ *         unknown stream, FASTEN_ERR_BAD_JSON for options it does not
+ *         take, FASTEN_ERR_BACKEND when the database cannot be opened.
  *
  * A PostgreSQL store holds up to its pool size of connections, each opened
  * again when found closed. A read or count that loses its connection runs
@@ -2180,6 +2195,7 @@ FastenErrorCode fasten_stream_open(
     const char*         backend,
     const char*         connstr,
     const char*         table,
+    const char*         stream,
     const char*         options_json,
     FastenStreamStore** out_store,
     char**              out_err
@@ -2193,13 +2209,16 @@ FastenErrorCode fasten_stream_open(
  * counts and searches work; fasten_stream_insert() and
  * fasten_stream_purge() fail with FASTEN_ERR_BACKEND. A missing file or
  * table is an error ("table <name> does not exist"), and so is a table
- * without the stream columns, such as a mistyped name that matches another
+ * without the stream's columns, such as a mistyped name that matches another
  * table, or, on PostgreSQL, one the role may not read.
  *
  * SQLite: locking, hot journals and "file:<path>?immutable=1" are as for
  * fasten_store_connect_readonly(). PostgreSQL: the session is set to
  * default_transaction_read_only, and the store refuses writes itself as
  * well. The table is found along the search_path.
+ *
+ * A tenant_id filter on a table whose tenant upgrade has not finished
+ * (fasten_stream_upgrade()) is refused.
  *
  * Arguments, ownership and result as for fasten_stream_open(), without
  * options: a missing table, or one the role may not read, is
@@ -2209,6 +2228,7 @@ FastenErrorCode fasten_stream_open_readonly(
     const char*         backend,
     const char*         connstr,
     const char*         table,
+    const char*         stream,
     FastenStreamStore** out_store,
     char**              out_err
 );
@@ -2220,8 +2240,10 @@ FastenErrorCode fasten_stream_open_readonly(
 void fasten_stream_close(FastenStreamStore* store);
 
 /**
- * Store one row. request_id, timestamp, level, service_id, event, method
- * and path fill their columns when they are strings, status when it is an
+ * Store one row. request_id, timestamp, level, service_id, event and
+ * tenant_id, and on an api table method and path, fill their columns when
+ * they are strings;
+ * on an api table status fills its column when it is an
  * integer, or a string of digits (optionally signed, surrounding spaces
  * ignored), that fits 32 bits. PostgreSQL text cannot hold a NUL, so there
  * a field holding one leaves its column NULL; the payload keeps it.
@@ -2239,12 +2261,17 @@ FastenErrorCode fasten_stream_insert(
  *
  * @param filter_json    NULL for every row, or a JSON object with any of
  *                       "level", "request_id", "service_id", "event",
- *                       "method", "path" (exact text), "status" (an
+ *                       "method", "path", "tenant_id" (exact text), "status" (an
  *                       integer), "since" and "until" (timestamp text,
  *                       inclusive; a row without a timestamp compares as
- *                       ""). An empty string is no filter; any other key is
- *                       FASTEN_ERR_BAD_JSON. On PostgreSQL a value holding
- *                       a NUL matches no row.
+ *                       ""). An empty string is no filter; any other key,
+ *                       or "method", "path" or "status" on a sys table,
+ *                       is FASTEN_ERR_BAD_JSON;
+ *                       "tenant_id" on a table whose tenant upgrade has
+ *                       not finished is
+ *                       FASTEN_ERR_TENANT_UPGRADE_PENDING, its message
+ *                       naming the table. On PostgreSQL a value holding a
+ *                       NUL matches no row.
  * @param limit          0 for no limit.
  * @param out_rows_json  Non-null; set to a JSON array of the rows as stored.
  *                       A stored payload that is not a JSON object comes
@@ -2323,6 +2350,59 @@ FastenErrorCode fasten_stream_purge(
     char**             out_err
 );
 
+/**
+ * Upgrade a table created before tenant_id, on a connection of its own
+ * (no store handle): add the column if the table lacks it, fill it from
+ * each row's payload where it is NULL (a string tenant_id, as an insert
+ * lifts it, in batches of rows by seq that each commit, pass after pass
+ * until one fills nothing), then build its index. Blocks until done; safe
+ * to run again. A missing table or SQLite file is FASTEN_ERR_BACKEND, and
+ * nothing is created.
+ *
+ * Until it has built the index, a store refuses a tenant_id filter on the
+ * table with FASTEN_ERR_BAD_JSON ("run the tenant upgrade"), since rows
+ * not yet filled would be missed; a store opened before the upgrade serves
+ * such reads once it is done.
+ *
+ * PostgreSQL: the index is built with CREATE INDEX CONCURRENTLY, after
+ * dropping one a failed build left invalid; then one more fill pass fills
+ * the rows an older writer stored during the build, counted in "filled".
+ * Adding the column waits at most
+ * 2 s for the table's lock, tried 5 times. Upgrades of one table, under any
+ * of its names, run one at a time: one waits up to 60 s for another on a
+ * session advisory lock, then fails naming the server pid that holds it,
+ * so run it on a direct connection, not through a pooler in transaction
+ * mode. A run that adds the column or builds or rebuilds the index needs
+ * the table's owner; once both exist, SELECT and UPDATE suffice.
+ *
+ * SQLite: the index is built inside one IMMEDIATE transaction with a last
+ * fill pass, which holds off writers in every process while it runs.
+ *
+ * @param backend, connstr, table, stream  As for fasten_stream_open(), but
+ *                          nothing is created: a missing table or file is
+ *                          an error, and ":memory:" fails, holding no table.
+ * @param out_summary_json  Non-null; set to {"filled": n, "skipped": n,
+ *                          "index_built": bool}: rows filled, rows left
+ *                          without a tenant_id (not JSON or no string
+ *                          tenant_id, on PostgreSQL also one holding a NUL;
+ *                          rows that never named a tenant included), and
+ *                          whether this call built the index. Free with
+ *                          fasten_store_free_str().
+ *
+ * @return FASTEN_OK, or FASTEN_ERR_NULL_ARG, FASTEN_ERR_BAD_TABLE,
+ *         FASTEN_ERR_BAD_BACKEND as for fasten_stream_open(), or
+ *         FASTEN_ERR_BACKEND for a database error, including rows without
+ *         tenant_id that keep arriving from an older writer.
+ */
+FastenErrorCode fasten_stream_upgrade(
+    const char* backend,
+    const char* connstr,
+    const char* table,
+    const char* stream,
+    char**      out_summary_json,
+    char**      out_err
+);
+
 /* Additional error codes (catalog) */
 
 /* These values extend the FastenErrorCode enum defined above. */
@@ -2332,6 +2412,7 @@ FastenErrorCode fasten_stream_purge(
 #define FASTEN_ERR_DUPLICATE_CODE  9  /**< Code already registered.                 */
 #define FASTEN_ERR_DRAINER_STOPPED 10 /**< Drainer stopping; row was not queued.    */
 #define FASTEN_ERR_ROW_REJECTED    11 /**< Store refused the row; do not retry it.  */
+#define FASTEN_ERR_TENANT_UPGRADE_PENDING 12 /**< Tenant-scoped read before the tenant upgrade. */
 
 /*
  * FASTEN_ERR_ROW_REJECTED is returned only when the row can never be

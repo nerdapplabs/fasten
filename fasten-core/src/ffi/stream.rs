@@ -7,7 +7,7 @@ use std::panic;
 use super::util::{read_opt, read_req, set_error};
 use super::{enter, guarded, open_into, open_options, Gate, Gated};
 use crate::error::{Error, FastenErrorCode};
-use crate::store::stream::{StreamFilter, StreamPayload, StreamStore};
+use crate::store::stream::{Stream, StreamFilter, StreamPayload, StreamStore};
 
 /// A stream store behind `FastenStreamStore*`.
 pub struct FastenStreamHandle {
@@ -68,7 +68,8 @@ fn read_filter(json: Option<&str>) -> Result<StreamFilter, Error> {
 /// `out_store` to its handle.
 ///
 /// `backend` is `"sqlite"` or `"postgres"`; `connstr` a file path or DSN;
-/// `table` a name (`SQLite`) or a name or `schema.name` (Postgres).
+/// `table` a name (`SQLite`) or a name or `schema.name` (Postgres);
+/// `stream` is `"api"` or `"sys"`, which decides the table's columns.
 /// `options_json` is NULL or an object: `{"wal": false}` turns `SQLite`'s WAL
 /// off.
 #[no_mangle]
@@ -76,6 +77,7 @@ pub unsafe extern "C" fn fasten_stream_open(
     backend: *const c_char,
     connstr: *const c_char,
     table: *const c_char,
+    stream: *const c_char,
     options_json: *const c_char,
     out_store: *mut *mut FastenStreamHandle,
     out_err: *mut *mut c_char,
@@ -84,21 +86,23 @@ pub unsafe extern "C" fn fasten_stream_open(
         let backend = read_req(backend)?;
         let connstr = read_req(connstr)?;
         let table = read_req(table)?;
+        let stream = Stream::parse(read_req(stream)?)?;
         let options = open_options(options_json)?;
         // Built without a backend, every name is unknown.
         #[cfg(not(any(feature = "sqlite", feature = "postgres")))]
-        let _ = (connstr, table, options);
+        let _ = (connstr, table, stream, options);
         let store: Box<dyn StreamStore> = match backend {
             #[cfg(feature = "sqlite")]
             "sqlite" => Ok(Box::new(crate::store::stream_sqlite::SqliteStreamStore::open(
                 connstr,
                 table,
+                stream,
                 options.wal.unwrap_or(true),
             )?) as Box<dyn StreamStore>),
             #[cfg(feature = "postgres")]
             "postgres" => {
                 let size = options.pool_size()?;
-                Ok(Box::new(crate::store::stream_postgres::PostgresStreamStore::connect_pooled(connstr, table, size)?)
+                Ok(Box::new(crate::store::stream_postgres::PostgresStreamStore::connect_pooled(connstr, table, stream, size)?)
                     as Box<dyn StreamStore>)
             }
             other => Err(Error::UnknownBackend(other.to_owned())),
@@ -107,7 +111,7 @@ pub unsafe extern "C" fn fasten_stream_open(
     })
 }
 
-/// Open an existing stream table read-only and set `out_store` to its
+/// Open an existing table of `stream` read-only and set `out_store` to its
 /// handle: nothing is created or altered, and inserts and purges are
 /// refused. A missing table is an error.
 #[no_mangle]
@@ -115,6 +119,7 @@ pub unsafe extern "C" fn fasten_stream_open_readonly(
     backend: *const c_char,
     connstr: *const c_char,
     table: *const c_char,
+    stream: *const c_char,
     out_store: *mut *mut FastenStreamHandle,
     out_err: *mut *mut c_char,
 ) -> FastenErrorCode {
@@ -122,14 +127,15 @@ pub unsafe extern "C" fn fasten_stream_open_readonly(
         let backend = read_req(backend)?;
         let connstr = read_req(connstr)?;
         let table = read_req(table)?;
+        let stream = Stream::parse(read_req(stream)?)?;
         #[cfg(not(any(feature = "sqlite", feature = "postgres")))]
-        let _ = (connstr, table);
+        let _ = (connstr, table, stream);
         let store: Box<dyn StreamStore> = match backend {
             #[cfg(feature = "sqlite")]
-            "sqlite" => Ok(Box::new(crate::store::stream_sqlite::SqliteStreamStore::open_readonly(connstr, table)?)
+            "sqlite" => Ok(Box::new(crate::store::stream_sqlite::SqliteStreamStore::open_readonly(connstr, table, stream)?)
                 as Box<dyn StreamStore>),
             #[cfg(feature = "postgres")]
-            "postgres" => Ok(Box::new(crate::store::stream_postgres::PostgresStreamStore::connect_readonly(connstr, table)?)
+            "postgres" => Ok(Box::new(crate::store::stream_postgres::PostgresStreamStore::connect_readonly(connstr, table, stream)?)
                 as Box<dyn StreamStore>),
             other => Err(Error::UnknownBackend(other.to_owned())),
         }?;
@@ -173,9 +179,11 @@ pub unsafe extern "C" fn fasten_stream_insert(
 
 /// Up to `limit` rows matching `filter_json` (NULL for all), newest first; 0
 /// means no limit. Filter keys: `level`, `request_id`, `service_id`,
-/// `event`, `method`, `path` (exact text), `status` (an integer), `since`
+/// `event`, `method`, `path`, `tenant_id` (exact text), `status` (an
+/// integer), `since`
 /// and `until` (timestamp text, inclusive); an empty string is no filter
-/// and any other key is an error. `out_rows_json` is set to a JSON array of
+/// and any other key is an error, as is `method`, `path` or `status` on a
+/// sys table. `out_rows_json` is set to a JSON array of
 /// the rows as stored.
 #[no_mangle]
 pub unsafe extern "C" fn fasten_stream_query(
@@ -289,6 +297,33 @@ pub unsafe extern "C" fn fasten_stream_purge(
         h.store.purge(read_req(before)?)
     });
     finish(r, |n| *out_deleted = n, out_err)
+}
+
+/// Upgrade `table`, a table of `stream` created before `tenant_id`, on a
+/// connection of its own: add the column, fill it from each row's payload,
+/// build its index, and set `out_summary_json` to
+/// `{"filled": n, "skipped": n, "index_built": bool}`. `backend`,
+/// `connstr`, `table` and `stream` are as for `fasten_stream_open`; a
+/// missing table or file is an error and nothing is created. Blocks until
+/// done; safe to run again.
+#[no_mangle]
+pub unsafe extern "C" fn fasten_stream_upgrade(
+    backend: *const c_char,
+    connstr: *const c_char,
+    table: *const c_char,
+    stream: *const c_char,
+    out_summary_json: *mut *mut c_char,
+    out_err: *mut *mut c_char,
+) -> FastenErrorCode {
+    let r = guarded(|| {
+        if out_summary_json.is_null() {
+            return Err(Error::NullArg);
+        }
+        let stream = Stream::parse(read_req(stream)?)?;
+        let done = crate::store::stream::upgrade_tenant_column(read_req(backend)?, read_req(connstr)?, read_req(table)?, stream)?;
+        Ok(serde_json::to_string(&done)?)
+    });
+    finish(r, |json| set_error(out_summary_json, &json), out_err)
 }
 
 #[cfg(test)]

@@ -153,7 +153,7 @@ func TestParseStoreDSN_ErrorsNameASchemeOnlyWhenTheDSNHasOne(t *testing.T) {
 		"file:/user/pw.db",
 	} {
 		_, perr := parseStoreDSN(dsn, "audit_log")
-		_, serr := OpenStreamStore(dsn, "syslog")
+		_, serr := OpenStreamStore(dsn, "syslog", StreamSys)
 		e := envEngine(t)
 		t.Setenv("FASTEN_AUDIT_DSN", dsn)
 		ierr := initRaise(e, Config{})
@@ -362,7 +362,7 @@ func TestEnvDSN_CloseStopsRetentionKeepsConfigStores(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("FASTEN_API_DSN", dir+"/api.db")
 	mine := fileSQLiteStore(t, dir+"/mine.db", "audit_log")
-	sys, err := OpenStreamStore(dir+"/mine-sys.db", "syslog")
+	sys, err := OpenStreamStore(dir+"/mine-sys.db", "syslog", StreamSys)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -622,7 +622,7 @@ func TestOpenStreamStore_RefusesFileURIAndDriveLetter(t *testing.T) {
 		{"file:uri.db?mode=rwc", "DSN form not recognised"},
 		{"C:/uri.db", "DSN form not recognised"},
 	} {
-		if s, err := OpenStreamStore(c.dsn, "syslog"); err == nil {
+		if s, err := OpenStreamStore(c.dsn, "syslog", StreamSys); err == nil {
 			s.Close()
 			t.Fatalf("%s: want an error", c.dsn)
 		} else if !strings.Contains(err.Error(), c.want) {

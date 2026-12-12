@@ -33,11 +33,29 @@ func TestEnvDSNAutoloadSQLite(t *testing.T) {
 	}
 }
 
+// FASTEN_API_DSN opens an api store, whose table has the status column a
+// reader's /api?status= filters on.
+func TestEnvAPIDSNOpensAnAPIStore(t *testing.T) {
+	registerTestCodes(t)
+	clearDSNEnv(t)
+	t.Cleanup(Default.ResetForTests)
+	t.Setenv("FASTEN_API_DSN", t.TempDir()+"/api.db")
+	must(t, Init(Config{ServiceID: "svc", NodeID: "node"}))
+	tr := GetTransport()
+	tr.PushAPI(APIRow{"method": "GET", "path": "/ok", "status": 200, "request_id": "r1"})
+	tr.PushAPI(APIRow{"method": "GET", "path": "/bad", "status": 500, "request_id": "r2"})
+	body, code := getJSON(t, NewReader(WithoutAuth()), "/api?status=500")
+	rows, _ := body["rows"].([]any)
+	if code != 200 || len(rows) != 1 || rows[0].(map[string]any)["path"] != "/bad" {
+		t.Fatalf("%d %v", code, body)
+	}
+}
+
 // OpenStreamStore accepts sqlite:/// URL DSNs and honours ?table= to
 // override the default table name, as the Python SDK does.
 func TestOpenStreamStore_SqliteURL(t *testing.T) {
 	dir := t.TempDir()
-	s, err := OpenStreamStore("sqlite:///"+dir+"/streams.db?table=my_sys", "syslog")
+	s, err := OpenStreamStore("sqlite:///"+dir+"/streams.db?table=my_sys", "syslog", StreamSys)
 	if err != nil {
 		t.Fatalf("sqlite:/// URL DSN with ?table= should be accepted: %v", err)
 	}
@@ -51,7 +69,7 @@ func TestOpenStreamStore_RejectsNonSqliteURL(t *testing.T) {
 	// Neither is a SQLite DSN; reject rather than opening a file literally
 	// named "mysql://...".
 	for _, dsn := range []string{"mysql://host/db", "postgresql+psycopg://host/db", "postgres://host/db"} {
-		if _, err := OpenStreamStore(dsn, "syslog"); err == nil {
+		if _, err := OpenStreamStore(dsn, "syslog", StreamSys); err == nil {
 			t.Fatalf("%s: want an error, not a file", dsn)
 		}
 	}
@@ -208,7 +226,7 @@ func TestEnvAuditDSN_ExplicitConfigWins(t *testing.T) {
 	t.Setenv("FASTEN_AUDIT_DSN", dir+"/env.db")
 	t.Setenv("FASTEN_API_DSN", dir+"/env-api.db")
 	store := fileSQLiteStore(t, dir+"/mine.db", "audit_log")
-	api, err := OpenStreamStore(dir+"/mine-api.db", "api_log")
+	api, err := OpenStreamStore(dir+"/mine-api.db", "api_log", StreamAPI)
 	if err != nil {
 		t.Fatal(err)
 	}

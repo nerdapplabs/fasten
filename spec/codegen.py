@@ -257,9 +257,9 @@ def _store_index(i: dict) -> str:
 
 
 def gen_store_schema(_spec: dict) -> str:
-    """fasten-core's audit and stream tables, from spec/store-schema.json."""
+    """fasten-core's audit, api and syslog tables, from spec/store-schema.json."""
     store = json.loads(STORE_SCHEMA.read_text())
-    audit, stream = store["audit"], store["stream"]
+    audit = store["audit"]
     L: list[str] = []
     L.append("/// The audit table's columns, in table order.")
     L.append(f"pub(crate) const AUDIT_COLUMNS: [Column; {len(audit['columns'])}] = [")
@@ -279,15 +279,17 @@ def gen_store_schema(_spec: dict) -> str:
     L.append(f"pub(crate) const AUDIT_INDEXES: [Index; {len(audit['indexes'])}] = [")
     L += [f"    {_store_index(i)}" for i in audit["indexes"]]
     L.append("];")
-    L.append("")
-    L.append("/// The api and sys stream tables' columns, in table order.")
-    L.append(f"pub(crate) const STREAM_COLUMNS: [Column; {len(stream['columns'])}] = [")
-    L += [f"    {_store_column(c)}" for c in stream["columns"]]
-    L.append("];")
-    L.append("")
-    L.append(f"pub(crate) const STREAM_INDEXES: [Index; {len(stream['indexes'])}] = [")
-    L += [f"    {_store_index(i)}" for i in stream["indexes"]]
-    L.append("];")
+    for name, key in (("API", "api"), ("SYSLOG", "syslog")):
+        stream = store[key]
+        L.append("")
+        L.append(f"/// The {key} table's columns, in table order.")
+        L.append(f"pub(crate) const {name}_COLUMNS: [Column; {len(stream['columns'])}] = [")
+        L += [f"    {_store_column(c)}" for c in stream["columns"]]
+        L.append("];")
+        L.append("")
+        L.append(f"pub(crate) const {name}_INDEXES: [Index; {len(stream['indexes'])}] = [")
+        L += [f"    {_store_index(i)}" for i in stream["indexes"]]
+        L.append("];")
     return "\n".join(L)
 
 
@@ -383,7 +385,8 @@ def gen_cpp(spec: dict) -> str:
 # reaching Python as a bare RuntimeError.
 CATALOG_ERRORS = ("ErrInvalidKey", "ErrIdMismatch", "ErrDomainMismatch", "ErrDuplicateCode")
 OTHER_ERRORS = ("Ok", "ErrBackend", "ErrBadTable", "ErrBadJson", "ErrNullArg",
-                "ErrBadBackend", "ErrDrainerStopped", "ErrRowRejected", "ErrUnknown")
+                "ErrBadBackend", "ErrDrainerStopped", "ErrRowRejected", "ErrTenantUpgradePending",
+                "ErrUnknown")
 
 
 def snake_upper(name: str) -> str:

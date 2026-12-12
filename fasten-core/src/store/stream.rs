@@ -1,7 +1,7 @@
 //! What the api and sys stream stores share (spec persistent-streams.md):
-//! the table layout, the lifted columns, the read filters and the search
+//! the table layouts, the lifted columns, the read filters and the search
 //! pattern. The `SQLite` and Postgres stream stores of every SDK use the same
-//! table, so one SDK can read and append to what another wrote.
+//! tables, so one SDK can read and append to what another wrote.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -12,9 +12,44 @@ use crate::validate::validate_table_name;
 /// One api or sys row: a JSON object, stored whole as the `payload` text.
 pub type StreamRow = Map<String, Value>;
 
-/// The lifted columns of schema form "1" (spec §2.1), in table order.
-pub const INDEXED_FIELDS: [&str; 8] =
-    ["request_id", "timestamp", "level", "service_id", "event", "method", "path", "status"];
+/// The stream a log table holds, which decides its columns (spec §2.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Stream {
+    Api,
+    Sys,
+}
+
+impl Stream {
+    /// `"api"` or `"sys"`; any other name is `UnknownStream`.
+    pub fn parse(name: &str) -> Result<Self, Error> {
+        match name {
+            "api" => Ok(Self::Api),
+            "sys" => Ok(Self::Sys),
+            other => Err(Error::UnknownStream(other.to_owned())),
+        }
+    }
+
+    pub(crate) fn columns(self) -> &'static [super::schema::Column] {
+        match self {
+            Self::Api => &super::schema::API_COLUMNS,
+            Self::Sys => &super::schema::SYSLOG_COLUMNS,
+        }
+    }
+
+    pub(crate) fn indexes(self) -> &'static [super::schema::Index] {
+        match self {
+            Self::Api => &super::schema::API_INDEXES,
+            Self::Sys => &super::schema::SYSLOG_INDEXES,
+        }
+    }
+
+    /// The lifted columns, in table order: every column but `seq` and
+    /// `payload`.
+    pub fn lifted(self) -> impl Iterator<Item = &'static str> {
+        self.columns().iter().map(|c| c.name).filter(|n| !matches!(*n, "seq" | "payload"))
+    }
+}
 
 /// Filters for a stream read. Every field is an exact match and an empty
 /// string is no filter; `since` and `until` bound the timestamp text,
@@ -30,6 +65,9 @@ pub struct StreamFilter {
     pub path: Option<String>,
     /// The status column is a 32-bit INTEGER.
     pub status: Option<i32>,
+    /// The row's `tenant_id`, from its own column, so a tenant-scoped read
+    /// is served by an index.
+    pub tenant_id: Option<String>,
     pub since: Option<String>,
     pub until: Option<String>,
 }
@@ -42,6 +80,18 @@ pub enum StreamParam {
 }
 
 impl StreamFilter {
+    /// The columns the filters that apply match on, `timestamp` for a bound.
+    pub(crate) fn columns(&self) -> Vec<&'static str> {
+        let mut out: Vec<&'static str> = self.equalities().into_iter().map(|(c, _)| c).collect();
+        if self.status.is_some() {
+            out.push("status");
+        }
+        if [&self.since, &self.until].iter().any(|b| b.as_deref().is_some_and(|s| !s.is_empty())) {
+            out.push("timestamp");
+        }
+        out
+    }
+
     /// The text filters that apply, as (column, value).
     pub(crate) fn equalities(&self) -> Vec<(&'static str, &str)> {
         [
@@ -51,6 +101,7 @@ impl StreamFilter {
             ("event", &self.event),
             ("method", &self.method),
             ("path", &self.path),
+            ("tenant_id", &self.tenant_id),
         ]
         .into_iter()
         .filter_map(|(col, v)| v.as_deref().filter(|s| !s.is_empty()).map(|s| (col, s)))
@@ -127,12 +178,12 @@ pub fn lifted_status(row: &StreamRow) -> Option<i32> {
     }
 }
 
-/// The values of the lifted columns, in [`INDEXED_FIELDS`] order.
+/// The values of `stream`'s lifted columns, in [`Stream::lifted`] order.
 /// `None` is NULL.
-pub fn lifted_values(row: &StreamRow) -> Vec<Option<StreamParam>> {
-    INDEXED_FIELDS
-        .iter()
-        .map(|f| match *f {
+pub fn lifted_values(stream: Stream, row: &StreamRow) -> Vec<Option<StreamParam>> {
+    stream
+        .lifted()
+        .map(|f| match f {
             "status" => lifted_status(row).map(StreamParam::Int),
             f => lifted_text(row, f).map(StreamParam::Text),
         })
@@ -211,6 +262,136 @@ pub trait StreamStore: Send + Sync {
     }
 }
 
+/// Upgrade a table of `stream` created before `tenant_id`, opening nothing
+/// but its own connection: add the column if the table lacks it, fill it
+/// from each row's payload, and build its index. `backend` is `"sqlite"`
+/// (`connstr` a file path) or `"postgres"` (`connstr` a DSN). A missing
+/// table or file is an error; nothing is created. It blocks until done and
+/// may be run again at any time, alongside writers and readers. Until it
+/// has built the index, a store refuses a tenant-scoped read of the table.
+/// See `stream_postgres::upgrade_tenant_column` and
+/// `stream_sqlite::upgrade_tenant_column` for each backend.
+pub fn upgrade_tenant_column(backend: &str, connstr: &str, table: &str, stream: Stream) -> Result<TenantUpgrade, Error> {
+    #[cfg(not(any(feature = "sqlite", feature = "postgres")))]
+    let _ = (connstr, table, stream);
+    match backend {
+        #[cfg(feature = "sqlite")]
+        "sqlite" => super::stream_sqlite::upgrade_tenant_column(connstr, table, stream),
+        #[cfg(feature = "postgres")]
+        "postgres" => super::stream_postgres::upgrade_tenant_column(connstr, table, stream),
+        other => Err(Error::UnknownBackend(other.to_owned())),
+    }
+}
+
+/// What [`upgrade_tenant_column`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct TenantUpgrade {
+    /// Rows whose `tenant_id` it filled from their payload.
+    pub filled: u64,
+    /// Rows it left without one, as an insert would: a payload that is not
+    /// JSON or has no string `tenant_id` (on `PostgreSQL`, also one holding
+    /// a NUL). Rows that never named a tenant are among them.
+    pub skipped: u64,
+    /// Whether it built the `tenant_id` index.
+    pub index_built: bool,
+}
+
+/// One table, as a tenant fill reads and writes it.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) trait TenantFill {
+    fn last_seq(&mut self) -> Result<Option<i64>, Error>;
+    /// The highest `seq` of the next [`FILL_BATCH`] rows after `after`.
+    fn window_end(&mut self, after: i64) -> Result<Option<i64>, Error>;
+    /// `(seq, payload)` of each row in `(after, end]` without a
+    /// `tenant_id`.
+    fn unfilled(&mut self, after: i64, end: i64) -> Result<Vec<(i64, String)>, Error>;
+    /// Set each row's `tenant_id` that is still NULL; how many it set.
+    fn set(&mut self, seqs: &[i64], tenants: &[String]) -> Result<u64, Error>;
+}
+
+/// Rows a fill batch spans, by `seq`.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) const FILL_BATCH: i64 = 1000;
+
+/// Passes over the table a fill makes before it gives up on rows that keep
+/// arriving without a `tenant_id`.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+const FILL_PASSES: usize = 5;
+
+/// Fill `tenant_id` from each payload, as an insert lifts it (a string
+/// that `keep` accepts), pass after pass until one fills nothing, so rows
+/// an older writer stored meanwhile are filled too. The filled count, then
+/// the last pass's: the rows it skipped and the highest `seq` it covered.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn fill_tenants(t: &mut impl TenantFill, table: &str, keep: impl Fn(&str) -> bool) -> Result<(u64, Pass), Error> {
+    let mut filled = 0;
+    for _ in 0..FILL_PASSES {
+        let pass = fill_pass(t, &keep, i64::MIN)?;
+        filled += pass.filled;
+        if pass.filled == 0 {
+            return Ok((filled, pass));
+        }
+    }
+    Err(Error::Store(format!(
+        "{table}: rows without tenant_id kept arriving over {FILL_PASSES} passes ({filled} filled): an older \
+         fasten still writes to it; upgrade every writer, then run the upgrade again"
+    )))
+}
+
+/// What one fill pass did.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Pass {
+    pub(crate) filled: u64,
+    pub(crate) skipped: u64,
+    /// The highest `seq` it covered; `after` when the table had no row past
+    /// it.
+    pub(crate) through: i64,
+}
+
+/// One pass of [`fill_tenants`] over the rows after `seq` `after`.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn fill_pass(t: &mut impl TenantFill, keep: &impl Fn(&str) -> bool, after: i64) -> Result<Pass, Error> {
+    let mut pass = Pass { filled: 0, skipped: 0, through: after };
+    let Some(last) = t.last_seq()? else { return Ok(pass) };
+    let mut after = after;
+    while after < last {
+        let Some(end) = t.window_end(after)? else { break };
+        let end = end.min(last);
+        let (mut seqs, mut tenants) = (Vec::new(), Vec::new());
+        for (seq, payload) in t.unfilled(after, end)? {
+            match parse_payload(&payload).ok().and_then(|r| lifted_text(&r, "tenant_id")).filter(|v| keep(v)) {
+                Some(v) => {
+                    seqs.push(seq);
+                    tenants.push(v);
+                }
+                None => pass.skipped += 1,
+            }
+        }
+        if !seqs.is_empty() {
+            pass.filled += t.set(&seqs, &tenants)?;
+        }
+        after = end;
+    }
+    pass.through = pass.through.max(last);
+    Ok(pass)
+}
+
+#[cfg(all(test, any(feature = "sqlite", feature = "postgres")))]
+thread_local! {
+    /// Run once by [`before_index`] on this thread, so a test can store a row
+    /// between an upgrade's last fill pass and its index build.
+    pub(crate) static BEFORE_INDEX: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn before_index() {
+    #[cfg(test)]
+    if let Some(f) = BEFORE_INDEX.with(|h| h.borrow_mut().take()) {
+        f();
+    }
+}
+
 fn decode(texts: &[String]) -> Result<Vec<StreamRow>, Error> {
     texts.iter().map(|t| parse_payload(t).map_err(Error::from)).collect()
 }
@@ -263,10 +444,49 @@ pub(crate) fn purge_sql(table: &str, before: &str, placeholder: &str) -> Result<
     Ok((format!("DELETE FROM {table} WHERE timestamp < {placeholder}"), super::purge_cutoff(before)?))
 }
 
-/// The stream columns a table lacks, by `has`, in table order.
+/// The columns of `stream` a table lacks, by `has`, in table order; with
+/// `added`, also the ones opening a table for writing adds.
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
-pub(crate) fn missing_columns(has: impl Fn(&str) -> bool) -> Vec<&'static str> {
-    super::schema::STREAM_COLUMNS.iter().map(|c| c.name).filter(|c| !has(c)).collect()
+pub(crate) fn missing_columns(stream: Stream, added: bool, has: impl Fn(&str) -> bool) -> Vec<&'static str> {
+    stream.columns().iter().filter(|c| added || !c.added).map(|c| c.name).filter(|c| !has(c)).collect()
+}
+
+/// The `ALTER TABLE` that adds each column of `stream` a table created
+/// before it lacks, by `has`.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn add_columns_sql(stream: Stream, table: &str, postgres: bool, has: impl Fn(&str) -> bool) -> Vec<String> {
+    stream
+        .columns()
+        .iter()
+        .filter(|c| c.added && !has(c.name))
+        .map(|c| {
+            let (exists, decl) = if postgres { ("IF NOT EXISTS ", c.postgres) } else { ("", c.sqlite) };
+            format!("ALTER TABLE {table} ADD COLUMN {exists}{} {decl}", c.name)
+        })
+        .collect()
+}
+
+/// The lifted columns of `stream` a table has, by `has`.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn present(stream: Stream, has: impl Fn(&str) -> bool) -> Vec<&'static str> {
+    stream.lifted().filter(|c| has(c)).collect()
+}
+
+/// Refuse a filter on a column of none of `lifted`, the lifted columns the
+/// table has.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn check_filter(lifted: &[&str], table: &str, filter: &StreamFilter) -> Result<(), Error> {
+    match filter.columns().into_iter().find(|c| !lifted.contains(c)) {
+        Some(c) => Err(Error::BadFilter(format!("{table} has no {c} column to filter on"))),
+        None => Ok(()),
+    }
+}
+
+/// The error for a tenant-scoped read of a table whose tenant upgrade has
+/// not finished.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn not_upgraded(table: &str) -> Error {
+    Error::TenantUpgradePending(table.to_owned())
 }
 
 /// The error for a write to a store opened read-only.
@@ -305,7 +525,7 @@ pub fn like_pattern(q: &str) -> String {
     out
 }
 
-/// The CREATE statements for a stream table, from spec/store-schema.json:
+/// The CREATE statements for `stream`'s table, from spec/store-schema.json:
 /// the table, then its indexes.
 /// `index_prefix` is the table name without a schema. `table` must be a
 /// name or `schema.name` and `index_prefix` a name, each matching
@@ -313,35 +533,35 @@ pub fn like_pattern(q: &str) -> String {
 /// `InvalidTableName`. For the stream stores of this crate and the SDK; not
 /// a stable API.
 #[doc(hidden)]
-pub fn ddl(table: &str, index_prefix: &str, postgres: bool) -> Result<Vec<String>, Error> {
+pub fn ddl(stream: Stream, table: &str, index_prefix: &str, postgres: bool) -> Result<Vec<String>, Error> {
     validate_table_name(table)?;
     if index_prefix.contains('.') {
         return Err(Error::InvalidTableName(index_prefix.to_owned()));
     }
     validate_table_name(index_prefix)?;
-    let columns: Vec<String> = super::schema::STREAM_COLUMNS
+    let columns: Vec<String> = stream
+        .columns()
         .iter()
         .map(|c| format!("{} {}", c.name, if postgres { c.postgres } else { c.sqlite }))
         .collect();
     let mut out = vec![format!("CREATE TABLE IF NOT EXISTS {table} (\n    {}\n)", columns.join(",\n    "))];
-    for i in super::schema::STREAM_INDEXES {
+    for i in stream.indexes() {
         let name = super::object_name("idx", index_prefix, i.suffix, postgres);
         out.push(format!("CREATE INDEX IF NOT EXISTS {name} ON {table}({})", i.columns));
     }
     Ok(out)
 }
 
-/// The INSERT for a stream table, with `placeholder(n)` for the n-th value.
-/// `table` is checked as in [`ddl`]. For the stream stores of this crate
-/// and the SDK; not a stable API.
+/// The INSERT for `stream`'s table: its lifted columns, then the payload,
+/// with `placeholder(n)` for the n-th value. `table` is checked as in
+/// [`ddl`]. For the stream stores of this crate and the SDK; not a stable
+/// API.
 #[doc(hidden)]
-pub fn insert_sql(table: &str, placeholder: impl Fn(usize) -> String) -> Result<String, Error> {
+pub fn insert_sql(stream: Stream, table: &str, placeholder: impl Fn(usize) -> String) -> Result<String, Error> {
     validate_table_name(table)?;
-    let values: Vec<String> = (1..=9).map(placeholder).collect();
-    Ok(format!(
-        "INSERT INTO {table} (request_id,timestamp,level,service_id,event,method,path,status,payload) VALUES ({})",
-        values.join(",")
-    ))
+    let columns: Vec<&str> = stream.lifted().chain(["payload"]).collect();
+    let values: Vec<String> = (1..=columns.len()).map(placeholder).collect();
+    Ok(format!("INSERT INTO {table} ({}) VALUES ({})", columns.join(","), values.join(",")))
 }
 
 #[cfg(test)]
@@ -387,6 +607,21 @@ mod tests {
     }
 
     #[test]
+    fn tenant_id_lifts_and_filters_on_both_streams() {
+        for stream in [Stream::Api, Stream::Sys] {
+            let v = lifted_values(stream, &row(json!({"tenant_id": "t1", "event": "e"})));
+            let i = stream.lifted().position(|c| c == "tenant_id").unwrap();
+            assert_eq!(v[i], Some(StreamParam::Text("t1".into())));
+            assert!(stream.indexes().iter().any(|x| x.columns == "tenant_id"));
+        }
+        let f = StreamFilter { tenant_id: Some("t1".into()), ..Default::default() };
+        assert_eq!(f.where_clause(|n| format!("${n}")).0, " WHERE tenant_id = $1");
+        assert!(f.matches(&row(json!({"tenant_id": "t1"}))));
+        assert!(!f.matches(&row(json!({"tenant_id": "t2"}))));
+        assert!(!f.matches(&row(json!({}))));
+    }
+
+    #[test]
     fn ring_match_treats_a_missing_timestamp_as_empty() {
         let f = StreamFilter { until: Some("2026".into()), ..Default::default() };
         assert!(f.matches(&row(json!({"event": "x"}))));
@@ -396,14 +631,14 @@ mod tests {
 
     #[test]
     fn ddl_and_insert_refuse_a_table_name_the_stores_refuse() {
-        assert!(ddl("logs.syslog", "syslog", true).is_ok());
-        assert!(insert_sql("logs.syslog", |n| format!("${n}")).is_ok());
+        assert!(ddl(Stream::Sys, "logs.syslog", "syslog", true).is_ok());
+        assert!(insert_sql(Stream::Sys, "logs.syslog", |n| format!("${n}")).is_ok());
         for bad in ["x; DROP TABLE y", "a.b.c", "", "1x", "a-b"] {
-            assert!(matches!(ddl(bad, "x", false), Err(Error::InvalidTableName(_))), "{bad}");
-            assert!(matches!(insert_sql(bad, |n| format!("?{n}")), Err(Error::InvalidTableName(_))), "{bad}");
+            assert!(matches!(ddl(Stream::Api, bad, "x", false), Err(Error::InvalidTableName(_))), "{bad}");
+            assert!(matches!(insert_sql(Stream::Api, bad, |n| format!("?{n}")), Err(Error::InvalidTableName(_))), "{bad}");
         }
-        assert!(matches!(ddl("t", "a.b", false), Err(Error::InvalidTableName(_))));
-        assert!(matches!(ddl("t", "x y", false), Err(Error::InvalidTableName(_))));
+        assert!(matches!(ddl(Stream::Api, "t", "a.b", false), Err(Error::InvalidTableName(_))));
+        assert!(matches!(ddl(Stream::Api, "t", "x y", false), Err(Error::InvalidTableName(_))));
     }
 
     #[test]
@@ -418,6 +653,65 @@ mod tests {
         let (sql, v) = search_sql("t", "Ab", "s", None, 0, false);
         assert_eq!(sql, "SELECT payload FROM t WHERE COALESCE(timestamp, '') >= ?1 AND fasten_fold(payload) LIKE ?2 ESCAPE '\\' ORDER BY seq DESC LIMIT 9223372036854775807");
         assert_eq!(v[1], StreamParam::Text("%ab%".into()));
+    }
+
+    #[test]
+    fn a_syslog_table_has_no_api_columns() {
+        let sql = ddl(Stream::Sys, "syslog", "syslog", true).unwrap().join(";");
+        let insert = insert_sql(Stream::Sys, "syslog", |n| format!("${n}")).unwrap();
+        for col in ["method", "path", "status"] {
+            assert!(!sql.contains(col), "{sql}");
+            assert!(!insert.contains(col), "{insert}");
+        }
+        assert_eq!(
+            insert,
+            "INSERT INTO syslog (request_id,timestamp,level,service_id,event,tenant_id,payload) VALUES ($1,$2,$3,$4,$5,$6,$7)"
+        );
+        assert_eq!(lifted_values(Stream::Sys, &row(json!({"event": "e", "status": 200}))).len(), 6);
+        assert!(insert_sql(Stream::Api, "api_log", |n| format!("${n}")).unwrap().contains("method,path,status,tenant_id,payload"));
+    }
+
+    #[test]
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    fn a_syslog_filter_on_an_api_column_is_refused() {
+        let sys: Vec<&str> = Stream::Sys.lifted().collect();
+        let api: Vec<&str> = Stream::Api.lifted().collect();
+        let f = StreamFilter { status: Some(200), ..Default::default() };
+        assert!(matches!(check_filter(&sys, "syslog", &f), Err(Error::BadFilter(m)) if m == "syslog has no status column to filter on"));
+        assert!(check_filter(&api, "api_log", &f).is_ok());
+        let f = StreamFilter { path: Some("/x".into()), ..Default::default() };
+        assert!(check_filter(&sys, "syslog", &f).is_err());
+        let f = StreamFilter { event: Some("e".into()), tenant_id: Some("t".into()), since: Some("2026".into()), ..Default::default() };
+        assert!(check_filter(&sys, "syslog", &f).is_ok());
+    }
+
+    /// A table where each pass finds new rows to fill.
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    struct Endless(i64);
+
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    impl TenantFill for Endless {
+        fn last_seq(&mut self) -> Result<Option<i64>, Error> {
+            self.0 += 1;
+            Ok(Some(self.0))
+        }
+        fn window_end(&mut self, _after: i64) -> Result<Option<i64>, Error> {
+            Ok(Some(self.0))
+        }
+        fn unfilled(&mut self, _after: i64, end: i64) -> Result<Vec<(i64, String)>, Error> {
+            Ok(vec![(end, r#"{"tenant_id": "t"}"#.to_owned())])
+        }
+        fn set(&mut self, seqs: &[i64], _tenants: &[String]) -> Result<u64, Error> {
+            Ok(seqs.len() as u64)
+        }
+    }
+
+    #[test]
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    fn a_fill_that_keeps_finding_rows_fails_after_five_passes() {
+        let err = fill_tenants(&mut Endless(0), "api_log", |_| true).unwrap_err().to_string();
+        assert!(err.contains("api_log: rows without tenant_id kept arriving over 5 passes (5 filled)"), "{err}");
+        assert!(err.contains("upgrade every writer"), "{err}");
     }
 
     #[test]

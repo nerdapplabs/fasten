@@ -356,6 +356,11 @@ fn bad_request(detail: impl Into<String>) -> HttpError {
 
 impl From<Error> for HttpError {
     fn from(e: Error) -> Self {
+        // A fasten stream store refusing a tenant-scoped read before its
+        // table's tenant upgrade: the fixed message names only the table.
+        if let Error::TenantUpgradePending(_) = &e {
+            return HttpError { status: 503, detail: e.to_string(), error_type: None };
+        }
         HttpError { status: 500, detail: "internal error".into(), error_type: Some(crate::retention::error_type(&e)) }
     }
 }
@@ -663,8 +668,24 @@ fn audit_json(r: &ChainRow, out: &mut Out) -> Value {
     })
 }
 
-/// sys and api rows carry `tenant_id` in the payload, not a column, so they
-/// are filtered here. A row without one is left out of a scoped read.
+/// How many rows matching `f` the caller may see, or `None` when that is
+/// unknown: under a scope only the ring and fasten's own stores are trusted
+/// to count by tenant, so a store of the app's own, whose count may span
+/// every tenant, gives no total.
+fn scoped_total(stream: &StreamRef<'_>, f: &StreamFilter, kept: u64) -> Result<Option<u64>, Error> {
+    if f.tenant_id.is_none() {
+        return stream.count_matching(f).map(Some);
+    }
+    if !stream.counts_by_tenant() {
+        return Ok(None);
+    }
+    Ok(Some(stream.count_matching(f)?.max(kept)))
+}
+
+/// A search has no tenant filter, so its sys and api rows are scoped here; a
+/// query filters on the `tenant_id` column before its limit, and this only
+/// guards a [`crate::StreamStore`] of the app's own that ignores the
+/// filter. A row without a `tenant_id` is left out of a scoped read.
 fn scope_rows(rows: Vec<StreamRow>, tenant: Option<&str>) -> Vec<StreamRow> {
     match tenant {
         None => rows,
@@ -713,6 +734,14 @@ impl StreamRef<'_> {
             StreamRef::Engine(s) => s.count_matching(f),
             StreamRef::Store(None) => Ok(0),
             StreamRef::Store(Some(s)) => s.count_matching(f),
+        }
+    }
+
+    fn counts_by_tenant(&self) -> bool {
+        match self {
+            StreamRef::Engine(s) => s.counts_by_tenant(),
+            StreamRef::Store(None) => true,
+            StreamRef::Store(Some(s)) => s.counts_by_tenant(),
         }
     }
 
@@ -855,6 +884,8 @@ impl Reader {
                 if let Some(error_type) = e.error_type {
                     // Type only: driver errors can quote SQL, row values and the host.
                     self.log("reader_query_failed", json!({ "path": path, "error_type": error_type }));
+                } else if e.status == 503 {
+                    self.log("reader_tenant_upgrade_pending", json!({ "path": path, "error": e.detail }));
                 }
                 Response::detail(e.status, &e.detail)
             }
@@ -899,9 +930,13 @@ impl Reader {
         self.engine.sys_event("error", event, fields);
     }
 
-    /// The store's count, or `None` when it cannot count: the rows are
-    /// still worth returning.
-    fn count_or_null(&self, store: &dyn AuditStore, q: &AuditQuery) -> Option<u64> {
+    /// The store's count, or `None` when it cannot count, or under a scope
+    /// it is not one of fasten's own, so its count may span every tenant:
+    /// the rows are still worth returning.
+    fn count_or_null(&self, store: &dyn AuditStore, q: &AuditQuery, tenant: Option<&str>) -> Option<u64> {
+        if tenant.is_some() && !store.counts_by_tenant() {
+            return None;
+        }
         match store.count(q) {
             Ok(n) => Some(n),
             Err(Error::Unsupported(_)) => None,
@@ -954,6 +989,7 @@ fn route_sys(ctx: &Ctx<'_>, p: &Params, tenant: Option<&str>) -> Result2<Value> 
         request_id: p.text("request_id")?,
         service_id: p.text("service_id")?,
         event: p.text("event")?,
+        tenant_id: tenant.map(str::to_owned),
         since,
         until,
         ..Default::default()
@@ -989,6 +1025,7 @@ fn route_api(ctx: &Ctx<'_>, p: &Params, tenant: Option<&str>) -> Result2<Value> 
         path: p.text("path")?,
         request_id: p.text("request_id")?,
         status,
+        tenant_id: tenant.map(str::to_owned),
         since: window_ts("since", p.get("since")?)?,
         until: window_ts("until", p.get("until")?)?,
         ..Default::default()
@@ -1043,13 +1080,15 @@ fn route_audit(ctx: &Ctx<'_>, p: &Params, tenant: Option<&str>, out: &mut Out) -
         offset: offset.unsigned_abs(),
         after_seq: after.map_or(0, i64::unsigned_abs),
     };
-    let rows = scope_audit(store.query(&q)?, tenant);
-    let total = ctx.reader.count_or_null(store.as_ref(), &q);
+    let page = store.query(&q)?;
     // The cursor is the last row's seq: rows are newest first by timestamp,
     // then seq, and the next page keeps rows with a lower seq. With rows
     // from several nodes, or a clock step back, that is not the page's
-    // lowest seq.
-    let next_after = rows.last().map(|r| r.monotonic_seq);
+    // lowest seq. It comes from the store's page before the scope filter:
+    // a page of only other tenants' rows is empty but not the end.
+    let next_after = page.last().map(|r| r.monotonic_seq);
+    let rows = scope_audit(page, tenant);
+    let total = ctx.reader.count_or_null(store.as_ref(), &q, tenant);
     let rows: Vec<Value> = rows.iter().map(|r| audit_json(r, out)).collect();
     Ok(json!({
         "rows": rows, "total": total, "limit": limit, "offset": offset,
@@ -1076,7 +1115,7 @@ fn route_correlate(ctx: &Ctx<'_>, p: &Params, tenant: Option<&str>, out: &mut Ou
                 limit,
                 ..Default::default()
             };
-            (scope_audit(s.query(&q)?, tenant), ctx.reader.count_or_null(s.as_ref(), &q))
+            (scope_audit(s.query(&q)?, tenant), ctx.reader.count_or_null(s.as_ref(), &q, tenant))
         }
         None => (Vec::new(), None),
     };
@@ -1092,20 +1131,13 @@ fn route_correlate(ctx: &Ctx<'_>, p: &Params, tenant: Option<&str>, out: &mut Ou
             truncated.insert(name.into(), json!(false));
             continue;
         };
-        let f = StreamFilter { request_id: Some(rid.clone()), ..Default::default() };
+        let f = StreamFilter { request_id: Some(rid.clone()), tenant_id: tenant.map(str::to_owned), ..Default::default() };
         let rows = scope_rows(stream.query(&f, limit)?, tenant);
         let n = rows.len() as u64;
         counts.insert(name.into(), json!(n));
-        if tenant.is_none() {
-            let total = stream.count_matching(&f)?;
-            totals.insert(name.into(), json!(total));
-            truncated.insert(name.into(), json!(n < total));
-        } else {
-            // Stream counts cannot take a tenant, so a scoped caller's
-            // totals count its own rows, as Python and Go do.
-            totals.insert(name.into(), json!(n));
-            truncated.insert(name.into(), json!(false));
-        }
+        let total = scoped_total(&stream, &f, n)?;
+        totals.insert(name.into(), json!(total));
+        truncated.insert(name.into(), json!(total.map(|t| n < t)));
         out_rows.insert(name.into(), rows_json(rows));
     }
     let audit: Vec<Value> = audit.iter().map(|r| audit_json(r, out)).collect();
@@ -1280,7 +1312,9 @@ fn route_doctor(ctx: &Ctx<'_>, tenant: Option<&str>) -> Value {
         let q = AuditQuery { tenant_id: tenant.map(str::to_string), ..Default::default() };
         match s.count(&q) {
             Ok(n) => {
-                rows = Some(n);
+                // A store of the app's own may count every tenant's rows: it
+                // is probed, but a scoped caller does not get its number.
+                rows = (!scoped || s.counts_by_tenant()).then_some(n);
                 reachable = true;
             }
             Err(Error::Unsupported(_)) => {}

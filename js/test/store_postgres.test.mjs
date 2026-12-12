@@ -1198,7 +1198,7 @@ test('stores recover after the server drops their connections, running the call 
     await _withTable(async ({ admin, t }) => {
         const app = `fasten_drop_${randomUUID().slice(0, 8)}`;
         const s = new PostgresStore(_appDsn(app), { table: t });
-        const api = new PostgresStreamStore(_appDsn(app), { table: `${t}_api` });
+        const api = new PostgresStreamStore(_appDsn(app), { stream: 'sys', table: `${t}_api` });
         let inserted = 0;
         let dropped = 0;
         try {
@@ -1232,7 +1232,7 @@ test('the stores take a connection string, not a pg Pool', { skip }, async () =>
     const pool = new pg.Pool({ connectionString: DSN });
     try {
         assert.throws(() => new PostgresStore(pool), TypeError);
-        assert.throws(() => new PostgresStreamStore(pool, { table: 'api_log' }), TypeError);
+        assert.throws(() => new PostgresStreamStore(pool, { stream: 'api', table: 'api_log' }), TypeError);
     } finally {
         await pool.end();
     }
@@ -1356,3 +1356,21 @@ test('emit in queue mode survives backends terminated over and over, and loses n
     });
 });
 
+
+test('upgradeTenantColumn upgrades the table a Postgres DSN names', { skip }, async () => {
+    const { default: pg } = await import('pg');
+    const { upgradeTenantColumn } = await import('../src/index.js');
+    const admin = new pg.Pool({ connectionString: DSN });
+    const t = `upgrade_api_${randomUUID().replace(/-/g, '').slice(0, 10)}`;
+    try {
+        await admin.query(`CREATE TABLE ${t} (seq BIGSERIAL PRIMARY KEY, request_id TEXT, timestamp TEXT,
+            level TEXT, service_id TEXT, event TEXT, method TEXT, path TEXT, status INTEGER, payload TEXT NOT NULL)`);
+        await admin.query(`INSERT INTO ${t} (payload) VALUES ('{"tenant_id": "t1"}')`);
+        const named = `${DSN}${DSN.includes('?') ? '&' : '?'}table=${t}`;
+        assert.deepEqual(await upgradeTenantColumn({ dsn: named, stream: 'api' }), { filled: 1, skipped: 0, indexBuilt: true });
+        assert.equal((await upgradeTenantColumn({ dsn: named, stream: 'api' })).indexBuilt, false);
+    } finally {
+        await admin.query(`DROP TABLE IF EXISTS ${t}`);
+        await admin.end();
+    }
+});

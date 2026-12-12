@@ -12,10 +12,11 @@ from __future__ import annotations
 import json
 import sys
 import threading
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, TypedDict
 
 from ..context import is_sentinel, mint_sentinel
 from ..redact import Redactor
+from ..store.core import CoreStreamStore
 from ..store.ring import RingBuffer
 from ..store.stream import StreamStore
 
@@ -58,6 +59,16 @@ def _write_line(output: Callable[[str], None], line: str) -> None:
                              "rows are still stored\n")
         except Exception:  # noqa: BLE001  stderr can be gone too
             pass
+
+
+class _TenantFilter(TypedDict, total=False):
+    tenant_id: str
+
+
+def _tenant(tenant_id: str | None) -> _TenantFilter:
+    """``tenant_id`` as a keyword only when it is set, so an app's own stream
+    store whose query and count take no ``tenant_id`` serves unscoped reads."""
+    return _TenantFilter(tenant_id=tenant_id) if tenant_id else _TenantFilter()
 
 
 class StdoutTransport:
@@ -207,16 +218,19 @@ class StdoutTransport:
         request_id: str | None = None,
         service_id: str | None = None,
         event: str | None = None,
+        tenant_id: str | None = None,
         since: str | None = None,
         until: str | None = None,
     ) -> list[dict[str, Any]]:
         src = self._syslog_store if self._syslog_store is not None else self._syslog
         return src.query(limit=limit, level=level, request_id=request_id,
-                         service_id=service_id, event=event, since=since, until=until)
+                         service_id=service_id, event=event, since=since, until=until,
+                         **_tenant(tenant_id))
 
     def count_syslog(self, **filters: Any) -> int:
         """Number of sys rows matching the filters, without query_syslog()'s
         limit."""
+        filters.update(_tenant(filters.pop("tenant_id", None)))
         if self._syslog_store is not None:
             return self._syslog_store.count_matching(**filters)
         return self._syslog.count(**filters)
@@ -260,19 +274,31 @@ class StdoutTransport:
         path: str | None = None,
         request_id: str | None = None,
         status: int | None = None,
+        tenant_id: str | None = None,
         since: str | None = None,
         until: str | None = None,
     ) -> list[dict[str, Any]]:
         src = self._api_store if self._api_store is not None else self._api
-        return src.query(limit=limit, method=method, path=path,
-                         request_id=request_id, status=status, since=since, until=until)
+        return src.query(limit=limit, method=method, path=path, request_id=request_id,
+                         status=status, since=since, until=until, **_tenant(tenant_id))
 
     def count_api(self, **filters: Any) -> int:
         """Number of api rows matching the filters, without query_api()'s
         limit."""
+        filters.update(_tenant(filters.pop("tenant_id", None)))
         if self._api_store is not None:
             return self._api_store.count_matching(**filters)
         return self._api.count(**filters)
+
+    def counts_by_tenant(self, stream: str) -> bool:
+        """Whether ``count_api`` (``stream`` "api") or ``count_syslog``
+        ("sys") honours ``tenant_id``: the ring and fasten's own stream
+        stores do. A store of the app's own, or one whose ``count_matching``
+        the app overrides, may not."""
+        store = self._api_store if stream == "api" else self._syslog_store
+        # Off the instance, so one set on it is seen too.
+        count = getattr(store, "count_matching", None)
+        return store is None or getattr(count, "__func__", None) is CoreStreamStore.count_matching
 
     def write_audit(self, row: dict[str, Any]) -> None:
         """Write an audit row to the output. Storing it is the Engine's job. A

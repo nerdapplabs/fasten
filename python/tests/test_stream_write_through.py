@@ -35,7 +35,7 @@ def _init(**stores):
 
 class _BrokenStore(StreamStore):
     def __init__(self):
-        super().__init__(":memory:", table="broken_sink")
+        super().__init__(":memory:", table="broken_sink", stream="api")
 
     def insert(self, row):
         raise RuntimeError("disk full")
@@ -55,7 +55,7 @@ def test_persist_failure_degrades_completeness_flag(capsys):
     """Reads for a store-backed stream come only from the store, so a failed
     persist leaves a gap and completeness becomes "store-degraded". It stays
     that way after later writes succeed, since the lost row is still lost."""
-    store = StreamStore(":memory:", table="api_log")
+    store = StreamStore(":memory:", table="api_log", stream="api")
     _init(api_store=store)
     t = fasten.transport()
 
@@ -92,7 +92,7 @@ def test_null_timestamp_window_agrees_ring_vs_store():
     ring_since = _client().get("/api/v1/logs/sys?since=2026-06-25T00:00:00Z").json()["rows"]
 
     # persisted
-    _init(syslog_store=StreamStore(":memory:", table="syslog"))
+    _init(syslog_store=StreamStore(":memory:", table="syslog", stream="sys"))
     fasten.transport().push_syslog({"level": "info", "event": "no.ts", "request_id": "r1"})
     store_until = _client().get("/api/v1/logs/sys?until=2026-06-25T00:00:00Z").json()["rows"]
     store_since = _client().get("/api/v1/logs/sys?since=2026-06-25T00:00:00Z").json()["rows"]
@@ -105,7 +105,7 @@ def test_null_timestamp_window_agrees_ring_vs_store():
 # Combined filters and limit
 
 def test_combined_status_and_since_compose():
-    _init(api_store=StreamStore(":memory:", table="api_log"))
+    _init(api_store=StreamStore(":memory:", table="api_log", stream="api"))
     t = fasten.transport()
     t.push_api({"method": "POST", "path": "/a", "status": 502, "request_id": "r1", "timestamp": "2026-06-25T09:00:00Z"})
     t.push_api({"method": "POST", "path": "/b", "status": 502, "request_id": "r2", "timestamp": "2026-06-25T13:00:00Z"})
@@ -116,7 +116,7 @@ def test_combined_status_and_since_compose():
 
 
 def test_limit_truncates_to_newest():
-    _init(api_store=StreamStore(":memory:", table="api_log"))
+    _init(api_store=StreamStore(":memory:", table="api_log", stream="api"))
     t = fasten.transport()
     for i in range(10):
         t.push_api({"method": "GET", "path": f"/{i}", "request_id": f"r{i}",

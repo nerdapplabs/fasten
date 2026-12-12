@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -687,11 +688,34 @@ func clampU32(n int) uint32 {
 
 // coreStream is a fasten-core stream store, locked as coreAudit is.
 type coreStream struct {
-	mu sync.RWMutex
-	p  *C.FastenStreamStore
+	mu     sync.RWMutex
+	p      *C.FastenStreamStore
+	stream Stream
+	table  string
 }
 
-func openCoreStream(backend, connstr, table string, opts []StoreOption) (*coreStream, error) {
+// TenantUpgradePendingError is a fasten stream store refusing a
+// tenant-scoped read of Table before the table's tenant upgrade has
+// finished, since rows it has not filled would be missed. The reader
+// answers it with a 503.
+type TenantUpgradePendingError struct{ Table string }
+
+func (e *TenantUpgradePendingError) Error() string {
+	return e.Table + " has not finished its tenant upgrade (no valid tenant_id index): " +
+		"run the tenant upgrade on it before a tenant-scoped read"
+}
+
+// read is a read's error, with fasten-core's
+// FASTEN_ERR_TENANT_UPGRADE_PENDING as a TenantUpgradePendingError.
+func (c *coreStream) read(err error) error {
+	var ce *coreError
+	if errors.As(err, &ce) && ce.code == C.FASTEN_ERR_TENANT_UPGRADE_PENDING {
+		return &TenantUpgradePendingError{Table: c.table}
+	}
+	return err
+}
+
+func openCoreStream(backend, connstr, table string, stream Stream, opts []StoreOption) (*coreStream, error) {
 	o, err := optionsJSON(opts)
 	if err != nil {
 		return nil, err
@@ -703,11 +727,11 @@ func openCoreStream(backend, connstr, table string, opts []StoreOption) (*coreSt
 	defer cs.free()
 	var p *C.FastenStreamStore
 	var cerr *C.char
-	rc := C.fasten_stream_open(cs.of(backend), cs.of(connstr), cs.of(table), cs.orNil(o), &p, &cerr)
+	rc := C.fasten_stream_open(cs.of(backend), cs.of(connstr), cs.of(table), cs.of(string(stream)), cs.orNil(o), &p, &cerr)
 	if err := coreResult(rc, cerr); err != nil {
 		return nil, err
 	}
-	return &coreStream{p: p}, nil
+	return &coreStream{p: p, stream: stream, table: table}, nil
 }
 
 func (c *coreStream) close() {
@@ -744,19 +768,23 @@ func (c *coreStream) insert(payload []byte) error {
 	})
 }
 
-// streamFilter is the stream filter JSON for eq and [since, until]. Keys
-// that are not indexed columns are left out, as the stores always did;
-// match is false for a status that is not an integer, which no row has.
-func streamFilter(eq map[string]string, since, until string) (f string, match bool) {
+// streamFilter is the stream filter JSON for eq and [since, until]. A key
+// with a value that is not a filterable column of stream is an error, as
+// in fasten-core; match is false for a status that is not an integer,
+// which no row has.
+func streamFilter(stream Stream, eq map[string]string, since, until string) (f string, match bool, err error) {
 	m := map[string]any{}
 	for k, v := range eq {
-		if v == "" || !isStreamIndexed(k) || k == "timestamp" {
+		if v == "" {
 			continue
+		}
+		if !slices.Contains(stream.indexedFields(), k) || k == "timestamp" {
+			return "", false, fmt.Errorf("fasten: the %s stream has no %s column to filter on", stream, k)
 		}
 		if k == "status" {
 			n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 32)
 			if err != nil {
-				return "", false
+				return "", false, nil
 			}
 			m[k] = n
 			continue
@@ -770,7 +798,7 @@ func streamFilter(eq map[string]string, since, until string) (f string, match bo
 		m["until"] = until
 	}
 	b, _ := json.Marshal(m)
-	return string(b), true
+	return string(b), true, nil
 }
 
 func payloads(text string) ([]map[string]any, error) {
@@ -787,7 +815,10 @@ func (c *coreStream) query(limit int, eq map[string]string, since, until string)
 		return nil, err
 	}
 	defer c.mu.RUnlock()
-	f, match := streamFilter(eq, since, until)
+	f, match, err := streamFilter(c.stream, eq, since, until)
+	if err != nil {
+		return nil, err
+	}
 	if !match || limit <= 0 {
 		return []map[string]any{}, nil
 	}
@@ -798,7 +829,7 @@ func (c *coreStream) query(limit int, eq map[string]string, since, until string)
 		return C.fasten_stream_query(p, in, C.uint32_t(clampU32(limit)), out, cerr)
 	})
 	if err != nil {
-		return nil, err
+		return nil, c.read(err)
 	}
 	return payloads(text)
 }
@@ -809,16 +840,17 @@ func (c *coreStream) count(eq map[string]string, since, until string) (int64, er
 		return 0, err
 	}
 	defer c.mu.RUnlock()
-	f, match := streamFilter(eq, since, until)
-	if !match {
-		return 0, nil
+	f, match, err := streamFilter(c.stream, eq, since, until)
+	if err != nil || !match {
+		return 0, err
 	}
 	var cs cstrings
 	defer cs.free()
 	in := cs.of(f)
-	return countOut(func(n *C.uint64_t, cerr **C.char) C.FastenErrorCode {
+	n, err := countOut(func(n *C.uint64_t, cerr **C.char) C.FastenErrorCode {
 		return C.fasten_stream_count(p, in, n, cerr)
 	})
+	return n, c.read(err)
 }
 
 func (c *coreStream) search(q, since, until string, limit int) ([]map[string]any, error) {
@@ -844,6 +876,26 @@ func (c *coreStream) search(q, since, until string, limit int) ([]map[string]any
 		return nil, err
 	}
 	return payloads(text)
+}
+
+// coreUpgrade runs fasten-core's tenant upgrade of table, on a connection
+// of its own.
+func coreUpgrade(backend, connstr, table string, stream Stream) (TenantUpgrade, error) {
+	if err := noNUL("the store location or table name", connstr, table); err != nil {
+		return TenantUpgrade{}, err
+	}
+	var cs cstrings
+	defer cs.free()
+	b, c, t, s := cs.of(backend), cs.of(connstr), cs.of(table), cs.of(string(stream))
+	text, err := jsonOut(func(out, cerr **C.char) C.FastenErrorCode {
+		return C.fasten_stream_upgrade(b, c, t, s, out, cerr)
+	})
+	if err != nil {
+		return TenantUpgrade{}, err
+	}
+	var u TenantUpgrade
+	err = json.Unmarshal([]byte(text), &u)
+	return u, err
 }
 
 func (c *coreStream) purge(before string) (int64, error) {

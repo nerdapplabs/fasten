@@ -437,14 +437,14 @@ SDK can read what another wrote:
 
 ```rust
 use std::sync::Arc;
-use fasten::{Config, PostgresStreamStore, SqliteStreamStore};
+use fasten::{Config, PostgresStreamStore, SqliteStreamStore, StreamKind};
 
 let dsn = "host=localhost user=app dbname=logs sslmode=verify-full";
 fasten::init(Config {
     service_id: "orders".into(),
     node_id: "host-01".into(),
-    api_store: Some(Arc::new(PostgresStreamStore::new(dsn, "api_log")?)),
-    syslog_store: Some(Arc::new(SqliteStreamStore::open("streams.db", "syslog")?)),
+    api_store: Some(Arc::new(PostgresStreamStore::new(dsn, "api_log", StreamKind::Api)?)),
+    syslog_store: Some(Arc::new(SqliteStreamStore::open("streams.db", "syslog", StreamKind::Sys)?)),
     persist_streams: Some(vec!["api".into(), "sys".into()]),
     retention_api: Some("7d".into()),
     retention_syslog: Some("30d".into()),
@@ -459,6 +459,19 @@ fasten::log::api(serde_json::json!({ "method": "GET", "path": "/orders", "status
 - `persist_streams` (or `FASTEN_PERSIST_STREAMS=api,sys`) makes `init` fail
   unless it names exactly the streams that have a store, with Python's
   error texts.
+- A table created before `tenant_id` gains the column, empty, when a store
+  opens it for writing. Until the table is upgraded, a tenant-scoped query
+  or count of it fails with `Error::TenantUpgradePending` rather than miss
+  older rows. Once every writer of the table runs a fasten that writes
+  `tenant_id`, run
+  `fasten::upgrade_tenant_column(dsn, table, stream)` once (`table` empty
+  takes the DSN's `?table=`, else `api_log` or `syslog`): on a connection of
+  its own it fills the column from each row's payload and builds its index,
+  and stores already open serve tenant reads once it is done. Running it
+  again is safe. On PostgreSQL a run that adds the column or builds or
+  rebuilds the index needs the table's owner; once both exist, SELECT and
+  UPDATE suffice. It needs a direct connection, not a pooler in
+  transaction mode.
 - `retention_api` / `retention_syslog` (or `FASTEN_RETENTION_API` /
   `FASTEN_RETENTION_SYSLOG`) delete older stream rows hourly. Audit rows are
   never deleted for age.
@@ -523,7 +536,9 @@ let res = reader.handle(&Request::new("GET", "/api/v1/logs/audit?limit=10")
   tenant, then 422 for bad parameters.
 - With a tenant scope every row returned is the caller's, audit rows
   included, and a scoped doctor reports only the caller's row count and
-  chain verdict.
+  chain verdict. Scoped counts come from fasten's own stores only: with an
+  `AuditStore` of your own, the scoped `/audit` `total`, the `/correlate`
+  audit total and its `truncated`, and the doctor's store `rows` are null.
 - `/audit/doctor` verifies the newest 50 rows of the node's chain, read
   exactly as stored; `verified` is `null` when there are no rows, and
   `false` when none of them is sealed.

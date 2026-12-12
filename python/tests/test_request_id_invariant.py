@@ -11,7 +11,7 @@ from fasten.store.stream import StreamStore
 
 
 def test_every_persisted_sys_row_has_request_id():
-    syslog_store = StreamStore(":memory:", table="syslog")
+    syslog_store = StreamStore(":memory:", table="syslog", stream="sys")
     fasten.init(
         service_id="svc", node_id="node",
         audit_store=SQLiteStore(":memory:"),

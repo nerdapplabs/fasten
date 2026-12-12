@@ -70,8 +70,8 @@ def test_correlate_reports_store_when_streams_persisted():
     fasten.init(
         service_id="test-svc", node_id="test-node",
         audit_store=SQLiteStore(":memory:"),
-        api_store=StreamStore(":memory:", table="api_log"),
-        syslog_store=StreamStore(":memory:", table="syslog"),
+        api_store=StreamStore(":memory:", table="api_log", stream="api"),
+        syslog_store=StreamStore(":memory:", table="syslog", stream="sys"),
         audit_store_failure_strategy="raise",
     )
     rid = "req-old"
@@ -112,7 +112,7 @@ def test_correlate_totals_count_store_history_and_audit():
     fasten.init(
         service_id="test-svc", node_id="test-node",
         audit_store=SQLiteStore(":memory:"),
-        api_store=StreamStore(":memory:", table="api_log"),
+        api_store=StreamStore(":memory:", table="api_log", stream="api"),
         audit_store_failure_strategy="raise",
     )
     rid = "req-deep"

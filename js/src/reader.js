@@ -15,10 +15,16 @@ import { errorType } from "./audit_queue.js";
 import { canonicalTS } from "./canonical_ts.js";
 import { bigintReplacer, canonicalTimestamp, verifyChain } from "./chain.js";
 import { currentRequestID, defaultEngine } from "./index.js";
+import {
+	auditCountsByTenant,
+	countsByTenant,
+	TenantUpgradePendingError,
+} from "./store/core.js";
 
 const NOT_INITIALISED = "transport not initialised — call fasten.init() first";
 const NO_AUDIT_STORE = "audit store not initialised — call fasten.init() first";
 const MAX_Q = 1024;
+
 const SEARCH_STREAMS = ["audit", "api", "sys"];
 
 class HttpError extends Error {
@@ -180,6 +186,7 @@ function _storeStream(store) {
 			source: () => "ring",
 			query: () => [],
 			countMatching: () => 0,
+			countsByTenant: () => true,
 			search: () => null,
 			ring: { length: 0 },
 		};
@@ -188,6 +195,7 @@ function _storeStream(store) {
 		source: () => (store.degraded === true ? "store-degraded" : "store"),
 		query: (o) => store.query(o),
 		countMatching: (f) => store.countMatching(f),
+		countsByTenant: () => countsByTenant(store),
 		search: (o) => store.search(o),
 		ring: { length: 0 },
 	};
@@ -371,6 +379,12 @@ export function reader(opts = {}) {
 			if (err instanceof HttpError) {
 				return send(res, err.status, { detail: err.message });
 			}
+			// A fasten stream store refusing a tenant-scoped read before its
+			// table's tenant upgrade: the fixed message names only the table.
+			if (err instanceof TenantUpgradePendingError) {
+				log("reader_tenant_upgrade_pending", { path, error: err.message });
+				return send(res, 503, { detail: err.message });
+			}
 			// Type only: driver errors can quote SQL, row values and the host.
 			log("reader_query_failed", { path, error_type: errorType(err) });
 			return send(res, 500, { detail: "internal error" });
@@ -378,9 +392,12 @@ export function reader(opts = {}) {
 	};
 
 	// The store's count of rows matching `filters`, or null when it has no
-	// count() or it fails: the rows are still worth returning.
-	async function countOrNull(store, filters) {
+	// count() or it fails, or under a scope it is not one of fasten's own,
+	// so its count may span every tenant: the rows are still worth
+	// returning.
+	async function countOrNull(store, filters, tenant) {
 		if (typeof store.count !== "function") return null;
+		if (tenant !== null && !auditCountsByTenant(store)) return null;
 		try {
 			return await store.count(filters);
 		} catch (err) {
@@ -450,6 +467,7 @@ export function reader(opts = {}) {
 				requestId: q.get("request_id"),
 				serviceId: q.get("service_id"),
 				event: q.get("event"),
+				tenantId: tenant,
 				since,
 				until,
 			});
@@ -490,6 +508,7 @@ export function reader(opts = {}) {
 				path: q.get("path"),
 				requestId: q.get("request_id"),
 				status: status === null || status === "" ? null : Number(status),
+				tenantId: tenant,
 				since: _windowTS("since", q.get("since")),
 				until: _windowTS("until", q.get("until")),
 			});
@@ -541,23 +560,22 @@ export function reader(opts = {}) {
 				since,
 				until,
 			};
-			const rows = scope(
-				await s.query({
-					...filters,
-					limit,
-					offset,
-					afterSeq: after ?? 0,
-				}),
-				tenant,
-			);
-			const total = await countOrNull(s, filters);
-			// Rows are newest first, so next_after is the smallest seq.
+			const page = await s.query({
+				...filters,
+				limit,
+				offset,
+				afterSeq: after ?? 0,
+			});
+			const total = await countOrNull(s, filters, tenant);
+			// Rows are newest first, so next_after is the smallest seq. It
+			// comes from the store's page before the scope filter: a page of
+			// only other tenants' rows is empty but not the end.
 			return {
-				rows,
+				rows: scope(page, tenant),
 				total,
 				limit,
 				offset,
-				next_after: rows.length ? rows.at(-1).monotonic_seq : null,
+				next_after: page.length ? page.at(-1).monotonic_seq : null,
 				completeness,
 			};
 		};
@@ -579,7 +597,7 @@ export function reader(opts = {}) {
 					)
 				: [];
 			const auditTotal = s
-				? await countOrNull(s, { requestId: rid, tenantId: tenant })
+				? await countOrNull(s, { requestId: rid, tenantId: tenant }, tenant)
 				: null;
 			const counts = { audit: audit.length };
 			const totals = { audit: auditTotal };
@@ -595,19 +613,16 @@ export function reader(opts = {}) {
 					truncated[name] = false;
 					continue;
 				}
-				const fetched = await streams[name].query({ limit, requestId: rid });
-				const rows = scope(fetched, tenant);
+				const filter = { requestId: rid, tenantId: tenant };
+				const rows = scope(
+					await streams[name].query({ limit, ...filter }),
+					tenant,
+				);
 				out[name] = rows;
 				counts[name] = rows.length;
-				if (tenant === null) {
-					totals[name] = await streams[name].countMatching({ requestId: rid });
-					truncated[name] = counts[name] < totals[name];
-				} else {
-					// Stream counts cannot take a tenant, so a scoped caller's
-					// totals count its own rows, as Python and Go do.
-					totals[name] = rows.length;
-					truncated[name] = false;
-				}
+				totals[name] = await scopedTotal(streams[name], filter, rows.length);
+				truncated[name] =
+					totals[name] === null ? null : counts[name] < totals[name];
 			}
 			const { api, sys } = out;
 			return {
@@ -766,9 +781,12 @@ export function reader(opts = {}) {
 			};
 			if (s && typeof s.count === "function") {
 				try {
-					storeBlock.rows = scoped
+					const n = scoped
 						? await s.count({ tenantId: tenant })
 						: await s.count();
+					// A store of the app's own may count every tenant's rows: it is
+					// probed, but a scoped caller does not get its number.
+					if (!scoped || auditCountsByTenant(s)) storeBlock.rows = n;
 					storeBlock.reachable = true;
 				} catch (err) {
 					storeBlock.last_error = checkFailed("store", err);
@@ -872,8 +890,22 @@ export function reader(opts = {}) {
 	}
 }
 
-// sys and api rows carry tenant_id in the payload, not a column, so they
-// are filtered here. A row without one is left out of a scoped read.
+/**
+ * How many rows matching `filter` the caller may see, or null when that is
+ * unknown: under a scope only the ring and fasten's own stores are trusted
+ * to count by tenant, so a store of the app's own, whose count may span
+ * every tenant, gives no total.
+ */
+async function scopedTotal(stream, filter, kept) {
+	if (filter.tenantId === null) return stream.countMatching(filter);
+	if (!stream.countsByTenant()) return null;
+	return Math.max(await stream.countMatching(filter), kept);
+}
+
+// A search has no tenant filter, so its sys and api rows are scoped here; a
+// query filters on the tenant_id column before its limit, and this only
+// guards a store of the app's own that ignores the filter. A row without a
+// tenant_id is left out of a scoped read.
 function scope(rows, tenant) {
 	if (tenant === null) return rows;
 	return rows.filter((r) => r?.tenant_id === tenant);

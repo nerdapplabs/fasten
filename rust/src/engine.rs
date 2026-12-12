@@ -410,11 +410,11 @@ impl Engine {
             crate::dsn::open_audit_store("FASTEN_AUDIT_DSN", dsn)
         })?;
         let (api_store, api_env) = store_from_env(cfg.api_store.take(), env, "FASTEN_API_DSN", &held.api, |dsn| {
-            crate::streams::open_stream_store("FASTEN_API_DSN", dsn, "api_log")
+            crate::streams::open_stream_store("FASTEN_API_DSN", dsn, "api_log", crate::StreamKind::Api)
         })?;
         let (syslog_store, syslog_env) =
             store_from_env(cfg.syslog_store.take(), env, "FASTEN_SYSLOG_DSN", &held.syslog, |dsn| {
-                crate::streams::open_stream_store("FASTEN_SYSLOG_DSN", dsn, "syslog")
+                crate::streams::open_stream_store("FASTEN_SYSLOG_DSN", dsn, "syslog", crate::StreamKind::Sys)
             })?;
         // Started before anything changes, so an init whose pump cannot
         // start leaves the last one's queue and stores as they were.

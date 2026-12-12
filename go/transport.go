@@ -346,6 +346,7 @@ type StreamQuery struct {
 	Path      string // api
 	Status    string // api ("" = no filter; matched against the row's value)
 	RequestID string // common
+	TenantID  string // common: the row's tenant_id, from its own column in a store
 	Since     string // common: timestamp >= Since
 	Until     string // common: timestamp <= Until
 }
@@ -376,6 +377,9 @@ func syslogMatches(r SyslogRow, q StreamQuery) bool {
 	if q.Event != "" && r["event"] != q.Event {
 		return false
 	}
+	if q.TenantID != "" && r["tenant_id"] != q.TenantID {
+		return false
+	}
 	return inWindow(tsOf(r), q.Since, q.Until)
 }
 
@@ -395,6 +399,9 @@ func apiMatches(r APIRow, q StreamQuery) bool {
 	if q.Status != "" && !statusEquals(r["status"], q.Status) {
 		return false
 	}
+	if q.TenantID != "" && r["tenant_id"] != q.TenantID {
+		return false
+	}
 	return inWindow(tsOf(r), q.Since, q.Until)
 }
 
@@ -404,7 +411,7 @@ func (t *Transport) QuerySyslog(limit int, q StreamQuery) ([]SyslogRow, error) {
 	if t.SyslogStore != nil {
 		rows, err := t.SyslogStore.Query(limit, map[string]string{
 			"level": q.Level, "request_id": q.RequestID,
-			"service_id": q.ServiceID, "event": q.Event,
+			"service_id": q.ServiceID, "event": q.Event, "tenant_id": q.TenantID,
 		}, q.Since, q.Until)
 		if err != nil {
 			return nil, err
@@ -434,7 +441,7 @@ func (t *Transport) CountSyslog(q StreamQuery) (int, error) {
 	if t.SyslogStore != nil {
 		return t.SyslogStore.CountMatching(map[string]string{
 			"level": q.Level, "request_id": q.RequestID,
-			"service_id": q.ServiceID, "event": q.Event,
+			"service_id": q.ServiceID, "event": q.Event, "tenant_id": q.TenantID,
 		}, q.Since, q.Until)
 	}
 	n := 0
@@ -486,7 +493,7 @@ func (t *Transport) QueryAPI(limit int, q StreamQuery) ([]APIRow, error) {
 	if t.APIStore != nil {
 		rows, err := t.APIStore.Query(limit, map[string]string{
 			"method": q.Method, "path": q.Path,
-			"request_id": q.RequestID, "status": q.Status,
+			"request_id": q.RequestID, "status": q.Status, "tenant_id": q.TenantID,
 		}, q.Since, q.Until)
 		if err != nil {
 			return nil, err
@@ -516,7 +523,7 @@ func (t *Transport) CountAPI(q StreamQuery) (int, error) {
 	if t.APIStore != nil {
 		return t.APIStore.CountMatching(map[string]string{
 			"method": q.Method, "path": q.Path,
-			"request_id": q.RequestID, "status": q.Status,
+			"request_id": q.RequestID, "status": q.Status, "tenant_id": q.TenantID,
 		}, q.Since, q.Until)
 	}
 	n := 0

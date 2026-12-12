@@ -14,10 +14,11 @@ from .core import CoreStreamStore
 
 
 class StreamStore(CoreStreamStore):
-    """SQLite table backing one stream."""
+    """SQLite table backing one stream, ``"api"`` or ``"sys"``."""
 
-    def __init__(self, path: "str | os.PathLike[str]", table: str, wal: bool = True) -> None:
+    def __init__(self, path: "str | os.PathLike[str]", table: str, stream: str,
+                 wal: bool = True) -> None:
         path = os.fspath(path)
         # Read by the engine and the doctor: the file this store writes.
         self._path = path
-        super().__init__("sqlite", path, table, None if wal else {"wal": False})
+        super().__init__("sqlite", path, table, stream, None if wal else {"wal": False})

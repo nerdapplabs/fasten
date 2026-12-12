@@ -187,8 +187,8 @@ describe('FASTEN_API_DSN and FASTEN_SYSLOG_DSN', () => {
 
     test('stream stores passed in win over the environment', async () => {
         setEnv({ FASTEN_API_DSN: 'mysql://nope', FASTEN_SYSLOG_DSN: 'mysql://nope' });
-        const api = new SqliteStreamStore(':memory:', { table: 'api_log' });
-        const sys = new SqliteStreamStore(':memory:', { table: 'syslog' });
+        const api = new SqliteStreamStore(':memory:', { stream: 'api', table: 'api_log' });
+        const sys = new SqliteStreamStore(':memory:', { stream: 'sys', table: 'syslog' });
         const e = await init({ apiStore: api, syslogStore: sys });
         assert.equal(e._readerState().streams.api.store, api);
     });

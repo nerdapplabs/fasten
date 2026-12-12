@@ -4,6 +4,16 @@ import type { StreamFilter, StreamRow, StreamStore } from "../index.js";
 export { CoreError } from "./sqlite.js";
 
 /**
+ * The store refusing a tenant-scoped read of `table` before the table's
+ * tenant upgrade has finished, as rows it has not filled would be missed.
+ * The reader answers it with a 503.
+ */
+export class TenantUpgradePendingError extends Error {
+	constructor(table: string);
+	readonly table: string;
+}
+
+/**
  * Store for the api or sys stream on PostgreSQL: fasten-core's, through the
  * native addon, on the table Python's and Go's stream stores use.
  */
@@ -14,10 +24,16 @@ export class PostgresStreamStore implements StreamStore {
 	 * @param dsn A connection URL or key=value string.
 	 * @param opts.table Required, optionally schema-qualified: "api_log",
 	 *   "syslog".
+	 * @param opts.stream The stream the table holds, which decides its
+	 *   columns: a sys table has no method, path or status, and a filter on
+	 *   one rejects.
 	 * @param opts.poolSize Most connections held. Defaults to fasten-core's,
 	 *   4.
 	 */
-	constructor(dsn: string, opts: { table: string; poolSize?: number });
+	constructor(
+		dsn: string,
+		opts: { table: string; stream: "api" | "sys"; poolSize?: number },
+	);
 	init(): Promise<void>;
 	/**
 	 * Queue the row; rows are stored one at a time, in the order inserted.

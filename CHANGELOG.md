@@ -175,6 +175,35 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   keeps taking while the queue is open, trying again after 100 ms, and
   writes fasten-core's error code to stderr at most once every 10 seconds,
   so the queue's events still reach the sys stream.
+- **Breaking:** Rust: `SqliteStreamStore::open` and `open_with`,
+  `PostgresStreamStore::new` and `stream_store_from_dsn` take the
+  `StreamKind` the store holds, `Api` or `Sys`, after the table. A sys table
+  has no `method`, `path` or `status` columns, and a read filtering on one
+  fails.
+- **Breaking:** Rust: `StreamFilter` has `tenant_id`, which a
+  `StreamStore` of your own must match. A reader with a tenant scope filters
+  api and sys reads on it before the limit, so another tenant's newer rows
+  do not crowd out the caller's, and `/correlate` totals count the
+  caller's rows. Under a scope, `/correlate` totals come from the ring and
+  fasten's own stores only: with a `StreamStore` of your own, the api and
+  sys totals and their `truncated` are null.
+- Rust: under a tenant scope the reader takes audit counts from fasten's
+  own stores only: with an `AuditStore` of your own, the scoped `/audit`
+  `total`, the `/correlate` audit total and its `truncated`, and the
+  `/audit/doctor` store `rows` are null. The scoped `/audit` `next_after`
+  pages on past a page that holds none of the caller's rows.
+- **Breaking:** Rust: opening a table created before `tenant_id` for writing
+  adds the column, empty, and a tenant-scoped query or count of the table
+  fails with `Error::TenantUpgradePending`, naming the table, until
+  `fasten::upgrade_tenant_column(dsn, table, stream)` has run on it. To upgrade: first upgrade every writer of
+  the table, then run it once; on a connection of its own it fills the
+  column from each payload, builds the index and returns a `TenantUpgrade`
+  with the rows filled, the rows skipped (left without a tenant) and whether
+  it built the index. Running it again is safe. Under a tenant scope the
+  reader answers that error on `/api`, `/sys` and `/correlate` with a 503
+  whose body carries its message (it names only the table), logged as a
+  `reader_tenant_upgrade_pending` sys line; any other store error stays a
+  500 with a fixed body.
 
 ### Changed: Swift redaction, codes and queue run in fasten-core
 
@@ -227,6 +256,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   through `allocateAndInsertOriginated(_:seal:)`, whose default calls
   `insert`; its `Sealer`, bound to the row the engine built, seals that row
   in fasten-core, so a change the store makes to the row is not sealed.
+- Swift: `Meta` has `highVolume` and `declaredUnused`, the catalog's
+  flags, as in the other SDKs.
 
 ### Changed: JS redaction, catalog and audit queue run in fasten-core
 
@@ -284,6 +315,36 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `chain.verified` as `false` and `breaks` as 1 when the sample holds no
   sealed row (`null` for no rows). Rows a store wrote unsealed do not
   verify.
+- **Breaking:** JS: `SqliteStreamStore` and `PostgresStreamStore` take
+  `stream`, `'api'` or `'sys'`, in their options. A sys table has no
+  `method`, `path` or `status` columns, and a sys store query or count
+  filtering on one rejects.
+- **Breaking:** JS: a reader with a tenant scope filters api and sys reads
+  on the `tenant_id` column before the limit, so another tenant's newer
+  rows do not crowd out the caller's, and `/correlate` totals count the
+  caller's rows. `StreamFilter` has `tenantId`, which a stream store of
+  your own must match. Under a scope, `/correlate` totals come from the
+  ring and fasten's own stores only: with a stream store of your own, or
+  one whose `countMatching` you override, the api and sys totals and their
+  `truncated` are null.
+- JS: under a tenant scope the reader takes audit counts from fasten's own
+  stores only: with an audit store of your own, or one whose `count` you
+  override, the scoped `/audit` `total`, the `/correlate` audit total and
+  its `truncated`, and the `/audit/doctor` store `rows` are null. The
+  scoped `/audit` `next_after` pages on past a page that holds none of the
+  caller's rows.
+- **Breaking:** JS: opening a table created before `tenant_id` for writing
+  adds the column, empty, and a tenant-scoped query or count of the table
+  rejects with `TenantUpgradePendingError` (its `table` names the table)
+  until `upgradeTenantColumn({ dsn, table, stream })` has run on it. To upgrade: first upgrade every writer of
+  the table, then call it once; on a connection of its own it fills the
+  column from each payload, builds the index and resolves to `{ filled,
+  skipped, indexBuilt }`, `skipped` being the rows left without a tenant.
+  Running it again is safe. Under a tenant scope the reader answers that
+  error on `/api`, `/sys` and `/correlate` with a 503 whose body carries its
+  message (it names only the table), logged as a
+  `reader_tenant_upgrade_pending` sys line; any other store error stays a
+  500 with a fixed body.
 
 ### Changed: Go redaction, catalog and queue run in fasten-core
 
@@ -356,6 +417,40 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   row as a break, unless `CheckpointOptions.Partial` is set, so
   `/audit/doctor` reports `verified: false` for a sample with no sealed
   row. Rows a store wrote unsealed do not verify.
+- **Breaking:** Go: `NewStreamStore`, `OpenStreamStore` and
+  `NewPostgresStreamStore` take the `Stream` the store holds, `StreamAPI` or
+  `StreamSys`, after the table name. A sys table has no `method`, `path` or
+  `status` columns, and a query or count filtering on one, or on any key
+  that is not a column of the store's stream, returns an error.
+- **Breaking:** Go: a reader with a tenant scope filters api and sys reads
+  on the `tenant_id` column before the limit, so another tenant's newer
+  rows do not crowd out the caller's, and `/correlate` totals count the
+  caller's rows. `StreamQuery` has `TenantID`, which the reader passes to
+  a `StreamRepository` as the `tenant_id` key; a repository of your own
+  must match it. Under a scope, `/correlate` totals come from the ring
+  and fasten's own stores only: with a repository of your own, the api and
+  sys totals and their `truncated` are null.
+- Go: a reader with a tenant scope returns only the caller's audit rows,
+  even from an `AuditRepository` of your own that ignores `TenantID`, and
+  takes audit counts from fasten's own stores only: with a repository of
+  your own, the scoped `/audit` `total`, the `/correlate` audit total and
+  its `truncated`, and the `/audit/doctor` store `rows` are null. The
+  scoped `/audit` `next_after` pages on past a page that holds none of the
+  caller's rows.
+- **Breaking:** Go: opening a table created before `tenant_id` for writing
+  adds the column, empty, and a tenant-scoped query or count of the table
+  returns a `*TenantUpgradePendingError` naming the table until
+  `fasten.UpgradeTenantColumn(dsn, table, stream)` has run on it. To
+  upgrade: first upgrade every writer of the table, then call it once; on a
+  connection of its own it fills the column from each payload, builds the
+  index and returns a `TenantUpgrade` with the rows filled, the rows skipped
+  (left without a tenant) and whether it built the index. Running it again
+  is safe. Under a tenant scope the reader answers that error on `/api`,
+  `/sys` and `/correlate` with a 503 whose body carries its message (it
+  names only the table), logged as a `reader_tenant_upgrade_pending` sys
+  line; any other store error stays a 500 with a fixed body.
+- Go: `Meta` has `DeclaredUnused`, the catalog's `declared_unused`, as
+  in the other SDKs.
 
 ### Changed: Python's redaction, code catalog and audit queue run in fasten-core
 
@@ -411,6 +506,43 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   work, instead of waking at least once a second.
 - **Breaking:** Python: a codes file that declares a code twice fails to
   load.
+- **Breaking:** Python: `StreamStore`, `PostgresStreamStore` and
+  `PostgresStreamStore.from_dsn` take the `stream` the store holds, `"api"`
+  or `"sys"`, after the table. A sys table has no `method`, `path` or
+  `status` columns, and a sys store query or count filtering on one raises.
+- **Breaking:** Python: a reader with a tenant scope filters api and sys
+  reads on the `tenant_id` column before the limit, so another tenant's
+  newer rows do not crowd out the caller's, and `/correlate` totals count
+  the caller's rows. Stream store and ring queries and counts take
+  `tenant_id`, which a stream store of your own must match. It is passed
+  only under a tenant scope, so a store whose query and count do not take
+  it keeps serving an app without one. Under a scope, `/correlate` totals
+  come from the ring and fasten's own stores only: with a store of your
+  own, or one whose `count_matching` you override, the api and sys totals
+  and their `truncated` are null.
+- Python: a router with a tenant scope returns only the caller's audit
+  rows, even from an audit store of your own that ignores `tenant_id`, and
+  takes audit counts from fasten's own stores only: with a store of your
+  own, or one whose `count` you override, the scoped `/audit` `total`, the
+  `/correlate` audit total and its `truncated`, and the `/audit/doctor`
+  store `rows` are null. The scoped `/audit` `next_after` pages on past a
+  page that holds none of the caller's rows.
+- **Breaking:** Python: opening a table created before `tenant_id` for
+  writing adds the column, empty, and a tenant-scoped query or count of the
+  table raises `fasten.store.TenantUpgradePendingError` (a `RuntimeError`
+  whose `table` names the table) until the table is upgraded. To
+  upgrade: first upgrade every writer of the table, then run `fasten
+  upgrade-tenant-column --stream api` (and `sys`; the DSN comes from
+  `--dsn`, `FASTEN_API_DSN` or `FASTEN_SYSLOG_DSN`, the table from its
+  `?table=`, else `api_log` or `syslog`), or call
+  `fasten.upgrade_tenant_column(dsn, table, stream)`. On a connection of its
+  own it fills the column from each payload, builds the index and reports
+  the rows filled, the rows skipped (left without a tenant) and whether it
+  built the index. Running it again is safe. Under a tenant scope the reader
+  answers that error on `/api`, `/sys` and `/correlate` with a 503 whose
+  body carries its message (it names only the table), logged as a
+  `reader_tenant_upgrade_pending` sys line; any other store error stays a
+  500 with a fixed body.
 
 ### Added: an option to send fasten's output lines somewhere other than stdout
 
@@ -1046,6 +1178,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - C++: `init()` logs `audit_chain_unavailable` (error) when no audit sink
   is set, or a sink from `set_audit_sink()` that is not a bundled store's,
   since those rows are not sealed.
+- C++: `Meta` has `declared_unused`, the catalog's flag, as in the other
+  SDKs.
 
 ### Added: the C++ reader serves every reader route
 
@@ -1419,12 +1553,59 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   as `(SQLSTATE 54000)`.
 - fasten-core: a PostgreSQL error from the server carries its message, as
   `postgres: db error: <message>`.
+- **Breaking:** fasten-core: `fasten_stream_open` and
+  `fasten_stream_open_readonly` take the stream, `"api"` or `"sys"`, after
+  the table. A sys table has no `method`, `path` or `status` columns, and a
+  read filter on one is refused; a sys table that has them still opens and
+  takes rows, leaving them NULL.
+- fasten-core: a PostgreSQL log store runs no DDL on a table that already
+  has its columns and indexes (the `tenant_id` index aside, which the
+  upgrade builds), wherever on the `search_path` it is found, so a writer
+  role needs only SELECT and INSERT on it and USAGE on its `seq` sequence.
+  Opening for writing a table that still needs DDL, with a role that may not
+  run it, fails with an error naming the table and the columns and indexes
+  it lacks; its owner opens it once for writing.
 - Rust: `PostgresStreamStore` runs on fasten-core's store and holds up to
   4 connections. Its errors read as fasten-core's: a database error as
   `stream store: postgres: db error: <message>`, a failed reconnect as
   `stream store: cannot connect again (postgres <SQLSTATE>)` (or `(tls)`). A purge
   that loses its connection fails rather than running again, so its count
   is never a second run's.
+- fasten-core: api and sys tables have an indexed `tenant_id` column,
+  filled from the row, and stream filters take `tenant_id`. Opening an
+  existing table for writing adds the column, empty, and nothing else: no
+  fill and no `tenant_id` index. On PostgreSQL adding it waits at most 2 s
+  for a lock a long query or transaction holds on the table; past that the
+  open fails, saying so, and opening again once the lock is gone succeeds.
+- **Breaking:** fasten-core: a table created before `tenant_id` is upgraded
+  by `fasten_stream_upgrade(backend, connstr, table, stream, ...)`, which
+  takes the table, not a store, and opens a connection of its own. Until it
+  has built the table's `tenant_id` index, a store refuses a `tenant_id`
+  filter on the table with `FASTEN_ERR_TENANT_UPGRADE_PENDING` (12), its
+  message naming the table, rather than miss the rows it has not filled; a
+  store opened before the upgrade serves such reads once it is done. The
+  Go, Python, JS and Rust readers, which pass the tenant to the store,
+  answer a tenant-scoped `/api`, `/sys` or `/correlate` on such a table
+  with a 503 that carries this message; the C++ reader keeps the caller's
+  rows in memory and is never refused. To upgrade a table: first upgrade every writer
+  of it, so none stores rows without the column; then run
+  `fasten_stream_upgrade`. It adds the column if missing, fills each row's
+  `tenant_id` from its payload in batches of 1000 rows that each commit,
+  then builds the index with one more fill pass for the rows an older writer
+  stored meanwhile (on PostgreSQL, during the build), and returns the rows
+  filled (those included), the rows skipped (left without a tenant: not JSON
+  or no string `tenant_id`, rows that never named one included) and whether
+  it built the index. A missing table or SQLite file is an error and nothing
+  is created. It blocks until done, and running it again is safe. On
+  PostgreSQL the index is built with `CREATE INDEX CONCURRENTLY`, so readers
+  never wait for it, and during the fill a writer waits for one batch at
+  most; adding the column waits at most 2 s for the table's lock, 5 times;
+  upgrades of one table wait for each other up to 60 s on a session advisory
+  lock, so it needs a direct connection rather than a pooler in transaction
+  mode. A run that adds the column or builds or rebuilds the index needs the
+  table's owner; once both exist, SELECT and UPDATE suffice. On SQLite a
+  writer waits for one fill batch at most, and the index build holds off
+  writers in every process while it runs.
 
 ### Added: an option to redact card numbers sent as numbers
 

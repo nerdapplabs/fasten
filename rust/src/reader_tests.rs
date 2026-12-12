@@ -496,6 +496,32 @@ fn tenant_scope_applies_to_every_row() {
     }
 }
 
+/// A scoped stream read filters on the `tenant_id` column before its limit,
+/// so another tenant's newer rows do not crowd the caller's out, and the
+/// totals count the caller's rows.
+#[test]
+fn a_scoped_stream_read_filters_before_its_limit() {
+    for b in backends() {
+        let env = setup(&b, Some("t1"));
+        let other = env.tenant_engine("t2");
+        log_both(env.engine, "rid-shared", Some("t1"), "mine");
+        for _ in 0..3 {
+            log_both(other, "rid-shared", Some("t2"), "theirs");
+        }
+        env.flush();
+        assert!(other.flush(std::time::Duration::from_secs(10)));
+        let r = env.builder().tenant_scope(|_| Some("t1".into())).build().unwrap();
+        for path in ["/sys?limit=1", "/api?limit=1"] {
+            let rows = get_ok(&r, path)["rows"].clone();
+            assert_eq!(rows.as_array().unwrap().len(), 1, "{} {path}: {rows}", b.label());
+            assert_eq!(rows[0]["tenant_id"], "t1", "{} {path}", b.label());
+        }
+        let c = get_ok(&r, "/correlate?request_id=rid-shared&limit=1");
+        assert_eq!((c["totals"]["api"].clone(), c["totals"]["sys"].clone()), (json!(1), json!(1)), "{} {c}", b.label());
+        assert_eq!((c["api"][0]["tenant_id"].clone(), c["sys"][0]["tenant_id"].clone()), (json!("t1"), json!("t1")));
+    }
+}
+
 /// Returns every row whatever the filter, and can alter its chain sample.
 struct Loose {
     rows: Vec<ChainRow>,
@@ -561,6 +587,128 @@ fn rows_from_a_store_that_ignores_the_tenant_are_still_scoped() {
         let body = get(&r, target).body;
         assert!(!body.contains("theirs"), "{target}: {body}");
         assert!(body.contains("x2"), "{target}: {body}");
+    }
+}
+
+/// The /audit total, the /correlate audit total and truncated at limit 1,
+/// and the doctor's rows, for request id rid-l.
+fn audit_totals(r: &Reader) -> [Value; 4] {
+    let a = get_ok(r, "/audit?request_id=rid-l");
+    let c = get_ok(r, "/correlate?request_id=rid-l&limit=1");
+    let d = get_ok(r, "/audit/doctor");
+    [a["total"].clone(), c["totals"]["audit"].clone(), c["truncated"]["audit"].clone(), d["store"]["rows"].clone()]
+}
+
+/// An audit store of the app's own may count every tenant's rows, so under
+/// a scope the /audit and /correlate audit totals, their truncated and the
+/// doctor's rows are null; the rows stay scoped. Unscoped totals are the
+/// store's counts.
+#[test]
+fn audit_totals_from_an_app_store_are_null_under_a_scope() {
+    let b = &backends()[0];
+    let env = setup(b, Some("t1"));
+    let rows = sealed_rows(&env);
+    let store: Arc<dyn AuditStore> = Arc::new(Loose { rows, tamper: false, fail: None });
+    let r = env.builder().audit_store(Some(Arc::clone(&store))).tenant_scope(|_| Some("t1".into())).build().unwrap();
+    assert_eq!(audit_totals(&r), [Value::Null, Value::Null, Value::Null, Value::Null]);
+    let a = get_ok(&r, "/audit?request_id=rid-l");
+    assert_eq!(a["rows"].as_array().unwrap().len(), 3);
+    assert!(!a.to_string().contains("t2"), "{a}");
+    let r = env.builder().audit_store(Some(store)).build().unwrap();
+    assert_eq!(audit_totals(&r), [json!(4), json!(4), json!(false), json!(4)]);
+}
+
+/// fasten's own audit stores count by tenant, so the scoped totals are
+/// exact.
+#[test]
+fn audit_totals_from_fastens_own_store_are_exact() {
+    let b = &backends()[0];
+    let env = setup(b, Some("t1"));
+    sealed_rows(&env);
+    let r = env.builder().tenant_scope(|_| Some("t1".into())).build().unwrap();
+    assert_eq!(audit_totals(&r), [json!(3), json!(3), json!(true), json!(3)]);
+}
+
+/// fasten's own audit store behind an app's own that ignores the tenant in
+/// `query`, `count` and `search`.
+struct Untenanted(Arc<dyn AuditStore>);
+
+impl AuditStore for Untenanted {
+    fn insert(&self, row: &crate::Row) -> Result<(), Error> {
+        self.0.insert(row)
+    }
+    fn query(&self, q: &AuditQuery) -> Result<Vec<ChainRow>, Error> {
+        self.0.query(&AuditQuery { tenant_id: None, ..q.clone() })
+    }
+    fn count(&self, q: &AuditQuery) -> Result<u64, Error> {
+        self.0.count(&AuditQuery { tenant_id: None, ..q.clone() })
+    }
+    fn search(&self, s: &AuditSearch) -> Result<Vec<ChainRow>, Error> {
+        self.0.search(&AuditSearch { tenant_id: None, ..s.clone() })
+    }
+}
+
+/// `a` audit rows of t1, then `b` newer ones of t2, all with request id
+/// shared; a t1-scoped reader on an [`Untenanted`] view of the store.
+fn untenanted_reader(a: usize, b: usize) -> Reader {
+    let env = setup(&backends()[0], Some("t1"));
+    for i in 0..a {
+        emit(env.engine, &format!("mine{i}"), "shared", json!({ "note": "shared" }));
+    }
+    let other = env.tenant_engine("t2");
+    for i in 0..b {
+        emit(other, &format!("theirs{i}"), "shared", json!({ "note": "shared" }));
+    }
+    let store: Arc<dyn AuditStore> = Arc::new(Untenanted(Arc::clone(&env.store)));
+    env.builder().audit_store(Some(store)).tenant_scope(|_| Some("t1".into())).build().unwrap()
+}
+
+/// A store of the app's own that ignores the tenant hands back pages of
+/// other tenants' rows; the scoped reader drops them but keeps the cursor,
+/// so a caller walking next_after gets each of its rows once, through
+/// empty pages.
+#[test]
+fn a_scoped_audit_cursor_walks_past_other_tenants_pages() {
+    let r = untenanted_reader(3, 10);
+    for limit in [1, 2, 5, 20] {
+        let mut seqs = Vec::new();
+        let mut target = format!("/audit?request_id=shared&limit={limit}");
+        for page in 0.. {
+            assert!(page < 100, "limit {limit}: next_after never null");
+            let body = get(&r, &target).body;
+            assert!(!body.contains("theirs") && !body.contains("\"t2\""), "limit {limit}: {body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["total"], Value::Null);
+            seqs.extend(v["rows"].as_array().unwrap().iter().map(|x| x["monotonic_seq"].as_i64().unwrap()));
+            match v["next_after"].as_i64() {
+                Some(n) => target = format!("/audit?request_id=shared&limit={limit}&after={n}"),
+                None => break,
+            }
+        }
+        let distinct: std::collections::HashSet<_> = seqs.iter().collect();
+        assert!(seqs.len() == 3 && distinct.len() == 3, "limit {limit}: {seqs:?}");
+    }
+}
+
+/// A store of the app's own whose `search` and `query` ignore the tenant
+/// still gives a scoped caller only its own audit rows on /search and
+/// /correlate.
+#[test]
+fn search_and_correlate_from_an_untenanted_store_are_scoped() {
+    let r = untenanted_reader(3, 10);
+    for limit in [1, 2, 5, 20] {
+        let s = get_ok(&r, &format!("/search?q=shared&since=2000-01-01T00:00:00Z&streams=audit&limit={limit}"));
+        let c = get_ok(&r, &format!("/correlate?request_id=shared&limit={limit}"));
+        for v in [&s, &c] {
+            let body = v.to_string();
+            assert!(!body.contains("theirs") && !body.contains("\"t2\""), "limit {limit}: {body}");
+        }
+        let matches = s["matches"].as_array().unwrap().len();
+        assert_eq!(s["counts"]["audit"], json!(matches));
+        assert_eq!([&c["totals"]["audit"], &c["truncated"]["audit"]], [&Value::Null, &Value::Null]);
+        if limit == 20 {
+            assert_eq!([matches, c["audit"].as_array().unwrap().len()], [3, 3]);
+        }
     }
 }
 
@@ -839,4 +987,194 @@ fn search_ignores_case_beyond_ascii() {
         }
         assert_eq!(env.sys.search("Über", "", None, 0).unwrap().len(), 2, "{}", b.label());
     }
+}
+
+/// A stream store of the app's own that ignores `tenant_id`.
+struct LooseStream(Arc<dyn StreamStore>);
+
+fn untenanted(f: &StreamFilter) -> StreamFilter {
+    StreamFilter { tenant_id: None, ..f.clone() }
+}
+
+impl StreamStore for LooseStream {
+    fn insert(&self, row: &StreamRow) -> Result<(), Error> {
+        self.0.insert(row)
+    }
+    fn query(&self, f: &StreamFilter, limit: u32) -> Result<Vec<StreamRow>, Error> {
+        self.0.query(&untenanted(f), limit)
+    }
+    fn count_matching(&self, f: &StreamFilter) -> Result<u64, Error> {
+        self.0.count_matching(&untenanted(f))
+    }
+    fn search(&self, q: &str, since: &str, until: Option<&str>, limit: u32) -> Result<Vec<StreamRow>, Error> {
+        self.0.search(q, since, until, limit)
+    }
+    fn purge(&self, before: chrono::DateTime<chrono::Utc>) -> Result<u64, Error> {
+        self.0.purge(before)
+    }
+}
+
+/// `a` sys and api rows of t1, then `b` of t2, all with request id shared.
+fn log_shared(engine: &Engine, a: usize, b: usize) {
+    for (tenant, n) in [("t1", a), ("t2", b)] {
+        for _ in 0..n {
+            log_both(engine, "rid-shared", Some(tenant), "x");
+        }
+    }
+}
+
+/// (counts, totals) of api and sys for a scoped /correlate.
+fn correlate_counts(r: &Reader, limit: u32) -> [Value; 4] {
+    let c = get_ok(r, &format!("/correlate?request_id=rid-shared&limit={limit}"));
+    [c["counts"]["api"].clone(), c["counts"]["sys"].clone(), c["totals"]["api"].clone(), c["totals"]["sys"].clone()]
+}
+
+/// A store of the app's own may count every tenant's rows, so under a scope
+/// the /correlate api and sys totals, and their truncated, are null; the
+/// rows stay scoped. Unscoped totals are the store's counts.
+#[test]
+fn correlate_totals_from_an_app_store_are_null_under_a_scope() {
+    let b = &backends()[0];
+    let env = setup(b, None);
+    log_shared(env.engine, 2, 3);
+    env.flush();
+    let api: Arc<dyn StreamStore> = Arc::new(LooseStream(Arc::clone(&env.api)));
+    let sys: Arc<dyn StreamStore> = Arc::new(LooseStream(Arc::clone(&env.sys)));
+    let builder = || env.builder().api_store(Some(Arc::clone(&api))).syslog_store(Some(Arc::clone(&sys)));
+    let r = builder().tenant_scope(|_| Some("t1".into())).build().unwrap();
+    for (limit, kept) in [(1, 0), (4, 1), (10, 2)] {
+        assert_eq!(correlate_counts(&r, limit), [json!(kept), json!(kept), Value::Null, Value::Null], "limit {limit}");
+        let c = get_ok(&r, &format!("/correlate?request_id=rid-shared&limit={limit}"));
+        assert_eq!((c["truncated"]["api"].clone(), c["truncated"]["sys"].clone()), (Value::Null, Value::Null));
+    }
+    assert_eq!(correlate_counts(&builder().build().unwrap(), 1)[2], json!(5));
+}
+
+/// fasten's own stores count by tenant, so the scoped totals are exact even
+/// when another tenant is named fasten.no-such-tenant.
+#[test]
+fn correlate_totals_from_fastens_own_stores_are_exact() {
+    let b = &backends()[0];
+    let env = setup(b, None);
+    log_both(env.engine, "rid-shared", Some("fasten.no-such-tenant"), "x");
+    log_shared(env.engine, 2, 3);
+    env.flush();
+    let r = env.builder().api_store(Some(Arc::clone(&env.api))).syslog_store(Some(Arc::clone(&env.sys)));
+    let r = r.tenant_scope(|_| Some("t1".into())).build().unwrap();
+    assert_eq!(correlate_counts(&r, 1), [json!(1), json!(1), json!(2), json!(2)]);
+}
+
+/// With no store, the ring applies the tenant filter, so the scoped totals
+/// count the caller's rows past the limit.
+#[test]
+fn ring_only_correlate_totals_count_the_callers_rows() {
+    let engine = leak(Engine::new());
+    engine.init(crate::Config { service_id: uniq("svc"), node_id: "n".into(), ..Default::default() }).unwrap();
+    log_shared(engine, 2, 3);
+    let r = Reader::builder().auth(Auth::None).engine(engine).tenant_scope(|_| Some("t1".into())).build().unwrap();
+    let c = get_ok(&r, "/correlate?request_id=rid-shared&limit=1");
+    assert_eq!(
+        [c["counts"]["api"].clone(), c["counts"]["sys"].clone(), c["totals"]["api"].clone(), c["totals"]["sys"].clone()],
+        [json!(1), json!(1), json!(2), json!(2)],
+        "{c}"
+    );
+    assert_eq!((c["truncated"]["api"].clone(), c["truncated"]["sys"].clone()), (json!(true), json!(true)));
+}
+
+/// Before a stream table's tenant upgrade, a tenant-scoped /api, /sys or
+/// /correlate answers 503 naming the table and saying to run it, and logs
+/// reader_tenant_upgrade_pending with the same text; an unscoped read is
+/// served.
+#[test]
+#[cfg(feature = "store-postgres")]
+fn stream_reads_before_the_tenant_upgrade_are_503() {
+    use crate::pg_test_support::{client, dsn, table, DropTable};
+    let Some(dsn) = dsn() else { return };
+    let (api, sys) = (table("api_old"), table("sys_old"));
+    let _drop = (DropTable(dsn.clone(), api.clone()), DropTable(dsn.clone(), sys.clone()));
+    for t in [&api, &sys] {
+        client(&dsn)
+            .batch_execute(&format!(
+                "CREATE TABLE {t} (seq BIGSERIAL PRIMARY KEY, request_id TEXT, timestamp TEXT, level TEXT, service_id TEXT, \
+                 event TEXT, method TEXT, path TEXT, status INTEGER, payload TEXT NOT NULL)"
+            ))
+            .unwrap();
+    }
+    let open = |t: &str, k| -> Arc<dyn StreamStore> { Arc::new(crate::PostgresStreamStore::new(&dsn, t, k).unwrap()) };
+    let service = uniq("svc");
+    let engine = leak(Engine::new());
+    engine.init(crate::Config { service_id: service.clone(), node_id: "n".into(), ..Default::default() }).unwrap();
+    let builder = || {
+        Reader::builder()
+            .auth(Auth::None)
+            .engine(engine)
+            .api_store(Some(open(&api, crate::StreamKind::Api)))
+            .syslog_store(Some(open(&sys, crate::StreamKind::Sys)))
+    };
+    let r = builder().tenant_scope(|_| Some("t1".into())).build().unwrap();
+    for path in ["/api", "/sys", "/correlate?request_id=r1"] {
+        let res = r.handle(&Request::new("GET", path));
+        assert_eq!(res.status, 503, "{path}: {}", res.body);
+        let tables = if path == "/sys" { vec![&sys] } else if path == "/api" { vec![&api] } else { vec![&api, &sys] };
+        let detail: Value = serde_json::from_str(&res.body).unwrap();
+        assert!(
+            tables.iter().any(|t| detail["detail"] == Error::TenantUpgradePending((*t).clone()).to_string()),
+            "{}",
+            res.body
+        );
+    }
+    let logged: Vec<Value> =
+        sys_events("reader_tenant_upgrade_pending").into_iter().filter(|l| l["service_id"] == service.as_str()).collect();
+    assert_eq!(logged.len(), 3, "{logged:?}");
+    assert!(logged[0]["error"].as_str().unwrap().contains("run the tenant upgrade"));
+    assert_eq!(builder().build().unwrap().handle(&Request::new("GET", "/api")).status, 200);
+}
+
+/// A stream store of the app's own whose reads fail with text that reads
+/// like the tenant upgrade refusal.
+struct Lookalike;
+
+impl StreamStore for Lookalike {
+    fn insert(&self, _: &StreamRow) -> Result<(), Error> {
+        Ok(())
+    }
+    fn query(&self, _: &StreamFilter, _: u32) -> Result<Vec<StreamRow>, Error> {
+        Err(Error::StreamStore("password=hunter2: run the tenant upgrade".into()))
+    }
+    fn count_matching(&self, _: &StreamFilter) -> Result<u64, Error> {
+        Err(Error::StreamStore("password=hunter2: run the tenant upgrade".into()))
+    }
+    fn search(&self, _: &str, _: &str, _: Option<&str>, _: u32) -> Result<Vec<StreamRow>, Error> {
+        Ok(Vec::new())
+    }
+    fn purge(&self, _: chrono::DateTime<chrono::Utc>) -> Result<u64, Error> {
+        Ok(0)
+    }
+}
+
+/// Only a fasten store's `Error::TenantUpgradePending` is a 503: another
+/// error whose text reads like it is a 500 with the fixed body, and its
+/// text is in neither the body nor a sys line.
+#[test]
+fn only_the_store_refusal_is_503() {
+    let service = uniq("svc");
+    let engine = leak(Engine::new());
+    engine.init(crate::Config { service_id: service.clone(), node_id: "n".into(), ..Default::default() }).unwrap();
+    let r = Reader::builder()
+        .auth(Auth::None)
+        .engine(engine)
+        .api_store(Some(Arc::new(Lookalike)))
+        .tenant_scope(|_| Some("t1".into()))
+        .build()
+        .unwrap();
+    let res = r.handle(&Request::new("GET", "/api"));
+    assert_eq!(res.status, 500, "{}", res.body);
+    assert!(!res.body.contains("hunter2"), "{}", res.body);
+    let leaked: Vec<Value> = sys_events("reader_tenant_upgrade_pending")
+        .into_iter()
+        .chain(sys_events("reader_query_failed"))
+        .filter(|l| l["service_id"] == service.as_str())
+        .filter(|l| l["event"] == "reader_tenant_upgrade_pending" || l.to_string().contains("hunter2"))
+        .collect();
+    assert!(leaked.is_empty(), "{leaked:?}");
 }

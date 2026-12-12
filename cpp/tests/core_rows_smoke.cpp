@@ -360,6 +360,23 @@ void catalog_refusals() {
     std::cout << "catalog refusals: PASS\n";
 }
 
+// declared_unused and high_volume reach fasten-core and come back from it.
+void meta_flags_round_trip() {
+    setup();
+    fasten::Meta m = meta("flag");
+    m.declared_unused = true;
+    m.high_volume = true;
+    fasten::register_codes("flag", {{"FLAG_UNUSED", m}, {"FLAG_USED", meta("flag")}});
+    char* out = nullptr;
+    fasten_meta_of("FLAG_UNUSED", &out, nullptr);
+    const std::string json = fasten::detail_::take_core_str_(out);
+    assert(json.find("\"declared_unused\":true") != std::string::npos);
+    const auto reg = fasten::registry();
+    assert(reg.at("FLAG_UNUSED").declared_unused && reg.at("FLAG_UNUSED").high_volume);
+    assert(!reg.at("FLAG_USED").declared_unused);
+    std::cout << "meta flags round trip: PASS\n";
+}
+
 }  // namespace
 
 int main() {
@@ -376,6 +393,7 @@ int main() {
     detail_depth_limit();
     ids_come_from_core();
     catalog_refusals();
+    meta_flags_round_trip();
     fasten_registry_clear();
     std::cout << "\nALL CORE ROWS TESTS PASSED\n";
     return 0;

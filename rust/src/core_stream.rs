@@ -59,7 +59,10 @@ impl<S: CoreStore + 'static, R: Runner> Drop for CoreStream<S, R> {
 }
 
 fn err(e: fasten_core::Error) -> Error {
-    Error::StreamStore(e.to_string())
+    match e {
+        fasten_core::Error::TenantUpgradePending(table) => Error::TenantUpgradePending(table),
+        e => Error::StreamStore(e.to_string()),
+    }
 }
 
 impl<S: CoreStore + 'static, R: Runner> CoreStream<S, R> {
@@ -133,6 +136,9 @@ macro_rules! core_stream_store {
             }
             fn degraded(&self) -> bool {
                 self.inner.write_failures() > 0
+            }
+            fn counts_by_tenant(&self) -> bool {
+                true
             }
         }
     };

@@ -6,16 +6,16 @@
 import { SAFE_STREAM_TABLE } from "../streams.js";
 import { CoreStreamStore } from "./core.js";
 
-export { CoreError } from "./core.js";
+export { CoreError, TenantUpgradePendingError } from "./core.js";
 
 export class PostgresStreamStore extends CoreStreamStore {
 	/**
 	 * @param {string} dsn  A connection URL or key=value string.
-	 * @param {{ table: string, poolSize?: number }} opts table name, optionally
-	 *   schema-qualified. Required, so api rows cannot land in the syslog
-	 *   table.
+	 * @param {{ table: string, stream: "api" | "sys", poolSize?: number }} opts
+	 *   table name, optionally schema-qualified. Required, so api rows cannot
+	 *   land in the syslog table. stream decides the table's columns.
 	 */
-	constructor(dsn, { table, poolSize } = /** @type {any} */ ({})) {
+	constructor(dsn, { table, stream, poolSize } = /** @type {any} */ ({})) {
 		if (typeof dsn !== "string") {
 			throw new TypeError(
 				"fasten PostgresStreamStore: pass a connection string; a pg Pool is not taken",
@@ -35,6 +35,7 @@ export class PostgresStreamStore extends CoreStreamStore {
 			"postgres",
 			dsn,
 			table,
+			stream,
 			poolSize === undefined ? null : { pool_size: poolSize },
 		);
 		this._table = table;

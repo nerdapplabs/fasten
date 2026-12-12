@@ -6,7 +6,7 @@ from fasten.store.stream import StreamStore
 
 
 def test_purge_removes_rows_older_than_cutoff():
-    store = StreamStore(":memory:", table="ret")
+    store = StreamStore(":memory:", table="ret", stream="sys")
     store.insert({"request_id": "old", "timestamp": "2026-01-01T00:00:00Z", "event": "a"})
     store.insert({"request_id": "new", "timestamp": "2026-08-01T00:00:00Z", "event": "b"})
     store.insert({"request_id": "nots", "timestamp": None, "event": "c"})  # no timestamp
@@ -19,14 +19,14 @@ def test_purge_removes_rows_older_than_cutoff():
 
 
 def test_purge_none_when_all_newer():
-    store = StreamStore(":memory:", table="ret2")
+    store = StreamStore(":memory:", table="ret2", stream="sys")
     store.insert({"request_id": "x", "timestamp": "2026-08-10T00:00:00Z"})
     assert store.purge(before="2026-01-01T00:00:00Z") == 0
     assert len(store.query()) == 1
 
 
 def test_purge_keeps_null_timestamp_row():
-    store = StreamStore(":memory:", table="ret3")
+    store = StreamStore(":memory:", table="ret3", stream="sys")
     store.insert({"request_id": "nots", "event": "c"})  # timestamp key absent
     assert store.purge(before="2099-01-01T00:00:00Z") == 0  # unknown age, kept
     assert len(store.query()) == 1
@@ -37,7 +37,7 @@ def test_retention_prunes_persisted_reads_end_to_end():
     import fasten
     from fasten.store.sqlite import SQLiteStore
 
-    syslog_store = StreamStore(":memory:", table="syslog")
+    syslog_store = StreamStore(":memory:", table="syslog", stream="sys")
     fasten.init(
         service_id="svc", node_id="node",
         audit_store=SQLiteStore(":memory:"),

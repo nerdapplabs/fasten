@@ -41,6 +41,7 @@ from .emitter import (
 from .engine import AuditStoreError, Engine, FastenConfig
 from .query import Chips, RuleTranslator, Translator
 from .query import translate as translate_query
+from .store.core import upgrade_tenant_column
 from .store.repo import AuditChainError, AuditRepository, IngestResult
 
 __all__ = [
@@ -67,6 +68,8 @@ __all__ = [
     "replication",
     # multi-tenant / isolated engine
     "Engine",
+    # api and sys tables created before tenant_id
+    "upgrade_tenant_column",
     # config dataclass
     "FastenConfig",
     # hash chain verification

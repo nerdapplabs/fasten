@@ -17,7 +17,7 @@ def _audit():
 
 
 def _stream(table: str = "s"):
-    return StreamStore(":memory:", table=table)
+    return StreamStore(":memory:", table=table, stream="sys")
 
 
 # Matching configurations

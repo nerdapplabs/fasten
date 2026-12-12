@@ -142,9 +142,14 @@ func fileSQLiteStore(t testing.TB, path, table string, opts ...StoreOption) *SQL
 }
 
 // fileStreamStore opens the stream store at path, closed at cleanup.
+// The stream is api for a table named for it, else sys.
 func fileStreamStore(t testing.TB, path, table string, opts ...StoreOption) *StreamStore {
 	t.Helper()
-	s, err := NewStreamStore(path, table, opts...)
+	stream := StreamSys
+	if strings.Contains(table, "api") {
+		stream = StreamAPI
+	}
+	s, err := NewStreamStore(path, table, stream, opts...)
 	if err != nil {
 		t.Fatalf("NewStreamStore(%s): %v", table, err)
 	}

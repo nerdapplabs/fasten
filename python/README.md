@@ -176,6 +176,22 @@ one synchronous INSERT and commit per pushed row. With WAL and
 `synchronous=NORMAL` there is no fsync per commit, but it is still a disk
 write per row.
 
+A table created before `tenant_id` gains the column, empty, when a store
+opens it for writing. Until the table is upgraded, a tenant-scoped query
+or count of it raises `fasten.store.TenantUpgradePendingError` rather
+than miss older rows. Once every writer of the table runs a fasten that writes
+`tenant_id`, run
+`fasten upgrade-tenant-column --stream api` (and `--stream sys`), which
+reads `FASTEN_API_DSN` or `FASTEN_SYSLOG_DSN` unless `--dsn` names one and
+takes the table from its `?table=` (else `api_log` or `syslog`), or call
+`fasten.upgrade_tenant_column(dsn, table, stream)`. On a connection of its
+own it fills the column from each row's payload and builds its index, and
+stores already open serve tenant reads once it is done. Running it again
+is safe. On PostgreSQL a run that adds the column or builds or
+rebuilds the index needs the table's owner; once both exist, SELECT
+and UPDATE suffice. It needs a direct connection, not a pooler in
+transaction mode.
+
 ## Audit-store failure handling
 
 `fasten.emit()` defaults to **queue mode**: rows go onto a bounded in-memory

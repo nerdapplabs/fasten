@@ -21,7 +21,7 @@ func TestStoreClose_TwiceIsHarmless(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := NewStreamStore(filepath.Join(dir, "s.db"), "api_log")
+	s, err := NewStreamStore(filepath.Join(dir, "s.db"), "api_log", StreamAPI)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +65,7 @@ func TestStoreClose_CallAfterCloseFails(t *testing.T) {
 		t.Fatalf("audit ChainTips after Close: %v", err)
 	}
 
-	s, err := NewStreamStore(filepath.Join(dir, "s.db"), "api_log")
+	s, err := NewStreamStore(filepath.Join(dir, "s.db"), "api_log", StreamAPI)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +91,7 @@ func TestStoreClose_RacingCalls(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s, err := NewStreamStore(filepath.Join(dir, "s.db"), "api_log")
+		s, err := NewStreamStore(filepath.Join(dir, "s.db"), "api_log", StreamAPI)
 		if err != nil {
 			t.Fatal(err)
 		}

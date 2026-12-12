@@ -234,6 +234,8 @@ export interface StreamFilter {
 	method?: string | null;
 	path?: string | null;
 	status?: number | string | null;
+	/** The row's tenant_id; a stream store matches it on its own column. */
+	tenantId?: string | null;
 	since?: string | null;
 	until?: string | null;
 }
@@ -311,6 +313,28 @@ export type SentinelKind = "boot" | "sched" | "bg" | "lib" | "orphan";
 /** A sentinel request_id such as "bg-svc-ab12cd34ef56". */
 export function mintSentinel(kind: SentinelKind, serviceId?: string): string;
 export function isSentinel(requestId: unknown): boolean;
+
+/**
+ * Upgrade a table of `stream` created before tenant_id: add the column if
+ * the table lacks it, fill it from each row's payload in batches that each
+ * commit, until a pass fills nothing, then build its index. `dsn` takes the
+ * forms of FASTEN_API_DSN; `table` names the table, or when absent the
+ * DSN's ?table= does, else api_log or syslog. It runs on a connection of
+ * its own, never a store's; a missing table or SQLite file rejects and
+ * nothing is created. Until it has built the index, a store rejects a
+ * tenant-scoped query or count of the table. Upgrade every writer of the
+ * table first. Resolves with the rows filled, the rows skipped (left
+ * without a tenant) and whether it built the index. Running it again is
+ * safe. On PostgreSQL a run that adds the column or builds or
+ * rebuilds the index needs the table's owner; once both exist, SELECT
+ * and UPDATE suffice. It needs a direct connection, not a pooler in
+ * transaction mode.
+ */
+export function upgradeTenantColumn(opts: {
+	dsn: string;
+	table?: string;
+	stream: "api" | "sys";
+}): Promise<{ filled: number; skipped: number; indexBuilt: boolean }>;
 
 export class Engine {
 	init(opts?: InitOptions): void;

@@ -3,6 +3,7 @@ package fasten
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -297,9 +298,10 @@ func (e *Engine) resolveTenant(w http.ResponseWriter, r *http.Request) (string, 
 	return t, true
 }
 
-// scopeStreamRows post-filters sys/api rows by tenant. See the Python
-// _scope_stream_rows for the reasoning (tenant_id is a payload key,
-// not a lifted index column). scope="" is single-tenant mode.
+// scopeSyslogRows keeps the sys rows of tenant scope. A search has no
+// tenant filter, so its rows are scoped here; a query filters on the
+// tenant_id column and this only guards a StreamRepository that ignores
+// the key. scope="" is single-tenant mode.
 func scopeSyslogRows(rows []SyslogRow, scope string) []SyslogRow {
 	if scope == "" {
 		if rows == nil {
@@ -462,6 +464,7 @@ func (e *Engine) handleSys(w http.ResponseWriter, r *http.Request) {
 		RequestID: q.Get("request_id"),
 		ServiceID: q.Get("service_id"),
 		Event:     q.Get("event"),
+		TenantID:  tenant,
 		Since:     since,
 		Until:     until,
 	})
@@ -639,12 +642,15 @@ func (e *Engine) handleSearch(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			// Tenant scope pushed into the store (SQL WHERE tenant_id=?)
-			// when resolveTenant returned a scope; "" is single-tenant.
+			// when resolveTenant returned a scope, and applied to its rows
+			// too, for a store of the app's own that ignores it; "" is
+			// single-tenant.
 			rows, err := searcher.Search(r.Context(), qtext, since, until, tenant, limit)
 			if err != nil {
 				e.serverError(w, r, err)
 				return
 			}
+			rows = scopeAuditRows(rows, tenant)
 			counts["audit"] = len(rows)
 			for _, row := range rows {
 				ts := ""
@@ -703,6 +709,7 @@ func (e *Engine) handleAPI(w http.ResponseWriter, r *http.Request) {
 		Path:      q.Get("path"),
 		RequestID: q.Get("request_id"),
 		Status:    q.Get("status"),
+		TenantID:  tenant,
 		Since:     since,
 		Until:     until,
 	})
@@ -721,6 +728,71 @@ func (e *Engine) handleAPI(w http.ResponseWriter, r *http.Request) {
 // null.
 type filterCounter interface {
 	CountFiltered(ctx context.Context, f Filter) (int, error)
+}
+
+// fastenAudit reports whether r is one of fasten's own audit stores, whose
+// counts honour TenantID. A repository of the app's own may not.
+func fastenAudit(r AuditRepository) bool {
+	switch r.(type) {
+	case *SQLiteStore, *PostgresStore:
+		return true
+	}
+	return false
+}
+
+// scopedAuditTotal is how many rows match f, or nil when that is unknown: the
+// store cannot count, or under a tenant scope it is not one of fasten's
+// own, so its count may span every tenant.
+func scopedAuditTotal(ctx context.Context, store AuditRepository, f Filter, scope string) *int {
+	counter, ok := store.(filterCounter)
+	if !ok || (scope != "" && !fastenAudit(store)) {
+		return nil
+	}
+	n, err := counter.CountFiltered(ctx, f)
+	if err != nil {
+		return nil
+	}
+	return &n
+}
+
+// scopeAuditRows keeps the rows of tenant scope, for an audit store of the
+// app's own that ignores the tenant filter. scope="" is single-tenant mode.
+func scopeAuditRows(rows []Row, scope string) []Row {
+	if scope == "" {
+		return rows
+	}
+	out := make([]Row, 0, len(rows))
+	for _, r := range rows {
+		if r.TenantID != nil && *r.TenantID == scope {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// fastenStream reports whether r is one of fasten's own stream stores,
+// whose counts honour tenant_id. A repository of the app's own may not.
+func fastenStream(r StreamRepository) bool {
+	switch r.(type) {
+	case *StreamStore, *PostgresStreamStore:
+		return true
+	}
+	return false
+}
+
+// scopedTotal is how many rows matching q the caller may see, or nil when
+// that is unknown: under a tenant scope only the ring and fasten's own
+// stores are trusted to count by tenant, so another repository's count,
+// which may span every tenant, is never shown.
+func scopedTotal(count func(StreamQuery) (int, error), store StreamRepository, q StreamQuery, kept int) (*int, error) {
+	if q.TenantID != "" && store != nil && !fastenStream(store) {
+		return nil, nil
+	}
+	n, err := count(q)
+	if q.TenantID != "" {
+		n = max(n, kept)
+	}
+	return &n, err
 }
 
 // handleCorrelate returns the audit, api and sys rows for one request_id,
@@ -754,62 +826,51 @@ func (e *Engine) handleCorrelate(w http.ResponseWriter, r *http.Request) {
 			e.serverError(w, r, err)
 			return
 		}
-		for _, row := range rows {
+		for _, row := range scopeAuditRows(rows, tenant) {
 			audit = append(audit, rowToMap(row))
 		}
-		if counter, ok := store.(filterCounter); ok {
-			if n, err := counter.CountFiltered(r.Context(), Filter{RequestID: rid, TenantID: tenant}); err == nil {
-				auditTotal = &n
-			}
-		}
+		auditTotal = scopedAuditTotal(r.Context(), store, Filter{RequestID: rid, TenantID: tenant}, tenant)
 	}
 
 	api := []APIRow{}
 	sys := []SyslogRow{}
-	apiTotal, sysTotal := 0, 0
-	if e.xport.Load() != nil {
-		a, err := e.xport.Load().QueryAPI(limit, StreamQuery{RequestID: rid})
+	zero := 0
+	apiTotal, sysTotal := &zero, &zero
+	if x := e.xport.Load(); x != nil {
+		scoped := StreamQuery{RequestID: rid, TenantID: tenant}
+		a, err := x.QueryAPI(limit, scoped)
 		if err != nil {
 			e.serverError(w, r, err)
 			return
 		}
 		api = scopeAPIRows(a, tenant)
-		s, err := e.xport.Load().QuerySyslog(limit, StreamQuery{RequestID: rid})
+		s, err := x.QuerySyslog(limit, scoped)
 		if err != nil {
 			e.serverError(w, r, err)
 			return
 		}
 		sys = scopeSyslogRows(s, tenant)
-		// Stream count APIs don't take tenant_id; when a scope is active
-		// use the post-filter len to keep totals consistent with what
-		// the caller can actually see.
-		if tenant != "" {
-			apiTotal = len(api)
-			sysTotal = len(sys)
-		} else {
-			if apiTotal, err = e.xport.Load().CountAPI(StreamQuery{RequestID: rid}); err != nil {
-				e.serverError(w, r, err)
-				return
-			}
-			if sysTotal, err = e.xport.Load().CountSyslog(StreamQuery{RequestID: rid}); err != nil {
-				e.serverError(w, r, err)
-				return
-			}
+		if apiTotal, err = scopedTotal(x.CountAPI, x.APIStore, scoped, len(api)); err != nil {
+			e.serverError(w, r, err)
+			return
+		}
+		if sysTotal, err = scopedTotal(x.CountSyslog, x.SyslogStore, scoped, len(sys)); err != nil {
+			e.serverError(w, r, err)
+			return
 		}
 	}
 
-	// truncated is counts < totals per stream. If the audit total is unknown
-	// (null), so is audit's truncated.
-	var auditTruncated any
-	if auditTotal != nil {
-		auditTruncated = len(audit) < *auditTotal
-	}
-	// map[string]any so audit can be null.
-	totals := map[string]any{"api": apiTotal, "sys": sysTotal}
-	if auditTotal != nil {
-		totals["audit"] = *auditTotal
-	} else {
-		totals["audit"] = nil
+	// truncated is counts < totals per stream; a total that is unknown
+	// (null) makes its truncated null too.
+	totals, truncated := map[string]any{}, map[string]any{}
+	for k, v := range map[string]struct {
+		count int
+		total *int
+	}{"audit": {len(audit), auditTotal}, "api": {len(api), apiTotal}, "sys": {len(sys), sysTotal}} {
+		totals[k], truncated[k] = nil, nil
+		if v.total != nil {
+			totals[k], truncated[k] = *v.total, v.count < *v.total
+		}
 	}
 	writeJSON(w, map[string]any{
 		"request_id": rid,
@@ -818,11 +879,7 @@ func (e *Engine) handleCorrelate(w http.ResponseWriter, r *http.Request) {
 		"sys":        sys,
 		"counts":     map[string]int{"audit": len(audit), "api": len(api), "sys": len(sys)},
 		"totals":     totals,
-		"truncated": map[string]any{
-			"audit": auditTruncated,
-			"api":   len(api) < apiTotal,
-			"sys":   len(sys) < sysTotal,
-		},
+		"truncated":  truncated,
 		"completeness": map[string]string{
 			"audit": e.streamSource("audit"),
 			"api":   e.streamSource("api"),
@@ -901,26 +958,23 @@ func (e *Engine) handleAudit(w http.ResponseWriter, r *http.Request) {
 		e.serverError(w, r, err)
 		return
 	}
-	out := make([]map[string]any, 0, len(rows))
-	for _, row := range rows {
-		out = append(out, rowToMap(row))
-	}
 	// Both offset paging (total, limit, offset) and cursor paging
 	// (next_after, the smallest seq on this page, passed back as ?after=)
 	// are reported. total is null when it can't be counted, meaning "may
-	// have more"; len(rows) would be capped at limit.
-	var total *int
-	if counter, ok := store.(filterCounter); ok {
-		// CountFiltered ignores Limit, Offset and AfterSeq.
-		if n, cerr := counter.CountFiltered(r.Context(), f); cerr == nil {
-			total = &n
-		}
-	}
+	// have more"; len(rows) would be capped at limit. next_after comes from
+	// the store's page before the scope filter: a page of only other
+	// tenants' rows is empty but not the end.
 	var nextAfter *int64
 	if len(rows) > 0 {
 		v := rows[len(rows)-1].MonotonicSeq
 		nextAfter = &v
 	}
+	rows = scopeAuditRows(rows, tenant)
+	out := make([]map[string]any, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, rowToMap(row))
+	}
+	total := scopedAuditTotal(r.Context(), store, f, tenant)
 	writeJSON(w, map[string]any{
 		"rows":         out,
 		"total":        total,
@@ -1029,14 +1083,16 @@ func (e *Engine) handleAuditDoctor(w http.ResponseWriter, r *http.Request) {
 			}()
 			// tenant is "" without isolation, which CountFiltered reads as
 			// no filter.
-			// A store with only an unscoped Count still probes the store, but
-			// a scoped caller doesn't get its number.
+			// A store with only an unscoped Count, or a CountFiltered of the
+			// app's own, still probes the store, but a scoped caller doesn't
+			// get its number.
 			var count func() (int, error)
 			showRows := true
 			if c, ok := store.(interface {
 				CountFiltered(context.Context, Filter) (int, error)
 			}); ok {
 				count = func() (int, error) { return c.CountFiltered(r.Context(), Filter{TenantID: tenant}) }
+				showRows = tenant == "" || fastenAudit(store)
 			} else if c, ok := store.(interface {
 				Count(context.Context) (int, error)
 			}); ok {
@@ -1157,8 +1213,20 @@ func (e *Engine) handleAuditDoctor(w http.ResponseWriter, r *http.Request) {
 // serverError logs the error type as a sys line and answers 500 with a fixed
 // body. Type-only like the other store-error sys lines: driver errors can quote
 // SQL, row values and the database host and user, and sys is readable from
-// /sys.
+// /sys. A fasten stream store's refusal of a tenant-scoped read before its
+// table's tenant upgrade (TenantUpgradePendingError) is a 503 whose body and
+// sys line carry its fixed message, which names only the table.
 func (e *Engine) serverError(w http.ResponseWriter, r *http.Request, err error) {
+	if pending := (*TenantUpgradePendingError)(nil); errors.As(err, &pending) {
+		msg := pending.Error()
+		e.drainerSysLog("error", "reader_tenant_upgrade_pending", map[string]any{
+			"request_id": RequestIDFromContext(r.Context()),
+			"path":       r.URL.Path,
+			"error":      msg,
+		})
+		http.Error(w, msg, http.StatusServiceUnavailable)
+		return
+	}
 	e.drainerSysLog("error", "reader_query_failed", map[string]any{
 		"request_id": RequestIDFromContext(r.Context()),
 		"path":       r.URL.Path,
