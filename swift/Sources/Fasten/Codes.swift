@@ -44,7 +44,7 @@ public enum Method: String, Codable, Sendable {
 /// declares a class other than short.
 public struct Meta: Sendable {
     // ── FASTEN GENERATED: Meta ─ source: spec/row-schema.json ─ run: python spec/codegen.py ──
-    /// The code's key. register fills it from the catalog key and refuses a
+    /// The code's key. Registering fills it from the catalog key and refuses a
     /// value that differs from it.
     public let id: Code
     /// Adopter-defined domain the code belongs to.
@@ -59,19 +59,21 @@ public struct Meta: Sendable {
     public let description: String
     /// The component that emits the code.
     public let emitter: String
-    /// How long rows of this code are kept. register makes a pii_in_detail code
-    /// short.
+    /// How long rows of this code are kept. Registering makes it short for a
+    /// code whose detail holds personal data.
     public let retentionClass: RetentionClass
-    /// The catalog's high_volume flag, held with the code.
+    /// Declared in the catalog; fasten keeps it with the code and does not act
+    /// on it.
     public let highVolume: Bool
-    /// The detail holds personal data: emit keeps only detail_passthrough_keys,
-    /// register makes the code short retention, and the row carries
-    /// pii_in_detail so retention redacts its detail.
+    /// The detail holds personal data: emit keeps only the passthrough keys,
+    /// registering makes the retention short, and the row is marked so
+    /// retention redacts its detail.
     public let piiInDetail: Bool
-    /// The catalog's declared_unused flag, held with the code.
+    /// Declared in the catalog; fasten keeps it with the code and does not act
+    /// on it.
     public let declaredUnused: Bool
-    /// With pii_in_detail, the detail keys emit keeps. Their values still pass
-    /// through the redactor.
+    /// For a code whose detail holds personal data, the detail keys emit keeps.
+    /// Their values still pass through the redactor.
     public let detailPassthroughKeys: [String]
     // ── END FASTEN GENERATED: Meta ──────────────────────────────────────────────────
 

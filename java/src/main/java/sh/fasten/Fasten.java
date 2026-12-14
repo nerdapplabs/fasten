@@ -97,8 +97,8 @@ public final class Fasten {
     // by the adopter ("user", "billing", ...), not an enum.
 
     /**
-     * Audit row. Covers most of spec/row-schema.json; wire_version, shape,
-     * prev_hash and hash are not modelled yet.
+     * Audit row, with the fields of spec/row-schema.json except the wire-only
+     * shape; the components are generated from the spec.
      */
     public record Row(
             // ── FASTEN GENERATED: Row ─ source: spec/row-schema.json ─ run: python spec/codegen.py ──
@@ -126,8 +126,7 @@ public final class Fasten {
             // The node that emitted the row; each node keeps a chain of its
             // own.
             String sourceNodeId,
-            // The tenant the row belongs to. Always present on the wire; null
-            // when unset.
+            // The tenant the row belongs to; null when unset.
             Optional<String> tenantId,
             // Who acted: a user, service or agent id.
             String actor,
@@ -147,8 +146,8 @@ public final class Fasten {
             // gets <kind>-<service_id>-<12 hex>, and a caller can set any id in
             // code, so the schema sets no pattern.
             String requestId,
-            // Arbitrary key-value pairs; secret keys are redacted. null once
-            // retention has redacted the row (spec §7.1).
+            // Arbitrary key-value pairs; secret keys are redacted. On the wire,
+            // null once retention has redacted the row (spec §7.1).
             Map<String, Object> detail,
             // True when the row's code is registered with pii_in_detail, so
             // retention redacts its detail.
@@ -181,7 +180,7 @@ public final class Fasten {
     /** Per-code metadata. */
     public record Meta(
             // ── FASTEN GENERATED: Meta ─ source: spec/row-schema.json ─ run: python spec/codegen.py ──
-            // The code's key. register fills it from the catalog key and
+            // The code's key. Registering fills it from the catalog key and
             // refuses a value that differs from it.
             String id,
             // Adopter-defined domain the code belongs to.
@@ -196,20 +195,21 @@ public final class Fasten {
             String description,
             // The component that emits the code.
             String emitter,
-            // How long rows of this code are kept. register makes a
-            // pii_in_detail code short.
+            // How long rows of this code are kept. Registering makes it short
+            // for a code whose detail holds personal data.
             RetentionClass retentionClass,
-            // The catalog's high_volume flag, held with the code.
+            // Declared in the catalog; fasten keeps it with the code and does
+            // not act on it.
             boolean highVolume,
-            // The detail holds personal data: emit keeps only
-            // detail_passthrough_keys, register makes the code short retention,
-            // and the row carries pii_in_detail so retention redacts its
-            // detail.
+            // The detail holds personal data: emit keeps only the passthrough
+            // keys, registering makes the retention short, and the row is
+            // marked so retention redacts its detail.
             boolean piiInDetail,
-            // The catalog's declared_unused flag, held with the code.
+            // Declared in the catalog; fasten keeps it with the code and does
+            // not act on it.
             boolean declaredUnused,
-            // With pii_in_detail, the detail keys emit keeps. Their values
-            // still pass through the redactor.
+            // For a code whose detail holds personal data, the detail keys emit
+            // keeps. Their values still pass through the redactor.
             List<String> detailPassthroughKeys
             // ── END FASTEN GENERATED: Meta ──────────────────────────────────────────────────
     ) {}
