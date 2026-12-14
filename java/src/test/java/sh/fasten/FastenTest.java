@@ -88,6 +88,7 @@ class FastenTest {
     void rowRecordHasSpecCompatibleFields() {
         // Constructing a Row makes the compiler check the field list.
         Fasten.Row r = new Fasten.Row(
+            "1",                    // wireVersion
             "evt-00000000000000000000",
             "evt-00000000000000000000",
             1L,
@@ -103,7 +104,11 @@ class FastenTest {
             "abc123def456",
             Map.of(),
             false,                  // piiInDetail
-            Optional.empty()        // shippedAt
+            Optional.empty(),       // shippedAt
+            "", "",                 // prevHash, hash
+            Optional.empty(),       // canonicalFormId
+            Optional.empty(),       // detailSalt
+            Optional.empty()        // detailCommitment
         );
         assertTrue(r.originId().equals(r.id()));
         assertTrue(r.tenantId().isEmpty());

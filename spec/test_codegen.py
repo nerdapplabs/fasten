@@ -347,8 +347,6 @@ LOGIC_ALLOWLIST = [
      "is_core_marker_/field_json_value_: Fields hold strings, so core's marker is typed back"),
     ("cpp/include/fasten.hpp", "_redact_failed", 2,
      "is_core_marker_/field_json_value_: Fields hold strings, so core's marker is typed back"),
-    ("python/fasten/codes.py", "retention_class: RetentionClass = RetentionClass.MEDIUM", 1,
-     "public Meta dataclass default; core applies the catalog rules on register"),
     ("swift/Sources/Fasten/Codes.swift", "retentionClass: RetentionClass = .medium", 1,
      "public Meta init default; core applies the catalog rules on register"),
     ("cpp/include/fasten.hpp", "retention_class = Retention::Long", 1,
@@ -550,7 +548,11 @@ class StoreSchema(unittest.TestCase):
 class RowAndMeta(unittest.TestCase):
     GENERATORS = [codegen.gen_go_row, codegen.gen_go_meta, codegen.gen_go_core_meta,
                   codegen.gen_rust_row, codegen.gen_rust_meta,
-                  codegen.gen_cpp_row, codegen.gen_cpp_meta]
+                  codegen.gen_cpp_row, codegen.gen_cpp_meta,
+                  codegen.gen_python_row, codegen.gen_python_meta,
+                  codegen.gen_ts_row, codegen.gen_ts_meta,
+                  codegen.gen_swift_row, codegen.gen_swift_coding_keys,
+                  codegen.gen_swift_meta, codegen.gen_java_row, codegen.gen_java_meta]
 
     def setUp(self) -> None:
         self.spec = codegen.load_spec()
@@ -593,6 +595,31 @@ class RowAndMeta(unittest.TestCase):
         self.assertIn('std::string severity = "info";', row)
         self.assertIn("bool pii_in_detail = false;", row)
         self.assertIn("std::string tenant_id;", row)
+
+    def test_python_lists_fields_without_a_default_first(self) -> None:
+        fields = [ln.split(":")[0].strip() for ln in codegen.gen_python_row(self.spec).splitlines()
+                  if not ln.strip().startswith("#")]
+        required = [n for n in fields if codegen.PY_ROW[n][1] is None]
+        self.assertEqual(fields[:len(required)], required)
+        self.assertEqual(required[0], "id")
+        self.assertEqual(fields[len(required)], "wire_version")
+
+    def test_swift_coding_keys_name_every_row_field(self) -> None:
+        keys = codegen.gen_swift_coding_keys(self.spec)
+        self.assertIn('case originID = "origin_id"', keys)
+        self.assertIn("        case hash", keys.splitlines())
+        self.assertEqual(len(keys.splitlines()), len(codegen.row_fields(self.spec)))
+
+    def test_swift_enums_follow_the_spec(self) -> None:
+        enums = codegen.gen_swift_enums(self.spec)
+        self.assertIn("case critical", enums)
+        self.assertIn('case agentTool = "agent_tool"', enums)
+        self.assertIn('case short_ = "short"', enums)
+        self.assertNotIn("case system", enums)
+
+    def test_java_components_end_without_a_comma(self) -> None:
+        last = codegen.gen_java_row(self.spec).splitlines()[-1]
+        self.assertEqual(last.strip(), "Optional<String> detailCommitment")
 
     def test_named_blocks_do_not_find_each_other(self) -> None:
         enums, row, meta = (codegen.Adapter("x", pathlib.Path("f"), "//", str, block=b)
