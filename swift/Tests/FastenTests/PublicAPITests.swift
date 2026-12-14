@@ -92,4 +92,27 @@ final class PublicAPITests: FastenTestCase {
         XCTAssertEqual(row.canonicalFormID, "2")
         XCTAssertEqual(lines.named("audit_chain_unavailable").count, 0)
     }
+
+    // The enum values generated from spec/row-schema.json reach the line as
+    // the spec spells them, and fasten-core accepts the row.
+    func testGeneratedEnumValuesReachTheRow() throws {
+        Fasten.register("agent", codes: [
+            "AGENT_TOOL_CALLED": Meta(id: "AGENT_TOOL_CALLED", domain: "agent", category: "tool",
+                                      action: "call", severity: .critical, description: "Test",
+                                      emitter: "test"),
+        ])
+        let store = SealingStore()
+        let lines = Lines()
+        try Fasten.configure(serviceID: "svc", nodeID: "node", store: store, strategy: .raise,
+                             output: { lines.add($0) })
+        try Fasten.emit("AGENT_TOOL_CALLED", target: "a", actor: "x",
+                        actorKind: .agent, method: .agentTool)
+        XCTAssertTrue(Fasten.flush(timeout: 5))
+
+        let row = try XCTUnwrap(store.last)
+        XCTAssertEqual(row.severity, "critical")
+        XCTAssertEqual(row.actorKind, "agent")
+        XCTAssertEqual(row.method, "agent_tool")
+        XCTAssertEqual(lines.named("audit_drain_dead_letter").count, 0)
+    }
 }

@@ -8,7 +8,7 @@ Usage:
     python spec/codegen.py --write   update adapter files in place
     python spec/codegen.py --check   exit 1 if any adapter is out of date
 
-Covers the Python, Go, JS, Rust, C++ and Java SDKs.
+Covers the Python, Go, JS, Rust, C++, Swift and Java SDKs.
 
 The fields of every SDK's row and Meta types (Python, Go, JS's TypeScript
 declarations, Rust, C++, Swift and Java), and Go's coreMeta and Swift's

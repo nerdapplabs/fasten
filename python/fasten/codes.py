@@ -82,22 +82,24 @@ class Meta:
     description: str
     # The component that emits the code.
     emitter: str
-    # The code's key. register fills it from the catalog key and refuses a value
-    # that differs from it.
+    # The code's key. Registering fills it from the catalog key and refuses a
+    # value that differs from it.
     id: str = ""
-    # How long rows of this code are kept. register makes a pii_in_detail code
-    # short.
+    # How long rows of this code are kept. Registering makes it short for a code
+    # whose detail holds personal data.
     retention_class: RetentionClass = RetentionClass.MEDIUM
-    # The catalog's high_volume flag, held with the code.
+    # Declared in the catalog; fasten keeps it with the code and does not act on
+    # it.
     high_volume: bool = False
-    # The detail holds personal data: emit keeps only detail_passthrough_keys,
-    # register makes the code short retention, and the row carries pii_in_detail
-    # so retention redacts its detail.
+    # The detail holds personal data: emit keeps only the passthrough keys,
+    # registering makes the retention short, and the row is marked so retention
+    # redacts its detail.
     pii_in_detail: bool = False
-    # The catalog's declared_unused flag, held with the code.
+    # Declared in the catalog; fasten keeps it with the code and does not act on
+    # it.
     declared_unused: bool = False
-    # With pii_in_detail, the detail keys emit keeps. Their values still pass
-    # through the redactor.
+    # For a code whose detail holds personal data, the detail keys emit keeps.
+    # Their values still pass through the redactor.
     detail_passthrough_keys: tuple[str, ...] = ()
     # ── END FASTEN GENERATED: Meta ──────────────────────────────────────────────────
 
