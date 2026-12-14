@@ -29,7 +29,8 @@
  *   t.detach();
  * Routes mounted with no_auth() write a reader_no_auth_exposed warning to
  * the sys stream and stderr the first time they serve a request on a
- * non-loopback address (the connection's local address).
+ * non-loopback address (the connection's local address). start() binds
+ * every address, so start() with no_auth() writes it when it starts.
  *
  * Tenant isolation on a shared multi-tenant store: return the caller's
  * tenant from your auth ("" answers 401); rows are limited to that tenant:
@@ -126,18 +127,15 @@ inline AuthFn no_auth() {
     return detail_::NoAuth{};
 }
 
-// Mount /sys, /api, /audit, /audit/doctor, /correlate, /search and
-// /topology under `prefix` on an existing server.
-// `auth` decides each request; a request it refuses gets 401. It is
-// required: an empty function throws std::invalid_argument (see no_auth()).
-// With `tenant`, each request is scoped to the tenant it returns.
-// A throw from `auth`, `tenant` or a handler answers 500
-// {"error":"internal error"} and is logged as reader_query_failed.
-// Call this before server.start().
+namespace detail_ {
+
+// mount() with the warned flag of its caller: start() passes one already
+// set, after warning as it starts.
 inline void mount(HttpServer& server,
                   const std::string& prefix,
                   AuthFn auth,
-                  TenantFn tenant = {})
+                  TenantFn tenant,
+                  std::shared_ptr<std::atomic<bool>> warned)
 {
     if (!auth) {
         throw std::invalid_argument(
@@ -151,9 +149,6 @@ inline void mount(HttpServer& server,
     using Unscoped = fasten::reader::Response (*)(const fasten::reader::Params&);
     using Scoped   = fasten::reader::Response (*)(const fasten::reader::Params&,
                                                   const std::string&);
-    // One warning for the routes of this mount, when they take no_auth().
-    std::shared_ptr<std::atomic<bool>> warned;
-    if (auth.target<detail_::NoAuth>()) warned = std::make_shared<std::atomic<bool>>(false);
     // A throw must not reach Simple-Web-Server, which sends no response
     // for it.
     auto handler = [auth, tenant, warned, &prefix](const std::string& name, Unscoped unscoped,
@@ -197,8 +192,35 @@ inline void mount(HttpServer& server,
                 &fasten::reader::handle_audit_doctor);
 }
 
+// One warning for the routes of a mount, when they take no_auth().
+inline std::shared_ptr<std::atomic<bool>> no_auth_flag(const AuthFn& auth) {
+    if (!auth.target<NoAuth>()) return nullptr;
+    return std::make_shared<std::atomic<bool>>(false);
+}
+
+} // namespace detail_
+
+// Mount /sys, /api, /audit, /audit/doctor, /correlate, /search and
+// /topology under `prefix` on an existing server.
+// `auth` decides each request; a request it refuses gets 401. It is
+// required: an empty function throws std::invalid_argument (see no_auth()).
+// With `tenant`, each request is scoped to the tenant it returns.
+// A throw from `auth`, `tenant` or a handler answers 500
+// {"error":"internal error"} and is logged as reader_query_failed.
+// Call this before server.start().
+inline void mount(HttpServer& server,
+                  const std::string& prefix,
+                  AuthFn auth,
+                  TenantFn tenant = {})
+{
+    auto warned = detail_::no_auth_flag(auth);
+    detail_::mount(server, prefix, std::move(auth), std::move(tenant), std::move(warned));
+}
+
 // Start a dedicated HTTP server on `port` in a new thread, with the
-// routes mount() adds. `auth` is required, as in mount().
+// routes mount() adds. `auth` is required, as in mount(). The server binds
+// every address, so with no_auth() the reader_no_auth_exposed warning goes
+// out here, naming [::]:port, and not again on a request.
 // Returns the thread; detach() it or join() it.
 inline std::thread start(unsigned short     port,
                           const std::string& prefix,
@@ -207,7 +229,9 @@ inline std::thread start(unsigned short     port,
 {
     auto srv = std::make_shared<HttpServer>();
     srv->config.port = port;
-    mount(*srv, prefix, std::move(auth), std::move(tenant));
+    auto warned = detail_::no_auth_flag(auth);
+    if (warned) detail_::warn_no_auth_exposed(*warned, "::", port);
+    detail_::mount(*srv, prefix, std::move(auth), std::move(tenant), std::move(warned));
     return std::thread([srv]() { srv->start(); });
 }
 
