@@ -6,6 +6,27 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed: Python, JS, Swift and Java Row and Meta fields are generated from the spec
+
+- `spec/codegen.py` generates the fields of Python's `AuditRow` and
+  `Meta`, the `Row` and `Meta` interfaces in `js/src/index.d.ts`, Swift's
+  `AuditRow` (with its `CodingKeys`) and `Meta`, and Java's `Row` and `Meta`
+  records, from `spec/row-schema.json`.
+- Python: `AuditRow` fields without a default come first, then the rest
+  in the spec's order. `wire_version` is now the first field with a
+  default, and `pii_in_detail` comes before `shipped_at`, so a call that
+  passes them by position changes; by keyword it does not. `to_dict()`
+  keys follow the same order.
+- Swift: `Severity`, `RetentionClass`, `ActorKind` and `Method` are
+  generated from the spec. `Severity` gains `critical`. `ActorKind` is
+  `user`, `service`, `schedule` and `agent`, and loses `system` and
+  `device`. `Method` gains `ui` and `agentTool` (`"agent_tool"`) and loses
+  `grpc`, `amqp` and `kafka`, none of which the spec allows on a row.
+  `AuditRow`'s memberwise order puts `piiInDetail` before `shippedAt`.
+- Java: `Row` gains `wireVersion` and the chain fields (`prevHash`,
+  `hash`, `canonicalFormId`, `detailSalt`, `detailCommitment`); `Meta`
+  gains `detailPassthroughKeys`.
+
 ### Changed: Go, Rust and C++ Row and Meta fields are generated from the spec
 
 - `spec/row-schema.json` declares `Meta` under `$defs`, and every row field
