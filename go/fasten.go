@@ -170,8 +170,9 @@ type Row struct {
 	// Which canonical form the hash was computed over (spec §1.4). Absent means
 	// "1".
 	CanonicalFormID string `json:"canonical_form_id,omitempty"`
-	// Form "2": the salt of detail_commitment. Stored, not hashed; empty once the
-	// row is redacted. null or absent on a row that is not sealed yet.
+	// Form "2": the salt of detail_commitment. Stored, not hashed. Empty, null and
+	// absent are the same: no salt, as on a row not sealed yet or once the row is
+	// redacted.
 	DetailSalt string `json:"detail_salt,omitempty"`
 	// Form "2": hex SHA-256 over detail_salt and the canonical JSON of detail. The
 	// row hash covers this in place of detail, so detail can be redacted without

@@ -579,6 +579,23 @@ class RowAndMeta(unittest.TestCase):
                 gen(spec)
             self.assertRegex(str(cm.exception), "detail_salt|high_volume")
 
+    def test_a_nullable_field_needs_a_type_that_holds_null(self) -> None:
+        # Go and Rust hold monotonic_seq as a plain integer; a spec that lets
+        # it be null must change their types or say why empty is null.
+        spec = codegen.load_spec()
+        spec["properties"]["monotonic_seq"]["type"] = ["integer", "null"]
+        for gen in (codegen.gen_go_row, codegen.gen_rust_row, codegen.gen_cpp_row):
+            with self.subTest(gen=gen.__name__), self.assertRaises(ValueError) as cm:
+                gen(spec)
+            self.assertIn("monotonic_seq", str(cm.exception))
+
+    def test_every_empty_is_null_entry_is_a_nullable_field(self) -> None:
+        nullable = {n for n, p in codegen.row_fields(self.spec)
+                    if isinstance(p.get("type"), list) and "null" in p["type"]}
+        for table in (codegen.GO_EMPTY_IS_NULL, codegen.RUST_EMPTY_IS_NULL,
+                      codegen.CPP_EMPTY_IS_NULL):
+            self.assertLessEqual(set(table), nullable)
+
     def test_go_core_meta_has_meta_fields_in_order(self) -> None:
         # Go converts between the two types, which needs the same order.
         meta = [ln.split()[0] for ln in codegen.gen_go_meta(self.spec).splitlines()

@@ -6,6 +6,20 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed: rows read and written the same way in every SDK
+
+- Swift writes `"tenant_id": null` on a row it encodes itself with no
+  tenant, as every other SDK does. It left the key out before, on a row it
+  sealed or copied.
+- Rust's `Row` reads a redacted row, whose `detail` is null, with an empty
+  detail, as Swift's `AuditRow` does. Deserializing one failed before.
+- `spec/row-schema.json`: `monotonic_seq` has `minimum: 0`, which Rust's
+  `u64` already holds it to, and `detail_salt` says empty, null and absent
+  are the same, as fasten-core reads them.
+- `spec/codegen.py` refuses a field the spec lets be null whose type in an
+  SDK cannot hold null, unless the table says why that SDK reads null as
+  empty.
+
 ### Changed: Go, Rust and C++ Row and Meta fields are generated from the spec
 
 - `spec/row-schema.json` declares `Meta` under `$defs`, and every row field

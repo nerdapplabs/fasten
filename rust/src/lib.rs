@@ -249,6 +249,7 @@ pub struct Row {
     pub request_id: String,
     /// Arbitrary key-value pairs; secret keys are redacted. null once retention
     /// has redacted the row (spec §7.1).
+    #[serde(deserialize_with = "detail_or_null")]
     pub detail: HashMap<String, serde_json::Value>,
     /// True when the row's code is registered with pii_in_detail, so retention
     /// redacts its detail.
@@ -271,8 +272,9 @@ pub struct Row {
     /// means "1".
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub canonical_form_id: String,
-    /// Form "2": the salt of detail_commitment. Stored, not hashed; empty once
-    /// the row is redacted. null or absent on a row that is not sealed yet.
+    /// Form "2": the salt of detail_commitment. Stored, not hashed. Empty, null
+    /// and absent are the same: no salt, as on a row not sealed yet or once the
+    /// row is redacted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail_salt: Option<String>,
     /// Form "2": hex SHA-256 over detail_salt and the canonical JSON of detail.
@@ -310,6 +312,12 @@ mod severity_wire {
             _ => return Err(D::Error::unknown_variant(&v, &["debug", "info", "warn", "error", "critical"])),
         })
     }
+}
+
+// A redacted row's detail is null on the wire (spec §7.1); a Row reads it as
+// empty, as Swift's AuditRow does.
+fn detail_or_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<HashMap<String, serde_json::Value>, D::Error> {
+    Ok(Option::<HashMap<String, serde_json::Value>>::deserialize(d)?.unwrap_or_default())
 }
 
 mod canonical_ts_serde {
@@ -2412,6 +2420,15 @@ mod tests {
         std::env::remove_var("FASTEN_SERVICE_ID");
         std::env::remove_var("FASTEN_NODE_ID");
         assert_eq!(cfg.tenant_id, None);
+    }
+
+    #[test]
+    fn a_redacted_row_reads_with_an_empty_detail() {
+        let mut v = serde_json::to_value(ts_row("2026-01-02T03:04:05Z", serde_json::Value::Null)).unwrap();
+        v["detail"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<Row>(v.clone()).unwrap().detail.is_empty());
+        v["detail"] = serde_json::json!("not an object");
+        assert!(serde_json::from_value::<Row>(v).is_err());
     }
 
     // Spec §4.3: six fractional digits on the wire, whole seconds included.
