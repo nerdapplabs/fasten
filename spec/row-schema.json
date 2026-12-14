@@ -15,7 +15,7 @@
   ],
   "properties": {
     "wire_version":   { "type": "string", "const": "1", "description": "Schema version; readers MUST tolerate higher values on best-effort." },
-    "shape":          { "type": "string", "const": "audit" },
+    "shape":          { "type": "string", "const": "audit", "x-fasten-wire-only": true, "description": "The line kind on stdout. A wire field, not a column, so no SDK row type has it." },
     "id":             { "type": "string", "pattern": "^evt-[0-9a-f]{20}$", "description": "evt-<20 hex chars>" },
     "origin_id":      { "type": "string", "pattern": "^evt-[0-9a-f]{20}$", "description": "Dedup key for replication; equals id on first emission." },
     "monotonic_seq":  { "type": "integer", "description": "Per-node counter, allocated by the audit store; orders rows whose timestamps tie. 0 on a row no store has allocated." },
@@ -35,10 +35,10 @@
         "critical": "Severe failure, may impact availability"
       }
     },
-    "service_id":     { "type": "string" },
-    "source_node_id": { "type": "string" },
-    "tenant_id":      { "type": ["string", "null"] },
-    "actor":          { "type": "string", "default": "system" },
+    "service_id":     { "type": "string", "description": "The service that emitted the row." },
+    "source_node_id": { "type": "string", "description": "The node that emitted the row; each node keeps a chain of its own." },
+    "tenant_id":      { "type": ["string", "null"], "description": "The tenant the row belongs to. Always present on the wire; null when unset." },
+    "actor":          { "type": "string", "default": "system", "description": "Who acted: a user, service or agent id." },
     "actor_kind": {
       "type": "string",
       "default": "service",
@@ -51,7 +51,7 @@
         "agent":    "AI agent"
       }
     },
-    "target":         { "type": "string" },
+    "target":         { "type": "string", "description": "WHOM anchor: what the action was done to." },
     "category":       { "type": "string", "description": "Denormalised from code.Meta." },
     "domain":         { "type": "string", "description": "Adopter-defined domain, e.g. node, user, billing." },
     "method": {
@@ -72,7 +72,7 @@
     "request_id":     { "type": "string", "minLength": 1, "description": "Correlation id, never empty. Most SDKs mint 12 hex characters. An HTTP shim keeps a caller's X-Request-ID when it is 1 to 128 characters of letters, digits, '.', '_' and '-'. Background work gets <kind>-<service_id>-<12 hex>, and a caller can set any id in code, so the schema sets no pattern." },
     "detail":         { "type": ["object", "null"], "description": "Arbitrary key-value pairs; secret keys are redacted. null once retention has redacted the row (spec §7.1)." },
     "pii_in_detail":  { "type": "boolean", "description": "True when the row's code is registered with pii_in_detail, so retention redacts its detail." },
-    "shipped_at":     { "type": ["string", "null"], "format": "date-time", "description": "Set when row has been relayed upstream." },
+    "shipped_at":     { "type": ["string", "null"], "format": "date-time", "description": "Set once the row has been relayed upstream; null or absent until then." },
     "prev_hash":      { "type": "string", "description": "On a sealed row, the hash of the node's last sealed row before it in the source_node_id chain (spec §2.1), or the sentinel 'genesis' when there is none." },
     "hash":           { "type": "string", "description": "Hex SHA-256 of canonical JSON of this row with the 'hash' key excluded. Empty string on unsealed rows (written before hash-chain support, or allocated without sealing, spec §8.2)." },
     "canonical_form_id": { "type": "string", "enum": ["1", "2"], "description": "Which canonical form the hash was computed over (spec §1.4). Absent means \"1\"." },
@@ -91,6 +91,26 @@
         "medium": "Default 180 days",
         "long":   "Default 1095 days (3 years)"
       }
+    },
+    "Meta": {
+      "type": "object",
+      "description": "Per-code catalog metadata, registered once per code. Not part of the wire row: emit copies domain, category, action, severity and pii_in_detail onto the row.",
+      "required": ["domain", "category", "action", "severity", "description", "emitter"],
+      "properties": {
+        "id":                      { "type": "string", "description": "The code's key. register fills it from the catalog key and refuses a value that differs from it." },
+        "domain":                  { "type": "string", "description": "Adopter-defined domain the code belongs to." },
+        "category":                { "type": "string", "description": "Groups codes within the domain." },
+        "action":                  { "type": "string", "description": "What the code records being done." },
+        "severity":                { "$ref": "#/properties/severity" },
+        "description":             { "type": "string", "description": "What the event means, for people reading the catalog." },
+        "emitter":                 { "type": "string", "description": "The component that emits the code." },
+        "retention_class":         { "$ref": "#/$defs/RetentionClass", "description": "How long rows of this code are kept. register makes a pii_in_detail code short." },
+        "high_volume":             { "type": "boolean", "default": false, "description": "The catalog's high_volume flag, held with the code." },
+        "pii_in_detail":           { "type": "boolean", "default": false, "description": "The detail holds personal data: emit keeps only detail_passthrough_keys, register makes the code short retention, and the row carries pii_in_detail so retention redacts its detail." },
+        "declared_unused":         { "type": "boolean", "default": false, "description": "The catalog's declared_unused flag, held with the code." },
+        "detail_passthrough_keys": { "type": "array", "items": { "type": "string" }, "default": [], "description": "With pii_in_detail, the detail keys emit keeps. Their values still pass through the redactor." }
+      },
+      "additionalProperties": false
     }
   },
   "x-fasten-redact": {

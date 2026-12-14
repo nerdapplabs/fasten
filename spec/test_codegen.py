@@ -351,8 +351,6 @@ LOGIC_ALLOWLIST = [
      "public Meta dataclass default; core applies the catalog rules on register"),
     ("swift/Sources/Fasten/Codes.swift", "retentionClass: RetentionClass = .medium", 1,
      "public Meta init default; core applies the catalog rules on register"),
-    ("cpp/include/fasten.hpp", "retention_class = Retention::Medium", 1,
-     "public Meta struct default; core applies the catalog rules on register"),
     ("cpp/include/fasten.hpp", "retention_class = Retention::Long", 1,
      "declares fasten's own audit_row_redacted code, which core registers"),
     ("rust/src/lib.rs", "duplicate code", 1,
@@ -546,6 +544,63 @@ class StoreSchema(unittest.TestCase):
     def test_an_unknown_type_is_refused(self) -> None:
         with self.assertRaises(KeyError):
             codegen._store_column({"name": "x", "type": "uuid", "null": True})
+
+
+
+class RowAndMeta(unittest.TestCase):
+    GENERATORS = [codegen.gen_go_row, codegen.gen_go_meta, codegen.gen_go_core_meta,
+                  codegen.gen_rust_row, codegen.gen_rust_meta,
+                  codegen.gen_cpp_row, codegen.gen_cpp_meta]
+
+    def setUp(self) -> None:
+        self.spec = codegen.load_spec()
+
+    def test_wire_only_fields_are_left_out(self) -> None:
+        names = [n for n, _ in codegen.row_fields(self.spec)]
+        self.assertNotIn("shape", names)
+        self.assertEqual(names[0], "wire_version")
+        self.assertNotIn("shape", codegen.gen_go_row(self.spec))
+
+    def test_a_spec_field_without_a_type_fails(self) -> None:
+        spec = codegen.load_spec()
+        spec["properties"]["new_field"] = {"type": "string"}
+        spec["$defs"]["Meta"]["properties"]["new_flag"] = {"type": "boolean"}
+        for gen in self.GENERATORS:
+            with self.subTest(gen=gen.__name__), self.assertRaises(ValueError) as cm:
+                gen(spec)
+            self.assertRegex(str(cm.exception), "new_field|new_flag")
+
+    def test_a_type_for_a_field_the_spec_lacks_fails(self) -> None:
+        spec = codegen.load_spec()
+        del spec["properties"]["detail_salt"]
+        del spec["$defs"]["Meta"]["properties"]["high_volume"]
+        for gen in self.GENERATORS:
+            with self.subTest(gen=gen.__name__), self.assertRaises(ValueError) as cm:
+                gen(spec)
+            self.assertRegex(str(cm.exception), "detail_salt|high_volume")
+
+    def test_go_core_meta_has_meta_fields_in_order(self) -> None:
+        # Go converts between the two types, which needs the same order.
+        meta = [ln.split()[0] for ln in codegen.gen_go_meta(self.spec).splitlines()
+                if not ln.strip().startswith("//")]
+        core = [ln.split()[0] for ln in codegen.gen_go_core_meta(self.spec).splitlines()]
+        self.assertEqual(meta, core)
+
+    def test_cpp_defaults_come_from_the_spec(self) -> None:
+        row = codegen.gen_cpp_row(self.spec)
+        self.assertIn('std::string wire_version = "1";', row)
+        self.assertIn('std::string actor = "system";', row)
+        self.assertIn('std::string severity = "info";', row)
+        self.assertIn("bool pii_in_detail = false;", row)
+        self.assertIn("std::string tenant_id;", row)
+
+    def test_named_blocks_do_not_find_each_other(self) -> None:
+        enums, row, meta = (codegen.Adapter("x", pathlib.Path("f"), "//", str, block=b)
+                            for b in ("", "Row", "Meta"))
+        for a in (enums, row, meta):
+            for b in (enums, row, meta):
+                found = a.find_begin() in b.marker_begin() or a.find_end() in b.marker_end()
+                self.assertEqual(found, a is b, (a.block, b.block))
 
 
 if __name__ == "__main__":

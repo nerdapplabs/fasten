@@ -103,49 +103,81 @@ const (
 	Correlation Anchor = "correlation"
 )
 
-// Row is an audit row.
+// Row is an audit row; its fields are generated from spec/row-schema.json.
+//
+// Rows written before the hash chain existed have PrevHash and Hash empty,
+// and VerifyChain skips them below the node's first sealed row. VerifyChain
+// rejects a CanonicalFormID it does not know. See verify.go.
 type Row struct {
-	WireVersion  string    `json:"wire_version"`
-	ID           string    `json:"id"`
-	OriginID     string    `json:"origin_id"`
-	MonotonicSeq int64     `json:"monotonic_seq"`
-	Timestamp    time.Time `json:"timestamp"`
-	Code         Code      `json:"code"`
-	Action       string    `json:"action"`
-	Severity     Severity  `json:"severity"`
-	ServiceID    string    `json:"service_id"`
-	SourceNodeID string    `json:"source_node_id"`
-	// TenantID is always present in JSON (null when unset), as in the other SDKs.
-	TenantID  *string        `json:"tenant_id"`
-	Actor     string         `json:"actor"`
-	ActorKind string         `json:"actor_kind"`
-	Target    string         `json:"target"`
-	Category  string         `json:"category"`
-	Domain    Domain         `json:"domain"`
-	Method    string         `json:"method"`
-	RequestID string         `json:"request_id"`
-	Detail    map[string]any `json:"detail"`
-	// PiiInDetail is true when the code declares PiiInDetail.
-	PiiInDetail bool       `json:"pii_in_detail"`
-	ShippedAt   *time.Time `json:"shipped_at,omitempty"`
-	// CanonicalFormID names the canonical form the row was sealed with ("2"
-	// for new rows; empty means "1"). It is part of the hashed bytes, and
-	// VerifyChain rejects unknown ids. See verify.go.
-	CanonicalFormID string `json:"canonical_form_id,omitempty"`
-	// PrevHash is the Hash of the preceding row from the same
-	// source_node_id, or "genesis" for the first row. Hash is the
-	// SHA-256 of the row's canonical form. Rows written before the hash chain
-	// existed have both empty; VerifyChain skips them below the node's
-	// first sealed row.
+	// ── FASTEN GENERATED: Row ─ source: spec/row-schema.json ─ run: python spec/codegen.py ──
+	// Schema version; readers MUST tolerate higher values on best-effort.
+	WireVersion string `json:"wire_version"`
+	// evt-<20 hex chars>
+	ID string `json:"id"`
+	// Dedup key for replication; equals id on first emission.
+	OriginID string `json:"origin_id"`
+	// Per-node counter, allocated by the audit store; orders rows whose timestamps
+	// tie. 0 on a row no store has allocated.
+	MonotonicSeq int64 `json:"monotonic_seq"`
+	// UTC ISO-8601 with a Z suffix and microsecond precision, e.g.
+	// 2026-06-15T10:30:45.123456Z.
+	Timestamp time.Time `json:"timestamp"`
+	// SCREAMING_SNAKE registered code.
+	Code Code `json:"code"`
+	// Denormalised from code.Meta.
+	Action string `json:"action"`
+	// Ascending severity level.
+	Severity Severity `json:"severity"`
+	// The service that emitted the row.
+	ServiceID string `json:"service_id"`
+	// The node that emitted the row; each node keeps a chain of its own.
+	SourceNodeID string `json:"source_node_id"`
+	// The tenant the row belongs to. Always present on the wire; null when unset.
+	TenantID *string `json:"tenant_id"`
+	// Who acted: a user, service or agent id.
+	Actor string `json:"actor"`
+	// WHO anchor — who initiated the action.
+	ActorKind string `json:"actor_kind"`
+	// WHOM anchor: what the action was done to.
+	Target string `json:"target"`
+	// Denormalised from code.Meta.
+	Category string `json:"category"`
+	// Adopter-defined domain, e.g. node, user, billing.
+	Domain Domain `json:"domain"`
+	// HOW anchor — how the event was triggered.
+	Method string `json:"method"`
+	// Correlation id, never empty. Most SDKs mint 12 hex characters. An HTTP shim
+	// keeps a caller's X-Request-ID when it is 1 to 128 characters of letters,
+	// digits, '.', '_' and '-'. Background work gets <kind>-<service_id>-<12 hex>,
+	// and a caller can set any id in code, so the schema sets no pattern.
+	RequestID string `json:"request_id"`
+	// Arbitrary key-value pairs; secret keys are redacted. null once retention has
+	// redacted the row (spec §7.1).
+	Detail map[string]any `json:"detail"`
+	// True when the row's code is registered with pii_in_detail, so retention
+	// redacts its detail.
+	PiiInDetail bool `json:"pii_in_detail"`
+	// Set once the row has been relayed upstream; null or absent until then.
+	ShippedAt *time.Time `json:"shipped_at,omitempty"`
+	// On a sealed row, the hash of the node's last sealed row before it in the
+	// source_node_id chain (spec §2.1), or the sentinel 'genesis' when there is
+	// none.
 	PrevHash string `json:"prev_hash,omitempty"`
-	Hash     string `json:"hash,omitempty"`
-
-	// Form "2" (spec §1.4) hashes DetailCommitment instead of Detail, so
-	// Detail can be removed for retention without changing the hash.
-	// DetailSalt is stored but not hashed, and is cleared on redaction. Both
-	// are empty on form "1" rows.
-	DetailSalt       string `json:"detail_salt,omitempty"`
+	// Hex SHA-256 of canonical JSON of this row with the 'hash' key excluded.
+	// Empty string on unsealed rows (written before hash-chain support, or
+	// allocated without sealing, spec §8.2).
+	Hash string `json:"hash,omitempty"`
+	// Which canonical form the hash was computed over (spec §1.4). Absent means
+	// "1".
+	CanonicalFormID string `json:"canonical_form_id,omitempty"`
+	// Form "2": the salt of detail_commitment. Stored, not hashed; empty once the
+	// row is redacted. null or absent on a row that is not sealed yet.
+	DetailSalt string `json:"detail_salt,omitempty"`
+	// Form "2": hex SHA-256 over detail_salt and the canonical JSON of detail. The
+	// row hash covers this in place of detail, so detail can be redacted without
+	// breaking the chain.
 	DetailCommitment string `json:"detail_commitment,omitempty"`
+	// ── END FASTEN GENERATED: Row ──────────────────────────────────────────────────
 }
 
 // UnmarshalJSON decodes a Row, keeping the exact number tokens in Detail.
@@ -207,27 +239,43 @@ type Domain string
 //  3. Rows carry PiiInDetail, which Config.RetentionPII uses to expire the
 //     stored Detail (Engine.RedactExpired, spec §7.1, §7.2).
 type Meta struct {
-	ID             Code
-	Domain         Domain
-	Category       string
-	Action         string
-	Severity       Severity
-	Description    string
-	Emitter        string
+	// ── FASTEN GENERATED: Meta ─ source: spec/row-schema.json ─ run: python spec/codegen.py ──
+	// The code's key. register fills it from the catalog key and refuses a value
+	// that differs from it.
+	ID Code
+	// Adopter-defined domain the code belongs to.
+	Domain Domain
+	// Groups codes within the domain.
+	Category string
+	// What the code records being done.
+	Action string
+	// Ascending severity level.
+	Severity Severity
+	// What the event means, for people reading the catalog.
+	Description string
+	// The component that emits the code.
+	Emitter string
+	// How long rows of this code are kept. register makes a pii_in_detail code
+	// short.
 	RetentionClass RetentionClass
-	HighVolume     bool
-	PiiInDetail    bool
-	// DetailPassthroughKeys are the Detail keys kept when PiiInDetail is
-	// set. Empty means none.
-	DetailPassthroughKeys []string
-	// DeclaredUnused is the catalog's declared_unused flag, held with the
-	// code as in the other SDKs.
+	// The catalog's high_volume flag, held with the code.
+	HighVolume bool
+	// The detail holds personal data: emit keeps only detail_passthrough_keys,
+	// register makes the code short retention, and the row carries pii_in_detail
+	// so retention redacts its detail.
+	PiiInDetail bool
+	// The catalog's declared_unused flag, held with the code.
 	DeclaredUnused bool
+	// With pii_in_detail, the detail keys emit keeps. Their values still pass
+	// through the redactor.
+	DetailPassthroughKeys []string
+	// ── END FASTEN GENERATED: Meta ──────────────────────────────────────────────────
 }
 
 // coreMeta is Meta in the JSON form fasten-core's catalog reads and
 // returns; it converts to and from Meta.
 type coreMeta struct {
+	// ── FASTEN GENERATED: coreMeta ─ source: spec/row-schema.json ─ run: python spec/codegen.py ──
 	ID                    Code           `json:"id,omitempty"`
 	Domain                Domain         `json:"domain"`
 	Category              string         `json:"category"`
@@ -238,8 +286,9 @@ type coreMeta struct {
 	RetentionClass        RetentionClass `json:"retention_class,omitempty"`
 	HighVolume            bool           `json:"high_volume"`
 	PiiInDetail           bool           `json:"pii_in_detail"`
-	DetailPassthroughKeys []string       `json:"detail_passthrough_keys,omitempty"`
 	DeclaredUnused        bool           `json:"declared_unused"`
+	DetailPassthroughKeys []string       `json:"detail_passthrough_keys,omitempty"`
+	// ── END FASTEN GENERATED: coreMeta ──────────────────────────────────────────────────
 }
 
 // clearBothRegistries clears fasten-core's catalog and the catalog files

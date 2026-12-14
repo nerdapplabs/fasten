@@ -187,56 +187,114 @@ constexpr uint64_t kMaxDetailBytesDefault = 64 * 1024;
 using Fields = std::unordered_map<std::string, std::string>;
 
 struct Meta {
-    // Optional; register_codes() fills it from the key. If set, it must
-    // match the key.
+    // ── FASTEN GENERATED: Meta ─ source: spec/row-schema.json ─ run: python spec/codegen.py ──
+    // The code's key. register fills it from the catalog key and refuses a
+    // value that differs from it.
     std::string id;
-    Domain      domain;
+    // Adopter-defined domain the code belongs to.
+    Domain domain;
+    // Groups codes within the domain.
     std::string category;
+    // What the code records being done.
     std::string action;
-    Sev         severity        = Sev::Info;
+    // Ascending severity level.
+    Sev severity = Sev::Info;
+    // What the event means, for people reading the catalog.
     std::string description;
+    // The component that emits the code.
     std::string emitter;
-    Retention   retention_class = Retention::Medium;
-    bool        high_volume     = false;
-    bool        pii_in_detail   = false;
-    // With pii_in_detail, only these detail keys are kept; their values
-    // still go through the normal redactor.
+    // How long rows of this code are kept. register makes a pii_in_detail code
+    // short.
+    Retention retention_class = Retention::Medium;
+    // The catalog's high_volume flag, held with the code.
+    bool high_volume = false;
+    // The detail holds personal data: emit keeps only detail_passthrough_keys,
+    // register makes the code short retention, and the row carries
+    // pii_in_detail so retention redacts its detail.
+    bool pii_in_detail = false;
+    // The catalog's declared_unused flag, held with the code.
+    bool declared_unused = false;
+    // With pii_in_detail, the detail keys emit keeps. Their values still pass
+    // through the redactor.
     std::vector<std::string> detail_passthrough_keys;
-    // The catalog's declared_unused flag, held with the code as in the
-    // other SDKs.
-    bool        declared_unused = false;
+    // ── END FASTEN GENERATED: Meta ──────────────────────────────────────────────────
 };
 
+// An audit row; the fields are generated from spec/row-schema.json. A string
+// field left empty is null on the wire: tenant_id, shipped_at and the chain
+// fields.
 struct Row {
-    std::string wire_version     = "1";  // wire schema version; readers tolerate higher values
-    std::string id;                  // evt-<20 hex chars>
-    std::string origin_id;           // dedup key for replication
-    int64_t     monotonic_seq   = 0;
-    std::string timestamp;           // ISO-8601 UTC with ms
+    // ── FASTEN GENERATED: Row ─ source: spec/row-schema.json ─ run: python spec/codegen.py ──
+    // Schema version; readers MUST tolerate higher values on best-effort.
+    std::string wire_version = "1";
+    // evt-<20 hex chars>
+    std::string id;
+    // Dedup key for replication; equals id on first emission.
+    std::string origin_id;
+    // Per-node counter, allocated by the audit store; orders rows whose
+    // timestamps tie. 0 on a row no store has allocated.
+    int64_t monotonic_seq = 0;
+    // UTC ISO-8601 with a Z suffix and microsecond precision, e.g.
+    // 2026-06-15T10:30:45.123456Z.
+    std::string timestamp;
+    // SCREAMING_SNAKE registered code.
     std::string code;
+    // Denormalised from code.Meta.
     std::string action;
-    std::string severity;
+    // Ascending severity level.
+    std::string severity = "info";
+    // The service that emitted the row.
     std::string service_id;
+    // The node that emitted the row; each node keeps a chain of its own.
     std::string source_node_id;
-    std::string tenant_id;           // empty = null on wire
-    std::string actor           = "system";
-    std::string actor_kind      = "service";
+    // The tenant the row belongs to. Always present on the wire; null when
+    // unset.
+    std::string tenant_id;
+    // Who acted: a user, service or agent id.
+    std::string actor = "system";
+    // WHO anchor — who initiated the action.
+    std::string actor_kind = "service";
+    // WHOM anchor: what the action was done to.
     std::string target;
+    // Denormalised from code.Meta.
     std::string category;
+    // Adopter-defined domain, e.g. node, user, billing.
     std::string domain;
-    std::string method          = "sdk";
+    // HOW anchor — how the event was triggered.
+    std::string method = "sdk";
+    // Correlation id, never empty. Most SDKs mint 12 hex characters. An HTTP
+    // shim keeps a caller's X-Request-ID when it is 1 to 128 characters of
+    // letters, digits, '.', '_' and '-'. Background work gets
+    // <kind>-<service_id>-<12 hex>, and a caller can set any id in code, so the
+    // schema sets no pattern.
     std::string request_id;
-    Fields      detail;
-    bool        pii_in_detail   = false;
-    std::string shipped_at;          // empty = not shipped
-
-    // The hash chain (spec/chain-replication.md §1), set on a row a store
-    // sealed. Empty = null on the wire.
-    std::string canonical_form_id;
+    // Arbitrary key-value pairs; secret keys are redacted. null once retention
+    // has redacted the row (spec §7.1).
+    Fields detail;
+    // True when the row's code is registered with pii_in_detail, so retention
+    // redacts its detail.
+    bool pii_in_detail = false;
+    // Set once the row has been relayed upstream; null or absent until then.
+    std::string shipped_at;
+    // On a sealed row, the hash of the node's last sealed row before it in the
+    // source_node_id chain (spec §2.1), or the sentinel 'genesis' when there is
+    // none.
     std::string prev_hash;
+    // Hex SHA-256 of canonical JSON of this row with the 'hash' key excluded.
+    // Empty string on unsealed rows (written before hash-chain support, or
+    // allocated without sealing, spec §8.2).
     std::string hash;
+    // Which canonical form the hash was computed over (spec §1.4). Absent means
+    // "1".
+    std::string canonical_form_id;
+    // Form "2": the salt of detail_commitment. Stored, not hashed; empty once
+    // the row is redacted. null or absent on a row that is not sealed yet.
     std::string detail_salt;
+    // Form "2": hex SHA-256 over detail_salt and the canonical JSON of detail.
+    // The row hash covers this in place of detail, so detail can be redacted
+    // without breaking the chain.
     std::string detail_commitment;
+    // ── END FASTEN GENERATED: Row ──────────────────────────────────────────────────
 
     std::string to_json() const;
     std::string to_cloud_event_json() const;
