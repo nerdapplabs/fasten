@@ -55,7 +55,13 @@ public:
     std::map<std::string, std::map<std::string, std::function<void(std::shared_ptr<Response>, std::shared_ptr<Request>)>>>
         resource;
 
-    void start() {}
+    // Called by start() with the server, so a test can serve a request on
+    // a server it did not build.
+    static inline std::function<void(Server&)> on_start;
+
+    void start() {
+        if (on_start) on_start(*this);
+    }
 };
 
 }  // namespace SimpleWeb

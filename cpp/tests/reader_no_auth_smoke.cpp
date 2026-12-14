@@ -56,8 +56,18 @@ int main() {
     serve([](const SimpleWeb::CaseInsensitiveMultimap&) { return true; }, "10.1.2.4", 9000);
     assert(warnings("10.1.2.4:9000").empty());
 
+    // start() warns as it starts, and a request on its routes from a
+    // non-loopback address does not warn again.
+    sh::HttpServer::on_start = [](sh::HttpServer& server) {
+        auto req = std::make_shared<sh::HttpServer::Request>();
+        req->local.addr.ip = "10.1.2.5";
+        req->local.port_ = 9002;
+        server.resource["^/logs/sys$"]["GET"](std::make_shared<sh::HttpServer::Response>(), req);
+    };
     sh::start(9002, "/logs", sh::no_auth()).join();
+    sh::HttpServer::on_start = nullptr;
     assert(warnings("[::]:9002").size() == 1);
+    assert(warnings("10.1.2.5:9002").empty());
 
     sh::start(9003, "/logs", [](const SimpleWeb::CaseInsensitiveMultimap&) { return true; }).join();
     assert(warnings("[::]:9003").empty());
