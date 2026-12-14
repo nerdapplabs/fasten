@@ -13,10 +13,11 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `AuditRow` (with its `CodingKeys`) and `Meta`, and Java's `Row` and `Meta`
   records, from `spec/row-schema.json`.
 - Python: `AuditRow` fields without a default come first, then the rest
-  in the spec's order. `wire_version` is now the first field with a
-  default, and `pii_in_detail` comes before `shipped_at`, so a call that
-  passes them by position changes; by keyword it does not. `to_dict()`
-  keys follow the same order.
+  in the spec's order, so every field with a default moves: `wire_version`
+  is now the first of them, `pii_in_detail` comes before `shipped_at`, and
+  `canonical_form_id` comes after `hash`. A call that passes them by
+  position changes; by keyword it does not. `to_dict()` keys follow the
+  same order.
 - Swift: `Severity`, `RetentionClass`, `ActorKind` and `Method` are
   generated from the spec. `Severity` gains `critical`. `ActorKind` is
   `user`, `service`, `schedule` and `agent`, and loses `system` and

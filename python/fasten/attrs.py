@@ -57,8 +57,7 @@ class AuditRow:
     source_node_id: str
     # Schema version; readers MUST tolerate higher values on best-effort.
     wire_version: str = "1"
-    # The tenant the row belongs to. Always present on the wire; null when
-    # unset.
+    # The tenant the row belongs to; null when unset.
     tenant_id: Optional[str] = None
     # Who acted: a user, service or agent id.
     actor: str = "system"
@@ -78,8 +77,8 @@ class AuditRow:
     # <kind>-<service_id>-<12 hex>, and a caller can set any id in code, so the
     # schema sets no pattern.
     request_id: str = ""
-    # Arbitrary key-value pairs; secret keys are redacted. null once retention
-    # has redacted the row (spec §7.1).
+    # Arbitrary key-value pairs; secret keys are redacted. On the wire, null
+    # once retention has redacted the row (spec §7.1).
     detail: Optional[dict[str, Any]] = field(default_factory=dict)
     # True when the row's code is registered with pii_in_detail, so retention
     # redacts its detail.

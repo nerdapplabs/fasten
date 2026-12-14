@@ -29,8 +29,7 @@ public struct AuditRow: Codable, Sendable {
     public let serviceID: String
     /// The node that emitted the row; each node keeps a chain of its own.
     public let sourceNodeID: String
-    /// The tenant the row belongs to. Always present on the wire; null when
-    /// unset.
+    /// The tenant the row belongs to; null when unset.
     public let tenantID: String?
     /// Who acted: a user, service or agent id.
     public let actor: String
@@ -50,8 +49,8 @@ public struct AuditRow: Codable, Sendable {
     /// <kind>-<service_id>-<12 hex>, and a caller can set any id in code, so
     /// the schema sets no pattern.
     public let requestID: String
-    /// Arbitrary key-value pairs; secret keys are redacted. null once retention
-    /// has redacted the row (spec §7.1).
+    /// Arbitrary key-value pairs; secret keys are redacted. On the wire, null
+    /// once retention has redacted the row (spec §7.1).
     public let detail: [String: AnyCodable]
     /// True when the row's code is registered with pii_in_detail, so retention
     /// redacts its detail.
