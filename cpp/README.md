@@ -343,7 +343,9 @@ headers and returns whether the caller may read. An empty function throws
 routes to any caller, for a port only a trusted network can reach. Routes
 mounted with `no_auth()` write a `reader_no_auth_exposed` warning to the sys
 stream and stderr the first time they serve a request on a non-loopback
-address (the connection's local address), naming the address. With
+address (the connection's local address), naming the address. `start()`
+binds every address, so `start()` with `no_auth()` writes the warning when
+it starts, naming `[::]:port`, and not again on a request. With
 another server, check the caller before calling the
 `fasten::reader::handle_*` functions.
 
