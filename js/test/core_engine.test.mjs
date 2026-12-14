@@ -46,6 +46,7 @@ function schemaErrors(row) {
         if (p.enum && !p.enum.includes(v)) errors.push(`${k}: ${v} not in ${p.enum}`);
         if (p.pattern && !new RegExp(p.pattern).test(v)) errors.push(`${k}: ${v} !~ ${p.pattern}`);
         if (p.minLength && v.length < p.minLength) errors.push(`${k}: too short`);
+        if (p.minimum !== undefined && typeof v === 'number' && v < p.minimum) errors.push(`${k}: below ${p.minimum}`);
         if (p.format === 'date-time' && typeof v === 'string' && Number.isNaN(Date.parse(v))) errors.push(`${k}: not a date-time`);
     }
     return errors;

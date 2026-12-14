@@ -128,18 +128,31 @@ extension AuditRow {
 }
 
 /// `row` as wire JSON from `encoder`, which sorts keys, with its detail as
-/// built or stored when that is known.
+/// built or stored when that is known, and `tenant_id` null when unset, as
+/// every SDK writes it.
 func wireJSON(_ row: AuditRow, encoder: JSONEncoder) throws -> String {
-    guard let stored = row.storedDetailJSON else {
-        return String(decoding: try encoder.encode(row), as: UTF8.self)
+    var body: String
+    if let stored = row.storedDetailJSON {
+        // Keys are sorted and every key before "detail" holds a string, so
+        // the first match is the row's own detail.
+        body = String(decoding: try encoder.encode(row.withDetail([:])), as: UTF8.self)
+        guard let r = body.range(of: #""detail":{}"#) else {
+            throw FastenError("no detail in the encoded row")
+        }
+        body.replaceSubrange(r, with: "\"detail\":" + stored)
+    } else {
+        body = String(decoding: try encoder.encode(row), as: UTF8.self)
     }
-    // Keys are sorted and every key before "detail" holds a string, so the
-    // first match is the row's own detail.
-    let body = String(decoding: try encoder.encode(row.withDetail([:])), as: UTF8.self)
-    guard let r = body.range(of: #""detail":{}"#) else {
-        throw FastenError("no detail in the encoded row")
+    if row.tenantID == nil {
+        // The encoder leaves a nil out. "tenant_id" sorts just before
+        // "timestamp", and no key after "timestamp" holds an object, so the
+        // last match is the row's own.
+        guard let r = body.range(of: #","timestamp":"#, options: .backwards) else {
+            throw FastenError("no timestamp in the encoded row")
+        }
+        body.insert(contentsOf: #","tenant_id":null"#, at: r.lowerBound)
     }
-    return body.replacingCharacters(in: r, with: "\"detail\":" + stored)
+    return body
 }
 
 /// A structured log line from Fasten.log.

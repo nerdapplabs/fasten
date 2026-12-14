@@ -68,7 +68,7 @@ def fail(msg: str, ctx: Any = None) -> None:
 
 # The keywords spec/row-schema.json uses. A schema that starts using another
 # one fails here, so a check is never skipped without notice.
-_CHECKED = {"type", "enum", "const", "pattern", "minLength"}
+_CHECKED = {"type", "enum", "const", "pattern", "minLength", "minimum"}
 _ANNOTATIONS = {"description", "default", "format", "x-values", "x-fasten-wire-only"}
 _JSON_TYPES = {
     "string": lambda v: isinstance(v, str),
@@ -103,6 +103,8 @@ def schema_errors(row: dict, schema: dict) -> list[str]:
             errors.append(f"{key!r} is {value!r}, not {rule['const']!r}")
         if "enum" in rule and value not in rule["enum"]:
             errors.append(f"{key!r} is {value!r}, not one of {rule['enum']}")
+        if "minimum" in rule and isinstance(value, int) and value < rule["minimum"]:
+            errors.append(f"{key!r} is {value}, below {rule['minimum']}")
         if isinstance(value, str):
             if "pattern" in rule and not re.search(rule["pattern"], value):
                 errors.append(f"{key!r} is {value!r}, which does not match {rule['pattern']}")

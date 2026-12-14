@@ -500,7 +500,23 @@ def _table(spec_fields: list[tuple[str, dict]], table: dict,
     return [(n, props[n]) for n in table]
 
 
-def _doc(text: str, prefix: str, where: str, width: int = 80) -> list[str]:
+def _nullable(spec_fields: list[tuple[str, dict]], table: dict, what: str,
+              holds_null, empty_is_null: dict[str, str]) -> None:
+    """Every field the spec lets be null has a type that holds null, or is
+    in empty_is_null with the reason the SDK reads null as its empty value."""
+    for name, prop in spec_fields:
+        types = prop.get("type")
+        if not (isinstance(types, list) and "null" in types):
+            continue
+        entry = table[name]
+        typ = entry[0] if isinstance(entry, tuple) else entry
+        if not holds_null(typ) and name not in empty_is_null:
+            raise ValueError(f"{what}: the spec lets {name} be null, and {typ} "
+                             f"cannot hold null; give it a type that can, or "
+                             f"say why empty is null")
+
+
+def _doc(text: str, prefix: str, width: int = 80) -> list[str]:
     return [prefix + line for line in
             textwrap.wrap(comment_text(text, where), width - len(prefix),
                           break_on_hyphens=False)]
@@ -525,6 +541,12 @@ GO_ROW = {
     "prev_hash": ("string", ",omitempty"), "hash": ("string", ",omitempty"),
     "detail_salt": ("string", ",omitempty"), "detail_commitment": ("string", ",omitempty"),
 }
+# Row fields the spec lets be null that Go holds as a plain value, and why.
+GO_EMPTY_IS_NULL = {
+    "detail_salt": "empty, null and absent are the same: no salt",
+    "detail_commitment": "empty, null and absent are the same, as fasten-core reads them",
+}
+
 GO_META = {
     "id": "Code", "domain": "Domain", "category": "string", "action": "string",
     "severity": "Severity", "description": "string", "emitter": "string",
@@ -553,7 +575,7 @@ RUST_ROW = {
     "tenant_id": ("Option<String>", ""), "actor": ("String", ""),
     "actor_kind": ("String", ""), "target": ("String", ""), "category": ("String", ""),
     "domain": ("Domain", ""), "method": ("String", ""), "request_id": ("String", ""),
-    "detail": ("HashMap<String, serde_json::Value>", ""),
+    "detail": ("HashMap<String, serde_json::Value>", 'deserialize_with = "detail_or_null"'),
     "pii_in_detail": ("bool", "default"),
     "prev_hash": ("String", "default"), "hash": ("String", "default"),
     "canonical_form_id": ("String", 'default, skip_serializing_if = "String::is_empty"'),
@@ -562,6 +584,10 @@ RUST_ROW = {
     "shipped_at": ("Option<DateTime<Utc>>",
                    'default, skip_serializing_if = "Option::is_none", with = "canonical_ts_serde::option"'),
 }
+RUST_EMPTY_IS_NULL = {
+    "detail": "detail_or_null reads a redacted row's null as empty",
+}
+
 RUST_META = {
     "id": "String", "domain": "Domain", "category": "String", "action": "String",
     "severity": "Severity", "description": "String", "emitter": "String",
@@ -587,6 +613,15 @@ CPP_ROW = {
     "prev_hash": ("std::string", None), "hash": ("std::string", None),
     "detail_salt": ("std::string", None), "detail_commitment": ("std::string", None),
 }
+# C++ has no optional strings in its C++14 API: an empty value is null.
+CPP_EMPTY_IS_NULL = {
+    "tenant_id": "to_json writes an empty tenant_id as null",
+    "detail": "to_json writes a redacted row's detail as null",
+    "shipped_at": "to_json leaves an empty shipped_at out",
+    "detail_salt": "to_json leaves an empty salt out",
+    "detail_commitment": "to_json leaves an empty commitment out",
+}
+
 CPP_META = {
     "id": ("std::string", None), "domain": ("Domain", None),
     "category": ("std::string", None), "action": ("std::string", None),
@@ -614,8 +649,10 @@ def _go_fields(spec: dict, fields: list[tuple[str, dict]], table: dict,
 
 
 def gen_go_row(spec: dict) -> str:
-    fields = _table(row_fields(spec), GO_ROW, "go Row")
-    return _go_fields(spec, fields, GO_ROW, tags=True)
+    _table(row_fields(spec), GO_ROW, "go Row")
+    _nullable(row_fields(spec), GO_ROW, "go Row",
+              lambda t: t.startswith(("*", "map[", "[]")), GO_EMPTY_IS_NULL)
+    return _go_fields(spec, row_fields(spec), GO_ROW, tags=True)
 
 
 def gen_go_meta(spec: dict) -> str:
@@ -647,8 +684,10 @@ def _rust_fields(spec: dict, fields: list[tuple[str, dict]], table: dict) -> str
 
 
 def gen_rust_row(spec: dict) -> str:
-    fields = _table(row_fields(spec), RUST_ROW, "rust Row")
-    return _rust_fields(spec, fields, RUST_ROW)
+    _table(row_fields(spec), RUST_ROW, "rust Row")
+    _nullable(row_fields(spec), RUST_ROW, "rust Row",
+              lambda t: t.startswith("Option<"), RUST_EMPTY_IS_NULL)
+    return _rust_fields(spec, row_fields(spec), RUST_ROW)
 
 
 def gen_rust_meta(spec: dict) -> str:
@@ -681,8 +720,9 @@ def _cpp_fields(spec: dict, fields: list[tuple[str, dict]], table: dict) -> str:
 
 
 def gen_cpp_row(spec: dict) -> str:
-    fields = _table(row_fields(spec), CPP_ROW, "cpp Row")
-    return _cpp_fields(spec, fields, CPP_ROW)
+    _table(row_fields(spec), CPP_ROW, "cpp Row")
+    _nullable(row_fields(spec), CPP_ROW, "cpp Row", lambda t: False, CPP_EMPTY_IS_NULL)
+    return _cpp_fields(spec, row_fields(spec), CPP_ROW)
 
 
 def gen_cpp_meta(spec: dict) -> str:
