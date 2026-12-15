@@ -11,6 +11,10 @@ import (
 // This is the check that was impossible before Go carried form "2": every row
 // Python wrote was unreadable by Go verification, replication ingest and the
 // doctor endpoint.
+//
+// xlang_form2.json is fixed: no script writes it and it is not regenerated.
+// The rows Python seals today are in spec/python-sealed-forms.json, which
+// scripts/gen_cross_sdk_vectors.py writes and checks.
 func TestCrossLanguage_Form2(t *testing.T) {
 	raw, err := os.ReadFile("xlang_form2.json")
 	if err != nil {
