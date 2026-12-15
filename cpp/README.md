@@ -364,9 +364,12 @@ a tenant resolver as the fourth argument of `mount()` / `start()`.
 
 ## Tests
 
-The same steps CI runs (see
+Close to the steps CI runs (see
 [`fasten-cpp.yml`](../.github/workflows/fasten-cpp.yml)), from the repo
-root:
+root. CI also installs `libpq-dev`, configures with
+`-DFASTEN_REQUIRE_POSTGRES=ON` and runs the Postgres suite against a live
+server (`FASTEN_TEST_POSTGRES_DSN`); it does not install Boost, so
+`shim_boost_log_smoke` does not run there.
 
 ```bash
 (cd fasten-core && cargo build --release --locked --features all)

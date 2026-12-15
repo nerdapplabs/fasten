@@ -3263,12 +3263,13 @@ be replaced now.
   `detail` itself, so `detail` can be destroyed later without moving the
   row's hash (`spec/chain-replication.md` §1.4). The columns are added to
   existing SQLite and Postgres tables; form `"1"` rows keep their hashes and
-  still verify. `verify_chain` recomputes the commitment whenever `detail`
-  and its salt are present.
+  still verify. `verify_chain` checks the commitment whenever `detail` is
+  present; a row with `detail` but no salt fails, and only a row with both
+  cleared (a redaction) skips the check.
 - PII retention: the codes that carry personal data are derived from the
   catalog (`pii_in_detail`, or retention class `short`). With a PII horizon
-  set (`retention_pii` / `FASTEN_RETENTION_PII` in Python, `RetentionPII` in
-  Go), the purger redacts those rows' `detail` once they pass it, before the
+  set (`retention_pii` in Python, `RetentionPII` in Go, or
+  `FASTEN_RETENTION_PII` in either), the purger redacts those rows' `detail` once they pass it, before the
   age purge runs, instead of deleting them. Without it, purging works by age
   alone, as before.
 - Each redaction writes an `AUDIT_ROW_REDACTED` row (spec §7.2), one per
@@ -3442,15 +3443,15 @@ be replaced now.
 ### Added: redaction conformance corpus
 
 - `spec/redact-conformance.json`: a 48-case cross-language test corpus
-  covering all 14 key patterns, 7 value-shape rules
-  (JWT/PEM/AWS/GH/Stripe/OpenAI/CC-Luhn), priority ordering (key pattern
-  wins over value shape), nested dicts, arrays, and safe values passing
-  through (the Stripe live-key case is left out of the file, since a
-  literal key trips GitHub push protection). Five SDKs run it, Rust not
-  among them: Python (`test_redact_conformance.py`), Go
+  covering all 14 key patterns, 6 value-shape rules
+  (JWT/PEM/AWS/GH/OpenAI/CC-Luhn), priority ordering (key pattern wins over
+  value shape), nested dicts, arrays, and safe values passing through. Stripe
+  live keys are tested at run time in each SDK, since a literal key trips
+  GitHub push protection. Five SDKs ran it then, Rust not among them
+  (fasten-core runs it now): Python (`test_redact_conformance.py`), Go
   (`redact_conformance_test.go`), JS (`redact_conformance.test.mjs`), Swift
   (`RedactConformanceTests.swift`), C++ (`redact_conformance_smoke.cpp`).
-- **JS `core_ffi.js`** (now `core.js`): value-shape redaction added (it was key-pattern
+- **JS `core_ffi.js`** (renamed `core.js`; redaction has since moved into fasten-core): value-shape redaction added (it was key-pattern
   only): JWT, PEM private key, AWS AKIA/ASIA, GitHub ghp/gho/ghu/ghs/ghr
   tokens, Stripe live key, OpenAI legacy/proj keys, CC/Luhn. The patterns
   and Luhn algorithm match `fasten-core/src/redact.rs` exactly.
