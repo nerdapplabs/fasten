@@ -100,7 +100,9 @@ page. Each SDK directory also has its own README:
 The same docs cover the language matrix (Python, Go, Node, Rust, C++,
 Swift), the bundled CLI and TUI, the C++ logger bridges (spdlog, glog,
 Boost.Log), audit-store failure handling, PII redaction, and the wire
-schema versioning contract.
+schema versioning contract. The tenant, site, node and service model
+behind `tenant_id`, `source_node_id` and `service_id` is on the
+[identity model](https://fasten.sh/docs/identity-model/) page.
 
 ---
 
