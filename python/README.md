@@ -8,9 +8,9 @@ Install from source for now; the PyPI package will be published with the
 v1.0 GA tag.
 
 ```bash
-pip install ./python                # core
-pip install ./python[fastapi]       # + ASGI router for the /logs/* reader
-pip install ./python[tui]           # + fasten tui, the terminal viewer
+pip install ./python                  # core
+pip install "./python[fastapi]"       # + ASGI router for the /logs/* reader
+pip install "./python[tui]"           # + fasten tui, the terminal viewer
 ```
 
 Each `vX.Y.Z` [GitHub release](https://github.com/nerdapplabs/fasten/releases)
@@ -111,7 +111,7 @@ request, and the mountable `/logs/*` reader: see
 [`examples/fastapi_app.py`](https://github.com/nerdapplabs/fasten/blob/main/python/examples/fastapi_app.py).
 
 ```bash
-pip install ./python[fastapi] uvicorn
+pip install "./python[fastapi]" uvicorn
 cd python
 export DEMO_READER_TOKEN="$(openssl rand -hex 16)"   # the reader's Bearer token
 FASTEN_SERVICE_ID=demo FASTEN_NODE_ID=host-01 \
