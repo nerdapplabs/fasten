@@ -121,18 +121,25 @@ inline void warn_no_auth_exposed(std::atomic<bool>& warned, const std::string& i
     });
 }
 
-// Writes reader_tenant_unscoped the first time it is called with a
-// non-empty ?tenant_id=.
+// Writes reader_tenant_unscoped the first time it is called, after an
+// unscoped /audit answered 200 from an audit source, with a non-empty
+// ?tenant_id=. A failure to write it does not fail the request.
 inline void warn_tenant_unscoped(std::atomic<bool>& warned, const fasten::reader::Params& p,
-                                 const std::string& path) {
-    if (warned.load()) return;
-    auto it = p.find("tenant_id");
-    if (it == p.end() || it->second.empty() || warned.exchange(true)) return;
-    fasten::detail_::drainer_sys_log("warn", "reader_tenant_unscoped", {
-        {"path", path},
-        {"reason", "the routes were mounted without a tenant function and serve the "
-                   "tenant ?tenant_id= names"},
-    });
+                                 const std::string& path) noexcept {
+    try {
+        if (warned.load() || fasten::reader::detail_::isolation_enforced() ||
+            !fasten::reader::detail_::has_audit_source()) {
+            return;
+        }
+        auto it = p.find("tenant_id");
+        if (it == p.end() || it->second.empty() || warned.exchange(true)) return;
+        fasten::detail_::drainer_sys_log("warn", "reader_tenant_unscoped", {
+            {"path", path},
+            {"reason", "the routes were mounted without a tenant function and serve the "
+                       "tenant ?tenant_id= names"},
+        });
+    } catch (...) {
+    }
 }
 
 } // namespace detail_
@@ -193,8 +200,10 @@ inline void mount(HttpServer& server,
                     return detail_::unauthorized(resp);
                 }
                 auto params = detail_::to_params(req->parse_query_string());
-                if (names_tenant) detail_::warn_tenant_unscoped(*names_tenant, params, path);
                 r = tenant ? scoped(params, tenant(req->header)) : unscoped(params);
+                if (names_tenant && r.status == 200) {
+                    detail_::warn_tenant_unscoped(*names_tenant, params, path);
+                }
             } catch (const std::exception& e) {
                 r = fasten::reader::detail_::server_error(path, &e);
             } catch (...) {
