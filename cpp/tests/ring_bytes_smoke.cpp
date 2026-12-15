@@ -1,10 +1,11 @@
 // A sys or api ring keeps its newest rows within its byte cap,
-// FASTEN_RING_MAX_BYTES or 64 MiB.
+// FASTEN_RING_MAX_BYTES or 64 MiB, and refuses a read limit below 1.
 
 #include "fasten.hpp"
 
 #include <cassert>
 #include <cstdlib>
+#include <stdexcept>
 #include <string>
 
 int main() {
@@ -35,6 +36,16 @@ int main() {
         for (int n = 0; n < 3; ++n) ring.push({{"event", "a\nb\x01\xc3\xa9\xe2\x80\xa8\xe2\x80\xa9"}, {"path", "/q?a=1&b=<x>"}});
         assert(ring.size() == c.second);
     }
+
+    // spec persistent-streams §4: a limit below 1 is refused, not one row.
+    bool refused = false;
+    try {
+        small.query(0);
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    assert(refused);
+    assert(small.query(1).size() == 1);
 
     // init() reads the cap again after a shutdown().
     fasten::init("svc", "node");
