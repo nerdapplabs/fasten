@@ -234,6 +234,57 @@ func TestOutput_ChainUnavailableIsNotTakenByTheOldQueue(t *testing.T) {
 	}
 }
 
+// oldUnsealingStore is unsealingStore under another type name.
+type oldUnsealingStore struct{ AuditRepository }
+
+// A row bound to a store before a re-init, and written to it after, logs
+// audit_chain_unavailable for the init that attached that store, even when
+// it is the store's first row.
+func TestOutput_ChainUnavailableForAStoreReplacedBeforeItsFirstRow(t *testing.T) {
+	resetGlobals(t)
+	registerTestCodes(t)
+	switched := make(chan struct{})
+	initErr := make(chan error, 1)
+	stderr := captureStderr(t, func() {
+		initQueue(t, oldUnsealingStore{memSQLiteStore(t, "audit_unsealed_first_old")}, Config{})
+		testHookStoreSwitched = func() { close(switched) }
+		testHookEnqueue = func() {
+			// The emit holds the old store; Init switches to the new one.
+			testHookEnqueue = nil
+			go func() {
+				initErr <- Init(Config{ServiceID: "svc", NodeID: "node",
+					AuditStore:                unsealingStore{memSQLiteStore(t, "audit_unsealed_first_new")},
+					AuditStoreFailureStrategy: "queue", DisableQueueJitter: true})
+			}()
+			<-switched
+		}
+		t.Cleanup(func() { testHookStoreSwitched, testHookEnqueue = nil, nil })
+		emitN(t, 1)
+		if err := <-initErr; err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+		testHookStoreSwitched = nil
+		if !Flush(5 * time.Second) {
+			t.Fatal("Flush timed out")
+		}
+		emitN(t, 1)
+		if !Flush(5 * time.Second) {
+			t.Fatal("Flush timed out")
+		}
+	})
+	var stores []string
+	for _, line := range strings.Split(stderr, "\n") {
+		var o map[string]any
+		if json.Unmarshal([]byte(line), &o) == nil && o["event"] == "audit_chain_unavailable" {
+			stores = append(stores, fmt.Sprint(o["store"]))
+		}
+	}
+	want := []string{"fasten.oldUnsealingStore", "fasten.unsealingStore"}
+	if fmt.Sprint(stores) != fmt.Sprint(want) {
+		t.Fatalf("audit_chain_unavailable stores = %v, want %v:\n%s", stores, want, stderr)
+	}
+}
+
 func TestOutput_ConcurrentEmits(t *testing.T) {
 	resetGlobals(t)
 	registerTestCodes(t)

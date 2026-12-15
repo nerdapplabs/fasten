@@ -50,9 +50,9 @@ type Engine struct {
 	// variable, so a re-init with the same DSN keeps them.
 	envStores map[string]*envStore
 
-	// unchained is the audit_chain_unavailable notice for the store the
-	// last Init attached. Written under storeMu.
-	unchained             atomic.Pointer[chainNotice]
+	// unchained is the audit_chain_unavailable notice of the last Init,
+	// for the store it attached. Written under storeMu.
+	unchained             *chainNotice
 	auditChainUnavailable atomic.Bool
 
 	drainerMu sync.Mutex
@@ -217,11 +217,13 @@ func (e *Engine) Init(cfg Config) error {
 		e.storeGen.Add(1)
 		e.auditWriteSwallowed.Store(false)
 	}
-	// audit_chain_unavailable is logged once per init (spec §8.2), for the
-	// store this init attached.
+	// audit_chain_unavailable is logged once per init (spec §8.2), on the
+	// first row written to the store this init attached.
 	_, sealing := cfg.AuditStore.(allocator)
-	e.unchained.Store(&chainNotice{gen: e.storeGen.Load()})
+	notice := &chainNotice{}
+	e.unchained = notice
 	e.auditChainUnavailable.Store(cfg.AuditStore != nil && !sealing)
+	attached, attachedGen := e.auditStore, e.storeGen.Load()
 	e.storeMu.Unlock()
 	if testHookStoreSwitched != nil {
 		testHookStoreSwitched()
@@ -253,8 +255,8 @@ func (e *Engine) Init(cfg Config) error {
 	// no new queue the old one is retired here.
 	old := e.activeDrainer()
 	var nextQueue *auditQueue
-	if strategy == "queue" && e.auditStore != nil {
-		nextQueue = e.newDrainer(e.auditStore, queueConfig(cfg), old)
+	if strategy == "queue" && attached != nil {
+		nextQueue = e.newDrainer(attached, attachedGen, notice, queueConfig(cfg), old)
 	}
 	e.swapDrainer(nextQueue, nextQueue == nil)
 	e.closed.Store(false)
@@ -684,14 +686,14 @@ func detailForCore(d map[string]any, m Meta) (text string, ok bool) {
 
 // storeAudit stores an emitted row in the audit store, if there is one.
 func (e *Engine) storeAudit(ctx context.Context, strategy string, row Row, durable bool) (Row, error) {
-	store, gen, done := e.useAuditStore()
+	store, gen, notice, done := e.useAuditStore()
 	if store == nil {
 		return row, nil
 	}
 	defer done()
 	if strategy != "queue" {
 		// "raise": the error is returned.
-		sealed, err := e.allocateAndStore(ctx, store, gen, e.out(), row)
+		sealed, err := e.allocateAndStore(ctx, store, notice, e.out(), row)
 		if err != nil {
 			return row, &AuditStoreError{Err: err}
 		}
@@ -709,7 +711,7 @@ func (e *Engine) storeAudit(ctx context.Context, strategy string, row Row, durab
 		// After Close, rows are stored inline.
 	case q == nil:
 		// No queue to take the row, or to report it (spec §7 V-12).
-		return e.storeRefused(ctx, store, gen, row, "no_drainer")
+		return e.storeRefused(ctx, store, gen, notice, row, "no_drainer")
 	default:
 		if testHookEnqueue != nil {
 			testHookEnqueue()
@@ -718,12 +720,12 @@ func (e *Engine) storeAudit(ctx context.Context, strategy string, row Row, durab
 		switch {
 		case err != nil:
 			// The queue is gone, so it reported nothing.
-			return e.storeRefused(ctx, store, gen, row, "enqueue_refused")
+			return e.storeRefused(ctx, store, gen, notice, row, "enqueue_refused")
 		case res.Queued:
 			return row, nil
 		case res.InsertToken != nil:
 			// The queue refused the row and its event follows the settle.
-			sealed, write, ferr := e.storeSettling(ctx, store, gen, e.out(), row)
+			sealed, write, ferr := e.storeSettling(ctx, store, notice, e.out(), row)
 			q.settle(*res.InsertToken, ferr)
 			write()
 			if ferr != nil {
@@ -744,7 +746,7 @@ func (e *Engine) storeAudit(ctx context.Context, strategy string, row Row, durab
 			return row, nil
 		}
 	}
-	sealed, ferr := e.allocateAndStore(ctx, store, gen, e.out(), row)
+	sealed, ferr := e.allocateAndStore(ctx, store, notice, e.out(), row)
 	if ferr == nil {
 		return sealed, nil
 	}
@@ -758,9 +760,9 @@ func (e *Engine) storeAudit(ctx context.Context, strategy string, row Row, durab
 // storeRefused stores a row no queue took inline. There is no fasten-core
 // queue to report it through, so the engine sends the events a queue's
 // refusal sends (spec drainer-conformance §4, §7 V-9 and V-12).
-func (e *Engine) storeRefused(ctx context.Context, store AuditRepository, gen int64, row Row, reason string) (Row, error) {
+func (e *Engine) storeRefused(ctx context.Context, store AuditRepository, gen int64, notice *chainNotice, row Row, reason string) (Row, error) {
 	e.drainerSysLog("error", "audit_drain_abandoned", map[string]any{"reason": reason, "row_id": row.ID})
-	sealed, err := e.allocateAndStore(ctx, store, gen, e.out(), row)
+	sealed, err := e.allocateAndStore(ctx, store, notice, e.out(), row)
 	if err != nil {
 		e.storeFailed(store, gen, row, err)
 		return row, nil
@@ -783,14 +785,14 @@ func (e *Engine) storeFailed(store AuditRepository, gen int64, row Row, err erro
 // useAuditStore returns the audit store and its generation, and counts an
 // insert on the store until done is called; the store is not closed before
 // then. The store is nil when there is none.
-func (e *Engine) useAuditStore() (store AuditRepository, gen int64, done func()) {
+func (e *Engine) useAuditStore() (store AuditRepository, gen int64, notice *chainNotice, done func()) {
 	e.storeMu.RLock()
 	defer e.storeMu.RUnlock()
 	if e.auditStore == nil {
-		return nil, 0, nil
+		return nil, 0, nil, nil
 	}
 	e.auditInserts.Add(1)
-	return e.auditStore, e.storeGen.Load(), e.auditInserts.Done
+	return e.auditStore, e.storeGen.Load(), e.unchained, e.auditInserts.Done
 }
 
 // currentAuditStore returns the audit store, or nil.
@@ -1113,7 +1115,7 @@ func (e *Engine) ResetForTests() {
 	e.apiStore = nil
 	e.syslogStore = nil
 	e.persistedStreams = nil
-	e.unchained.Store(nil)
+	e.unchained = nil
 	e.auditChainUnavailable.Store(false)
 	e.storeMu.Unlock()
 	e.swapTransport(nil)
@@ -1135,10 +1137,11 @@ func isTruthy(s string) bool {
 }
 
 // newDrainer opens a queue for store, replacing old if set, with the
-// engine's current transport, service id and store generation. Nil if it
-// could not open.
-func (e *Engine) newDrainer(store AuditRepository, config map[string]any, old *auditQueue) *auditQueue {
-	q, err := openQueue(e, store, config, old)
+// engine's current transport and service id, and the store generation and
+// audit_chain_unavailable notice Init attached store with. Nil if it could
+// not open.
+func (e *Engine) newDrainer(store AuditRepository, gen int64, notice *chainNotice, config map[string]any, old *auditQueue) *auditQueue {
+	q, err := openQueue(e, store, gen, notice, config, old)
 	if err != nil {
 		e.drainerSysLog("error", "audit_drainer_install_failed",
 			map[string]any{"error_type": fmt.Sprintf("%T", err)})
@@ -1217,16 +1220,16 @@ func (e *Engine) activeDrainer() *auditQueue {
 // allocateAndStore inserts the row through the store's
 // AllocateAndInsertOriginated (spec §2.1) and writes the sealed row to
 // stdout (spec §8).
-func (e *Engine) allocateAndStore(ctx context.Context, store AuditRepository, gen int64, out sysOut, row Row) (Row, error) {
-	sealed, write, err := e.storeUnwritten(ctx, store, gen, out, row)
+func (e *Engine) allocateAndStore(ctx context.Context, store AuditRepository, notice *chainNotice, out sysOut, row Row) (Row, error) {
+	sealed, write, err := e.storeUnwritten(ctx, store, notice, out, row)
 	write()
 	return sealed, err
 }
 
-// chainNotice is whether audit_chain_unavailable was logged since the last
-// Init, for the store generation (storeGen) that Init attached.
+// chainNotice is whether audit_chain_unavailable was logged for the store
+// one Init attached. Rows carry the notice of the Init their store was read
+// with.
 type chainNotice struct {
-	gen    int64
 	logged atomic.Bool
 }
 
@@ -1242,13 +1245,12 @@ type allocator interface {
 //
 // Falls back to the plain Insert for adopter stores without the interface,
 // and says so once per init: their rows are unsealed, so none of them is
-// covered by the chain. A row still going to the store an earlier Init
-// attached, gen older than the current one, does not say so for it.
-func (e *Engine) storeUnwritten(ctx context.Context, store AuditRepository, gen int64, out sysOut, row Row) (Row, func(), error) {
+// covered by the chain. notice is that of the Init that attached store.
+func (e *Engine) storeUnwritten(ctx context.Context, store AuditRepository, notice *chainNotice, out sysOut, row Row) (Row, func(), error) {
 	a, ok := store.(allocator)
 	if !ok {
 		write := func() {}
-		if n := e.unchained.Load(); n != nil && n.gen == gen && n.logged.CompareAndSwap(false, true) {
+		if notice != nil && notice.logged.CompareAndSwap(false, true) {
 			write = func() {
 				e.sysLogTo(out, "error", "audit_chain_unavailable", map[string]any{
 					"store":  fmt.Sprintf("%T", store),
@@ -1353,14 +1355,14 @@ func cloneValue(v reflect.Value) reflect.Value {
 // storeSettling is storeUnwritten for a row whose insert token is settled
 // with the outcome: a panicking store is a failed insert, so the token is
 // settled and the queue can still close.
-func (e *Engine) storeSettling(ctx context.Context, store AuditRepository, gen int64, out sysOut, row Row) (sealed Row, write func(), err error) {
+func (e *Engine) storeSettling(ctx context.Context, store AuditRepository, notice *chainNotice, out sysOut, row Row) (sealed Row, write func(), err error) {
 	sealed, write = row, func() {}
 	defer func() {
 		if r := recover(); r != nil {
 			sealed, write, err = row, func() {}, fmt.Errorf("store panicked: %v", r)
 		}
 	}()
-	return e.storeUnwritten(ctx, store, gen, out, row)
+	return e.storeUnwritten(ctx, store, notice, out, row)
 }
 
 // writeSealed writes a row the store sealed to stdout (spec §8).
