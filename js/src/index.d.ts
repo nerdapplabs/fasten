@@ -9,7 +9,13 @@ export type Domain = string;
 export type Severity = "debug" | "info" | "warn" | "error" | "critical";
 export type RetentionClass = "short" | "medium" | "long";
 export type Method =
-	"http" | "mqtt" | "cli" | "scheduler" | "ui" | "agent_tool" | "sdk";
+	| "http" // HTTP/HTTPS request (REST, GraphQL, gRPC-web, webhook)
+	| "mqtt" // MQTT message (IoT telemetry, device command)
+	| "cli" // CLI command typed by a human
+	| "scheduler" // Automated cron or task scheduler
+	| "ui" // Web or desktop UI action, human-initiated
+	| "agent_tool" // AI agent tool call
+	| "sdk"; // Direct SDK call, no transport shim active. Default.
 export type ActorKind = "user" | "service" | "schedule" | "agent";
 
 // --- Catalog -------------------------------------------------------------
