@@ -2,6 +2,7 @@ package fasten
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -138,7 +139,7 @@ func tenantWarnings(t *testing.T, withStore bool, reqs []tenantReq, opts ...Read
 	t.Helper()
 	cfg := Config{ServiceID: "svc", NodeID: "node"}
 	if withStore {
-		cfg.AuditStore = memSQLiteStore(t, "audit_tenant_unscoped")
+		cfg.AuditStore = boomStore{memSQLiteStore(t, "audit_tenant_unscoped")}
 	}
 	e := &Engine{}
 	if err := e.Init(cfg); err != nil {
@@ -180,6 +181,16 @@ func tenantWarnings(t *testing.T, withStore bool, reqs []tenantReq, opts ...Read
 	return got
 }
 
+// boomStore fails a query for request_id "boom".
+type boomStore struct{ AuditRepository }
+
+func (s boomStore) Query(ctx context.Context, f Filter) ([]Row, error) {
+	if f.RequestID == "boom" {
+		return nil, errors.New("store down")
+	}
+	return s.AuditRepository.Query(ctx, f)
+}
+
 type tenantReq struct {
 	target string
 	status int
@@ -189,6 +200,7 @@ func TestReaderWithoutTenantScopeWarnsOnceForATenantID(t *testing.T) {
 	got := tenantWarnings(t, true, []tenantReq{
 		{"/audit?tenant_id=acme", http.StatusUnauthorized},
 		{"/audit?tenant_id=acme&limit=x", http.StatusUnprocessableEntity},
+		{"/audit?tenant_id=acme&request_id=boom", http.StatusInternalServerError},
 		{"/audit?tenant_id=acme", http.StatusOK},
 		{"/audit?tenant_id=beta", http.StatusOK},
 	})
@@ -207,6 +219,7 @@ func TestReaderWithoutTenantScopeDoesNotWarnUnlessAuditIsServed(t *testing.T) {
 		{"/sys?tenant_id=acme", http.StatusOK},
 		{"/audit?tenant_id=acme", http.StatusUnauthorized},
 		{"/audit?tenant_id=acme&limit=x", http.StatusUnprocessableEntity},
+		{"/audit?tenant_id=acme&request_id=boom", http.StatusInternalServerError},
 	})
 	if len(got) != 0 {
 		t.Fatalf("warned: %v", got)

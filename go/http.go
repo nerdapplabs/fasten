@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -219,9 +220,9 @@ func (e *Engine) warnTenantUnscoped(r *http.Request) {
 	}
 	// RequestURI keeps the mount prefix that http.StripPrefix takes off
 	// URL.Path.
-	path, _, _ := strings.Cut(r.RequestURI, "?")
-	if !strings.HasPrefix(path, "/") {
-		path = r.URL.Path
+	path := r.URL.Path
+	if u, err := url.ParseRequestURI(r.RequestURI); err == nil {
+		path = u.Path
 	}
 	e.drainerSysLog("warn", "reader_tenant_unscoped", map[string]any{
 		"path":   path,
