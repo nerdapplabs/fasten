@@ -13,7 +13,8 @@
 // Run:
 //
 //	cd go/examples
-//	FASTEN_SERVICE_ID=demo FASTEN_NODE_ID=host-01 go run server.go
+//	CGO_ENABLED=1 LD_LIBRARY_PATH=$PWD/../../fasten-core/target/release \
+//	  FASTEN_SERVICE_ID=demo FASTEN_NODE_ID=host-01 go run server.go
 //	curl -X POST http://localhost:8080/users -d '{"email":"alice@example.com"}'
 //	curl http://localhost:8080/users/u-42
 package main
