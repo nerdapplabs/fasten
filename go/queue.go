@@ -287,7 +287,7 @@ func (q *auditQueue) insert(token C.uint64_t, rowJSON []byte, prev, mine chan st
 	err := json.Unmarshal(rowJSON, &row)
 	write := func() {}
 	if err == nil {
-		_, write, err = q.engine.storeSettling(q.ctx, q.store, q.out, row)
+		_, write, err = q.engine.storeSettling(q.ctx, q.store, q.gen, q.out, row)
 	}
 	q.settle(token, err)
 	q.storing.Add(-1)

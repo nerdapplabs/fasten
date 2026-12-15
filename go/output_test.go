@@ -3,10 +3,12 @@ package fasten
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // lineSink collects the lines Config.Output receives.
@@ -162,8 +164,8 @@ func TestOutput_SelfReportsStayOffTheOutput(t *testing.T) {
 func TestOutput_ChainUnavailableIsLoggedOncePerInit(t *testing.T) {
 	resetGlobals(t)
 	registerTestCodes(t)
-	stderr := captureStderr(t, func() {
-		for _, table := range []string{"audit_unsealed_a", "audit_unsealed_b"} {
+	for _, table := range []string{"audit_unsealed_a", "audit_unsealed_b"} {
+		stderr := captureStderr(t, func() {
 			store := unsealingStore{memSQLiteStore(t, table)}
 			if err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: store,
 				AuditStoreFailureStrategy: "raise"}); err != nil {
@@ -174,10 +176,61 @@ func TestOutput_ChainUnavailableIsLoggedOncePerInit(t *testing.T) {
 					t.Fatalf("Emit: %v", err)
 				}
 			}
+		})
+		if n := strings.Count(stderr, `"audit_chain_unavailable"`); n != 1 {
+			t.Fatalf("%s: audit_chain_unavailable logged %d times, want 1:\n%s", table, n, stderr)
+		}
+	}
+}
+
+// gatedUnsealingStore does not seal, and its first Insert waits for gate.
+type gatedUnsealingStore struct {
+	AuditRepository
+	gate    chan struct{}
+	waiting chan struct{}
+	once    sync.Once
+}
+
+func (s *gatedUnsealingStore) Insert(ctx context.Context, row Row) error {
+	s.once.Do(func() {
+		close(s.waiting)
+		<-s.gate
+	})
+	return s.AuditRepository.Insert(ctx, row)
+}
+
+// A row the previous queue stores on the old store after a re-init belongs
+// to the old init: it must not use up, or make, the new init's
+// audit_chain_unavailable.
+func TestOutput_ChainUnavailableIsNotTakenByTheOldQueue(t *testing.T) {
+	resetGlobals(t)
+	registerTestCodes(t)
+	a := &gatedUnsealingStore{AuditRepository: memSQLiteStore(t, "audit_unsealed_old"),
+		gate: make(chan struct{}), waiting: make(chan struct{})}
+	stderr := captureStderr(t, func() {
+		initQueue(t, a, Config{})
+		emitN(t, 2) // the first row holds the store, the second waits in the queue
+		<-a.waiting
+		initQueue(t, unsealingStore{memSQLiteStore(t, "audit_unsealed_new")}, Config{})
+		close(a.gate)
+		if !Flush(5 * time.Second) {
+			t.Fatal("Flush timed out")
+		}
+		emitN(t, 2)
+		if !Flush(5 * time.Second) {
+			t.Fatal("Flush timed out")
 		}
 	})
-	if n := strings.Count(stderr, `"audit_chain_unavailable"`); n != 2 {
-		t.Fatalf("audit_chain_unavailable logged %d times, want 2:\n%s", n, stderr)
+	var stores []string
+	for _, line := range strings.Split(stderr, "\n") {
+		var o map[string]any
+		if json.Unmarshal([]byte(line), &o) == nil && o["event"] == "audit_chain_unavailable" {
+			stores = append(stores, fmt.Sprint(o["store"]))
+		}
+	}
+	want := []string{"*fasten.gatedUnsealingStore", "fasten.unsealingStore"}
+	if fmt.Sprint(stores) != fmt.Sprint(want) {
+		t.Fatalf("audit_chain_unavailable stores = %v, want %v:\n%s", stores, want, stderr)
 	}
 }
 
