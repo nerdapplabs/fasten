@@ -13,9 +13,9 @@ Covers the Python, Go, JS, Rust, C++, Swift and Java SDKs.
 The fields of every SDK's row and Meta types (Python, Go, JS's TypeScript
 declarations, Rust, C++, Swift and Java), and Go's coreMeta and Swift's
 AuditRow.CodingKeys, are generated from the row properties and $defs.Meta in
-spec/row-schema.json, each in a named FASTEN GENERATED block. The types per
-language are in the *_ROW and *_META tables; a field in the spec with no type
-there fails. Swift's enums are generated from the spec too.
+spec/row-schema.json, each in a named FASTEN GENERATED block. The types and
+the field order per language are in the *_ROW and *_META tables; a field in
+the spec with no type there fails. Swift's enums are generated from the spec too.
 
 fasten-core's audit and stream tables are generated from
 spec/store-schema.json into fasten-core/src/store/schema.rs.
@@ -699,9 +699,9 @@ def camel(name: str, id_word: str = "Id") -> str:
 
 
 # Python: (annotation, default). None is a field without a default; a
-# dataclass lists those first, so they lead, each group in the spec's order.
+# dataclass lists those first, so they lead, each group in the table's order.
 PY_ROW = {
-    "wire_version": ("str", '"1"'), "id": ("str", None), "origin_id": ("str", None),
+    "id": ("str", None), "origin_id": ("str", None),
     "monotonic_seq": ("int", None), "timestamp": ("datetime", None),
     "code": ("str", None), "action": ("str", None), "severity": ("str", None),
     "service_id": ("str", None), "source_node_id": ("str", None),
@@ -710,9 +710,10 @@ PY_ROW = {
     "category": ("str", '""'), "domain": ("str", '""'), "method": ("str", '"sdk"'),
     "request_id": ("str", '""'),
     "detail": ("Optional[dict[str, Any]]", "field(default_factory=dict)"),
-    "pii_in_detail": ("bool", "False"), "shipped_at": ("Optional[datetime]", "None"),
-    "prev_hash": ("str", '""'), "hash": ("str", '""'), "canonical_form_id": ("str", '""'),
+    "wire_version": ("str", '"1"'), "shipped_at": ("Optional[datetime]", "None"),
+    "canonical_form_id": ("str", '""'), "prev_hash": ("str", '""'), "hash": ("str", '""'),
     "detail_salt": ("Optional[str]", "None"), "detail_commitment": ("Optional[str]", "None"),
+    "pii_in_detail": ("bool", "False"),
 }
 PY_META = {
     "id": ("str", '""'), "domain": ("str", None), "category": ("str", None),
@@ -732,20 +733,18 @@ def _py_fields(spec: dict, fields: list[tuple[str, dict]], table: dict) -> str:
     for name, prop in ordered:
         prop = _resolve(spec, prop)
         if prop.get("description"):
-            L += _doc(prop["description"], "    # ")
+            L += _doc(prop["description"], "    # ", name)
         typ, default = table[name]
         L.append(f"    {name}: {typ}" + (f" = {default}" if default is not None else ""))
     return "\n".join(L)
 
 
 def gen_python_row(spec: dict) -> str:
-    _table(row_fields(spec), PY_ROW, "python AuditRow")
-    return _py_fields(spec, row_fields(spec), PY_ROW)
+    return _py_fields(spec, _table(row_fields(spec), PY_ROW, "python AuditRow"), PY_ROW)
 
 
 def gen_python_meta(spec: dict) -> str:
-    _table(meta_fields(spec), PY_META, "python Meta")
-    return _py_fields(spec, meta_fields(spec), PY_META)
+    return _py_fields(spec, _table(meta_fields(spec), PY_META, "python Meta"), PY_META)
 
 
 # TypeScript: (type, optional). Row keys are the wire names; Meta's are
@@ -762,8 +761,8 @@ TS_ROW = {
     "method": ("Method", False), "request_id": ("string", False),
     "detail": ("Record<string, unknown> | null", False),
     "pii_in_detail": ("boolean", True), "shipped_at": ("string | null", True),
-    "prev_hash": ("string", True), "hash": ("string", True),
-    "canonical_form_id": ("string", True), "detail_salt": ("string | null", True),
+    "canonical_form_id": ("string", True), "prev_hash": ("string", True),
+    "hash": ("string", True), "detail_salt": ("string | null", True),
     "detail_commitment": ("string | null", True),
 }
 TS_META = {
@@ -771,16 +770,16 @@ TS_META = {
     "action": ("string", False), "severity": ("Severity", False),
     "description": ("string", False), "emitter": ("string", False),
     "retention_class": ("RetentionClass", True), "high_volume": ("boolean", True),
-    "pii_in_detail": ("boolean", True), "declared_unused": ("boolean", True),
-    "detail_passthrough_keys": ("string[]", True),
+    "pii_in_detail": ("boolean", True), "detail_passthrough_keys": ("string[]", True),
+    "declared_unused": ("boolean", True),
 }
 
 
-def _ts_doc(text: str) -> list[str]:
-    one = f"\t/** {text} */"
+def _ts_doc(text: str, where: str) -> list[str]:
+    one = f"\t/** {comment_text(text, where)} */"
     if len(one.expandtabs(2)) <= 80:
         return [one]
-    return ["\t/**"] + _doc(text, "\t * ", width=78) + ["\t */"]
+    return ["\t/**"] + _doc(text, "\t * ", where, width=78) + ["\t */"]
 
 
 def _ts_fields(spec: dict, fields: list[tuple[str, dict]], table: dict,
@@ -789,20 +788,18 @@ def _ts_fields(spec: dict, fields: list[tuple[str, dict]], table: dict,
     for name, prop in fields:
         prop = _resolve(spec, prop)
         if prop.get("description"):
-            L += _ts_doc(prop["description"])
+            L += _ts_doc(prop["description"], name)
         typ, optional = table[name]
         L.append(f"\t{key(name)}{'?' if optional else ''}: {typ};")
     return "\n".join(L)
 
 
 def gen_ts_row(spec: dict) -> str:
-    _table(row_fields(spec), TS_ROW, "js Row")
-    return _ts_fields(spec, row_fields(spec), TS_ROW, lambda n: n)
+    return _ts_fields(spec, _table(row_fields(spec), TS_ROW, "js Row"), TS_ROW, lambda n: n)
 
 
 def gen_ts_meta(spec: dict) -> str:
-    _table(meta_fields(spec), TS_META, "js Meta")
-    return _ts_fields(spec, meta_fields(spec), TS_META, camel)
+    return _ts_fields(spec, _table(meta_fields(spec), TS_META, "js Meta"), TS_META, camel)
 
 
 # Swift: (declaration, type, default or None).
@@ -817,11 +814,11 @@ SWIFT_ROW = {
     "actor_kind": (_LET, "String", None), "target": (_LET, "String", None),
     "category": (_LET, "String", None), "domain": (_LET, "String", None),
     "method": (_LET, "String", None), "request_id": (_LET, "String", None),
-    "detail": (_LET, "[String: AnyCodable]", None),
-    "pii_in_detail": (_SET, "Bool?", "nil"), "shipped_at": (_LET, "String?", None),
+    "detail": (_LET, "[String: AnyCodable]", None), "shipped_at": (_LET, "String?", None),
     "prev_hash": (_LET, "String", None), "hash": (_LET, "String", None),
     "canonical_form_id": (_SET, "String?", "nil"),
     "detail_salt": (_SET, "String?", "nil"), "detail_commitment": (_SET, "String?", "nil"),
+    "pii_in_detail": (_SET, "Bool?", "nil"),
 }
 SWIFT_META = {
     "id": (_LET, "Code", None), "domain": (_LET, "String", None),
@@ -845,7 +842,7 @@ def _swift_fields(spec: dict, fields: list[tuple[str, dict]], table: dict) -> st
     for name, prop in fields:
         prop = _resolve(spec, prop)
         if prop.get("description"):
-            L += _doc(prop["description"], "    /// ")
+            L += _doc(prop["description"], "    /// ", name)
         decl, typ, default = table[name]
         L.append(f"    {decl} {swift_name(name)}: {typ}"
                  + (f" = {default}" if default is not None else ""))
@@ -853,22 +850,19 @@ def _swift_fields(spec: dict, fields: list[tuple[str, dict]], table: dict) -> st
 
 
 def gen_swift_row(spec: dict) -> str:
-    _table(row_fields(spec), SWIFT_ROW, "swift AuditRow")
-    return _swift_fields(spec, row_fields(spec), SWIFT_ROW)
+    return _swift_fields(spec, _table(row_fields(spec), SWIFT_ROW, "swift AuditRow"), SWIFT_ROW)
 
 
 def gen_swift_coding_keys(spec: dict) -> str:
-    _table(row_fields(spec), SWIFT_ROW, "swift AuditRow.CodingKeys")
     L: list[str] = []
-    for name, _ in row_fields(spec):
+    for name, _ in _table(row_fields(spec), SWIFT_ROW, "swift AuditRow.CodingKeys"):
         sw = swift_name(name)
         L.append(f"        case {sw}" + (f" = {dquote(name)}" if sw != name else ""))
     return "\n".join(L)
 
 
 def gen_swift_meta(spec: dict) -> str:
-    _table(meta_fields(spec), SWIFT_META, "swift Meta")
-    return _swift_fields(spec, meta_fields(spec), SWIFT_META)
+    return _swift_fields(spec, _table(meta_fields(spec), SWIFT_META, "swift Meta"), SWIFT_META)
 
 
 def gen_swift_enums(spec: dict) -> str:
@@ -885,16 +879,19 @@ def gen_swift_enums(spec: dict) -> str:
     return "\n".join(L).rstrip("\n")
 
 
-# Java record components: type per field. Names are camelCase.
+# Java record components: type per field. Names are camelCase. A record is
+# built by position, so the components Java had keep their places and the
+# ones it lacked follow them.
 JAVA_ROW = {
-    "wire_version": "String", "id": "String", "origin_id": "String",
+    "id": "String", "origin_id": "String",
     "monotonic_seq": "long", "timestamp": "Instant", "code": "String",
     "action": "String", "severity": "Severity", "service_id": "String",
     "source_node_id": "String", "tenant_id": "Optional<String>", "actor": "String",
     "actor_kind": "String", "target": "String", "category": "String",
     "domain": "String", "method": "String", "request_id": "String",
     "detail": "Map<String, Object>", "pii_in_detail": "boolean",
-    "shipped_at": "Optional<Instant>", "prev_hash": "String", "hash": "String",
+    "shipped_at": "Optional<Instant>", "wire_version": "String",
+    "prev_hash": "String", "hash": "String",
     "canonical_form_id": "Optional<String>", "detail_salt": "Optional<String>",
     "detail_commitment": "Optional<String>",
 }
@@ -912,20 +909,18 @@ def _java_components(spec: dict, fields: list[tuple[str, dict]], table: dict) ->
     for i, (name, prop) in enumerate(fields):
         prop = _resolve(spec, prop)
         if prop.get("description"):
-            L += _doc(prop["description"], "            // ")
+            L += _doc(prop["description"], "            // ", name)
         comma = "," if i < len(fields) - 1 else ""
         L.append(f"            {table[name]} {camel(name)}{comma}")
     return "\n".join(L)
 
 
 def gen_java_row(spec: dict) -> str:
-    _table(row_fields(spec), JAVA_ROW, "java Row")
-    return _java_components(spec, row_fields(spec), JAVA_ROW)
+    return _java_components(spec, _table(row_fields(spec), JAVA_ROW, "java Row"), JAVA_ROW)
 
 
 def gen_java_meta(spec: dict) -> str:
-    _table(meta_fields(spec), JAVA_META, "java Meta")
-    return _java_components(spec, meta_fields(spec), JAVA_META)
+    return _java_components(spec, _table(meta_fields(spec), JAVA_META, "java Meta"), JAVA_META)
 
 
 class Adapter:

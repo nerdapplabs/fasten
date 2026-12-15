@@ -102,10 +102,7 @@ public final class Fasten {
      */
     public record Row(
             // ── FASTEN GENERATED: Row ─ source: spec/row-schema.json ─ run: python spec/codegen.py ──
-            // Schema version; readers MUST tolerate higher values on
-            // best-effort.
-            String wireVersion,
-            // evt-<20 hex chars>
+            // `evt-<20 hex chars>`
             String id,
             // Dedup key for replication; equals id on first emission.
             String originId,
@@ -143,8 +140,8 @@ public final class Fasten {
             // Correlation id, never empty. Most SDKs mint 12 hex characters. An
             // HTTP shim keeps a caller's X-Request-ID when it is 1 to 128
             // characters of letters, digits, '.', '_' and '-'. Background work
-            // gets <kind>-<service_id>-<12 hex>, and a caller can set any id in
-            // code, so the schema sets no pattern.
+            // gets `<kind>-<service_id>-<12 hex>`, and a caller can set any id
+            // in code, so the schema sets no pattern.
             String requestId,
             // Arbitrary key-value pairs; secret keys are redacted. On the wire,
             // null once retention has redacted the row (spec §7.1).
@@ -155,6 +152,9 @@ public final class Fasten {
             // Set once the row has been relayed upstream; null or absent until
             // then.
             Optional<Instant> shippedAt,
+            // Schema version; readers MUST tolerate higher values on
+            // best-effort.
+            String wireVersion,
             // On a sealed row, the hash of the node's last sealed row before it
             // in the source_node_id chain (spec §2.1), or the sentinel
             // 'genesis' when there is none.

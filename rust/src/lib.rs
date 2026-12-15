@@ -371,13 +371,11 @@ pub struct Meta {
     /// registering makes the retention short, and the row is marked so
     /// retention redacts its detail.
     pub pii_in_detail: bool,
-    /// Declared in the catalog; fasten keeps it with the code and does not act
-    /// on it.
-    pub declared_unused: bool,
     /// For a code whose detail holds personal data, the detail keys emit keeps.
     /// Their values still pass through the redactor.
     pub detail_passthrough_keys: Vec<String>,
-    /// The catalog's declared_unused flag, held with the code.
+    /// Declared in the catalog; fasten keeps it with the code and does not act
+    /// on it.
     pub declared_unused: bool,
     // ── END FASTEN GENERATED: Meta ──────────────────────────────────────────────────
 }
