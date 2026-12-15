@@ -11,8 +11,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - Python, Go, JS, Rust and C++: a reader built without a tenant scope
   serves the tenant `?tenant_id=` names on `/audit`. It now writes a
   `reader_tenant_unscoped` warning to the sys stream and stderr, with the
-  request's full path, the first time it answers such a request with rows
-  from an audit store. A 401, a 422 or a reader without an audit store does
+  request's full path, the first time it answers such a request from an
+  audit store. A 401, a 422, a 500 or a reader without an audit store does
   not write it. A reader with a tenant scope ignores `?tenant_id=` and never
   writes it. In Go the warning comes from `NewReader`, not from handlers used
   outside it. In C++ it comes from `simplehttp::mount()` and `start()`
