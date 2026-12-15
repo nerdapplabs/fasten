@@ -222,12 +222,17 @@ pub struct Row {
     /// Ascending severity level.
     #[serde(with = "severity_wire")]
     pub severity: Severity,
-    /// The service that emitted the row.
+    /// The service that emitted the row: the init argument, or
+    /// FASTEN_SERVICE_ID in the SDKs that read the environment. See
+    /// <https://fasten.sh/docs/identity-model/>.
     pub service_id: String,
-    /// The node that emitted the row; each node keeps a chain of its own.
+    /// The node that emitted the row: the init argument, or FASTEN_NODE_ID in
+    /// the SDKs that read the environment; each node keeps a chain of its own.
+    /// A node's site is not on the row; fasten fleet keeps it in its node
+    /// registry.
     pub source_node_id: String,
-    /// The tenant the row belongs to. Always present on the wire; null when
-    /// unset.
+    /// The tenant (customer) the row belongs to; a reader scoped to a tenant
+    /// returns only its rows. Always present on the wire; null when unset.
     pub tenant_id: Option<String>,
     /// Who acted: a user, service or agent id.
     pub actor: String,
