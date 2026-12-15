@@ -279,9 +279,9 @@ final class Engine: @unchecked Sendable {
     }
 
     /// The queue's stats; nil in raise mode, with no store, or once closed.
-    func queueStats() -> QueueStats? {
+    func queueStats() throws -> QueueStats? {
         guard let d = lock.withLock({ drainer }) else { return nil }
-        return try? JSONDecoder().decode(QueueStats.self, from: Data(d.statsJSON.utf8))
+        return try d.stats()
     }
 
     /// Also waits for old queues a concurrent re-init is still stopping.

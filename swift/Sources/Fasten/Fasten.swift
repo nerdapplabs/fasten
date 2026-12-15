@@ -7,7 +7,7 @@ import CFastenCore
 /// import Fasten
 ///
 /// // 1. Register codes (once, at app start)
-/// Fasten.register("user", codes: [
+/// try Fasten.register("user", codes: [
 ///     "USER_CREATED": Meta(id: "USER_CREATED", domain: "user",
 ///                          category: "account", action: "create",
 ///                          description: "New user", emitter: "auth-svc"),
@@ -213,9 +213,10 @@ public enum Fasten {
 
     /// A snapshot of the audit queue: depth, peak, rows stored, retries and
     /// dead letters (spec drainer-conformance §5). nil in raise mode, with
-    /// no store, and after `close()`, when there is no queue.
-    public static func queueStats() -> QueueStats? {
-        _defaultEngine.queueStats()
+    /// no store, and after `close()`, when there is no queue; throws when
+    /// the queue's snapshot cannot be read.
+    public static func queueStats() throws -> QueueStats? {
+        try _defaultEngine.queueStats()
     }
 
     /// Block until all queued rows are drained (or timeout elapses).

@@ -1,7 +1,7 @@
 // Swift smoke: register, configure, log.info (sys), emit (audit) with PII detail.
 import Fasten
 
-Fasten.register("user", codes: [
+try Fasten.register("user", codes: [
     "USER_CREATED": Meta(
         id: "USER_CREATED", domain: "user", category: "account",
         action: "create", severity: .info,
