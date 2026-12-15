@@ -466,7 +466,12 @@ impl Engine {
             *self.audit_swallowed.lock_or_recover() = None;
         }
 
-        let streams = Arc::new(Streams::new(&cfg_stored.service_id, api_store.clone(), syslog_store.clone()));
+        let streams = Arc::new(Streams::new(
+            &cfg_stored.service_id,
+            cfg_stored.tenant_id.as_deref(),
+            api_store.clone(),
+            syslog_store.clone(),
+        ));
         let old_streams = self.streams().lock_or_recover().replace(streams);
         if let Some(old) = old_streams {
             old.close(std::time::Instant::now() + STREAM_RETIRE_TIMEOUT);

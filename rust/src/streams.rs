@@ -54,8 +54,8 @@ pub trait StreamStore: Send + Sync {
     /// since the first attempt may have committed.
     fn insert(&self, row: &StreamRow) -> Result<(), Error>;
 
-    /// Up to `limit` rows matching `filter`, newest first; 0 means no
-    /// limit.
+    /// Up to `limit` rows matching `filter`, newest first. A limit of 0 is
+    /// refused (spec §4).
     fn query(&self, filter: &StreamFilter, limit: u32) -> Result<Vec<StreamRow>, Error>;
 
     /// How many rows match `filter`, with no limit.
@@ -67,8 +67,8 @@ pub trait StreamStore: Send + Sync {
     }
 
     /// Case-insensitive substring search of the stored JSON within
-    /// `[since, until]`, newest first (spec §9), at most `limit` rows (0
-    /// for all). `%`, `_` and `\` in `q` match literally.
+    /// `[since, until]`, newest first (spec §9), at most `limit` rows; a
+    /// limit of 0 is refused (§4). `%`, `_` and `\` in `q` match literally.
     fn search(&self, q: &str, since: &str, until: Option<&str>, limit: u32) -> Result<Vec<StreamRow>, Error>;
 
     /// Delete rows with a timestamp before `before`; rows without one are
@@ -315,9 +315,10 @@ impl Stream {
     }
 
     pub(crate) fn query(&self, filter: &StreamFilter, limit: u32) -> Result<Vec<StreamRow>, Error> {
+        read_limit(limit)?;
         match &self.store {
             Some(s) => s.query(filter, limit),
-            None => Ok(self.ring.query(filter, if limit == 0 { usize::MAX } else { limit as usize })),
+            None => Ok(self.ring.query(filter, limit as usize)),
         }
     }
 
@@ -336,7 +337,7 @@ impl Stream {
 
     /// Search covers stored history only: `None` without a store.
     pub(crate) fn search(&self, q: &str, since: &str, until: Option<&str>, limit: u32) -> Option<Result<Vec<StreamRow>, Error>> {
-        self.store.as_ref().map(|s| s.search(q, since, until, limit))
+        self.store.as_ref().map(|s| read_limit(limit).and_then(|()| s.search(q, since, until, limit)))
     }
 }
 
@@ -430,11 +431,20 @@ fn stderr_line(line: &str) {
 #[cfg(test)]
 pub(crate) static STREAM_STDERR: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// Refuses a read limit of 0 (spec §4): fasten-core reads 0 as no limit.
+pub(crate) fn read_limit(limit: u32) -> Result<(), Error> {
+    if limit == 0 {
+        return Err(Error::StreamStore("limit must be a whole number of 1 or more (got 0)".into()));
+    }
+    Ok(())
+}
+
 /// The api and sys streams of one engine configuration.
 pub(crate) struct Streams {
     pub(crate) api: Stream,
     pub(crate) sys: Stream,
     service_id: String,
+    tenant_id: Option<String>,
     boot_request_id: String,
     boot_over: AtomicBool,
 }
@@ -442,6 +452,7 @@ pub(crate) struct Streams {
 impl Streams {
     pub(crate) fn new(
         service_id: &str,
+        tenant_id: Option<&str>,
         api_store: Option<Arc<dyn StreamStore>>,
         syslog_store: Option<Arc<dyn StreamStore>>,
     ) -> Self {
@@ -449,14 +460,20 @@ impl Streams {
             api: Stream::new("api", api_store),
             sys: Stream::new("sys", syslog_store),
             service_id: service_id.to_string(),
+            tenant_id: tenant_id.filter(|t| !t.is_empty()).map(str::to_owned),
             boot_request_id: mint_sentinel("boot", service_id).unwrap_or_default(),
             boot_over: AtomicBool::new(false),
         }
     }
 
     /// Give `row` a request id when it has none (spec §7): the boot id until
-    /// the first row with a real id, an orphan id after.
+    /// the first row with a real id, an orphan id after. The configured
+    /// tenant goes on every row, over one the row carries (§2.1); with none
+    /// configured the row keeps its own.
     pub(crate) fn stamp(&self, row: &mut StreamRow) {
+        if let Some(t) = &self.tenant_id {
+            row.insert("tenant_id".into(), serde_json::Value::String(t.clone()));
+        }
         if let Some(rid) = row.get("request_id").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()) {
             if !is_sentinel(rid) {
                 self.boot_over.store(true, Ordering::Relaxed);
