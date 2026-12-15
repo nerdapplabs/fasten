@@ -6,6 +6,14 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed: verify_chain reports a repeated seq whatever the row order
+
+- fasten-core: when two sealed rows on a node share a `monotonic_seq`,
+  `verify_chain` gives the repeated seq as the reason in any input order.
+  Before, if the other allocator's row came first (a newest-first query),
+  the break was at the right seq but read as a `prev_hash` mismatch. Rows at
+  one seq are now ordered by `id`.
+
 ### Fixed: a decimal written as a string is no longer read as a card number
 
 - fasten-core: the unbroken digits after a decimal point are a fraction, not
