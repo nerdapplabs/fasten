@@ -15,9 +15,16 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   (`spec/persistent-streams.md` section 2.1). Before, no SDK but C++ set it,
   so under a reader's tenant scope `/logs/sys`, `/logs/api` and the sys and
   api parts of `/correlate` and `/search` were always empty. (#135)
+- fasten-core: a sys or api row cut to its envelope for being over the size
+  cap keeps its `tenant_id`, so it still matches its tenant's scope
+  (`spec/persistent-streams.md` section 1.3). (#135)
 - A stream or audit read with a limit below 1 raises an error, as
   `spec/persistent-streams.md` section 4 requires, instead of returning rows.
-  python: the audit and stream stores' `query` and `search`, and the
+  go: stream `Query` and `Search`, audit `Search` and the ring return an
+  error (a negative `Filter.Limit` too; 0 there still means 100). rust:
+  stream `query` and `search` refuse 0. js: the ring now throws the
+  `RangeError` the stores already did. cpp: the sys and api rings throw
+  `std::invalid_argument` for 0. python: the audit and stream stores' `query` and `search`, and the
   in-memory ring, raise `ValueError`. Before, the api and sys stores took
   `-1` as about four billion and returned every row, the audit store's
   `query` and `search` failed with a fasten-core JSON error, and the ring
