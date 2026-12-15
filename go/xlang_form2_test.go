@@ -18,7 +18,7 @@ import (
 func TestCrossLanguage_Form2(t *testing.T) {
 	raw, err := os.ReadFile("xlang_form2.json")
 	if err != nil {
-		t.Skipf("vectors not generated: %v", err)
+		t.Fatalf("read vector: %v", err)
 	}
 	var cases []struct {
 		Label string          `json:"label"`
@@ -26,6 +26,9 @@ func TestCrossLanguage_Form2(t *testing.T) {
 	}
 	if err := json.Unmarshal(raw, &cases); err != nil {
 		t.Fatalf("bad vector file: %v", err)
+	}
+	if len(cases) == 0 {
+		t.Fatal("no vectors")
 	}
 	for _, c := range cases {
 		t.Run(c.Label, func(t *testing.T) {
@@ -52,16 +55,23 @@ func TestCrossLanguage_Form2(t *testing.T) {
 func TestForm2_DetailTamperingDetected(t *testing.T) {
 	raw, err := os.ReadFile("xlang_form2.json")
 	if err != nil {
-		t.Skip("vectors not generated")
+		t.Fatalf("read vector: %v", err)
 	}
 	var cases []struct {
 		Label string          `json:"label"`
 		Row   json.RawMessage `json:"row"`
 	}
-	_ = json.Unmarshal(raw, &cases)
+	if err := json.Unmarshal(raw, &cases); err != nil {
+		t.Fatalf("bad vector file: %v", err)
+	}
+	if len(cases) == 0 {
+		t.Fatal("no vectors")
+	}
 	for _, c := range cases {
 		var row Row
-		_ = json.Unmarshal(c.Row, &row)
+		if err := json.Unmarshal(c.Row, &row); err != nil {
+			t.Fatalf("%s: unmarshal: %v", c.Label, err)
+		}
 		if row.Detail == nil {
 			continue // redacted row: nothing left to tamper with
 		}
