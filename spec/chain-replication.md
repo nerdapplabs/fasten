@@ -218,7 +218,12 @@ stamp it at seal time.
   however many engine instances are running.
 - `monotonic_seq` is strictly increasing and **unique** within a
   `source_node_id`. Two originated rows on one node MUST NOT share a
-  `monotonic_seq`.
+  `monotonic_seq`. A table the store creates carries
+  `UNIQUE(source_node_id, monotonic_seq)`. A table created before that
+  constraint gets a non-unique index on the same columns when the store
+  upgrades it, since its rows may already repeat a seq; there the store
+  checks the seq under the node's lock before it inserts, and `verify_chain`
+  reports any repeat a writer outside fasten-core puts in.
 - `prev_hash` is the `hash` of the preceding sealed row in that sequence, or
   the literal `"genesis"` for the node's first sealed row (§2.1).
 - Rows with an empty `hash` (written before hash-chain support, or emitted in
@@ -289,6 +294,11 @@ drain/insert time, not at `emit()`**, and `emit()` returns an unsealed row. §8
 covers what the stdout stream carries until then.
 
 ### §2.3 Purge (normative)
+
+Audit rows are kept until a caller purges them. No SDK purges audit rows on
+a timer and there is no audit retention setting: the background purger ages
+out sys and api rows, and on audit rows it at most clears `detail` past the PII
+horizon (§7), which keeps the chain whole.
 
 An age purge (`purge(before, respect_unshipped)`) MUST delete only a seq
 prefix of each node's rows. Per `source_node_id`, the rows it keeps are those
