@@ -211,7 +211,7 @@ fn python_sealed_forms_verify() {
     let file = load("spec/python-sealed-forms.json");
     assert_eq!(file.get("current_form").and_then(Json::as_str), Some(CURRENT_CANONICAL_FORM_ID));
     let cases = cases(file.get("cases").unwrap());
-    assert_eq!(cases.len(), 12);
+    assert_eq!(cases.len(), 14);
     for (label, row) in &cases {
         assert_verifies(label, std::slice::from_ref(row));
         assert_commitment(label, row);
