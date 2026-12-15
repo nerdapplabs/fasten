@@ -766,6 +766,8 @@ struct RingBuffer {
         const std::string& method     = "",
         const std::string& path       = "") const
     {
+        // spec persistent-streams §4: a limit below 1 is refused.
+        if (limit == 0) throw std::invalid_argument("fasten: limit must be 1 or more");
         std::lock_guard<std::mutex> lk(mu_);
         std::vector<Fields> out;
         for (auto& r : buf_) {
