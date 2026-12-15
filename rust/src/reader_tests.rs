@@ -55,6 +55,31 @@ fn a_reader_without_auth_warns_once_on_a_non_loopback_address() {
 }
 
 #[test]
+fn a_reader_without_a_tenant_scope_warns_once_on_a_request_naming_a_tenant() {
+    let env = setup(&backends()[0], None);
+    let warnings = || -> Vec<Value> {
+        sys_events("reader_tenant_unscoped").into_iter().filter(|v| v["service_id"] == env.service.as_str()).collect()
+    };
+    let serve = |r: &Reader, queries: &[&str]| {
+        for q in queries {
+            get_ok(r, &format!("/audit{q}"));
+        }
+    };
+
+    serve(&env.reader(), &["", "?tenant_id=", "?code=x"]);
+    assert!(warnings().is_empty());
+
+    serve(&env.builder().tenant_scope(|_| Some("t1".into())).build().unwrap(), &["?tenant_id=t2", "?tenant_id=t1"]);
+    assert!(warnings().is_empty());
+
+    serve(&env.reader(), &["", "?tenant_id=", "?tenant_id=t1", "?tenant_id=t2"]);
+    let got = warnings();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0]["level"], "warn");
+    assert_eq!(got[0]["path"], "/audit");
+}
+
+#[test]
 fn require_bearer_reads_the_environment() {
     let name = uniq("FASTEN_TEST_READER_TOKEN");
     assert!(require_bearer(&name).is_err());

@@ -320,6 +320,7 @@ impl ReaderBuilder {
             node_id: self.node_id,
             prefix: self.prefix,
             no_auth_warned: AtomicBool::new(false),
+            tenant_warned: AtomicBool::new(false),
         })
     }
 }
@@ -336,6 +337,7 @@ pub struct Reader {
     node_id: Option<String>,
     prefix: String,
     no_auth_warned: AtomicBool,
+    tenant_warned: AtomicBool,
 }
 
 #[derive(Debug)]
@@ -908,6 +910,19 @@ impl Reader {
         }));
     }
 
+    /// Writes reader_tenant_unscoped once, the first time a reader built
+    /// without a tenant scope serves a request whose `?tenant_id=` names a
+    /// tenant.
+    fn warn_tenant_unscoped(&self, path: &str) {
+        if self.tenant_scope.is_some() || self.tenant_warned.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        self.engine.sys_event("warn", "reader_tenant_unscoped", json!({
+            "path": path,
+            "reason": "the reader was built without tenant_scope and serves the tenant ?tenant_id= names",
+        }));
+    }
+
     fn context(&self) -> Ctx<'_> {
         let state = self.engine.reader_state();
         let store = match &self.audit_store {
@@ -1070,7 +1085,13 @@ fn route_audit(ctx: &Ctx<'_>, p: &Params, tenant: Option<&str>, out: &mut Out) -
         source_node_id: p.text("source_node_id")?,
         tenant_id: match tenant {
             Some(t) => Some(t.to_string()),
-            None => p.text("tenant_id")?,
+            None => {
+                let t = p.text("tenant_id")?;
+                if t.as_deref().is_some_and(|t| !t.is_empty()) {
+                    ctx.reader.warn_tenant_unscoped("/audit");
+                }
+                t
+            }
         },
         actor: p.text("actor")?,
         target: p.text("target")?,
