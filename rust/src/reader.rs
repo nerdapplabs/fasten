@@ -873,7 +873,7 @@ impl Reader {
             match route {
                 Route::Sys => route_sys(&ctx, &params, t),
                 Route::Api => route_api(&ctx, &params, t),
-                Route::Audit => route_audit(&ctx, &params, t, &mut out),
+                Route::Audit => route_audit(&ctx, &params, t, &mut out, &req.path),
                 Route::Doctor => Ok(route_doctor(&ctx, t)),
                 Route::Correlate => route_correlate(&ctx, &params, t, &mut out),
                 Route::Search => route_search(&ctx, &params, t, &mut out),
@@ -914,7 +914,7 @@ impl Reader {
     /// without a tenant scope serves a request whose `?tenant_id=` names a
     /// tenant.
     fn warn_tenant_unscoped(&self, path: &str) {
-        if self.tenant_scope.is_some() || self.tenant_warned.swap(true, Ordering::Relaxed) {
+        if self.tenant_warned.swap(true, Ordering::Relaxed) {
             return;
         }
         self.engine.sys_event("warn", "reader_tenant_unscoped", json!({
@@ -1049,7 +1049,8 @@ fn route_api(ctx: &Ctx<'_>, p: &Params, tenant: Option<&str>) -> Result2<Value> 
     Ok(json!({ "rows": rows_json(scope_rows(rows, tenant)), "completeness": completeness }))
 }
 
-fn route_audit(ctx: &Ctx<'_>, p: &Params, tenant: Option<&str>, out: &mut Out) -> Result2<Value> {
+/// `path` is the request's full path, for the reader_tenant_unscoped line.
+fn route_audit(ctx: &Ctx<'_>, p: &Params, tenant: Option<&str>, out: &mut Out, path: &str) -> Result2<Value> {
     let limit = limit(p, 100, 1000)?;
     let offset = match p.get("offset")? {
         None | Some("") => 0,
@@ -1078,21 +1079,17 @@ fn route_audit(ctx: &Ctx<'_>, p: &Params, tenant: Option<&str>, out: &mut Out) -
         }));
     };
     // A scoped caller's tenant replaces any ?tenant_id=.
+    let tenant_id = match tenant {
+        Some(t) => Some(t.to_string()),
+        None => p.text("tenant_id")?,
+    };
+    let names_tenant = tenant.is_none() && tenant_id.as_deref().is_some_and(|t| !t.is_empty());
     let q = AuditQuery {
         request_id: p.text("request_id")?,
         code: p.text("code")?,
         domain: p.text("domain")?,
         source_node_id: p.text("source_node_id")?,
-        tenant_id: match tenant {
-            Some(t) => Some(t.to_string()),
-            None => {
-                let t = p.text("tenant_id")?;
-                if t.as_deref().is_some_and(|t| !t.is_empty()) {
-                    ctx.reader.warn_tenant_unscoped("/audit");
-                }
-                t
-            }
-        },
+        tenant_id,
         actor: p.text("actor")?,
         target: p.text("target")?,
         since,
@@ -1111,6 +1108,9 @@ fn route_audit(ctx: &Ctx<'_>, p: &Params, tenant: Option<&str>, out: &mut Out) -
     let rows = scope_audit(page, tenant);
     let total = ctx.reader.count_or_null(store.as_ref(), &q, tenant);
     let rows: Vec<Value> = rows.iter().map(|r| audit_json(r, out)).collect();
+    if names_tenant {
+        ctx.reader.warn_tenant_unscoped(path);
+    }
     Ok(json!({
         "rows": rows, "total": total, "limit": limit, "offset": offset,
         "next_after": next_after, "completeness": completeness,
