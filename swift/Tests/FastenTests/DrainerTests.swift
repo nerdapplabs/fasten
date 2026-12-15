@@ -220,14 +220,14 @@ final class DrainerConformanceTests: FastenTestCase {
     // §5: queueStats is nil with no queue (raise mode, after close) and
     // otherwise fasten-core's snapshot, including a dead letter.
     func testQueueStatsSnapshot() throws {
-        XCTAssertNil(Fasten.queueStats())
+        XCTAssertNil(try Fasten.queueStats())
         try Fasten.configure(serviceID: "svc", nodeID: "node", store: MemoryStore(), strategy: .raise)
-        XCTAssertNil(Fasten.queueStats())
+        XCTAssertNil(try Fasten.queueStats())
 
         try Fasten.configure(serviceID: "svc", nodeID: "node", store: MemoryStore(), queueCapacity: 64)
         for t in ["a", "b", "c"] { try Fasten.emit("USER_CREATED", target: t, actor: "x") }
         XCTAssertTrue(Fasten.flush(timeout: 5))
-        let s = try XCTUnwrap(Fasten.queueStats())
+        let s = try XCTUnwrap(try Fasten.queueStats())
         XCTAssertEqual(s.capacity, 64)
         XCTAssertEqual(s.depth, 0)
         XCTAssertEqual(s.drainedTotal, 3)
@@ -236,7 +236,7 @@ final class DrainerConformanceTests: FastenTestCase {
         XCTAssertEqual(s.retryCountActive, 0)
         XCTAssertNil(s.lastError)
         XCTAssertTrue(Fasten.close(timeout: 1))
-        XCTAssertNil(Fasten.queueStats())
+        XCTAssertNil(try Fasten.queueStats())
 
         let engine = Engine()
         engine.transport.write = { _ in }
@@ -245,7 +245,7 @@ final class DrainerConformanceTests: FastenTestCase {
         try engine.configure(serviceID: "svc", nodeID: "node", store: TestStore(failures: 2))
         try engine.emit(code: "USER_CREATED", target: "a", actor: "x")
         XCTAssertTrue(engine.flush(timeout: 2))
-        let dead = try XCTUnwrap(engine.queueStats())
+        let dead = try XCTUnwrap(try engine.queueStats())
         XCTAssertEqual(dead.deadLetteredTotal, 1)
         XCTAssertEqual(dead.unstoredTotal, 1)
         XCTAssertEqual(dead.deadLetterDepth, 1)

@@ -176,6 +176,13 @@ final class QueueDrainer: @unchecked Sendable {
     }
 
     /// fasten-core's queue stats, "null" once the queue is gone.
+    /// fasten-core's snapshot; throws when it cannot be read, so a live queue never reads
+    /// as no queue.
+    func stats() throws -> QueueStats {
+        let text = try coreText { out, err in fasten_queue_stats_json(pump.id, out, err) }
+        return try JSONDecoder().decode(QueueStats.self, from: Data(text.utf8))
+    }
+
     var statsJSON: String {
         (try? coreText { out, err in fasten_queue_stats_json(pump.id, out, err) }) ?? "null"
     }
@@ -382,7 +389,12 @@ private final class Pump: @unchecked Sendable {
             if event == "audit_drain_dead_letter" { guarded { deadLetters += 1 } }
             sysLog(level, event, fields)
         case .stored(let text):
-            if let row = try? AuditRow.fromCore(text) { onStored(row) }
+            do {
+                onStored(try AuditRow.fromCore(text))
+            } catch {
+                // The row is stored; only its sealed line is missing.
+                reportFailure(RowRejectedError("stored row's sealed line not written: \(error)"))
+            }
         case .timeout, .failed:
             break
         case .closed:

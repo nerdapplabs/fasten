@@ -17,7 +17,8 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   after the other SDKs' lines and stream rows from the same second.
 - Swift: `Fasten.queueStats()` returns the audit queue's snapshot
   (`spec/drainer-conformance.md` section 5) as a `QueueStats`, and nil in
-  raise mode, with no store, or after `close()`.
+  raise mode, with no store, or after `close()`. It throws when the snapshot
+  cannot be read, so a live queue never reads as no queue.
 
 ### Fixed: a decimal written as a string is no longer read as a card number
 
