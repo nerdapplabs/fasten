@@ -131,22 +131,40 @@ func TestReaderWithAuthOnANonLoopbackAddressDoesNotWarn(t *testing.T) {
 	}
 }
 
-// tenantWarnings serves each query on /audit of a reader built with opts and
-// returns the reader_tenant_unscoped rows.
-func tenantWarnings(t *testing.T, queries []string, opts ...ReaderOption) []SyslogRow {
+// tenantWarnings mounts a reader built with opts under /logs, serves each
+// request with the status it expects (a 401 request has no x-ok header),
+// and returns the reader_tenant_unscoped rows.
+func tenantWarnings(t *testing.T, withStore bool, reqs []tenantReq, opts ...ReaderOption) []SyslogRow {
 	t.Helper()
+	cfg := Config{ServiceID: "svc", NodeID: "node"}
+	if withStore {
+		cfg.AuditStore = memSQLiteStore(t, "audit_tenant_unscoped")
+	}
 	e := &Engine{}
-	if err := e.Init(Config{ServiceID: "svc", NodeID: "node",
-		AuditStore: memSQLiteStore(t, "audit_tenant_unscoped")}); err != nil {
+	if err := e.Init(cfg); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { e.Close(time.Second) })
-	h := e.NewReader(opts...)
-	for _, q := range queries {
+	auth := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("x-ok") != "1" {
+				http.Error(w, "unauthenticated", http.StatusUnauthorized)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+	mux := http.NewServeMux()
+	mux.Handle("/logs/", http.StripPrefix("/logs", e.NewReader(append([]ReaderOption{WithAuth(auth)}, opts...)...)))
+	for _, q := range reqs {
+		req := httptest.NewRequest(http.MethodGet, "/logs"+q.target, nil)
+		if q.status != http.StatusUnauthorized {
+			req.Header.Set("x-ok", "1")
+		}
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/audit"+q, nil))
-		if rec.Code != http.StatusOK {
-			t.Fatalf("%s: status %d", q, rec.Code)
+		mux.ServeHTTP(rec, req)
+		if rec.Code != q.status {
+			t.Fatalf("%s: status %d, want %d", q.target, rec.Code, q.status)
 		}
 	}
 	rows, err := e.GetTransport().QuerySyslog(1000, StreamQuery{})
@@ -162,28 +180,51 @@ func tenantWarnings(t *testing.T, queries []string, opts ...ReaderOption) []Sysl
 	return got
 }
 
+type tenantReq struct {
+	target string
+	status int
+}
+
 func TestReaderWithoutTenantScopeWarnsOnceForATenantID(t *testing.T) {
-	pass := func(next http.Handler) http.Handler { return next }
-	got := tenantWarnings(t, []string{"", "?tenant_id=", "?tenant_id=acme", "?tenant_id=beta"}, WithAuth(pass))
+	got := tenantWarnings(t, true, []tenantReq{
+		{"/audit?tenant_id=acme", http.StatusUnauthorized},
+		{"/audit?tenant_id=acme&limit=x", http.StatusUnprocessableEntity},
+		{"/audit?tenant_id=acme", http.StatusOK},
+		{"/audit?tenant_id=beta", http.StatusOK},
+	})
 	if len(got) != 1 {
 		t.Fatalf("want one reader_tenant_unscoped warning, got %v", got)
 	}
-	if got[0]["level"] != "warn" || got[0]["path"] != "/audit" {
+	if got[0]["level"] != "warn" || got[0]["path"] != "/logs/audit" {
 		t.Fatalf("warning: %v", got[0])
 	}
 }
 
-func TestReaderWithoutTenantScopeAndNoTenantIDDoesNotWarn(t *testing.T) {
-	pass := func(next http.Handler) http.Handler { return next }
-	if got := tenantWarnings(t, []string{"", "?tenant_id=", "?code=x"}, WithAuth(pass)); len(got) != 0 {
-		t.Fatalf("a request without a tenant warned: %v", got)
+func TestReaderWithoutTenantScopeDoesNotWarnUnlessAuditIsServed(t *testing.T) {
+	got := tenantWarnings(t, true, []tenantReq{
+		{"/audit", http.StatusOK},
+		{"/audit?tenant_id=", http.StatusOK},
+		{"/sys?tenant_id=acme", http.StatusOK},
+		{"/audit?tenant_id=acme", http.StatusUnauthorized},
+		{"/audit?tenant_id=acme&limit=x", http.StatusUnprocessableEntity},
+	})
+	if len(got) != 0 {
+		t.Fatalf("warned: %v", got)
+	}
+}
+
+func TestReaderWithoutTenantScopeOrStoreDoesNotWarn(t *testing.T) {
+	if got := tenantWarnings(t, false, []tenantReq{{"/audit?tenant_id=acme", http.StatusOK}}); len(got) != 0 {
+		t.Fatalf("a reader without a store warned: %v", got)
 	}
 }
 
 func TestReaderWithTenantScopeDoesNotWarn(t *testing.T) {
-	pass := func(next http.Handler) http.Handler { return next }
 	scope := func(*http.Request) (string, bool) { return "acme", true }
-	got := tenantWarnings(t, []string{"?tenant_id=beta", "?tenant_id=acme"}, WithAuth(pass), WithTenantScope(scope))
+	got := tenantWarnings(t, true, []tenantReq{
+		{"/audit?tenant_id=beta", http.StatusOK},
+		{"/audit?tenant_id=acme", http.StatusOK},
+	}, WithTenantScope(scope))
 	if len(got) != 0 {
 		t.Fatalf("a scoped reader warned: %v", got)
 	}

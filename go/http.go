@@ -217,8 +217,14 @@ func (e *Engine) warnTenantUnscoped(r *http.Request) {
 	if w == nil || !w.CompareAndSwap(false, true) {
 		return
 	}
+	// RequestURI keeps the mount prefix that http.StripPrefix takes off
+	// URL.Path.
+	path, _, _ := strings.Cut(r.RequestURI, "?")
+	if !strings.HasPrefix(path, "/") {
+		path = r.URL.Path
+	}
 	e.drainerSysLog("warn", "reader_tenant_unscoped", map[string]any{
-		"path":   r.URL.Path,
+		"path":   path,
 		"reason": "the reader was built without WithTenantScope and serves the tenant ?tenant_id= names",
 	})
 }
@@ -959,8 +965,6 @@ func (e *Engine) handleAudit(w http.ResponseWriter, r *http.Request) {
 	tenantParam := q.Get("tenant_id")
 	if tenant != "" {
 		tenantParam = tenant
-	} else if tenantParam != "" {
-		e.warnTenantUnscoped(r)
 	}
 	f := Filter{
 		RequestID:    q.Get("request_id"),
@@ -998,6 +1002,9 @@ func (e *Engine) handleAudit(w http.ResponseWriter, r *http.Request) {
 		out = append(out, rowToMap(row))
 	}
 	total := scopedAuditTotal(r.Context(), store, f, tenant)
+	if tenant == "" && tenantParam != "" {
+		e.warnTenantUnscoped(r)
+	}
 	writeJSON(w, map[string]any{
 		"rows":         out,
 		"total":        total,
