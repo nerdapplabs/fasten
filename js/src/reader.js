@@ -327,11 +327,16 @@ export function reader(opts = {}) {
 	// reader_tenant_unscoped goes out once, the first time a reader built
 	// without tenantScope serves a request whose ?tenant_id= names a tenant.
 	let tenantWarned = tenantScope !== null;
-	const warnTenantUnscoped = (path) => {
+	const warnTenantUnscoped = (req) => {
 		tenantWarned = true;
 		try {
+			// originalUrl keeps the prefix Express takes off req.url.
+			const url =
+				typeof req.originalUrl === "string"
+					? req.originalUrl
+					: (req.url ?? "/");
 			engine._drainerSysLog("warn", "reader_tenant_unscoped", {
-				path,
+				path: url.split("?")[0],
 				reason:
 					"the reader was built without tenantScope and serves the tenant ?tenant_id= names",
 			});
@@ -398,8 +403,7 @@ export function reader(opts = {}) {
 				ctx.store &&
 				q.get("tenant_id")
 			) {
-				// originalUrl keeps the prefix Express takes off req.url.
-				warnTenantUnscoped((req.originalUrl ?? rawUrl).split("?")[0]);
+				warnTenantUnscoped(req);
 			}
 			return send(res, 200, body);
 		} catch (err) {
