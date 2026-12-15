@@ -177,7 +177,7 @@ private final class Gate: @unchecked Sendable {
 
 private func row(_ id: String) -> AuditRow {
     AuditRow(wireVersion: "1", id: id, originID: id, monotonicSeq: 0,
-             timestamp: isoNow(), code: "USER_CREATED", action: "create", severity: "info",
+             timestamp: canonicalTS(Date()), code: "USER_CREATED", action: "create", severity: "info",
              serviceID: "svc", sourceNodeID: "node", tenantID: nil, actor: "a",
              actorKind: "user", target: "t", category: "account", domain: "user",
              method: "sdk", requestID: "req", detail: [:], shippedAt: nil,
@@ -185,9 +185,9 @@ private func row(_ id: String) -> AuditRow {
 }
 
 final class DrainerConformanceTests: FastenTestCase {
-    override func setUp() {
+    override func setUpWithError() throws {
         Fasten._resetForTests()
-        Fasten.register("user", codes: codes)
+        try Fasten.register("user", codes: codes)
     }
 
     // §10: a re-init returns without waiting for the old queue, which
@@ -215,6 +215,41 @@ final class DrainerConformanceTests: FastenTestCase {
         XCTAssertEqual(next.all().map(\.target), ["c"])
         XCTAssertTrue(engine.close(timeout: 1))
         XCTAssertEqual(log.named("audit_drain_install_incomplete").count, 0, "\(log.events)")
+    }
+
+    // §5: queueStats is nil with no queue (raise mode, after close) and
+    // otherwise fasten-core's snapshot, including a dead letter.
+    func testQueueStatsSnapshot() throws {
+        XCTAssertNil(Fasten.queueStats())
+        try Fasten.configure(serviceID: "svc", nodeID: "node", store: MemoryStore(), strategy: .raise)
+        XCTAssertNil(Fasten.queueStats())
+
+        try Fasten.configure(serviceID: "svc", nodeID: "node", store: MemoryStore(), queueCapacity: 64)
+        for t in ["a", "b", "c"] { try Fasten.emit("USER_CREATED", target: t, actor: "x") }
+        XCTAssertTrue(Fasten.flush(timeout: 5))
+        let s = try XCTUnwrap(Fasten.queueStats())
+        XCTAssertEqual(s.capacity, 64)
+        XCTAssertEqual(s.depth, 0)
+        XCTAssertEqual(s.drainedTotal, 3)
+        XCTAssertGreaterThanOrEqual(s.highWater, 1)
+        XCTAssertEqual(s.deadLetteredTotal, 0)
+        XCTAssertEqual(s.retryCountActive, 0)
+        XCTAssertNil(s.lastError)
+        XCTAssertTrue(Fasten.close(timeout: 1))
+        XCTAssertNil(Fasten.queueStats())
+
+        let engine = Engine()
+        engine.transport.write = { _ in }
+        engine.queueTuning["retry_initial_ms"] = 1
+        engine.queueTuning["max_attempts"] = 2
+        try engine.configure(serviceID: "svc", nodeID: "node", store: TestStore(failures: 2))
+        try engine.emit(code: "USER_CREATED", target: "a", actor: "x")
+        XCTAssertTrue(engine.flush(timeout: 2))
+        let dead = try XCTUnwrap(engine.queueStats())
+        XCTAssertEqual(dead.deadLetteredTotal, 1)
+        XCTAssertEqual(dead.unstoredTotal, 1)
+        XCTAssertEqual(dead.deadLetterDepth, 1)
+        XCTAssertTrue(engine.close(timeout: 1))
     }
 
     // A re-init after an earlier dead letter, with every pending row stored,
@@ -475,9 +510,9 @@ final class DrainerConformanceTests: FastenTestCase {
 }
 
 final class DrainerStopTests: FastenTestCase {
-    override func setUp() {
+    override func setUpWithError() throws {
         Fasten._resetForTests()
-        Fasten.register("user", codes: codes)
+        try Fasten.register("user", codes: codes)
     }
 
     // V-10
