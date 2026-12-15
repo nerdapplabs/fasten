@@ -188,6 +188,17 @@ def _stream_store_from_dsn(dsn: str, default_table: str, stream: str) -> Any:
                        wal=q.get("wal", "true") != "false")
 
 
+class _ChainNotice:
+    """Whether audit_chain_unavailable was logged since the last init, for
+    the store generation (``_store_gen``) that init attached."""
+
+    __slots__ = ("gen", "logged")
+
+    def __init__(self, gen: int) -> None:
+        self.gen = gen
+        self.logged = False
+
+
 @dataclasses.dataclass(eq=False)
 class _Queue:
     """A fasten-core queue in pull mode (spec/drainer-conformance.md section
@@ -331,7 +342,8 @@ class Engine:
         self._lost_lines_unreported = 0
         self._lost_line_reported_at: Optional[float] = None
 
-        self._unchained_store_logged: bool = False
+        # The audit_chain_unavailable notice of the last init.
+        self._unchained: Optional[_ChainNotice] = None
         self._audit_chain_unavailable: bool = False
         self._queue: Optional[_Queue] = None
         # Every queue whose pump has not been handed "closed": the installed
@@ -561,10 +573,11 @@ class Engine:
         if _store_key(cfg.audit_store) != _store_key(prev_store):
             self._store_gen += 1
             self._audit_write_swallowed = False
-        # The unchained-store flags describe the old store. A store without
+        # audit_chain_unavailable is logged once per init (spec 8.2), for the
+        # store this init attached. A store without
         # allocate_and_insert_originated can't be verified, so /audit/doctor
         # says so from init, before the first emit logs it.
-        self._unchained_store_logged = False
+        self._unchained = _ChainNotice(self._store_gen)
         self._audit_chain_unavailable = cfg.audit_store is not None and not callable(
             getattr(cfg.audit_store, "allocate_and_insert_originated", None)
         )
@@ -784,8 +797,9 @@ class Engine:
                 else:
                     row = self._submit(q, row)
             else:
+                store, gen = self._audit_store, self._store_gen
                 try:
-                    row = self._allocate_and_store(row, self._audit_store, self._stdout)
+                    row = self._allocate_and_store(row, store, gen, self._stdout)
                 except Exception as e:  # noqa: BLE001
                     raise AuditStoreError(f"{type(e).__name__}: {e}") from e
         return row
@@ -819,7 +833,7 @@ class Engine:
         # settle sends the one for how the inline store went. Settled before
         # the sealed line is written (spec §11).
         try:
-            sealed = self._allocate_and_store(row, q.store, None)
+            sealed = self._allocate_and_store(row, q.store, q.gen, None)
         except Exception as e:  # noqa: BLE001
             with q.lock:
                 q.failed_inline += 1
@@ -1068,6 +1082,8 @@ class Engine:
         self._node_id       = ""
         self._tenant_id     = None
         self._audit_store   = None
+        self._unchained     = None
+        self._audit_chain_unavailable = False
         self._api_store     = None
         self._syslog_store  = None
         self._stdout        = None
@@ -1139,7 +1155,7 @@ class Engine:
                       durable: bool = False) -> AuditRow:
         """Store a queue-mode row synchronously, with no queue to take it."""
         try:
-            return self._allocate_and_store(row, store, self._stdout)
+            return self._allocate_and_store(row, store, gen, self._stdout)
         except Exception as e:  # noqa: BLE001
             if durable:
                 raise
@@ -1154,19 +1170,21 @@ class Engine:
             })
             return row
 
-    def _allocate_and_store(self, row: AuditRow, store: Any, stdout: Any) -> AuditRow:
+    def _allocate_and_store(self, row: AuditRow, store: Any, gen: int,
+                            stdout: Any) -> AuditRow:
         """Insert through the store's allocating method, handing it a seal
         callable bound to ``row``, and write the sealed row to stdout.
         Stores without allocate_and_insert_originated get a plain insert,
-        unsealed."""
+        unsealed. ``gen`` is the store generation ``store`` was read with."""
         allocate = getattr(store, "allocate_and_insert_originated", None)
         if not callable(allocate):
             # This store does not allocate (spec §2.1), so rows go in
             # unsealed: no seq, no hash, and none of them is covered by the
-            # chain. Say it once, loudly, and set the degrade flag.
-            if not self._unchained_store_logged:
-                self._unchained_store_logged = True
-                self._audit_chain_unavailable = True
+            # chain. Say it once per init, loudly. A row still going to the
+            # store an earlier init attached does not say it for this one.
+            notice = self._unchained
+            if notice is not None and notice.gen == gen and not notice.logged:
+                notice.logged = True
                 self._drainer_sys_log("error", "audit_chain_unavailable", {
                     "store": type(store).__name__,
                     "reason": "store has no allocate_and_insert_originated "
@@ -1383,7 +1401,7 @@ class Engine:
         try:
             row = AuditRow.from_wire(wire)
             with q.insert_lock:
-                sealed = self._allocate_and_store(row, q.store, None)
+                sealed = self._allocate_and_store(row, q.store, q.gen, None)
         except BaseException as e:  # noqa: BLE001  # a failed insert, never "stored"
             self._stdlib_logger.error("audit insert failed for row %s: %s", wire.get("id"),
                                       describe_error(e, q.redactor))

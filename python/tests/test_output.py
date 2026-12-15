@@ -89,17 +89,84 @@ def test_an_output_that_raises_costs_only_the_line(mem_store, capsys, caplog):
     assert captured.err.count("fasten: output write failed (OSError)") == 1
 
 
+class Unsealing:
+    """An audit store without allocate_and_insert_originated."""
+
+    def __init__(self) -> None:
+        self.rows: list = []
+
+    def insert(self, row) -> None:
+        self.rows.append(row)
+
+    def ping(self) -> None:
+        pass
+
+
+class GatedUnsealing(Unsealing):
+    """Unsealing, with the first insert waiting for ``gate``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.waiting = threading.Event()
+        self.gate = threading.Event()
+
+    def insert(self, row) -> None:
+        if not self.waiting.is_set():
+            self.waiting.set()
+            assert self.gate.wait(5)
+        super().insert(row)
+
+
+def _chain_unavailable_stores(err: str) -> list[str]:
+    out = []
+    for line in err.splitlines():
+        try:
+            o = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(o, dict) and o.get("event") == "audit_chain_unavailable":
+            out.append(o["store"])
+    return out
+
+
+def test_chain_unavailable_is_logged_once_per_init(capsys):
+    for _ in range(2):
+        fasten.init(service_id="svc", node_id="n", audit_store=Unsealing(),
+                    audit_store_failure_strategy="raise")
+        fasten.emit(code="USER_CREATED", target="u-1")
+        fasten.emit(code="USER_CREATED", target="u-2")
+        assert _chain_unavailable_stores(capsys.readouterr().err) == ["Unsealing"]
+
+
+def test_the_old_queue_does_not_take_the_new_inits_chain_unavailable(capsys, monkeypatch):
+    from fasten.emitter import _default as engine
+
+    old = GatedUnsealing()
+    fasten.init(service_id="svc", node_id="n", audit_store=old,
+                audit_store_failure_strategy="queue")
+    fasten.emit(code="USER_CREATED", target="u-1")  # holds the store
+    fasten.emit(code="USER_CREATED", target="u-2")  # waits in the queue
+    assert old.waiting.wait(5)
+    # The old queue stores its rows while the second init waits for it.
+    retire = engine._retire
+
+    def open_gate_then_retire(*args, **kwargs):
+        old.gate.set()
+        retire(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "_retire", open_gate_then_retire)
+    fasten.init(service_id="svc", node_id="n", audit_store=Unsealing(),
+                audit_store_failure_strategy="queue")
+    assert len(old.rows) == 2
+    assert fasten.flush(5)
+    fasten.emit(code="USER_CREATED", target="u-3")
+    fasten.emit(code="USER_CREATED", target="u-4")
+    assert fasten.flush(5)
+    assert _chain_unavailable_stores(capsys.readouterr().err) == [
+        "GatedUnsealing", "Unsealing"]
+
+
 def test_self_reports_do_not_reach_the_output(capsys):
-    class Unsealing:
-        def __init__(self) -> None:
-            self.rows: list = []
-
-        def insert(self, row) -> None:
-            self.rows.append(row)
-
-        def ping(self) -> None:
-            pass
-
     lines: list[str] = []
     store = Unsealing()
     fasten.init(service_id="svc", node_id="n", audit_store=store,
