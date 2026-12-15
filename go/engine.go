@@ -32,7 +32,6 @@ type Engine struct {
 	xport       atomic.Pointer[Transport]
 	apiStore    StreamRepository // nil = in memory only; written under storeMu
 	syslogStore StreamRepository // nil = in memory only; written under storeMu
-	seq         int64            // accessed via atomic ops
 
 	// persistedStreams holds the streams that have a store ("audit", "api",
 	// "sys"); the reader reports completeness from it. Nil (before Init)
@@ -53,11 +52,6 @@ type Engine struct {
 
 	unchainedStoreLogged  atomic.Bool
 	auditChainUnavailable atomic.Bool
-
-	// prevHash is reset by Init and ResetForTests but never used: the store
-	// allocates seq and prev_hash (spec §2.1).
-	hashMu   sync.Mutex
-	prevHash string
 
 	drainerMu sync.Mutex
 	drainer   *auditQueue
@@ -226,22 +220,12 @@ func (e *Engine) Init(cfg Config) error {
 		testHookStoreSwitched()
 	}
 
-	// e.seq is no longer read; the store allocates seq (spec §2.1).
-	if seeder, ok := cfg.AuditStore.(SeqSeeder); ok {
-		if max, err := seeder.MaxMonotonicSeq(context.Background(), serviceID, nodeID); err == nil {
-			atomic.StoreInt64(&e.seq, max)
-		}
-	}
-
-	e.hashMu.Lock()
-	e.prevHash = "genesis"
-	e.hashMu.Unlock()
-
 	// audit_chain_unavailable is logged once per init (spec §8.2), and the
 	// flags describe the store this init attached.
 	_, sealing := cfg.AuditStore.(allocator)
 	e.unchainedStoreLogged.Store(false)
 	e.auditChainUnavailable.Store(cfg.AuditStore != nil && !sealing)
+
 	x := NewTransport(2000)
 	// Sys and api rows are redacted before they are stored; see
 	// Transport.redactRow.
@@ -1130,12 +1114,8 @@ func (e *Engine) ResetForTests() {
 	e.persistedStreams = nil
 	e.storeMu.Unlock()
 	e.swapTransport(nil)
-	atomic.StoreInt64(&e.seq, 0)
 	e.closed.Store(false)
 	e.auditWriteSwallowed.Store(false)
-	e.hashMu.Lock()
-	e.prevHash = ""
-	e.hashMu.Unlock()
 	e.unchainedStoreLogged.Store(false)
 	e.auditChainUnavailable.Store(false)
 	e.redact.Store(nil)
