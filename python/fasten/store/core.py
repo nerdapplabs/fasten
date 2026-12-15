@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Optional, TypeVar
 from .. import core_ffi as _ffi
 from ..attrs import AuditRow
 from ..canonical_ts import canonical_ts
+from ._limit import read_limit
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -302,9 +303,8 @@ class CoreAuditStore(_CoreHandle):
     ) -> list[AuditRow]:
         """Rows newest first. ``tenant_id=""`` matches only rows stored with
         an empty tenant, never every tenant; ``after_seq`` pages by seq,
-        ``offset`` by position. A ``limit`` of 0 or less returns no rows."""
-        if limit <= 0:
-            return []
+        ``offset`` by position. A ``limit`` below 1 raises ValueError."""
+        read_limit(limit)
         q = self._query(request_id=request_id, code=code, domain=domain,
                         source_node_id=source_node_id, tenant_id=tenant_id, actor=actor,
                         target=target, since=since, until=until, limit=limit,
@@ -324,9 +324,9 @@ class CoreAuditStore(_CoreHandle):
 
     def search(self, *, q: str, since: str, until: str | None = None, limit: int = 50,
                tenant_id: str | None = None) -> list[AuditRow]:
-        """Rows whose detail holds ``q``, ignoring case, newest first."""
-        if limit <= 0:
-            return []
+        """Rows whose detail holds ``q``, ignoring case, newest first. A
+        ``limit`` below 1 raises ValueError."""
+        read_limit(limit)
         s = {"q": q, "since": since, "until": until, "limit": limit, "tenant_id": tenant_id}
         return _rows(self._call("search", json.dumps(
             {k: v for k, v in s.items() if v is not None}).encode()))
@@ -386,9 +386,9 @@ class CoreStreamStore(_CoreHandle):
         since: str | None = None, until: str | None = None,
     ) -> list[dict[str, Any]]:
         """Up to ``limit`` rows, newest first. Every filter but ``since`` and
-        ``until`` is an exact match; those bound the timestamp, inclusive."""
-        if limit <= 0:
-            return []
+        ``until`` is an exact match; those bound the timestamp, inclusive. A
+        ``limit`` below 1 raises ValueError."""
+        read_limit(limit)
         f = self._filter(dict(level=level, request_id=request_id, service_id=service_id,
                               method=method, path=path, event=event, status=status,
                               tenant_id=tenant_id, since=since, until=until))
@@ -432,9 +432,8 @@ class CoreStreamStore(_CoreHandle):
                limit: int = 50) -> list[dict[str, Any]]:
         """Rows whose stored JSON holds ``q``, ignoring case, within
         ``[since, until]``, newest first. ``%``, ``_`` and ``\\`` match
-        literally."""
-        if limit <= 0:
-            return []
+        literally. A ``limit`` below 1 raises ValueError."""
+        read_limit(limit)
         out: list[dict[str, Any]] = json.loads(self._call(
             "search", q.encode(), since.encode(), until.encode() if until else None, limit))
         return out

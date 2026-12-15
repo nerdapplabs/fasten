@@ -6,14 +6,23 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ## [Unreleased]
 
-### Fixed: Python store reads with a negative limit, and reader timestamps on a whole second
+### Fixed: sys and api rows carry the configured tenant; a read with a limit below 1 is refused
 
-- python: a store read with a limit below zero returns no rows, as one with
-  limit 0 does and as Go's stores do (`spec/persistent-streams.md` section 4
-  refuses both). Before, the api and sys stores took `-1` as about four
-  billion and returned every row, the audit store's `query` and `search`
-  failed with a fasten-core JSON error, and the in-memory ring dropped only
-  the oldest row. (#135)
+- Every SDK puts its configured `tenant_id` on the sys and api rows it
+  writes, on the stdout line, in the ring and in the store, as it does on
+  audit rows; the configured tenant wins over one the row carries, and an SDK
+  configured without one leaves a row's own `tenant_id` as it is
+  (`spec/persistent-streams.md` section 2.1). Before, no SDK but C++ set it,
+  so under a reader's tenant scope `/logs/sys`, `/logs/api` and the sys and
+  api parts of `/correlate` and `/search` were always empty. (#135)
+- A stream or audit read with a limit below 1 raises an error, as
+  `spec/persistent-streams.md` section 4 requires, instead of returning rows.
+  python: the audit and stream stores' `query` and `search`, and the
+  in-memory ring, raise `ValueError`. Before, the api and sys stores took
+  `-1` as about four billion and returned every row, the audit store's
+  `query` and `search` failed with a fasten-core JSON error, and the ring
+  dropped only the oldest row. The reader still answers a limit below 1 with
+  422. (#135)
 - python: `/audit`, `/correlate` and `/search` return an audit row's
   `timestamp` (and `shipped_at`) in the canonical form of section 4.3. A row
   written on a whole second came back as `2026-08-01T12:00:00Z`, without the

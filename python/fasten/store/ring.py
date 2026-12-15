@@ -14,6 +14,7 @@ from collections import deque
 from typing import Any, Optional
 
 from .. import core_ffi
+from ._limit import read_limit
 
 
 def _row_ts(row: dict[str, Any]) -> str:
@@ -93,9 +94,9 @@ class RingBuffer:
         return rows
 
     def query(self, *, limit: int = 100, **filters: Any) -> list[dict[str, Any]]:
-        """Up to ``limit`` matching rows, newest first; none for a limit of 0 or less."""
-        if limit <= 0:
-            return []
+        """Up to ``limit`` matching rows, newest first. A ``limit`` below 1
+        raises ValueError (persistent-streams §4)."""
+        read_limit(limit)
         return self._matching(**filters)[:limit]
 
     def count(self, **filters: Any) -> int:
