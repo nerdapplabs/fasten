@@ -291,8 +291,8 @@ stored, reads the node's highest `MonotonicSeq` (counting unsealed rows)
 and the `Hash` of its last sealed row (`"genesis"` when there is none),
 calls `seal(prevHash, highest+1)`, stores the row it returns and returns
 that row. `seal` seals only the row the engine handed over. A store
-without the method stores rows unsealed, and `Init` logs
-`audit_chain_unavailable`.
+without the method stores rows unsealed, and the first row written to it
+after `Init` logs `audit_chain_unavailable`.
 
 ## Verifying the chain
 
