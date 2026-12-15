@@ -6,12 +6,20 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ## [Unreleased]
 
-### Fixed: Go logs `audit_chain_unavailable` again after a re-init
+### Fixed: `audit_chain_unavailable` is logged once per init
 
-- Go: an `Init` onto an audit store that does not seal logs
-  `audit_chain_unavailable` again, once per init as spec §8.2 asks. Before,
-  the event was logged once per process, so a re-init onto a second such
-  store logged nothing. `ResetForTests` clears the flag too.
+- Go: after an `Init` onto an audit store that does not seal, the first row
+  written to it logs `audit_chain_unavailable`, once per init as spec §8.2
+  asks. Before, the event was logged once per process, so a re-init onto a
+  second such store logged nothing. `ResetForTests` clears it too.
+- Go and Python: a row the previous queue still writes to the old store
+  after a re-init no longer logs the event in place of the new init's
+  store, or keeps the new store from logging it.
+- Go: `Init` no longer calls `MaxMonotonicSeq` on a custom store that has
+  it. The store allocates `monotonic_seq` (spec §2.1); `SeqSeeder` stays.
+- `spec/python-sealed-forms.json` has 15 cases: one-microsecond timestamps
+  in forms "1" and "2", and a form-"1" row with a tenant and the
+  commitment fields set.
 
 ### Fixed: a decimal written as a string is no longer read as a card number
 

@@ -621,7 +621,8 @@ type Sealer func(prevHash string, monotonicSeq int64) (Row, error)
 // stored, reads the node's highest MonotonicSeq (counting unsealed rows) and
 // the Hash of its last sealed row, calls seal(prevHash, highest+1), stores
 // the row seal returns and returns it. A store without that method stores
-// rows unsealed, and Init logs audit_chain_unavailable.
+// rows unsealed, and the first row written to it after Init logs
+// audit_chain_unavailable.
 //
 // Under a tenant scope the reader keeps only the caller's rows and trusts
 // only fasten's own stores' counts: for a store of your own, the scoped
