@@ -202,7 +202,7 @@ inline void mount(HttpServer& server,
                 auto params = detail_::to_params(req->parse_query_string());
                 r = tenant ? scoped(params, tenant(req->header)) : unscoped(params);
                 if (names_tenant && r.status == 200) {
-                    detail_::warn_tenant_unscoped(*names_tenant, params, path);
+                    detail_::warn_tenant_unscoped(*names_tenant, params, req->path);
                 }
             } catch (const std::exception& e) {
                 r = fasten::reader::detail_::server_error(path, &e);
