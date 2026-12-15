@@ -177,6 +177,39 @@ describe('write-through', () => {
         assert.ok(!out.some((l) => l.includes('from_pino')));
     });
 
+    test('sys and api rows carry the configured tenant over their own', async () => {
+        const e = engine();
+        const api = new MemoryStreamStore();
+        const sys = new MemoryStreamStore();
+        const { out } = await captureLines(async () => {
+            e.init({ ...base, tenantId: 'acme', apiStore: api, syslogStore: sys });
+            e.writeApi({ method: 'GET', path: '/x', status: 200, tenant_id: 'other' });
+            e.pushApi({ method: 'GET', path: '/y', status: 200 });
+            e.pushSyslog({ event: 'from_pino', tenant_id: 'other' });
+            e.log.info('app_event', { tenant_id: 'other' });
+            await e.flush();
+        });
+        assert.deepEqual(api.rows.map((r) => r.tenant_id), ['acme', 'acme']);
+        assert.ok(sys.rows.length >= 2);
+        assert.ok(sys.rows.every((r) => r.tenant_id === 'acme'));
+        for (const l of out.filter((l) => l.includes('"shape":"api"') || l.includes('app_event'))) {
+            assert.equal(JSON.parse(l).tenant_id, 'acme');
+        }
+    });
+
+    test('with no configured tenant a row keeps its own', async () => {
+        const e = engine();
+        const api = new MemoryStreamStore();
+        await captureLines(async () => {
+            e.init({ ...base, apiStore: api });
+            e.pushApi({ method: 'GET', path: '/x', status: 200, tenant_id: 't1' });
+            e.pushApi({ method: 'GET', path: '/y', status: 200 });
+            await e.flush();
+        });
+        const byPath = Object.fromEntries(api.rows.map((r) => [r.path, r.tenant_id]));
+        assert.deepEqual(byPath, { '/x': 't1', '/y': undefined });
+    });
+
     test('rows wait until init', () => {
         const e = engine();
         e.pushApi({ method: 'GET' });
@@ -796,4 +829,14 @@ CREATE INDEX IF NOT EXISTS idx_${t}_sts ON ${t}(status);`;
                 [{ seq: 2, service_id: 'py', event: 'db_down' }, { seq: 3, service_id: 'js', event: 'js_row' }]);
         });
     }
+});
+
+describe('Ring limits', () => {
+    test('a limit below 1 is refused, as the stores refuse it', () => {
+        const ring = new Ring(10);
+        ring.push({ event: 'a' });
+        ring.push({ event: 'b' });
+        for (const limit of [0, -1, 1.5]) assert.throws(() => ring.query({ limit }), RangeError);
+        assert.equal(ring.query({ limit: 1 }).length, 1);
+    });
 });

@@ -205,7 +205,7 @@ class CoreHandle {
 
 // fasten-core reads a limit of 0 as no limit; spec persistent-streams §4
 // refuses one below 1.
-function readLimit(limit) {
+export function readLimit(limit) {
 	if (!Number.isInteger(limit) || limit < 1 || limit > 0xffffffff) {
 		throw new RangeError(
 			`fasten: limit must be a whole number of 1 or more (got ${limit})`,
