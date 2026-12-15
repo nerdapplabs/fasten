@@ -221,9 +221,10 @@ stamp it at seal time.
   `monotonic_seq`. A table the store creates carries
   `UNIQUE(source_node_id, monotonic_seq)`. A table created before that
   constraint gets a non-unique index on the same columns when the store
-  upgrades it, since its rows may already repeat a seq; there the store
-  checks the seq under the node's lock before it inserts, and `verify_chain`
-  reports any repeat a writer outside fasten-core puts in.
+  upgrades it, since its rows may already repeat a seq. The store also
+  checks the seq inside the insert transaction (§2.1) on every table, so an
+  upgraded table refuses a repeat too, and `verify_chain` reports two sealed
+  rows that share a seq.
 - `prev_hash` is the `hash` of the preceding sealed row in that sequence, or
   the literal `"genesis"` for the node's first sealed row (§2.1).
 - Rows with an empty `hash` (written before hash-chain support, or emitted in
@@ -296,9 +297,10 @@ covers what the stdout stream carries until then.
 ### §2.3 Purge (normative)
 
 Audit rows are kept until a caller purges them. No SDK purges audit rows on
-a timer and there is no audit retention setting: the background purger ages
-out sys and api rows, and on audit rows it at most clears `detail` past the PII
-horizon (§7), which keeps the chain whole.
+a timer and there is no audit retention setting. Where an SDK runs a
+background purger (Python, Go, JS, Rust), it ages out sys and api rows; on
+audit rows it deletes nothing: past the PII horizon it redacts rows of PII
+codes (§7.1) and writes the §7.2 event for each, which keeps the chain whole.
 
 An age purge (`purge(before, respect_unshipped)`) MUST delete only a seq
 prefix of each node's rows. Per `source_node_id`, the rows it keeps are those
@@ -466,6 +468,8 @@ have to go after 30 days while operational history is kept for a year.
 
 `DELETE` is **non-conformant**. It removes a row from the middle of the
 sequence, which is exactly what §3 step 3 detects as tampering. Redact instead.
+This is about deleting from the middle of a chain; the §2.3 prefix purge is
+the conformant delete.
 
 ### §7.1 The operation
 

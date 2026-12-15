@@ -448,7 +448,9 @@ useful life than `audit`.
   an unconditional age-based delete.
 - A row with a `NULL` or missing timestamp is **never** purged, because its age
   is unknown.
-- Expose `retention.<stream>` as a max age.
+- Expose `retention.<stream>` as a max age for `api` and `sys`. `audit` has
+  none: audit rows are kept until a caller purges them
+  (chain-replication.md §2.3).
 
 ---
 
