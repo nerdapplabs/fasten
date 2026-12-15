@@ -183,6 +183,12 @@ A tenant-scoped read (a reader with a tenant scope) filters on the
 `tenant_id` column, so the index serves it and the read's limit and count
 apply to the tenant's rows. A row without a `tenant_id` matches no scope.
 
+A writer puts its configured `tenant_id` on every `sys` and `api` row it
+writes, on the stdout line, in the ring and in the store alike, as it does on
+audit rows: the configured tenant wins over one the row carries. A writer
+configured without a tenant leaves a row's own string `tenant_id` as it is
+and adds none.
+
 ### §2.2 Indexes
 
 An index MUST exist on every lifted column of the table: `request_id`,
@@ -240,7 +246,8 @@ same order for the same filters:
    (`COALESCE(timestamp,'')`, as the ring does). Comparison is
    **lexicographic** over the canonical UTC form in §4.3.
 4. **Limit:** every read is capped (default 100, max 1000) after filtering and
-   ordering. A limit of zero or less is refused.
+   ordering. A limit of zero or less is refused: the read raises an error
+   rather than returning rows.
 
 ### §4.1 Truncation signalling (`totals` vs `counts`)
 
