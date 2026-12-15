@@ -75,9 +75,11 @@ SDK MUST then put the row's envelope back beside the marker, so the line,
 the ring row and the stored row still say when, where and what:
 
 - sys rows: `timestamp`, `level`, `event`, `service_id`, `node_id`,
-  `request_id`, `logger`;
+  `request_id`, `logger`, `tenant_id`;
 - api rows: `timestamp`, `method`, `path`, `status`, `duration_ms`,
-  `request_id`.
+  `request_id`, `tenant_id`.
+
+`tenant_id` is kept so a cut row still matches its tenant's scope (§2.1).
 
 Each field the row has is redacted on its own. A text value is cut to 256
 Unicode code points (not UTF-16 units or grapheme clusters); a number, boolean or null is kept as it is; any other value
