@@ -516,7 +516,7 @@ def _nullable(spec_fields: list[tuple[str, dict]], table: dict, what: str,
                              f"say why empty is null")
 
 
-def _doc(text: str, prefix: str, width: int = 80) -> list[str]:
+def _doc(text: str, prefix: str, where: str, width: int = 80) -> list[str]:
     return [prefix + line for line in
             textwrap.wrap(comment_text(text, where), width - len(prefix),
                           break_on_hyphens=False)]
@@ -649,10 +649,10 @@ def _go_fields(spec: dict, fields: list[tuple[str, dict]], table: dict,
 
 
 def gen_go_row(spec: dict) -> str:
-    _table(row_fields(spec), GO_ROW, "go Row")
-    _nullable(row_fields(spec), GO_ROW, "go Row",
+    fields = _table(row_fields(spec), GO_ROW, "go Row")
+    _nullable(fields, GO_ROW, "go Row",
               lambda t: t.startswith(("*", "map[", "[]")), GO_EMPTY_IS_NULL)
-    return _go_fields(spec, row_fields(spec), GO_ROW, tags=True)
+    return _go_fields(spec, fields, GO_ROW, tags=True)
 
 
 def gen_go_meta(spec: dict) -> str:
@@ -684,10 +684,10 @@ def _rust_fields(spec: dict, fields: list[tuple[str, dict]], table: dict) -> str
 
 
 def gen_rust_row(spec: dict) -> str:
-    _table(row_fields(spec), RUST_ROW, "rust Row")
-    _nullable(row_fields(spec), RUST_ROW, "rust Row",
+    fields = _table(row_fields(spec), RUST_ROW, "rust Row")
+    _nullable(fields, RUST_ROW, "rust Row",
               lambda t: t.startswith("Option<"), RUST_EMPTY_IS_NULL)
-    return _rust_fields(spec, row_fields(spec), RUST_ROW)
+    return _rust_fields(spec, fields, RUST_ROW)
 
 
 def gen_rust_meta(spec: dict) -> str:
@@ -720,9 +720,9 @@ def _cpp_fields(spec: dict, fields: list[tuple[str, dict]], table: dict) -> str:
 
 
 def gen_cpp_row(spec: dict) -> str:
-    _table(row_fields(spec), CPP_ROW, "cpp Row")
-    _nullable(row_fields(spec), CPP_ROW, "cpp Row", lambda t: False, CPP_EMPTY_IS_NULL)
-    return _cpp_fields(spec, row_fields(spec), CPP_ROW)
+    fields = _table(row_fields(spec), CPP_ROW, "cpp Row")
+    _nullable(fields, CPP_ROW, "cpp Row", lambda t: False, CPP_EMPTY_IS_NULL)
+    return _cpp_fields(spec, fields, CPP_ROW)
 
 
 def gen_cpp_meta(spec: dict) -> str:

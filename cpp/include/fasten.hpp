@@ -287,9 +287,6 @@ struct Row {
     // Empty string on unsealed rows (written before hash-chain support, or
     // allocated without sealing, spec §8.2).
     std::string hash;
-    // Which canonical form the hash was computed over (spec §1.4). Absent means
-    // "1".
-    std::string canonical_form_id;
     // Form "2": the salt of detail_commitment. Stored, not hashed. Empty, null
     // and absent are the same: no salt, as on a row not sealed yet or once the
     // row is redacted.

@@ -170,9 +170,6 @@ type Row struct {
 	// Empty string on unsealed rows (written before hash-chain support, or
 	// allocated without sealing, spec §8.2).
 	Hash string `json:"hash,omitempty"`
-	// Which canonical form the hash was computed over (spec §1.4). Absent means
-	// "1".
-	CanonicalFormID string `json:"canonical_form_id,omitempty"`
 	// Form "2": the salt of detail_commitment. Stored, not hashed. Empty, null and
 	// absent are the same: no salt, as on a row not sealed yet or once the row is
 	// redacted.
