@@ -106,6 +106,23 @@ describe('construction', () => {
         assert.deepEqual(await warnings({ verify: () => true }, '10.1.2.3'), []);
     });
 
+    test('a reader without tenantScope warns once on the first request naming a tenant', async () => {
+        const { engine } = await setup();
+        const warnings = async (opts, queries) => {
+            const h = reader({ auth: { bearer: TOKEN }, engine, ...opts });
+            const { err } = await captureLines(() => serve(h, async (get) => {
+                for (const q of queries) assert.equal((await get(`/audit${q}`, AUTH)).status, 200, q);
+            }));
+            return err.map((l) => JSON.parse(l)).filter((r) => r.event === 'reader_tenant_unscoped');
+        };
+        const got = await warnings({}, ['', '?tenant_id=', '?tenant_id=tenant-a', '?tenant_id=tenant-b']);
+        assert.equal(got.length, 1);
+        assert.equal(got[0].level, 'warn');
+        assert.equal(got[0].path, '/audit');
+        assert.deepEqual(await warnings({}, ['', '?tenant_id=', '?code=x']), []);
+        assert.deepEqual(await warnings({ tenantScope: () => 'tenant-a' }, ['?tenant_id=tenant-b', '?tenant_id=tenant-a']), []);
+    });
+
     test('requireBearer reads the token from the environment', () => {
         delete process.env.FASTEN_READER_TOKEN;
         assert.throws(() => requireBearer(), /FASTEN_READER_TOKEN is unset or empty/);
