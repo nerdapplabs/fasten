@@ -6,6 +6,15 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ## [Unreleased]
 
+### Added: a warning when a reader without a tenant scope serves a named tenant
+
+- Python, Go, JS, Rust and C++: a reader built without a tenant scope
+  serves the tenant `?tenant_id=` names on `/audit`. It now writes a
+  `reader_tenant_unscoped` warning to the sys stream and stderr, with the
+  request path, the first time it does. A reader with a tenant scope ignores
+  `?tenant_id=` and never writes it. In C++ the warning comes from
+  `simplehttp::mount()` and `start()` without a tenant function.
+
 ### Changed: Python, JS, Swift and Java Row and Meta fields are generated from the spec
 
 - `spec/codegen.py` generates the fields of Python's `AuditRow` and
