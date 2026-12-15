@@ -55,28 +55,45 @@ fn a_reader_without_auth_warns_once_on_a_non_loopback_address() {
 }
 
 #[test]
-fn a_reader_without_a_tenant_scope_warns_once_on_a_request_naming_a_tenant() {
+fn a_reader_without_a_tenant_scope_warns_once_on_an_audit_served_for_a_named_tenant() {
     let env = setup(&backends()[0], None);
     let warnings = || -> Vec<Value> {
         sys_events("reader_tenant_unscoped").into_iter().filter(|v| v["service_id"] == env.service.as_str()).collect()
     };
-    let serve = |r: &Reader, queries: &[&str]| {
-        for q in queries {
-            get_ok(r, &format!("/audit{q}"));
+    // A 401 request goes without the token.
+    let serve = |r: &Reader, requests: &[(&str, u16)]| {
+        for (target, status) in requests {
+            let target = format!("/logs{target}");
+            let res = if *status == 401 { r.handle(&Request::new("GET", &target)) } else { get(r, &target) };
+            assert_eq!(res.status, *status, "{target}: {}", res.body);
         }
     };
+    let unscoped = || env.builder().prefix("/logs").build().unwrap();
 
-    serve(&env.reader(), &["", "?tenant_id=", "?code=x"]);
-    assert!(warnings().is_empty());
+    serve(&unscoped(), &[
+        ("/audit", 200),
+        ("/audit?tenant_id=", 200),
+        ("/sys?tenant_id=t1", 200),
+        ("/audit?tenant_id=t1", 401),
+        ("/audit?tenant_id=t1&limit=x", 422),
+    ]);
+    serve(&env.builder().prefix("/logs").audit_store(None).build().unwrap(), &[("/audit?tenant_id=t1", 200)]);
+    serve(&env.builder().prefix("/logs").tenant_scope(|_| Some("t1".into())).build().unwrap(), &[
+        ("/audit?tenant_id=t2", 200),
+        ("/audit?tenant_id=t1", 200),
+    ]);
+    assert!(warnings().is_empty(), "{:?}", warnings());
 
-    serve(&env.builder().tenant_scope(|_| Some("t1".into())).build().unwrap(), &["?tenant_id=t2", "?tenant_id=t1"]);
-    assert!(warnings().is_empty());
-
-    serve(&env.reader(), &["", "?tenant_id=", "?tenant_id=t1", "?tenant_id=t2"]);
+    serve(&unscoped(), &[
+        ("/audit?tenant_id=t1", 401),
+        ("/audit?tenant_id=t1&limit=x", 422),
+        ("/audit?tenant_id=t1", 200),
+        ("/audit?tenant_id=t2", 200),
+    ]);
     let got = warnings();
     assert_eq!(got.len(), 1, "{got:?}");
     assert_eq!(got[0]["level"], "warn");
-    assert_eq!(got[0]["path"], "/audit");
+    assert_eq!(got[0]["path"], "/logs/audit");
 }
 
 #[test]
