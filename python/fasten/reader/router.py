@@ -548,9 +548,7 @@ def router(
         rows = _scope_audit_rows(page, tenant)
         # len(rows) is no total: it is capped at limit.
         total = _audit_total(s, tenant, **filters)
-        if tenant is None and tenant_id:
-            warn_tenant_unscoped(request.url.path)
-        return {
+        body = {
             "rows": [dataclasses.asdict(row) for row in rows],
             "total": total,
             "limit": limit,
@@ -558,6 +556,9 @@ def router(
             "next_after": next_after,
             "completeness": {"audit": _source("audit")},
         }
+        if tenant is None and tenant_id:
+            warn_tenant_unscoped(request.url.path)
+        return body
 
     @r.get("/correlate")
     def get_correlate(
