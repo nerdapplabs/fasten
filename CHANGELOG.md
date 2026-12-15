@@ -6,6 +6,19 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed: Python store reads with a negative limit, and reader timestamps on a whole second
+
+- python: a store read with a limit below zero returns no rows, as one with
+  limit 0 does and as Go's stores do (`spec/persistent-streams.md` section 4
+  refuses both). Before, the api and sys stores took `-1` as about four
+  billion and returned every row, the audit store's `query` and `search`
+  failed with a fasten-core JSON error, and the in-memory ring dropped only
+  the oldest row. (#135)
+- python: `/audit`, `/correlate` and `/search` return an audit row's
+  `timestamp` (and `shipped_at`) in the canonical form of section 4.3. A row
+  written on a whole second came back as `2026-08-01T12:00:00Z`, without the
+  six fraction digits, so it did not sort with the other rows as text. (#135)
+
 ### Fixed: a decimal written as a string is no longer read as a card number
 
 - fasten-core: the unbroken digits after a decimal point are a fraction, not

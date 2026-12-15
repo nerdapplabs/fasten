@@ -233,7 +233,7 @@ class CoreAuditStore(_CoreHandle):
         """Unshipped rows, oldest first. With both ``service_id`` and
         ``source_node_id``, only the rows that identity originated, so rows
         it ingested are not shipped again."""
-        if not limit:
+        if limit <= 0:
             return []
         if service_id is not None and source_node_id is not None:
             return _rows(self._call("list_unshipped_sealed", limit, service_id.encode(),
@@ -302,8 +302,8 @@ class CoreAuditStore(_CoreHandle):
     ) -> list[AuditRow]:
         """Rows newest first. ``tenant_id=""`` matches only rows stored with
         an empty tenant, never every tenant; ``after_seq`` pages by seq,
-        ``offset`` by position. ``limit=0`` returns no rows."""
-        if not limit:
+        ``offset`` by position. A ``limit`` of 0 or less returns no rows."""
+        if limit <= 0:
             return []
         q = self._query(request_id=request_id, code=code, domain=domain,
                         source_node_id=source_node_id, tenant_id=tenant_id, actor=actor,
@@ -325,7 +325,7 @@ class CoreAuditStore(_CoreHandle):
     def search(self, *, q: str, since: str, until: str | None = None, limit: int = 50,
                tenant_id: str | None = None) -> list[AuditRow]:
         """Rows whose detail holds ``q``, ignoring case, newest first."""
-        if not limit:
+        if limit <= 0:
             return []
         s = {"q": q, "since": since, "until": until, "limit": limit, "tenant_id": tenant_id}
         return _rows(self._call("search", json.dumps(
@@ -347,7 +347,7 @@ class CoreAuditStore(_CoreHandle):
     def chain_tail(self, source_node_id: str, limit: int) -> list[AuditRow]:
         """The node's newest ``limit`` rows by seq, oldest first: the doctor's
         chain sample, ordered by seq so a clock step back is not a break."""
-        if not limit:
+        if limit <= 0:
             return []
         return _rows(self._call("chain_tail", source_node_id.encode(), limit))
 
@@ -387,7 +387,7 @@ class CoreStreamStore(_CoreHandle):
     ) -> list[dict[str, Any]]:
         """Up to ``limit`` rows, newest first. Every filter but ``since`` and
         ``until`` is an exact match; those bound the timestamp, inclusive."""
-        if not limit:
+        if limit <= 0:
             return []
         f = self._filter(dict(level=level, request_id=request_id, service_id=service_id,
                               method=method, path=path, event=event, status=status,
@@ -433,7 +433,7 @@ class CoreStreamStore(_CoreHandle):
         """Rows whose stored JSON holds ``q``, ignoring case, within
         ``[since, until]``, newest first. ``%``, ``_`` and ``\\`` match
         literally."""
-        if not limit:
+        if limit <= 0:
             return []
         out: list[dict[str, Any]] = json.loads(self._call(
             "search", q.encode(), since.encode(), until.encode() if until else None, limit))

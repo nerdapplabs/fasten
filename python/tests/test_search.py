@@ -271,3 +271,27 @@ def test_sys_q_param_rejects_structured_filter_combination():
         )
         # The error names the refused filter.
         assert chip in resp.json()["detail"]
+
+
+def test_audit_rows_carry_canonical_timestamps():
+    """/audit, /correlate and /search return an audit row's timestamp in the
+    canonical form (spec §4.3), six fraction digits even on a whole second,
+    the same text as the match's ts."""
+    import re
+    from datetime import datetime, timezone
+    from fasten.attrs import AuditRow
+    canonical = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$")
+    _init(search=True)
+    fasten.audit_store().insert(AuditRow(
+        id=f"evt-{'b' * 20}", origin_id=f"evt-{'b' * 20}", monotonic_seq=0,
+        timestamp=datetime(2026, 8, 1, 12, 0, 0, tzinfo=timezone.utc),
+        code="USER_CREATED", action="create", severity="info", service_id="svc",
+        source_node_id="node", request_id="r-ts", detail={"note": "stamped"}))
+    c = _client()
+    audit = c.get("/api/v1/logs/audit").json()["rows"][0]
+    correlated = c.get("/api/v1/logs/correlate", params={"request_id": "r-ts"}).json()["audit"][0]
+    match = c.get("/api/v1/logs/search",
+                  params={"q": "stamped", "since": SINCE, "streams": "audit"}).json()["matches"][0]
+    for row in (audit, correlated, match["row"]):
+        assert canonical.match(row["timestamp"]), row["timestamp"]
+    assert match["row"]["timestamp"] == match["ts"] == "2026-08-01T12:00:00.000000Z"
