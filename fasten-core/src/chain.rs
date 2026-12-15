@@ -1428,7 +1428,7 @@ pub(crate) fn no_sealed_row(node: &str) -> String {
     format!("node '{node}': no sealed row, so the chain covers none of its rows")
 }
 
-// The first break in one node's chain, sorted by monotonic_seq, as
+// The first break in one node's chain, sorted by monotonic_seq then id, as
 // (monotonic_seq, reason); None if the chain verifies. With `whole`, the
 // rows are the node's whole chain, so holding no sealed row is a break at
 // the lowest seq; a page or a window may sit wholly below the first one.
@@ -1437,26 +1437,30 @@ fn first_break(sorted: &[&ChainRow], whole: bool) -> Option<(u64, String)> {
     if first_sealed.is_none() && whole {
         return sorted.first().map(|r| (r.monotonic_seq, no_sealed_row(&r.source_node_id)));
     }
-    let mut seen: HashMap<u64, &str> = HashMap::new();
     for (i, row) in sorted.iter().enumerate() {
         let seq = row.monotonic_seq;
+        // monotonic_seq is unique within a node, so two sealed rows sharing
+        // one came from two allocators (spec 2.1). Checked once per seq,
+        // before any row at it, so the reason does not depend on which of
+        // the two rows comes first.
+        if i == 0 || sorted[i - 1].monotonic_seq != seq {
+            let mut twins = sorted[i..].iter().take_while(|r| r.monotonic_seq == seq).filter(|r| !r.hash.is_empty());
+            if let (Some(a), Some(b)) = (twins.next(), twins.next()) {
+                return Some((
+                    seq,
+                    format!(
+                        "duplicate monotonic_seq {seq} on node '{}': rows {} and {}. \
+                         Two engines allocated independently (spec §2.1).",
+                        a.source_node_id, a.id, b.id
+                    ),
+                ));
+            }
+        }
         if row.hash.is_empty() {
             if first_sealed.is_some_and(|first| seq >= first) {
                 return Some((seq, format!("row {}: no hash after the node's chain started", row.id)));
             }
             continue; // written before chaining, or stdout-only
-        }
-        // monotonic_seq is unique within a node, so two sealed rows sharing
-        // one came from two allocators (spec 2.1).
-        if let Some(other) = seen.insert(seq, &row.id).filter(|other| *other != row.id) {
-            return Some((
-                seq,
-                format!(
-                    "duplicate monotonic_seq {seq} on node '{}': rows {other} and {}. \
-                     Two engines allocated independently (spec §2.1).",
-                    row.source_node_id, row.id
-                ),
-            ));
         }
         if let Some(reason) = row_break(row) {
             return Some((seq, reason));
@@ -1550,7 +1554,7 @@ pub fn verify_chain_with_checkpoints(
 
     let mut sealed_rows = 0;
     for (name, node) in &mut by_node {
-        node.sort_by_key(|r| r.monotonic_seq);
+        node.sort_by(|a, b| (a.monotonic_seq, &a.id).cmp(&(b.monotonic_seq, &b.id)));
         sealed_rows += node.iter().filter(|r| !r.hash.is_empty()).count();
         let found = first_break(node, !opts.partial).map(|(seq, reason)| Break { seq, node: (*name).to_string(), reason });
         lower(found, &mut first);

@@ -519,6 +519,25 @@ fn inserted_row_breaks() {
     assert_breaks_at(&rows, 2, "duplicate monotonic_seq 2 on node 'node-1'");
 }
 
+// A newest-first query puts a row from another allocator before the chain's
+// own row at the same seq; either way the break is the repeated seq.
+#[test]
+fn a_repeated_seq_is_the_reason_in_any_row_order() {
+    let rows = chain(3);
+    for id in ["evt-0", "evt-x"] {
+        let mut other = base_row(3);
+        other.id = id.to_string();
+        other.target = "order/other".into();
+        let other = seal("genesis", &other).unwrap();
+        let oldest_first = [rows.clone(), vec![other.clone()]].concat();
+        let newest_first = [vec![other], rows.iter().rev().cloned().collect()].concat();
+        for rows in [&oldest_first, &newest_first] {
+            assert_breaks_at(rows, 3, "duplicate monotonic_seq 3 on node 'node-1'");
+        }
+        assert_eq!(verify_chain(&oldest_first).reason, verify_chain(&newest_first).reason, "{id}");
+    }
+}
+
 #[test]
 fn reordered_rows_break() {
     // Order in the slice does not matter; the seq a row claims does.
