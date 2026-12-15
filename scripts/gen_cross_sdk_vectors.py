@@ -128,6 +128,16 @@ def build() -> dict:
         add(label, dataclasses.replace(r, prev_hash="genesis",
                                        hash=_row_hash_form_1(d)))
 
+    # Form "1" with a tenant and with detail_salt and detail_commitment set,
+    # as some form-1 rows were stored. Form "1" leaves both out of the hash.
+    label = "form1_with_commitment_fields"
+    committed = seal("genesis", dataclasses.replace(
+        _row(f"evt-{label}", MICROS), tenant_id="tenant-x", detail_salt=PINNED_SALT))
+    r = dataclasses.replace(committed, canonical_form_id="1", hash="")
+    d = r.to_dict()
+    d.pop("hash", None)
+    add(label, dataclasses.replace(r, hash=_row_hash_form_1(d)))
+
     # Form "1" as older Python releases sealed it: the "Z" wire timestamp
     # hashed as is. Deployed stores hold such rows, so both SDKs must accept them.
     for label, ts in (("form1_legacy_Z_micros", MICROS),

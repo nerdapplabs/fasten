@@ -229,7 +229,8 @@ func TestCrossLanguage_GoVerifiesTheJSStdoutLines(t *testing.T) {
 }
 
 // spec/python-sealed-forms.json is produced by the Python SDK's own sealing
-// path across both canonical forms and both timestamp shapes. Go must accept
+// path across both canonical forms and three timestamp shapes (microseconds,
+// a whole second, one microsecond). Go must accept
 // every case, including the legacy always-"Z" form-"1" hashes that
 // pre-conformance Python wrote — those rows exist in deployments, verify in
 // Python via its own fallback, and read as tampering here without ours.

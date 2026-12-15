@@ -113,7 +113,7 @@ final class CrossSDKVectorTests: FastenTestCase {
         let doc = try file("spec/python-sealed-forms.json")
         XCTAssertEqual(text(doc, "current_form"), "2")
         let cases = elements(memberText("cases", in: doc)!)
-        XCTAssertEqual(cases.count, 14)
+        XCTAssertEqual(cases.count, 15)
         for c in cases {
             let row = memberText("row", in: c)!
             for r in [row, try viaAuditRow(row)] {

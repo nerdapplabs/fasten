@@ -103,6 +103,40 @@
    }
   },
   {
+   "label": "form1_with_commitment_fields",
+   "row": {
+    "action": "create",
+    "actor": "alice",
+    "actor_kind": "user",
+    "canonical_form_id": "1",
+    "category": "order",
+    "code": "ORDER_PLACED",
+    "detail": {
+     "qty": 3,
+     "sku": "WIDGET"
+    },
+    "detail_commitment": "f539a999e9d125e1097ffaf48dc5034d46eda02f8ee2620ee0b896ebf9cd3dfd",
+    "detail_salt": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "domain": "sales",
+    "hash": "d5ab980425cfe7b5f098c65706e6a8bcbd31f8421af751d02d8636115e3064ce",
+    "id": "evt-form1_with_commitment_fields",
+    "method": "http",
+    "monotonic_seq": 1,
+    "origin_id": "evt-form1_with_commitment_fields",
+    "pii_in_detail": false,
+    "prev_hash": "genesis",
+    "request_id": "req-xyz",
+    "service_id": "gateway",
+    "severity": "info",
+    "shipped_at": null,
+    "source_node_id": "node-1",
+    "target": "order/42",
+    "tenant_id": "tenant-x",
+    "timestamp": "2026-06-15T10:30:45.123456Z",
+    "wire_version": "1"
+   }
+  },
+  {
    "label": "form1_legacy_Z_micros",
    "row": {
     "action": "create",
