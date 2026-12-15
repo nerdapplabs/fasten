@@ -85,7 +85,7 @@ void python_sealed_forms_verify() {
     const std::string file = spec("python-sealed-forms.json");
     assert(text_of(file, "current_form") == "2");
     const auto cases = json_array_objects_(json_member_(file, "cases"));
-    assert(cases.size() == 12);
+    assert(cases.size() == 14);
     for (const auto& c : cases) {
         const std::string row = json_member_(c, "row");
         const auto v = fasten::verify_chain_json(array({row}));

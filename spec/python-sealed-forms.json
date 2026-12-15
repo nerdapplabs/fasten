@@ -69,6 +69,40 @@
    }
   },
   {
+   "label": "form1_one_micro",
+   "row": {
+    "action": "create",
+    "actor": "alice",
+    "actor_kind": "user",
+    "canonical_form_id": "1",
+    "category": "order",
+    "code": "ORDER_PLACED",
+    "detail": {
+     "qty": 3,
+     "sku": "WIDGET"
+    },
+    "detail_commitment": null,
+    "detail_salt": null,
+    "domain": "sales",
+    "hash": "92b08aec225d7f5148deec573a1b00dc7b44ea1db3cc5c4cad30ed408405d06e",
+    "id": "evt-form1_one_micro",
+    "method": "http",
+    "monotonic_seq": 1,
+    "origin_id": "evt-form1_one_micro",
+    "pii_in_detail": false,
+    "prev_hash": "genesis",
+    "request_id": "req-xyz",
+    "service_id": "gateway",
+    "severity": "info",
+    "shipped_at": null,
+    "source_node_id": "node-1",
+    "target": "order/42",
+    "tenant_id": null,
+    "timestamp": "2026-06-15T10:30:45.000001Z",
+    "wire_version": "1"
+   }
+  },
+  {
    "label": "form1_legacy_Z_micros",
    "row": {
     "action": "create",
@@ -201,6 +235,40 @@
     "target": "order/42",
     "tenant_id": null,
     "timestamp": "2026-06-15T10:30:45.000000Z",
+    "wire_version": "1"
+   }
+  },
+  {
+   "label": "form2_one_micro",
+   "row": {
+    "action": "create",
+    "actor": "alice",
+    "actor_kind": "user",
+    "canonical_form_id": "2",
+    "category": "order",
+    "code": "ORDER_PLACED",
+    "detail": {
+     "qty": 3,
+     "sku": "WIDGET"
+    },
+    "detail_commitment": "f539a999e9d125e1097ffaf48dc5034d46eda02f8ee2620ee0b896ebf9cd3dfd",
+    "detail_salt": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "domain": "sales",
+    "hash": "1d004efd22a5cf5bd3dc25b1ae92a55d06f4e1a70124fdbe6036f18d2a3653df",
+    "id": "evt-form2_one_micro",
+    "method": "http",
+    "monotonic_seq": 1,
+    "origin_id": "evt-form2_one_micro",
+    "pii_in_detail": false,
+    "prev_hash": "genesis",
+    "request_id": "req-xyz",
+    "service_id": "gateway",
+    "severity": "info",
+    "shipped_at": null,
+    "source_node_id": "node-1",
+    "target": "order/42",
+    "tenant_id": null,
+    "timestamp": "2026-06-15T10:30:45.000001Z",
     "wire_version": "1"
    }
   },

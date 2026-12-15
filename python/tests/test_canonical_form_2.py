@@ -610,9 +610,9 @@ def test_cross_sdk_vector_covers_both_forms_and_both_timestamp_shapes():
     labels = {c["label"] for c in
               json.loads((Path(__file__).resolve().parents[2] /
                           "spec" / "python-sealed-forms.json").read_text())["cases"]}
-    for required in ("form1_micros", "form1_whole_second",
+    for required in ("form1_micros", "form1_whole_second", "form1_one_micro",
                      "form1_legacy_Z_micros", "form1_legacy_Z_whole",
-                     "form2_micros", "form2_whole_second",
+                     "form2_micros", "form2_whole_second", "form2_one_micro",
                      "form1_shipped", "form1_legacy_Z_shipped",
                      "form2_shipped"):
         assert required in labels, f"vector lost coverage: {required}"

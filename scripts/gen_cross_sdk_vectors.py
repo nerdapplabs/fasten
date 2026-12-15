@@ -33,9 +33,11 @@ OUT = REPO / "spec" / "python-sealed-forms.json"
 
 # One timestamp with microseconds and one on a whole second. The whole second
 # covers both parts of #91 (the "+00:00" offset and the dropped fraction); the
-# microsecond case alone passes with only the offset fixed.
+# microsecond case alone passes with only the offset fixed. One microsecond
+# checks the fraction keeps its leading zeros.
 MICROS = datetime(2026, 6, 15, 10, 30, 45, 123456, tzinfo=timezone.utc)
 WHOLE = datetime(2026, 6, 15, 10, 30, 45, 0, tzinfo=timezone.utc)
+ONE_MICRO = datetime(2026, 6, 15, 10, 30, 45, 1, tzinfo=timezone.utc)
 
 # A row sealed by a release from before the spec 1.2 hashed form, stored as
 # literals. The other legacy-Z cases are built with today's
@@ -118,7 +120,8 @@ def build() -> dict:
 
     # Form "1" as Python seals it now: spec §1.2 hashed form ("+00:00",
     # microseconds only when nonzero).
-    for label, ts in (("form1_micros", MICROS), ("form1_whole_second", WHOLE)):
+    for label, ts in (("form1_micros", MICROS), ("form1_whole_second", WHOLE),
+                      ("form1_one_micro", ONE_MICRO)):
         r = dataclasses.replace(_row(f"evt-{label}", ts), canonical_form_id="1")
         d = r.to_dict()
         d.pop("hash", None)
@@ -136,7 +139,8 @@ def build() -> dict:
                                        hash=_row_hash_form_1_legacy_z(d)))
 
     # Form "2" through the real public sealing path, salt pinned.
-    for label, ts in (("form2_micros", MICROS), ("form2_whole_second", WHOLE)):
+    for label, ts in (("form2_micros", MICROS), ("form2_whole_second", WHOLE),
+                      ("form2_one_micro", ONE_MICRO)):
         r = dataclasses.replace(_row(f"evt-{label}", ts),
                                 detail_salt=PINNED_SALT)
         add(label, seal("genesis", r))
