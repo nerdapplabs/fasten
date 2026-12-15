@@ -1,10 +1,11 @@
 # fasten for Java (placeholder)
 
 > **Not implemented.** This directory ships the typed shape (`Row`,
-> `Meta`, `Severity`, `Anchor`, `AuditRepository`) so you can compile
-> against the API, but `Fasten.emit(...).write()` throws
-> `UnsupportedOperationException`. Use the Python, Go, JS, Rust, C++ or
-> Swift SDK to emit rows. They share the wire format defined in
+> `Meta`, `Filter`, `Config`, `Severity`, `RetentionClass`,
+> `AuditRepository`, `AuditOutboxRepository`) so you can compile against
+> the API, but every `Fasten` method (`init`, `register`, `emit` and the
+> rest) throws `UnsupportedOperationException`. Use the Python, Go, JS,
+> Rust, C++ or Swift SDK to emit rows. They share the wire format defined in
 > [`spec/row-schema.json`](../spec/row-schema.json), so audit rows
 > emitted from any of them can be read from any other.
 

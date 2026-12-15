@@ -18,6 +18,8 @@ issue.
 - [ ] Node / TypeScript
 - [ ] Rust
 - [ ] C++14
+- [ ] Swift
+- [ ] Java (placeholder)
 - [ ] Spec / wire format (`spec/row-schema.json`)
 - [ ] Reader endpoint / docs
 
