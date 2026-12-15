@@ -53,7 +53,7 @@ final class StdoutTransport: @unchecked Sendable {
     }
 
     func log(level: String, event: String, serviceID: String?, nodeID: String?,
-             requestID: String?, fields: [String: Any],
+             tenantID: String? = nil, requestID: String?, fields: [String: Any],
              redact: ([String: Any]) -> [String: Any] = { $0 }) {
         var obj: [String: Any] = [
             "timestamp": isoNow(),
@@ -70,6 +70,9 @@ final class StdoutTransport: @unchecked Sendable {
         var out = redact(obj)
         // shape names the stream, so a caller field cannot replace it (as in Go).
         out["shape"] = "sys"
+        // The configured tenant over a caller's tenant_id; with none configured
+        // the line keeps its own (spec persistent-streams §2.1).
+        if let t = tenantID { out["tenant_id"] = t }
         // JSONSerialization raises, rather than throws, on a value that is not
         // JSON (a Date, a struct), so check first.
         guard JSONSerialization.isValidJSONObject(out),
