@@ -6,6 +6,19 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed: Swift `register` throws, sys lines carry canonical timestamps, `queueStats()`
+
+- Swift: `Fasten.register` throws `FastenError` when fasten-core refuses the
+  batch (a bad key, an id or domain mismatch, a code already registered), as
+  every other SDK does. It printed the reason to stderr and returned, so a
+  service started fine and failed at its first `emit`. Callers add `try`.
+- Swift: a sys line's `timestamp` is the spec 4.3 form
+  (`2026-08-21T10:00:00.500000Z`). It was whole seconds, so a line sorted
+  after the other SDKs' lines and stream rows from the same second.
+- Swift: `Fasten.queueStats()` returns the audit queue's snapshot
+  (`spec/drainer-conformance.md` section 5) as a `QueueStats`, and nil in
+  raise mode, with no store, or after `close()`.
+
 ### Fixed: verify_chain reports a repeated seq whatever the row order
 
 - fasten-core: when two sealed rows on a node share a `monotonic_seq`,

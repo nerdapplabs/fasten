@@ -278,6 +278,12 @@ final class Engine: @unchecked Sendable {
                       redact: redactor.redactLine)
     }
 
+    /// The queue's stats; nil in raise mode, with no store, or once closed.
+    func queueStats() -> QueueStats? {
+        guard let d = lock.withLock({ drainer }) else { return nil }
+        return try? JSONDecoder().decode(QueueStats.self, from: Data(d.statsJSON.utf8))
+    }
+
     /// Also waits for old queues a concurrent re-init is still stopping.
     func flush(timeout: TimeInterval) -> Bool {
         let all = lock.withLock { retiring + (drainer.map { [$0] } ?? []) }
