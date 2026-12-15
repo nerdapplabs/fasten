@@ -54,6 +54,33 @@ fn a_reader_without_auth_warns_once_on_a_non_loopback_address() {
     assert!(warnings("10.9.8.5:8081").is_empty());
 }
 
+/// An audit store that fails a query for request_id "boom".
+struct Boom(Arc<dyn AuditStore>);
+
+impl AuditStore for Boom {
+    fn insert(&self, row: &crate::Row) -> Result<(), Error> {
+        self.0.insert(row)
+    }
+    fn query(&self, q: &AuditQuery) -> Result<Vec<ChainRow>, Error> {
+        if q.request_id.as_deref() == Some("boom") {
+            return Err(Error::AuditStoreRead("store down".into()));
+        }
+        self.0.query(q)
+    }
+    fn count(&self, q: &AuditQuery) -> Result<u64, Error> {
+        self.0.count(q)
+    }
+    fn search(&self, q: &AuditSearch) -> Result<Vec<ChainRow>, Error> {
+        self.0.search(q)
+    }
+    fn sources(&self, since: Option<&str>, until: Option<&str>) -> Result<Vec<Source>, Error> {
+        self.0.sources(since, until)
+    }
+    fn chain_tail(&self, node_id: &str, n: u32) -> Result<Vec<ChainRow>, Error> {
+        self.0.chain_tail(node_id, n)
+    }
+}
+
 #[test]
 fn a_reader_without_a_tenant_scope_warns_once_on_an_audit_served_for_a_named_tenant() {
     let env = setup(&backends()[0], None);
@@ -68,7 +95,10 @@ fn a_reader_without_a_tenant_scope_warns_once_on_an_audit_served_for_a_named_ten
             assert_eq!(res.status, *status, "{target}: {}", res.body);
         }
     };
-    let unscoped = || env.builder().prefix("/logs").build().unwrap();
+    let unscoped = || {
+        let store: Arc<dyn AuditStore> = Arc::new(Boom(Arc::clone(&env.store)));
+        env.builder().prefix("/logs").audit_store(Some(store)).build().unwrap()
+    };
 
     serve(&unscoped(), &[
         ("/audit", 200),
@@ -76,6 +106,7 @@ fn a_reader_without_a_tenant_scope_warns_once_on_an_audit_served_for_a_named_ten
         ("/sys?tenant_id=t1", 200),
         ("/audit?tenant_id=t1", 401),
         ("/audit?tenant_id=t1&limit=x", 422),
+        ("/audit?tenant_id=t1&request_id=boom", 500),
     ]);
     serve(&env.builder().prefix("/logs").audit_store(None).build().unwrap(), &[("/audit?tenant_id=t1", 200)]);
     serve(&env.builder().prefix("/logs").tenant_scope(|_| Some("t1".into())).build().unwrap(), &[
@@ -87,6 +118,7 @@ fn a_reader_without_a_tenant_scope_warns_once_on_an_audit_served_for_a_named_ten
     serve(&unscoped(), &[
         ("/audit?tenant_id=t1", 401),
         ("/audit?tenant_id=t1&limit=x", 422),
+        ("/audit?tenant_id=t1&request_id=boom", 500),
         ("/audit?tenant_id=t1", 200),
         ("/audit?tenant_id=t2", 200),
     ]);
