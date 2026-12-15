@@ -1349,7 +1349,10 @@ export class Engine {
 			// Fields with no JSON form (none, or a function) log as {}.
 			...(_noJsonForm(fields) ? {} : fields),
 		};
-		const out = { shape: "sys", ...this._redactRow(line, "sys") };
+		const out = this._stampTenant({
+			shape: "sys",
+			...this._redactRow(line, "sys"),
+		});
 		const text = `${JSON.stringify(out, bigintReplacer)}\n`;
 		const output = stream === process.stdout ? this.#config.output : null;
 		if (output) {
@@ -1384,12 +1387,24 @@ export class Engine {
 		this.#streams?.[name].push(this._stampRequestId(row));
 	}
 
-	// A redacted copy of a row from the caller, with its request_id.
+	// A redacted copy of a row from the caller, with its request_id and the
+	// configured tenant.
 	_streamRow(row, kind) {
 		if (row === null || typeof row !== "object" || Array.isArray(row)) {
 			throw new TypeError("fasten: a stream row must be an object");
 		}
-		return this._redactRow(this._stampRequestId({ ...row }), kind);
+		return this._stampTenant(
+			this._redactRow(this._stampRequestId({ ...row }), kind),
+		);
+	}
+
+	// The configured tenant on a sys or api row, over one the row carries;
+	// with none configured the row keeps its own (spec persistent-streams
+	// §2.1). Set after redaction, so the tenant is the one configured.
+	_stampTenant(row) {
+		const tenant = this.#config.tenantId;
+		if (tenant) row.tenant_id = tenant;
+		return row;
 	}
 
 	/**
