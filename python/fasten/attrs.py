@@ -35,7 +35,7 @@ class AuditRow:
     "1"; see fasten.chain."""
 
     # ── FASTEN GENERATED: AuditRow ─ source: spec/row-schema.json ─ run: python spec/codegen.py ──
-    # evt-<20 hex chars>
+    # `evt-<20 hex chars>`
     id: str
     # Dedup key for replication; equals id on first emission.
     origin_id: str
@@ -55,8 +55,6 @@ class AuditRow:
     service_id: str
     # The node that emitted the row; each node keeps a chain of its own.
     source_node_id: str
-    # Schema version; readers MUST tolerate higher values on best-effort.
-    wire_version: str = "1"
     # The tenant the row belongs to; null when unset.
     tenant_id: Optional[str] = None
     # Who acted: a user, service or agent id.
@@ -74,17 +72,19 @@ class AuditRow:
     # Correlation id, never empty. Most SDKs mint 12 hex characters. An HTTP
     # shim keeps a caller's X-Request-ID when it is 1 to 128 characters of
     # letters, digits, '.', '_' and '-'. Background work gets
-    # <kind>-<service_id>-<12 hex>, and a caller can set any id in code, so the
-    # schema sets no pattern.
+    # `<kind>-<service_id>-<12 hex>`, and a caller can set any id in code, so
+    # the schema sets no pattern.
     request_id: str = ""
     # Arbitrary key-value pairs; secret keys are redacted. On the wire, null
     # once retention has redacted the row (spec §7.1).
     detail: Optional[dict[str, Any]] = field(default_factory=dict)
-    # True when the row's code is registered with pii_in_detail, so retention
-    # redacts its detail.
-    pii_in_detail: bool = False
+    # Schema version; readers MUST tolerate higher values on best-effort.
+    wire_version: str = "1"
     # Set once the row has been relayed upstream; null or absent until then.
     shipped_at: Optional[datetime] = None
+    # Which canonical form the hash was computed over (spec §1.4). Absent means
+    # "1".
+    canonical_form_id: str = ""
     # On a sealed row, the hash of the node's last sealed row before it in the
     # source_node_id chain (spec §2.1), or the sentinel 'genesis' when there is
     # none.
@@ -93,9 +93,6 @@ class AuditRow:
     # Empty string on unsealed rows (written before hash-chain support, or
     # allocated without sealing, spec §8.2).
     hash: str = ""
-    # Which canonical form the hash was computed over (spec §1.4). Absent means
-    # "1".
-    canonical_form_id: str = ""
     # Form "2": the salt of detail_commitment. Stored, not hashed; empty once
     # the row is redacted. null or absent on a row that is not sealed yet.
     detail_salt: Optional[str] = None
@@ -103,6 +100,9 @@ class AuditRow:
     # The row hash covers this in place of detail, so detail can be redacted
     # without breaking the chain.
     detail_commitment: Optional[str] = None
+    # True when the row's code is registered with pii_in_detail, so retention
+    # redacts its detail.
+    pii_in_detail: bool = False
     # ── END FASTEN GENERATED: AuditRow ──────────────────────────────────────────────────
 
     def __post_init__(self) -> None:

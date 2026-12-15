@@ -213,23 +213,23 @@ struct Meta {
     // registering makes the retention short, and the row is marked so retention
     // redacts its detail.
     bool pii_in_detail = false;
-    // Declared in the catalog; fasten keeps it with the code and does not act
-    // on it.
-    bool declared_unused = false;
     // For a code whose detail holds personal data, the detail keys emit keeps.
     // Their values still pass through the redactor.
     std::vector<std::string> detail_passthrough_keys;
+    // Declared in the catalog; fasten keeps it with the code and does not act
+    // on it.
+    bool declared_unused = false;
     // ── END FASTEN GENERATED: Meta ──────────────────────────────────────────────────
 };
 
-// An audit row; the fields are generated from spec/row-schema.json. A string
-// field left empty is null on the wire: tenant_id, shipped_at and the chain
-// fields.
+// An audit row; the fields are generated from spec/row-schema.json. On the
+// wire, an empty tenant_id is null, and an empty shipped_at or chain field is
+// left out.
 struct Row {
     // ── FASTEN GENERATED: Row ─ source: spec/row-schema.json ─ run: python spec/codegen.py ──
     // Schema version; readers MUST tolerate higher values on best-effort.
     std::string wire_version = "1";
-    // evt-<20 hex chars>
+    // `evt-<20 hex chars>`
     std::string id;
     // Dedup key for replication; equals id on first emission.
     std::string origin_id;
@@ -266,8 +266,8 @@ struct Row {
     // Correlation id, never empty. Most SDKs mint 12 hex characters. An HTTP
     // shim keeps a caller's X-Request-ID when it is 1 to 128 characters of
     // letters, digits, '.', '_' and '-'. Background work gets
-    // <kind>-<service_id>-<12 hex>, and a caller can set any id in code, so the
-    // schema sets no pattern.
+    // `<kind>-<service_id>-<12 hex>`, and a caller can set any id in code, so
+    // the schema sets no pattern.
     std::string request_id;
     // Arbitrary key-value pairs; secret keys are redacted. On the wire, null
     // once retention has redacted the row (spec §7.1).
@@ -277,6 +277,9 @@ struct Row {
     bool pii_in_detail = false;
     // Set once the row has been relayed upstream; null or absent until then.
     std::string shipped_at;
+    // Which canonical form the hash was computed over (spec §1.4). Absent means
+    // "1".
+    std::string canonical_form_id;
     // On a sealed row, the hash of the node's last sealed row before it in the
     // source_node_id chain (spec §2.1), or the sentinel 'genesis' when there is
     // none.
@@ -285,9 +288,6 @@ struct Row {
     // Empty string on unsealed rows (written before hash-chain support, or
     // allocated without sealing, spec §8.2).
     std::string hash;
-    // Which canonical form the hash was computed over (spec §1.4). Absent means
-    // "1".
-    std::string canonical_form_id;
     // Form "2": the salt of detail_commitment. Stored, not hashed; empty once
     // the row is redacted. null or absent on a row that is not sealed yet.
     std::string detail_salt;

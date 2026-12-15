@@ -9,7 +9,7 @@ public struct AuditRow: Codable, Sendable {
     // ── FASTEN GENERATED: AuditRow ─ source: spec/row-schema.json ─ run: python spec/codegen.py ──
     /// Schema version; readers MUST tolerate higher values on best-effort.
     public let wireVersion: String
-    /// evt-<20 hex chars>
+    /// `evt-<20 hex chars>`
     public let id: String
     /// Dedup key for replication; equals id on first emission.
     public let originID: String
@@ -46,15 +46,12 @@ public struct AuditRow: Codable, Sendable {
     /// Correlation id, never empty. Most SDKs mint 12 hex characters. An HTTP
     /// shim keeps a caller's X-Request-ID when it is 1 to 128 characters of
     /// letters, digits, '.', '_' and '-'. Background work gets
-    /// <kind>-<service_id>-<12 hex>, and a caller can set any id in code, so
+    /// `<kind>-<service_id>-<12 hex>`, and a caller can set any id in code, so
     /// the schema sets no pattern.
     public let requestID: String
     /// Arbitrary key-value pairs; secret keys are redacted. On the wire, null
     /// once retention has redacted the row (spec §7.1).
     public let detail: [String: AnyCodable]
-    /// True when the row's code is registered with pii_in_detail, so retention
-    /// redacts its detail.
-    public internal(set) var piiInDetail: Bool? = nil
     /// Set once the row has been relayed upstream; null or absent until then.
     public let shippedAt: String?
     /// On a sealed row, the hash of the node's last sealed row before it in the
@@ -75,6 +72,9 @@ public struct AuditRow: Codable, Sendable {
     /// The row hash covers this in place of detail, so detail can be redacted
     /// without breaking the chain.
     public internal(set) var detailCommitment: String? = nil
+    /// True when the row's code is registered with pii_in_detail, so retention
+    /// redacts its detail.
+    public internal(set) var piiInDetail: Bool? = nil
     // ── END FASTEN GENERATED: AuditRow ──────────────────────────────────────────────────
     // The detail as built or stored, JSON text, null for a redacted row.
     // Lines and stores carry it as is: the commitment covers its number
@@ -104,13 +104,13 @@ public struct AuditRow: Codable, Sendable {
         case method
         case requestID = "request_id"
         case detail
-        case piiInDetail = "pii_in_detail"
         case shippedAt = "shipped_at"
         case prevHash = "prev_hash"
         case hash
         case canonicalFormID = "canonical_form_id"
         case detailSalt = "detail_salt"
         case detailCommitment = "detail_commitment"
+        case piiInDetail = "pii_in_detail"
         // ── END FASTEN GENERATED: CodingKeys ──────────────────────────────────────────────────
     }
 }
@@ -134,10 +134,10 @@ extension AuditRow {
                  sourceNodeID: sourceNodeID, tenantID: tenantID, actor: actor,
                  actorKind: actorKind, target: target, category: category,
                  domain: domain, method: method, requestID: requestID,
-                 detail: detail, piiInDetail: piiInDetail, shippedAt: shippedAt,
+                 detail: detail, shippedAt: shippedAt,
                  prevHash: prevHash, hash: hash, canonicalFormID: canonicalFormID,
                  detailSalt: detailSalt, detailCommitment: detailCommitment,
-                 storedDetailJSON: storedDetailJSON)
+                 piiInDetail: piiInDetail, storedDetailJSON: storedDetailJSON)
     }
 
     /// A row as fasten-core writes it; unsealed chain fields may be null.
@@ -175,11 +175,11 @@ extension AuditRow {
             sourceNodeID: s.source_node_id, tenantID: s.tenant_id, actor: s.actor,
             actorKind: s.actor_kind, target: s.target, category: s.category,
             domain: s.domain, method: s.method, requestID: s.request_id,
-            detail: s.detail ?? [:], piiInDetail: s.pii_in_detail, shippedAt: s.shipped_at,
+            detail: s.detail ?? [:], shippedAt: s.shipped_at,
             prevHash: s.prev_hash ?? "", hash: s.hash ?? "",
             canonicalFormID: nonEmpty(s.hash) == nil ? nil : nonEmpty(s.canonical_form_id),
             detailSalt: nonEmpty(s.detail_salt), detailCommitment: nonEmpty(s.detail_commitment),
-            storedDetailJSON: storedDetail, rowJSON: text)
+            piiInDetail: s.pii_in_detail, storedDetailJSON: storedDetail, rowJSON: text)
     }
 }
 

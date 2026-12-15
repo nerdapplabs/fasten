@@ -9,7 +9,13 @@ export type Domain = string;
 export type Severity = "debug" | "info" | "warn" | "error" | "critical";
 export type RetentionClass = "short" | "medium" | "long";
 export type Method =
-	"http" | "mqtt" | "cli" | "scheduler" | "ui" | "agent_tool" | "sdk";
+	| "http" // HTTP/HTTPS request (REST, GraphQL, gRPC-web, webhook)
+	| "mqtt" // MQTT message (IoT telemetry, device command)
+	| "cli" // CLI command typed by a human
+	| "scheduler" // Automated cron or task scheduler
+	| "ui" // Web or desktop UI action, human-initiated
+	| "agent_tool" // AI agent tool call
+	| "sdk"; // Direct SDK call, no transport shim active. Default.
 export type ActorKind = "user" | "service" | "schedule" | "agent";
 
 // --- Catalog -------------------------------------------------------------
@@ -51,15 +57,15 @@ export interface Meta {
 	 */
 	piiInDetail?: boolean;
 	/**
-	 * Declared in the catalog; fasten keeps it with the code and does not act on
-	 * it.
-	 */
-	declaredUnused?: boolean;
-	/**
 	 * For a code whose detail holds personal data, the detail keys emit keeps.
 	 * Their values still pass through the redactor.
 	 */
 	detailPassthroughKeys?: string[];
+	/**
+	 * Declared in the catalog; fasten keeps it with the code and does not act on
+	 * it.
+	 */
+	declaredUnused?: boolean;
 	// ── END FASTEN GENERATED: Meta ──────────────────────────────────────────────────
 }
 
@@ -90,7 +96,7 @@ export interface Row {
 	// ── FASTEN GENERATED: Row ─ source: spec/row-schema.json ─ run: python spec/codegen.py ──
 	/** Schema version; readers MUST tolerate higher values on best-effort. */
 	wire_version: string;
-	/** evt-<20 hex chars> */
+	/** `evt-<20 hex chars>` */
 	id: string;
 	/** Dedup key for replication; equals id on first emission. */
 	origin_id: string;
@@ -132,8 +138,8 @@ export interface Row {
 	 * Correlation id, never empty. Most SDKs mint 12 hex characters. An HTTP
 	 * shim keeps a caller's X-Request-ID when it is 1 to 128 characters of
 	 * letters, digits, '.', '_' and '-'. Background work gets
-	 * <kind>-<service_id>-<12 hex>, and a caller can set any id in code, so the
-	 * schema sets no pattern.
+	 * `<kind>-<service_id>-<12 hex>`, and a caller can set any id in code, so
+	 * the schema sets no pattern.
 	 */
 	request_id: string;
 	/**
@@ -149,6 +155,11 @@ export interface Row {
 	/** Set once the row has been relayed upstream; null or absent until then. */
 	shipped_at?: string | null;
 	/**
+	 * Which canonical form the hash was computed over (spec §1.4). Absent means
+	 * "1".
+	 */
+	canonical_form_id?: string;
+	/**
 	 * On a sealed row, the hash of the node's last sealed row before it in the
 	 * source_node_id chain (spec §2.1), or the sentinel 'genesis' when there is
 	 * none.
@@ -160,11 +171,6 @@ export interface Row {
 	 * allocated without sealing, spec §8.2).
 	 */
 	hash?: string;
-	/**
-	 * Which canonical form the hash was computed over (spec §1.4). Absent means
-	 * "1".
-	 */
-	canonical_form_id?: string;
 	/**
 	 * Form "2": the salt of detail_commitment. Stored, not hashed; empty once
 	 * the row is redacted. null or absent on a row that is not sealed yet.

@@ -112,7 +112,7 @@ type Row struct {
 	// ── FASTEN GENERATED: Row ─ source: spec/row-schema.json ─ run: python spec/codegen.py ──
 	// Schema version; readers MUST tolerate higher values on best-effort.
 	WireVersion string `json:"wire_version"`
-	// evt-<20 hex chars>
+	// `evt-<20 hex chars>`
 	ID string `json:"id"`
 	// Dedup key for replication; equals id on first emission.
 	OriginID string `json:"origin_id"`
@@ -148,8 +148,8 @@ type Row struct {
 	Method string `json:"method"`
 	// Correlation id, never empty. Most SDKs mint 12 hex characters. An HTTP shim
 	// keeps a caller's X-Request-ID when it is 1 to 128 characters of letters,
-	// digits, '.', '_' and '-'. Background work gets <kind>-<service_id>-<12 hex>,
-	// and a caller can set any id in code, so the schema sets no pattern.
+	// digits, '.', '_' and '-'. Background work gets `<kind>-<service_id>-<12
+	// hex>`, and a caller can set any id in code, so the schema sets no pattern.
 	RequestID string `json:"request_id"`
 	// Arbitrary key-value pairs; secret keys are redacted. On the wire, null once
 	// retention has redacted the row (spec §7.1).
@@ -159,6 +159,9 @@ type Row struct {
 	PiiInDetail bool `json:"pii_in_detail"`
 	// Set once the row has been relayed upstream; null or absent until then.
 	ShippedAt *time.Time `json:"shipped_at,omitempty"`
+	// Which canonical form the hash was computed over (spec §1.4). Absent means
+	// "1".
+	CanonicalFormID string `json:"canonical_form_id,omitempty"`
 	// On a sealed row, the hash of the node's last sealed row before it in the
 	// source_node_id chain (spec §2.1), or the sentinel 'genesis' when there is
 	// none.
@@ -167,9 +170,6 @@ type Row struct {
 	// Empty string on unsealed rows (written before hash-chain support, or
 	// allocated without sealing, spec §8.2).
 	Hash string `json:"hash,omitempty"`
-	// Which canonical form the hash was computed over (spec §1.4). Absent means
-	// "1".
-	CanonicalFormID string `json:"canonical_form_id,omitempty"`
 	// Form "2": the salt of detail_commitment. Stored, not hashed; empty once the
 	// row is redacted. null or absent on a row that is not sealed yet.
 	DetailSalt string `json:"detail_salt,omitempty"`
@@ -265,12 +265,12 @@ type Meta struct {
 	// registering makes the retention short, and the row is marked so retention
 	// redacts its detail.
 	PiiInDetail bool
-	// Declared in the catalog; fasten keeps it with the code and does not act on
-	// it.
-	DeclaredUnused bool
 	// For a code whose detail holds personal data, the detail keys emit keeps.
 	// Their values still pass through the redactor.
 	DetailPassthroughKeys []string
+	// Declared in the catalog; fasten keeps it with the code and does not act on
+	// it.
+	DeclaredUnused bool
 	// ── END FASTEN GENERATED: Meta ──────────────────────────────────────────────────
 }
 
@@ -288,8 +288,8 @@ type coreMeta struct {
 	RetentionClass        RetentionClass `json:"retention_class,omitempty"`
 	HighVolume            bool           `json:"high_volume"`
 	PiiInDetail           bool           `json:"pii_in_detail"`
-	DeclaredUnused        bool           `json:"declared_unused"`
 	DetailPassthroughKeys []string       `json:"detail_passthrough_keys,omitempty"`
+	DeclaredUnused        bool           `json:"declared_unused"`
 	// ── END FASTEN GENERATED: coreMeta ──────────────────────────────────────────────────
 }
 
