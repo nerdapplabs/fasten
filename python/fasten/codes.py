@@ -34,9 +34,9 @@ class Severity(str, Enum):
 
 class RetentionClass(str, Enum):
     """Row retention bucket. Wire value: lowercase string."""
-    SHORT  = "short"  # Rows are redacted past the PII retention, not deleted; pii_in_detail codes get short
-    MEDIUM = "medium"  # Rows are kept until a caller purges them; no deletion age
-    LONG   = "long"  # Rows are kept until a caller purges them; no deletion age
+    SHORT  = "short"  # Redacted past the PII retention, never deleted; forced for pii_in_detail
+    MEDIUM = "medium"  # Kept until a caller purges them; no deletion age
+    LONG   = "long"  # Kept until a caller purges them; no deletion age
 
     def __str__(self) -> str: return self.value
 

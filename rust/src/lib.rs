@@ -111,9 +111,9 @@ impl fmt::Display for Severity {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RetentionClass {
-    Short,  // Rows are redacted past the PII retention, not deleted; pii_in_detail codes get short
-    Medium,  // Rows are kept until a caller purges them; no deletion age
-    Long,  // Rows are kept until a caller purges them; no deletion age
+    Short,  // Redacted past the PII retention, never deleted; forced for pii_in_detail
+    Medium,  // Kept until a caller purges them; no deletion age
+    Long,  // Kept until a caller purges them; no deletion age
 }
 
 impl fmt::Display for RetentionClass {

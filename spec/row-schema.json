@@ -87,9 +87,9 @@
       "description": "Retention bucket on Meta, not in the wire row. It sets no deletion age; audit rows are kept until a caller purges them (chain-replication.md §2.3). Only short has an effect: it marks a PII code (chain-replication.md §7.1).",
       "enum": ["short", "medium", "long"],
       "x-values": {
-        "short":  "Rows are redacted past the PII retention, not deleted; pii_in_detail codes get short",
-        "medium": "Rows are kept until a caller purges them; no deletion age",
-        "long":   "Rows are kept until a caller purges them; no deletion age"
+        "short":  "Redacted past the PII retention, never deleted; forced for pii_in_detail",
+        "medium": "Kept until a caller purges them; no deletion age",
+        "long":   "Kept until a caller purges them; no deletion age"
       }
     }
   },
