@@ -166,6 +166,36 @@ def test_the_old_queue_does_not_take_the_new_inits_chain_unavailable(capsys, mon
         "GatedUnsealing", "Unsealing"]
 
 
+class OldUnsealing(Unsealing):
+    """Unsealing, under another name."""
+
+
+def test_a_store_replaced_before_its_first_insert_still_logs_once(capsys, monkeypatch):
+    from fasten.emitter import _default as engine
+
+    old = OldUnsealing()
+    fasten.init(service_id="svc", node_id="n", audit_store=old,
+                audit_store_failure_strategy="queue")
+    q = engine._queue
+    q.insert_lock.acquire()  # the pump takes the row but cannot insert it
+    fasten.emit(code="USER_CREATED", target="u-1")
+    retire = engine._retire
+
+    def release_then_retire(retired, *args, **kwargs):
+        if retired is q:
+            q.insert_lock.release()
+        retire(retired, *args, **kwargs)
+
+    monkeypatch.setattr(engine, "_retire", release_then_retire)
+    fasten.init(service_id="svc", node_id="n", audit_store=Unsealing(),
+                audit_store_failure_strategy="queue")
+    assert len(old.rows) == 1
+    fasten.emit(code="USER_CREATED", target="u-2")
+    assert fasten.flush(5)
+    assert _chain_unavailable_stores(capsys.readouterr().err) == [
+        "OldUnsealing", "Unsealing"]
+
+
 def test_self_reports_do_not_reach_the_output(capsys):
     lines: list[str] = []
     store = Unsealing()
