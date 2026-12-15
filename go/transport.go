@@ -135,6 +135,9 @@ type Transport struct {
 	SyslogStore StreamRepository
 	APIStore    StreamRepository
 
+	// tenantID is the engine's configured tenant, put on every stream row.
+	tenantID string
+
 	// Sentinel invariant: rows written before the first real request belong to
 	// one stable boot window; context-less rows after that are orphans.
 	serviceID     string
@@ -185,6 +188,7 @@ func (t *Transport) withStores(api, syslog StreamRepository) *Transport {
 		SyslogStore:   syslog,
 		APIStore:      api,
 		serviceID:     t.serviceID,
+		tenantID:      t.tenantID,
 		bootRequestID: t.bootRequestID,
 		bootOver:      over,
 		redact:        t.redact,
@@ -233,6 +237,15 @@ func (t *Transport) stampRequestID(row map[string]any) {
 	}
 }
 
+// stampTenant puts the configured tenant on a stream row, over a tenant_id
+// the row carries, as on audit rows (spec persistent-streams §2.1). With none
+// configured the row keeps its own.
+func (t *Transport) stampTenant(row map[string]any) {
+	if t.tenantID != "" {
+		row["tenant_id"] = t.tenantID
+	}
+}
+
 // PushSyslog adds a syslog row to the ring and, if attached, the store. It
 // doesn't write to stdout; the slog handler does that.
 //
@@ -250,6 +263,7 @@ func (t *Transport) PushSyslog(row SyslogRow) {
 		defer t.pushes.Done()
 	}
 	t.stampRequestID(row)
+	t.stampTenant(row)
 	row = SyslogRow(t.redactRow(row, "sys"))
 	t.Syslog.Push(row)
 	if current && t.SyslogStore != nil {
@@ -275,6 +289,7 @@ func (t *Transport) PushAPI(row APIRow) {
 		defer t.pushes.Done()
 	}
 	t.stampRequestID(row)
+	t.stampTenant(row)
 	row = APIRow(t.redactRow(row, "api"))
 	t.API.Push(row)
 	if current && t.APIStore != nil {
@@ -408,6 +423,9 @@ func apiMatches(r APIRow, q StreamQuery) bool {
 // QuerySyslog returns up to limit syslog rows, newest-first, from the store
 // if one is attached, otherwise from the ring.
 func (t *Transport) QuerySyslog(limit int, q StreamQuery) ([]SyslogRow, error) {
+	if err := readLimit(limit); err != nil {
+		return nil, err
+	}
 	if t.SyslogStore != nil {
 		rows, err := t.SyslogStore.Query(limit, map[string]string{
 			"level": q.Level, "request_id": q.RequestID,
@@ -457,6 +475,9 @@ func (t *Transport) CountSyslog(q StreamQuery) (int, error) {
 // covers stored history, so with no store it returns (nil, false, nil); the
 // bool tells "no store" apart from "no matches".
 func (t *Transport) SearchSyslog(q, since, until string, limit int) ([]SyslogRow, bool, error) {
+	if err := readLimit(limit); err != nil {
+		return nil, t.SyslogStore != nil, err
+	}
 	if t.SyslogStore == nil {
 		return nil, false, nil
 	}
@@ -473,6 +494,9 @@ func (t *Transport) SearchSyslog(q, since, until string, limit int) ([]SyslogRow
 
 // SearchAPI is SearchSyslog for the api stream.
 func (t *Transport) SearchAPI(q, since, until string, limit int) ([]APIRow, bool, error) {
+	if err := readLimit(limit); err != nil {
+		return nil, t.APIStore != nil, err
+	}
 	if t.APIStore == nil {
 		return nil, false, nil
 	}
@@ -490,6 +514,9 @@ func (t *Transport) SearchAPI(q, since, until string, limit int) ([]APIRow, bool
 // QueryAPI returns up to limit API rows, newest-first, from the store if one
 // is attached, otherwise from the ring.
 func (t *Transport) QueryAPI(limit int, q StreamQuery) ([]APIRow, error) {
+	if err := readLimit(limit); err != nil {
+		return nil, err
+	}
 	if t.APIStore != nil {
 		rows, err := t.APIStore.Query(limit, map[string]string{
 			"method": q.Method, "path": q.Path,

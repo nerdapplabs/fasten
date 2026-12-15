@@ -243,6 +243,7 @@ func (e *Engine) Init(cfg Config) error {
 	// Stream rows without a request_id get this boot id until the first
 	// real request arrives.
 	x.serviceID = serviceID
+	x.tenantID = e.config().tenantID
 	x.bootRequestID = MintSentinel("boot", serviceID)
 	x.APIStore = cfg.APIStore
 	x.SyslogStore = cfg.SyslogStore
