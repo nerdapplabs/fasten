@@ -13,8 +13,9 @@ Covers the Python, Go, JS, Rust, C++ and Java SDKs.
 The fields of the Go, Rust and C++ Row and Meta types, and of Go's
 coreMeta, are generated from the row properties and $defs.Meta in
 spec/row-schema.json, in their own FASTEN GENERATED: Row / Meta / coreMeta
-blocks. The types per language are in GO_ROW, RUST_ROW, CPP_ROW and the
-Meta tables; a field in the spec with no type there fails.
+blocks. The types and the field order per language are in GO_ROW,
+RUST_ROW, CPP_ROW and the Meta tables; a field in the spec with no type
+there fails.
 
 fasten-core's audit and stream tables are generated from
 spec/store-schema.json into fasten-core/src/store/schema.rs.
@@ -70,10 +71,22 @@ def enum_def(spec: dict, key: str) -> dict:
         return defs[key]
     raise KeyError(f"enum definition not found for {key!r}")
 
+def comment_text(text: str, where: str) -> str:
+    """text, checked to be safe in a generated line comment. A newline would
+    end the comment, and a trailing backslash would splice the next line
+    into a C++ comment."""
+    if "\n" in text or "\r" in text:
+        raise ValueError(f"{where}: a description written into a comment "
+                         f"cannot contain a newline: {text!r}")
+    if text.rstrip().endswith("\\"):
+        raise ValueError(f"{where}: a description written into a comment "
+                         f"cannot end in a backslash: {text!r}")
+    return text
+
 def vals(defn: dict) -> list[tuple[str, str]]:
     """Return [(wire_value, doc), ...] preserving spec order."""
     xv = defn.get("x-values", {})
-    return [(v, xv.get(v, "")) for v in defn["enum"]]
+    return [(v, comment_text(xv.get(v, ""), f"x-values.{v}")) for v in defn["enum"]]
 
 def redact(spec: dict) -> dict:
     return spec["x-fasten-redact"]
@@ -444,12 +457,16 @@ def gen_python_errors(spec: dict) -> str:
 
 # ── Row and Meta field declarations ──────────────────────────────────────
 #
-# The fields of each SDK's row and Meta types, in the spec's order: the row
-# properties of row-schema.json, without the wire-only ones, and
-# $defs.Meta's. The types and attributes per language are in the tables
-# below; a field the spec has and a table does not, or the other way round,
-# is an error, so a new field cannot reach one SDK and not another. The
-# methods and serde helpers around the fields stay hand-written.
+# The fields of each SDK's row and Meta types: the row properties of
+# row-schema.json, without the wire-only ones, and $defs.Meta's. The types
+# and attributes per language are in the tables below, and each table's
+# order is the order the fields are written in, which is the order the SDK
+# had before the fields were generated. C++ callers brace-initialise Meta by
+# position, so a change of order can move a value into another field of a
+# compatible type; Rust and Go serialise a row in field order. A field the
+# spec has and a table does not, or the other way round, is an error, so a
+# new field cannot reach one SDK and not another. The methods and serde
+# helpers around the fields stay hand-written.
 
 def row_fields(spec: dict) -> list[tuple[str, dict]]:
     return [(k, v) for k, v in spec["properties"].items()
@@ -471,13 +488,16 @@ def _resolve(spec: dict, prop: dict) -> dict:
     return {**node, **{k: v for k, v in prop.items() if k != "$ref"}}
 
 
-def _table(spec_fields: list[tuple[str, dict]], table: dict, what: str) -> None:
-    names = [n for n, _ in spec_fields]
-    missing = [n for n in names if n not in table]
-    extra = [n for n in table if n not in names]
+def _table(spec_fields: list[tuple[str, dict]], table: dict,
+           what: str) -> list[tuple[str, dict]]:
+    """spec_fields in the table's order, once both have the same names."""
+    props = dict(spec_fields)
+    missing = [n for n in props if n not in table]
+    extra = [n for n in table if n not in props]
     if missing or extra:
         raise ValueError(f"{what}: the spec and the table differ; "
                          f"no type for {missing}, not in the spec: {extra}")
+    return [(n, props[n]) for n in table]
 
 
 def _nullable(spec_fields: list[tuple[str, dict]], table: dict, what: str,
@@ -496,9 +516,10 @@ def _nullable(spec_fields: list[tuple[str, dict]], table: dict, what: str,
                              f"say why empty is null")
 
 
-def _doc(text: str, prefix: str, width: int = 80) -> list[str]:
+def _doc(text: str, prefix: str, where: str, width: int = 80) -> list[str]:
     return [prefix + line for line in
-            textwrap.wrap(text, width - len(prefix), break_on_hyphens=False)]
+            textwrap.wrap(comment_text(text, where), width - len(prefix),
+                          break_on_hyphens=False)]
 
 
 def go_field(name: str) -> str:
@@ -516,8 +537,8 @@ GO_ROW = {
     "target": ("string", ""), "category": ("string", ""), "domain": ("Domain", ""),
     "method": ("string", ""), "request_id": ("string", ""),
     "detail": ("map[string]any", ""), "pii_in_detail": ("bool", ""),
-    "shipped_at": ("*time.Time", ",omitempty"), "prev_hash": ("string", ",omitempty"),
-    "hash": ("string", ",omitempty"), "canonical_form_id": ("string", ",omitempty"),
+    "shipped_at": ("*time.Time", ",omitempty"), "canonical_form_id": ("string", ",omitempty"),
+    "prev_hash": ("string", ",omitempty"), "hash": ("string", ",omitempty"),
     "detail_salt": ("string", ",omitempty"), "detail_commitment": ("string", ",omitempty"),
 }
 # Row fields the spec lets be null that Go holds as a plain value, and why.
@@ -530,8 +551,8 @@ GO_META = {
     "id": "Code", "domain": "Domain", "category": "string", "action": "string",
     "severity": "Severity", "description": "string", "emitter": "string",
     "retention_class": "RetentionClass", "high_volume": "bool",
-    "pii_in_detail": "bool", "declared_unused": "bool",
-    "detail_passthrough_keys": "[]string",
+    "pii_in_detail": "bool", "detail_passthrough_keys": "[]string",
+    "declared_unused": "bool",
 }
 # coreMeta, Meta in the JSON form fasten-core's catalog reads: the json tag
 # options per field. Go converts one type to the other, which needs the
@@ -539,8 +560,8 @@ GO_META = {
 GO_CORE_META = {
     "id": ",omitempty", "domain": "", "category": "", "action": "", "severity": "",
     "description": "", "emitter": "", "retention_class": ",omitempty",
-    "high_volume": "", "pii_in_detail": "", "declared_unused": "",
-    "detail_passthrough_keys": ",omitempty",
+    "high_volume": "", "pii_in_detail": "", "detail_passthrough_keys": ",omitempty",
+    "declared_unused": "",
 }
 
 # Rust: (type, serde attribute or "").
@@ -556,12 +577,12 @@ RUST_ROW = {
     "domain": ("Domain", ""), "method": ("String", ""), "request_id": ("String", ""),
     "detail": ("HashMap<String, serde_json::Value>", 'deserialize_with = "detail_or_null"'),
     "pii_in_detail": ("bool", "default"),
-    "shipped_at": ("Option<DateTime<Utc>>",
-                   'default, skip_serializing_if = "Option::is_none", with = "canonical_ts_serde::option"'),
     "prev_hash": ("String", "default"), "hash": ("String", "default"),
     "canonical_form_id": ("String", 'default, skip_serializing_if = "String::is_empty"'),
     "detail_salt": ("Option<String>", 'default, skip_serializing_if = "Option::is_none"'),
     "detail_commitment": ("Option<String>", 'default, skip_serializing_if = "Option::is_none"'),
+    "shipped_at": ("Option<DateTime<Utc>>",
+                   'default, skip_serializing_if = "Option::is_none", with = "canonical_ts_serde::option"'),
 }
 RUST_EMPTY_IS_NULL = {
     "detail": "detail_or_null reads a redacted row's null as empty",
@@ -571,8 +592,8 @@ RUST_META = {
     "id": "String", "domain": "Domain", "category": "String", "action": "String",
     "severity": "Severity", "description": "String", "emitter": "String",
     "retention_class": "RetentionClass", "high_volume": "bool",
-    "pii_in_detail": "bool", "declared_unused": "bool",
-    "detail_passthrough_keys": "Vec<String>",
+    "pii_in_detail": "bool", "detail_passthrough_keys": "Vec<String>",
+    "declared_unused": "bool",
 }
 
 # C++: (type, initializer). None takes the spec's const or default for a
@@ -588,8 +609,8 @@ CPP_ROW = {
     "category": ("std::string", None), "domain": ("std::string", None),
     "method": ("std::string", None), "request_id": ("std::string", None),
     "detail": ("Fields", None), "pii_in_detail": ("bool", None),
-    "shipped_at": ("std::string", None), "prev_hash": ("std::string", None),
-    "hash": ("std::string", None), "canonical_form_id": ("std::string", None),
+    "shipped_at": ("std::string", None), "canonical_form_id": ("std::string", None),
+    "prev_hash": ("std::string", None), "hash": ("std::string", None),
     "detail_salt": ("std::string", None), "detail_commitment": ("std::string", None),
 }
 # C++ has no optional strings in its C++14 API: an empty value is null.
@@ -607,8 +628,8 @@ CPP_META = {
     "severity": ("Sev", "Sev::Info"), "description": ("std::string", None),
     "emitter": ("std::string", None), "retention_class": ("Retention", "Retention::Medium"),
     "high_volume": ("bool", None), "pii_in_detail": ("bool", None),
-    "declared_unused": ("bool", None),
     "detail_passthrough_keys": ("std::vector<std::string>", None),
+    "declared_unused": ("bool", None),
 }
 
 
@@ -618,7 +639,7 @@ def _go_fields(spec: dict, fields: list[tuple[str, dict]], table: dict,
     for name, prop in fields:
         prop = _resolve(spec, prop)
         if prop.get("description"):
-            L += _doc(prop["description"], "\t// ")
+            L += _doc(prop["description"], "\t// ", name)
         if tags:
             typ, opts = table[name]
             L.append(f'\t{go_field(name)} {typ} `json:"{name}{opts}"`')
@@ -628,20 +649,19 @@ def _go_fields(spec: dict, fields: list[tuple[str, dict]], table: dict,
 
 
 def gen_go_row(spec: dict) -> str:
-    _table(row_fields(spec), GO_ROW, "go Row")
-    _nullable(row_fields(spec), GO_ROW, "go Row",
+    fields = _table(row_fields(spec), GO_ROW, "go Row")
+    _nullable(fields, GO_ROW, "go Row",
               lambda t: t.startswith(("*", "map[", "[]")), GO_EMPTY_IS_NULL)
-    return _go_fields(spec, row_fields(spec), GO_ROW, tags=True)
+    return _go_fields(spec, fields, GO_ROW, tags=True)
 
 
 def gen_go_meta(spec: dict) -> str:
-    _table(meta_fields(spec), GO_META, "go Meta")
-    return _go_fields(spec, meta_fields(spec), GO_META, tags=False)
+    fields = _table(meta_fields(spec), GO_META, "go Meta")
+    return _go_fields(spec, fields, GO_META, tags=False)
 
 
 def gen_go_core_meta(spec: dict) -> str:
-    fields = meta_fields(spec)
-    _table(fields, GO_CORE_META, "go coreMeta")
+    fields = _table(meta_fields(spec), GO_CORE_META, "go coreMeta")
     names = [go_field(n) for n, _ in fields]
     wn = max(map(len, names))
     wt = max(len(GO_META[n]) for n, _ in fields)
@@ -655,7 +675,7 @@ def _rust_fields(spec: dict, fields: list[tuple[str, dict]], table: dict) -> str
     for name, prop in fields:
         prop = _resolve(spec, prop)
         if prop.get("description"):
-            L += _doc(prop["description"], "    /// ")
+            L += _doc(prop["description"], "    /// ", name)
         typ, attr = table[name] if isinstance(table[name], tuple) else (table[name], "")
         if attr:
             L.append(f"    #[serde({attr})]")
@@ -664,15 +684,15 @@ def _rust_fields(spec: dict, fields: list[tuple[str, dict]], table: dict) -> str
 
 
 def gen_rust_row(spec: dict) -> str:
-    _table(row_fields(spec), RUST_ROW, "rust Row")
-    _nullable(row_fields(spec), RUST_ROW, "rust Row",
+    fields = _table(row_fields(spec), RUST_ROW, "rust Row")
+    _nullable(fields, RUST_ROW, "rust Row",
               lambda t: t.startswith("Option<"), RUST_EMPTY_IS_NULL)
-    return _rust_fields(spec, row_fields(spec), RUST_ROW)
+    return _rust_fields(spec, fields, RUST_ROW)
 
 
 def gen_rust_meta(spec: dict) -> str:
-    _table(meta_fields(spec), RUST_META, "rust Meta")
-    return _rust_fields(spec, meta_fields(spec), RUST_META)
+    fields = _table(meta_fields(spec), RUST_META, "rust Meta")
+    return _rust_fields(spec, fields, RUST_META)
 
 
 def _cpp_init(typ: str, init: str | None, prop: dict) -> str:
@@ -693,21 +713,21 @@ def _cpp_fields(spec: dict, fields: list[tuple[str, dict]], table: dict) -> str:
     for name, prop in fields:
         prop = _resolve(spec, prop)
         if prop.get("description"):
-            L += _doc(prop["description"], "    // ")
+            L += _doc(prop["description"], "    // ", name)
         typ, init = table[name]
         L.append(f"    {typ} {name}{_cpp_init(typ, init, prop)};")
     return "\n".join(L)
 
 
 def gen_cpp_row(spec: dict) -> str:
-    _table(row_fields(spec), CPP_ROW, "cpp Row")
-    _nullable(row_fields(spec), CPP_ROW, "cpp Row", lambda t: False, CPP_EMPTY_IS_NULL)
-    return _cpp_fields(spec, row_fields(spec), CPP_ROW)
+    fields = _table(row_fields(spec), CPP_ROW, "cpp Row")
+    _nullable(fields, CPP_ROW, "cpp Row", lambda t: False, CPP_EMPTY_IS_NULL)
+    return _cpp_fields(spec, fields, CPP_ROW)
 
 
 def gen_cpp_meta(spec: dict) -> str:
-    _table(meta_fields(spec), CPP_META, "cpp Meta")
-    return _cpp_fields(spec, meta_fields(spec), CPP_META)
+    fields = _table(meta_fields(spec), CPP_META, "cpp Meta")
+    return _cpp_fields(spec, fields, CPP_META)
 
 
 class Adapter:

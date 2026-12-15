@@ -204,7 +204,7 @@ pub struct Row {
     // ── FASTEN GENERATED: Row ─ source: spec/row-schema.json ─ run: python spec/codegen.py ──
     /// Schema version; readers MUST tolerate higher values on best-effort.
     pub wire_version: String,
-    /// evt-<20 hex chars>
+    /// `evt-<20 hex chars>`
     pub id: String,
     /// Dedup key for replication; equals id on first emission.
     pub origin_id: String,
@@ -244,7 +244,7 @@ pub struct Row {
     /// Correlation id, never empty. Most SDKs mint 12 hex characters. An HTTP
     /// shim keeps a caller's X-Request-ID when it is 1 to 128 characters of
     /// letters, digits, '.', '_' and '-'. Background work gets
-    /// <kind>-<service_id>-<12 hex>, and a caller can set any id in code, so
+    /// `<kind>-<service_id>-<12 hex>`, and a caller can set any id in code, so
     /// the schema sets no pattern.
     pub request_id: String,
     /// Arbitrary key-value pairs; secret keys are redacted. null once retention
@@ -255,9 +255,6 @@ pub struct Row {
     /// redacts its detail.
     #[serde(default)]
     pub pii_in_detail: bool,
-    /// Set once the row has been relayed upstream; null or absent until then.
-    #[serde(default, skip_serializing_if = "Option::is_none", with = "canonical_ts_serde::option")]
-    pub shipped_at: Option<DateTime<Utc>>,
     /// On a sealed row, the hash of the node's last sealed row before it in the
     /// source_node_id chain (spec §2.1), or the sentinel 'genesis' when there
     /// is none.
@@ -282,6 +279,9 @@ pub struct Row {
     /// without breaking the chain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail_commitment: Option<String>,
+    /// Set once the row has been relayed upstream; null or absent until then.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "canonical_ts_serde::option")]
+    pub shipped_at: Option<DateTime<Utc>>,
     // ── END FASTEN GENERATED: Row ──────────────────────────────────────────────────
 }
 
@@ -379,11 +379,11 @@ pub struct Meta {
     /// register makes the code short retention, and the row carries
     /// pii_in_detail so retention redacts its detail.
     pub pii_in_detail: bool,
-    /// The catalog's declared_unused flag, held with the code.
-    pub declared_unused: bool,
     /// With pii_in_detail, the detail keys emit keeps. Their values still pass
     /// through the redactor.
     pub detail_passthrough_keys: Vec<String>,
+    /// The catalog's declared_unused flag, held with the code.
+    pub declared_unused: bool,
     // ── END FASTEN GENERATED: Meta ──────────────────────────────────────────────────
 }
 
