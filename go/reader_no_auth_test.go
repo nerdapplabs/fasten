@@ -130,3 +130,61 @@ func TestReaderWithAuthOnANonLoopbackAddressDoesNotWarn(t *testing.T) {
 		t.Fatalf("a reader with auth warned: %v", got)
 	}
 }
+
+// tenantWarnings serves each query on /audit of a reader built with opts and
+// returns the reader_tenant_unscoped rows.
+func tenantWarnings(t *testing.T, queries []string, opts ...ReaderOption) []SyslogRow {
+	t.Helper()
+	e := &Engine{}
+	if err := e.Init(Config{ServiceID: "svc", NodeID: "node",
+		AuditStore: memSQLiteStore(t, "audit_tenant_unscoped")}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { e.Close(time.Second) })
+	h := e.NewReader(opts...)
+	for _, q := range queries {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/audit"+q, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: status %d", q, rec.Code)
+		}
+	}
+	rows, err := e.GetTransport().QuerySyslog(1000, StreamQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []SyslogRow
+	for _, r := range rows {
+		if r["event"] == "reader_tenant_unscoped" {
+			got = append(got, r)
+		}
+	}
+	return got
+}
+
+func TestReaderWithoutTenantScopeWarnsOnceForATenantID(t *testing.T) {
+	pass := func(next http.Handler) http.Handler { return next }
+	got := tenantWarnings(t, []string{"", "?tenant_id=", "?tenant_id=acme", "?tenant_id=beta"}, WithAuth(pass))
+	if len(got) != 1 {
+		t.Fatalf("want one reader_tenant_unscoped warning, got %v", got)
+	}
+	if got[0]["level"] != "warn" || got[0]["path"] != "/audit" {
+		t.Fatalf("warning: %v", got[0])
+	}
+}
+
+func TestReaderWithoutTenantScopeAndNoTenantIDDoesNotWarn(t *testing.T) {
+	pass := func(next http.Handler) http.Handler { return next }
+	if got := tenantWarnings(t, []string{"", "?tenant_id=", "?code=x"}, WithAuth(pass)); len(got) != 0 {
+		t.Fatalf("a request without a tenant warned: %v", got)
+	}
+}
+
+func TestReaderWithTenantScopeDoesNotWarn(t *testing.T) {
+	pass := func(next http.Handler) http.Handler { return next }
+	scope := func(*http.Request) (string, bool) { return "acme", true }
+	got := tenantWarnings(t, []string{"?tenant_id=beta", "?tenant_id=acme"}, WithAuth(pass), WithTenantScope(scope))
+	if len(got) != 0 {
+		t.Fatalf("a scoped reader warned: %v", got)
+	}
+}
