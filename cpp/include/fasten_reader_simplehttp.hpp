@@ -37,6 +37,9 @@
  *       [](const SimpleWeb::CaseInsensitiveMultimap& h) {
  *           return tenant_for_api_key(h);
  *       });
+ * Routes mounted without a tenant function serve the tenant ?tenant_id=
+ * names on /audit; they write a reader_tenant_unscoped warning the first
+ * time they do.
  *
  * On an existing server, next to the app routes:
  *   HttpServer server;
@@ -118,6 +121,27 @@ inline void warn_no_auth_exposed(std::atomic<bool>& warned, const std::string& i
     });
 }
 
+// Writes reader_tenant_unscoped the first time it is called, after an
+// unscoped /audit answered 200 from an audit source, with a non-empty
+// ?tenant_id=. A failure to write it does not fail the request.
+inline void warn_tenant_unscoped(std::atomic<bool>& warned, const fasten::reader::Params& p,
+                                 const std::string& path) noexcept {
+    try {
+        if (warned.load() || fasten::reader::detail_::isolation_enforced() ||
+            !fasten::reader::detail_::has_audit_source()) {
+            return;
+        }
+        auto it = p.find("tenant_id");
+        if (it == p.end() || it->second.empty() || warned.exchange(true)) return;
+        fasten::detail_::drainer_sys_log("warn", "reader_tenant_unscoped", {
+            {"path", path},
+            {"reason", "the routes were mounted without a tenant function and serve the "
+                       "tenant ?tenant_id= names"},
+        });
+    } catch (...) {
+    }
+}
+
 } // namespace detail_
 
 // An auth function that lets every request through. Pass it to mount() or
@@ -154,12 +178,18 @@ inline void mount(HttpServer& server,
     // One warning for the routes of this mount, when they take no_auth().
     std::shared_ptr<std::atomic<bool>> warned;
     if (auth.target<detail_::NoAuth>()) warned = std::make_shared<std::atomic<bool>>(false);
+    // One reader_tenant_unscoped warning for the routes of this mount, when
+    // they have no tenant function.
+    std::shared_ptr<std::atomic<bool>> tenant_warned;
+    if (!tenant) tenant_warned = std::make_shared<std::atomic<bool>>(false);
     // A throw must not reach Simple-Web-Server, which sends no response
     // for it.
-    auto handler = [auth, tenant, warned, &prefix](const std::string& name, Unscoped unscoped,
-                                                    Scoped scoped) {
+    auto handler = [auth, tenant, warned, tenant_warned, &prefix](const std::string& name,
+                                                                   Unscoped unscoped, Scoped scoped) {
         const std::string path = prefix + name;
-        return [auth, tenant, warned, unscoped, scoped, path](auto resp, auto req) {
+        // Only /audit reads ?tenant_id=.
+        auto names_tenant = name == "/audit" ? tenant_warned : nullptr;
+        return [auth, tenant, warned, names_tenant, unscoped, scoped, path](auto resp, auto req) {
             fasten::reader::Response r;
             try {
                 if (warned && !warned->load()) {
@@ -171,6 +201,9 @@ inline void mount(HttpServer& server,
                 }
                 auto params = detail_::to_params(req->parse_query_string());
                 r = tenant ? scoped(params, tenant(req->header)) : unscoped(params);
+                if (names_tenant && r.status == 200) {
+                    detail_::warn_tenant_unscoped(*names_tenant, params, req->path);
+                }
             } catch (const std::exception& e) {
                 r = fasten::reader::detail_::server_error(path, &e);
             } catch (...) {

@@ -668,7 +668,9 @@ reader({
 
 On a shared multi-tenant store, pass `tenantScope: (req) => tenant` and
 `enforceTenantIsolation: true`. Every route is then limited to the caller's
-tenant and ignores `?tenant_id=`; a caller without a tenant gets a 401. The
+tenant and ignores `?tenant_id=`; a caller without a tenant gets a 401. A
+reader without `tenantScope` serves the tenant `/audit?tenant_id=` names and
+writes a `reader_tenant_unscoped` warning the first time it does. The
 store is asked for the tenant's audit rows, and the reader applies the
 tenant scope to every row it returns as well, so a store of your own that
 ignores `tenantId` in `query` or `search` does not widen a read. Only

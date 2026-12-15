@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -137,6 +138,8 @@ func APILogger(skipPaths ...string) func(http.Handler) http.Handler {
 // ?tenant_id=. Without the hook, ?tenant_id= is honoured as-is — safe
 // for single-tenant deployments, unsafe on any shared-store multi-
 // tenant fleet.
+// A reader without the hook writes a reader_tenant_unscoped warning the
+// first time it serves a request whose ?tenant_id= names a tenant.
 func (e *Engine) NewReader(opts ...ReaderOption) http.Handler {
 	// Options are collected into a SCRATCH Engine, never applied to e.
 	// Applying them to e mutated shared state: fasten.NewReader() targets the
@@ -158,6 +161,9 @@ func (e *Engine) NewReader(opts ...ReaderOption) http.Handler {
 	rc := readerConfig{
 		tenantScope:            scratch.tenantScope,
 		enforceTenantIsolation: scratch.enforceTenantIsolation,
+	}
+	if rc.tenantScope == nil {
+		rc.tenantWarned = new(atomic.Bool)
 	}
 	if rc.enforceTenantIsolation && rc.tenantScope == nil {
 		panic("fasten.NewReader(EnforceTenantIsolation()) requires WithTenantScope(fn) — " +
@@ -204,6 +210,26 @@ func (e *Engine) warnNoAuthExposed(next http.Handler) http.Handler {
 	})
 }
 
+// warnTenantUnscoped writes reader_tenant_unscoped once, the first time a
+// reader built without WithTenantScope serves a request whose ?tenant_id=
+// names a tenant.
+func (e *Engine) warnTenantUnscoped(r *http.Request) {
+	w := e.readerConfigFrom(r).tenantWarned
+	if w == nil || !w.CompareAndSwap(false, true) {
+		return
+	}
+	// RequestURI keeps the mount prefix that http.StripPrefix takes off
+	// URL.Path.
+	path := r.URL.Path
+	if u, err := url.ParseRequestURI(r.RequestURI); err == nil {
+		path = u.Path
+	}
+	e.drainerSysLog("warn", "reader_tenant_unscoped", map[string]any{
+		"path":   path,
+		"reason": "the reader was built without WithTenantScope and serves the tenant ?tenant_id= names",
+	})
+}
+
 // servedOn returns the address r came in on (its connection's local
 // address) and whether that is not loopback. No TCP address is not judged.
 func servedOn(r *http.Request) (string, bool) {
@@ -219,6 +245,8 @@ func servedOn(r *http.Request) (string, bool) {
 type readerConfig struct {
 	tenantScope            func(*http.Request) (string, bool)
 	enforceTenantIsolation bool
+	// tenantWarned guards reader_tenant_unscoped; nil for a scoped reader.
+	tenantWarned *atomic.Bool
 }
 
 type readerConfigKey struct{}
@@ -975,6 +1003,9 @@ func (e *Engine) handleAudit(w http.ResponseWriter, r *http.Request) {
 		out = append(out, rowToMap(row))
 	}
 	total := scopedAuditTotal(r.Context(), store, f, tenant)
+	if tenant == "" && tenantParam != "" {
+		e.warnTenantUnscoped(r)
+	}
 	writeJSON(w, map[string]any{
 		"rows":         out,
 		"total":        total,

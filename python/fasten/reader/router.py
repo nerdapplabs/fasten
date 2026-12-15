@@ -20,6 +20,9 @@ Without auth, on a trusted network only:
 A router mounted with ``dependencies=[]`` writes a ``reader_no_auth_exposed``
 warning to the sys stream and stderr the first time it serves a request on
 a non-loopback address (the ASGI ``server`` address), naming the address.
+A router built without ``tenant_scope`` serves the tenant ``?tenant_id=``
+names; it writes a ``reader_tenant_unscoped`` warning the first time it
+does.
 
 The store and transport come from the default Engine at request time unless
 ``store=`` or ``transport=`` is passed. The router has no auth of its own.
@@ -92,25 +95,60 @@ def _warn_no_auth_exposed(transport_of: Callable[[], Any]) -> Any:
         with lock:
             if warned:
                 return
-            t = transport_of()
-            payload: dict[str, Any] = {
-                "level": "warn",
-                "event": "reader_no_auth_exposed",
-                "request_id": current_request_id(),
-                "service_id": getattr(t, "_service_id", "") or None,
-                "timestamp": canonical_now(),
+            warned = True
+            _write_warning(transport_of, "reader_no_auth_exposed", {
                 "addr": addr,
                 "reason": "the router was mounted with dependencies=[] and serves a non-loopback "
                           "address; any caller that reaches it reads the audit trail",
-            }
-            if t is not None:
-                t.write_drainer_syslog(payload)
-            else:
-                sys.stderr.write(json.dumps({"shape": "sys", **payload}, default=str) + "\n")
-                sys.stderr.flush()
-            warned = True
+            })
 
     return check
+
+
+def _warn_tenant_unscoped(transport_of: Callable[[], Any]) -> Callable[[str], None]:
+    """Writes reader_tenant_unscoped once, the first time a router built
+    without ``tenant_scope`` serves a request whose ``?tenant_id=`` names a
+    tenant."""
+    lock = threading.Lock()
+    warned = False
+
+    def warn(path: str) -> None:
+        nonlocal warned
+        if warned:
+            return
+        with lock:
+            if warned:
+                return
+            warned = True
+            _write_warning(transport_of, "reader_tenant_unscoped", {
+                "path": path,
+                "reason": "the router was built without tenant_scope and serves the tenant "
+                          "?tenant_id= names",
+            })
+
+    return warn
+
+
+def _write_warning(transport_of: Callable[[], Any], event: str, fields: dict[str, Any]) -> None:
+    """A warn sys line through the router's transport, or straight to stderr
+    when there is none. A failure to write it does not fail the request."""
+    try:
+        t = transport_of()
+        payload: dict[str, Any] = {
+            "level": "warn",
+            "event": event,
+            "request_id": current_request_id(),
+            "service_id": getattr(t, "_service_id", "") or None,
+            "timestamp": canonical_now(),
+            **fields,
+        }
+        if t is not None:
+            t.write_drainer_syslog(payload)
+        else:
+            sys.stderr.write(json.dumps({"shape": "sys", **payload}, default=str) + "\n")
+            sys.stderr.flush()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def router(
@@ -187,6 +225,7 @@ def router(
         return transport if transport is not None else _active_transport()
 
     r = APIRouter(dependencies=list(dependencies) or [Depends(_warn_no_auth_exposed(_transport))])
+    warn_tenant_unscoped = _warn_tenant_unscoped(_transport)
 
     def _resolve_tenant(request: "Request") -> Optional[str]:
         """Return the tenant scope for this request, or raise 401 when a
@@ -509,7 +548,7 @@ def router(
         rows = _scope_audit_rows(page, tenant)
         # len(rows) is no total: it is capped at limit.
         total = _audit_total(s, tenant, **filters)
-        return {
+        body = {
             "rows": [dataclasses.asdict(row) for row in rows],
             "total": total,
             "limit": limit,
@@ -517,6 +556,9 @@ def router(
             "next_after": next_after,
             "completeness": {"audit": _source("audit")},
         }
+        if tenant is None and tenant_id:
+            warn_tenant_unscoped(request.url.path)
+        return body
 
     @r.get("/correlate")
     def get_correlate(

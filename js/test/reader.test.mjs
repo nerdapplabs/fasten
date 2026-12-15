@@ -106,6 +106,60 @@ describe('construction', () => {
         assert.deepEqual(await warnings({ verify: () => true }, '10.1.2.3'), []);
     });
 
+    test('a reader without tenantScope warns once on the first /audit served for a named tenant', async () => {
+        const { engine, store } = await setup();
+        // The audit store fails a query for request_id "boom".
+        const failing = {
+            query: async (f) => {
+                if (f.requestId === 'boom') throw new Error('store down');
+                return store.query(f);
+            },
+            count: (f) => store.count(f),
+        };
+        // A 401 request has no token.
+        const warnings = async (opts, requests) => {
+            const h = reader({ auth: { bearer: TOKEN }, engine, prefix: '/logs', store: failing, ...opts });
+            const { err } = await captureLines(() => serve(h, async (get) => {
+                for (const [target, status] of requests) {
+                    assert.equal((await get(`/logs${target}`, status === 401 ? {} : AUTH)).status, status, target);
+                }
+            }));
+            return err.map((l) => JSON.parse(l)).filter((r) => r.event === 'reader_tenant_unscoped');
+        };
+        const got = await warnings({}, [
+            ['/audit?tenant_id=tenant-a', 401],
+            ['/audit?tenant_id=tenant-a&limit=x', 422],
+            ['/audit?tenant_id=tenant-a&request_id=boom', 500],
+            ['/audit?tenant_id=tenant-a', 200],
+            ['/audit?tenant_id=tenant-b', 200],
+        ]);
+        assert.equal(got.length, 1);
+        assert.equal(got[0].level, 'warn');
+        assert.equal(got[0].path, '/logs/audit');
+        assert.deepEqual(await warnings({}, [
+            ['/audit', 200], ['/audit?tenant_id=', 200], ['/sys?tenant_id=tenant-a', 200],
+            ['/audit?tenant_id=tenant-a', 401], ['/audit?tenant_id=tenant-a&limit=x', 422],
+            ['/audit?tenant_id=tenant-a&request_id=boom', 500],
+        ]), []);
+        assert.deepEqual(await warnings({ store: null }, [['/audit?tenant_id=tenant-a', 200]]), []);
+        assert.deepEqual(await warnings({ tenantScope: () => 'tenant-a' }, [
+            ['/audit?tenant_id=tenant-b', 200], ['/audit?tenant_id=tenant-a', 200],
+        ]), []);
+    });
+
+    test('the tenant warning names the path Express was sent, prefix included', async () => {
+        const { engine } = await setup();
+        const h = reader({ auth: 'none', engine });
+        const res = { statusCode: 0, setHeader() {}, end() {} };
+        const { err } = await captureLines(() => h({
+            url: '/audit?tenant_id=tenant-a', originalUrl: '/api/v1/logs/audit?tenant_id=tenant-a',
+            method: 'GET', headers: {}, socket: {},
+        }, res));
+        const got = err.map((l) => JSON.parse(l)).filter((r) => r.event === 'reader_tenant_unscoped');
+        assert.equal(res.statusCode, 200);
+        assert.deepEqual(got.map((r) => r.path), ['/api/v1/logs/audit']);
+    });
+
     test('requireBearer reads the token from the environment', () => {
         delete process.env.FASTEN_READER_TOKEN;
         assert.throws(() => requireBearer(), /FASTEN_READER_TOKEN is unset or empty/);

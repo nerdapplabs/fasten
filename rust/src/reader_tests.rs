@@ -54,6 +54,80 @@ fn a_reader_without_auth_warns_once_on_a_non_loopback_address() {
     assert!(warnings("10.9.8.5:8081").is_empty());
 }
 
+/// An audit store that fails a query for request_id "boom".
+struct Boom(Arc<dyn AuditStore>);
+
+impl AuditStore for Boom {
+    fn insert(&self, row: &crate::Row) -> Result<(), Error> {
+        self.0.insert(row)
+    }
+    fn query(&self, q: &AuditQuery) -> Result<Vec<ChainRow>, Error> {
+        if q.request_id.as_deref() == Some("boom") {
+            return Err(Error::AuditStoreRead("store down".into()));
+        }
+        self.0.query(q)
+    }
+    fn count(&self, q: &AuditQuery) -> Result<u64, Error> {
+        self.0.count(q)
+    }
+    fn search(&self, q: &AuditSearch) -> Result<Vec<ChainRow>, Error> {
+        self.0.search(q)
+    }
+    fn sources(&self, since: Option<&str>, until: Option<&str>) -> Result<Vec<Source>, Error> {
+        self.0.sources(since, until)
+    }
+    fn chain_tail(&self, node_id: &str, n: u32) -> Result<Vec<ChainRow>, Error> {
+        self.0.chain_tail(node_id, n)
+    }
+}
+
+#[test]
+fn a_reader_without_a_tenant_scope_warns_once_on_an_audit_served_for_a_named_tenant() {
+    let env = setup(&backends()[0], None);
+    let warnings = || -> Vec<Value> {
+        sys_events("reader_tenant_unscoped").into_iter().filter(|v| v["service_id"] == env.service.as_str()).collect()
+    };
+    // A 401 request goes without the token.
+    let serve = |r: &Reader, requests: &[(&str, u16)]| {
+        for (target, status) in requests {
+            let target = format!("/logs{target}");
+            let res = if *status == 401 { r.handle(&Request::new("GET", &target)) } else { get(r, &target) };
+            assert_eq!(res.status, *status, "{target}: {}", res.body);
+        }
+    };
+    let unscoped = || {
+        let store: Arc<dyn AuditStore> = Arc::new(Boom(Arc::clone(&env.store)));
+        env.builder().prefix("/logs").audit_store(Some(store)).build().unwrap()
+    };
+
+    serve(&unscoped(), &[
+        ("/audit", 200),
+        ("/audit?tenant_id=", 200),
+        ("/sys?tenant_id=t1", 200),
+        ("/audit?tenant_id=t1", 401),
+        ("/audit?tenant_id=t1&limit=x", 422),
+        ("/audit?tenant_id=t1&request_id=boom", 500),
+    ]);
+    serve(&env.builder().prefix("/logs").audit_store(None).build().unwrap(), &[("/audit?tenant_id=t1", 200)]);
+    serve(&env.builder().prefix("/logs").tenant_scope(|_| Some("t1".into())).build().unwrap(), &[
+        ("/audit?tenant_id=t2", 200),
+        ("/audit?tenant_id=t1", 200),
+    ]);
+    assert!(warnings().is_empty(), "{:?}", warnings());
+
+    serve(&unscoped(), &[
+        ("/audit?tenant_id=t1", 401),
+        ("/audit?tenant_id=t1&limit=x", 422),
+        ("/audit?tenant_id=t1&request_id=boom", 500),
+        ("/audit?tenant_id=t1", 200),
+        ("/audit?tenant_id=t2", 200),
+    ]);
+    let got = warnings();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0]["level"], "warn");
+    assert_eq!(got[0]["path"], "/logs/audit");
+}
+
 #[test]
 fn require_bearer_reads_the_environment() {
     let name = uniq("FASTEN_TEST_READER_TOKEN");

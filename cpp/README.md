@@ -360,7 +360,9 @@ fasten::reader::enforce_tenant_isolation();  // handlers without a tenant answer
 Rows are limited to that tenant and `?tenant_id=` is ignored. Register
 `set_scoped_audit_query()` to pass the tenant to your store query. Sys
 rows carry the engine's `tenant_id`. The Simple-Web-Server adapter takes
-a tenant resolver as the fourth argument of `mount()` / `start()`.
+a tenant resolver as the fourth argument of `mount()` / `start()`. Routes
+mounted without one serve the tenant `/audit?tenant_id=` names and write a
+`reader_tenant_unscoped` warning the first time they do.
 
 ## Tests
 
