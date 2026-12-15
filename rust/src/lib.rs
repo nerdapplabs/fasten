@@ -224,7 +224,7 @@ pub struct Row {
     pub severity: Severity,
     /// The service that emitted the row: the init argument, or
     /// FASTEN_SERVICE_ID in the SDKs that read the environment. See
-    /// https://fasten.sh/docs/identity-model/.
+    /// <https://fasten.sh/docs/identity-model/>.
     pub service_id: String,
     /// The node that emitted the row: the init argument, or FASTEN_NODE_ID in
     /// the SDKs that read the environment; each node keeps a chain of its own.
