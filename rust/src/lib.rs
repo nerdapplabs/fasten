@@ -3196,6 +3196,54 @@ mod tests {
         e.reset_for_tests();
     }
 
+    // Spec persistent-streams §2.1: the configured tenant goes on every sys
+    // and api row, on the line and in the ring, over one the row carries.
+    #[test]
+    fn stream_rows_carry_the_configured_tenant() {
+        output_code();
+        let (lines, output) = line_sink();
+        let e = Engine::new();
+        let store = Arc::new(SealingStore::default());
+        e.init(Config {
+            output: Some(output),
+            tenant_id: Some("t-a".into()),
+            ..chain_config("svc-tenant", store, "raise")
+        })
+        .unwrap();
+        e.log_sys("info", "worker_tick", serde_json::json!({"tenant_id": "t-other"}));
+        e.log_api(serde_json::json!({"method": "GET", "path": "/x", "status": 200}));
+        let got = parsed(&lines);
+        let sys = got.iter().find(|l| l["event"] == "worker_tick").expect("sys line");
+        let api = got.iter().find(|l| l["shape"] == "api").expect("api line");
+        assert_eq!((&sys["tenant_id"], &api["tenant_id"]), (&"t-a".into(), &"t-a".into()));
+        let streams = e.reader_state().streams.unwrap();
+        let scoped = |event: Option<&str>| crate::streams::StreamFilter {
+            tenant_id: Some("t-a".into()),
+            event: event.map(Into::into),
+            ..Default::default()
+        };
+        assert_eq!(streams.sys.query(&scoped(Some("worker_tick")), 10).unwrap().len(), 1);
+        assert_eq!(streams.api.query(&scoped(None), 10).unwrap().len(), 1);
+        e.reset_for_tests();
+    }
+
+    // With no tenant configured a row keeps its own tenant_id and gets none
+    // otherwise.
+    #[test]
+    fn stream_rows_without_a_configured_tenant_keep_their_own() {
+        output_code();
+        let (lines, output) = line_sink();
+        let e = Engine::new();
+        let store = Arc::new(SealingStore::default());
+        e.init(Config { output: Some(output), ..chain_config("svc-tenant-own", store, "raise") }).unwrap();
+        e.log_sys("info", "own", serde_json::json!({"tenant_id": "t-own"}));
+        e.log_sys("info", "none", serde_json::json!({}));
+        let got = parsed(&lines);
+        assert_eq!(got[0]["tenant_id"], "t-own");
+        assert!(got[1].get("tenant_id").is_none(), "{}", got[1]);
+        e.reset_for_tests();
+    }
+
     // In queue mode the drainer thread writes the sealed line to the output.
     #[test]
     fn the_drainer_writes_the_sealed_line_to_the_output() {
