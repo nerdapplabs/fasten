@@ -111,9 +111,9 @@ impl fmt::Display for Severity {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RetentionClass {
-    Short,  // Default 30 days
-    Medium,  // Default 180 days
-    Long,  // Default 1095 days (3 years)
+    Short,  // Rows are redacted past the PII retention, not deleted; pii_in_detail codes get short
+    Medium,  // Rows are kept until a caller purges them; no deletion age
+    Long,  // Rows are kept until a caller purges them; no deletion age
 }
 
 impl fmt::Display for RetentionClass {

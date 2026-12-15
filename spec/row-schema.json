@@ -84,12 +84,12 @@
     "RetentionClass": {
       "type": "string",
       "default": "medium",
-      "description": "Row retention bucket — on Meta, not in the wire row itself.",
+      "description": "Retention bucket on Meta, not in the wire row. It sets no deletion age; audit rows are kept until a caller purges them (chain-replication.md §2.3). Only short has an effect: it marks a PII code (chain-replication.md §7.1).",
       "enum": ["short", "medium", "long"],
       "x-values": {
-        "short":  "Default 30 days",
-        "medium": "Default 180 days",
-        "long":   "Default 1095 days (3 years)"
+        "short":  "Rows are redacted past the PII retention, not deleted; pii_in_detail codes get short",
+        "medium": "Rows are kept until a caller purges them; no deletion age",
+        "long":   "Rows are kept until a caller purges them; no deletion age"
       }
     }
   },
