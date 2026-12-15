@@ -177,3 +177,37 @@ def test_served_on_reads_ipv6_and_unix_sockets():
     assert _served_on({"server": ("::ffff:127.0.0.1", 8000)}) == ("[::ffff:127.0.0.1]:8000", False)
     assert _served_on({"server": ("2001:db8::1", 8000)}) == ("[2001:db8::1]:8000", True)
     assert _served_on({"server": ("/run/app.sock", None)}) == ("", False)
+
+
+# reader_tenant_unscoped
+
+def _tenant_warnings(tenant_scope, queries: list[str]) -> list[dict]:
+    from fastapi import Depends, FastAPI
+    from fastapi.testclient import TestClient
+    from fasten.reader.router import router
+
+    _init_engine()
+    app = FastAPI()
+    app.include_router(router(dependencies=[Depends(lambda: None)], tenant_scope=tenant_scope),
+                       prefix="/logs")
+    client = TestClient(app)
+    for q in queries:
+        assert client.get("/logs/audit" + q).status_code == 200
+    return fasten.transport()._syslog.query(limit=1000, event="reader_tenant_unscoped")
+
+
+def test_unscoped_router_warns_once_on_a_request_naming_a_tenant():
+    pytest.importorskip("fastapi")
+    rows = _tenant_warnings(None, ["", "?tenant_id=", "?tenant_id=acme", "?tenant_id=beta"])
+    assert len(rows) == 1
+    assert rows[0]["level"] == "warn" and rows[0]["path"] == "/logs/audit"
+
+
+def test_unscoped_router_without_tenant_id_does_not_warn():
+    pytest.importorskip("fastapi")
+    assert _tenant_warnings(None, ["", "?tenant_id=", "?code=x"]) == []
+
+
+def test_scoped_router_does_not_warn():
+    pytest.importorskip("fastapi")
+    assert _tenant_warnings(lambda request: "acme", ["?tenant_id=beta", "?tenant_id=acme"]) == []
