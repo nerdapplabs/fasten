@@ -213,13 +213,11 @@ struct Meta {
     // registering makes the retention short, and the row is marked so retention
     // redacts its detail.
     bool pii_in_detail = false;
-    // Declared in the catalog; fasten keeps it with the code and does not act
-    // on it.
-    bool declared_unused = false;
     // For a code whose detail holds personal data, the detail keys emit keeps.
     // Their values still pass through the redactor.
     std::vector<std::string> detail_passthrough_keys;
-    // The catalog's declared_unused flag, held with the code.
+    // Declared in the catalog; fasten keeps it with the code and does not act
+    // on it.
     bool declared_unused = false;
     // ── END FASTEN GENERATED: Meta ──────────────────────────────────────────────────
 };

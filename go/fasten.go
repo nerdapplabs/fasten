@@ -265,13 +265,11 @@ type Meta struct {
 	// registering makes the retention short, and the row is marked so retention
 	// redacts its detail.
 	PiiInDetail bool
-	// Declared in the catalog; fasten keeps it with the code and does not act on
-	// it.
-	DeclaredUnused bool
 	// For a code whose detail holds personal data, the detail keys emit keeps.
 	// Their values still pass through the redactor.
 	DetailPassthroughKeys []string
-	// The catalog's declared_unused flag, held with the code.
+	// Declared in the catalog; fasten keeps it with the code and does not act on
+	// it.
 	DeclaredUnused bool
 	// ── END FASTEN GENERATED: Meta ──────────────────────────────────────────────────
 }

@@ -11,22 +11,18 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - `spec/codegen.py` generates the fields of Python's `AuditRow` and
   `Meta`, the `Row` and `Meta` interfaces in `js/src/index.d.ts`, Swift's
   `AuditRow` (with its `CodingKeys`) and `Meta`, and Java's `Row` and `Meta`
-  records, from `spec/row-schema.json`.
-- Python: `AuditRow` fields without a default come first, then the rest
-  in the spec's order, so every field with a default moves: `wire_version`
-  is now the first of them, `pii_in_detail` comes before `shipped_at`, and
-  `canonical_form_id` comes after `hash`. A call that passes them by
-  position changes; by keyword it does not. `to_dict()` keys follow the
-  same order.
+  records, from `spec/row-schema.json`. Each type keeps its field order,
+  so a Python dataclass, Swift memberwise init or Java record built by
+  position, and Python's `to_dict()` key order, are unchanged.
 - Swift: `Severity`, `RetentionClass`, `ActorKind` and `Method` are
   generated from the spec. `Severity` gains `critical`. `ActorKind` is
   `user`, `service`, `schedule` and `agent`, and loses `system` and
   `device`. `Method` gains `ui` and `agentTool` (`"agent_tool"`) and loses
   `grpc`, `amqp` and `kafka`, none of which the spec allows on a row.
-  `AuditRow`'s memberwise order puts `piiInDetail` before `shippedAt`.
 - Java: `Row` gains `wireVersion` and the chain fields (`prevHash`,
-  `hash`, `canonicalFormId`, `detailSalt`, `detailCommitment`); `Meta`
-  gains `detailPassthroughKeys`.
+  `hash`, `canonicalFormId`, `detailSalt`, `detailCommitment`) after
+  `shippedAt`; `Meta` gains `detailPassthroughKeys` after `declaredUnused`.
+  The components it had keep their positions.
 
 ### Changed: Go, Rust and C++ Row and Meta fields are generated from the spec
 
