@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import collections
 import pathlib
+import re
 import sys
 import tempfile
 import unittest
@@ -593,6 +594,81 @@ class RowAndMeta(unittest.TestCase):
         self.assertIn('std::string severity = "info";', row)
         self.assertIn("bool pii_in_detail = false;", row)
         self.assertIn("std::string tenant_id;", row)
+
+    # The field order each SDK had before its fields were generated. C++
+    # callers brace-initialise Meta by position, and Rust and Go serialise a
+    # row in field order, so the order must not change with the spec's.
+    ROW_HEAD = ["wire_version", "id", "origin_id", "monotonic_seq", "timestamp",
+                "code", "action", "severity", "service_id", "source_node_id",
+                "tenant_id", "actor", "actor_kind", "target", "category", "domain",
+                "method", "request_id", "detail", "pii_in_detail"]
+    ROW_GO_CPP = ROW_HEAD + ["shipped_at", "canonical_form_id", "prev_hash", "hash",
+                             "detail_salt", "detail_commitment"]
+    ROW_RUST = ROW_HEAD + ["prev_hash", "hash", "canonical_form_id", "detail_salt",
+                           "detail_commitment", "shipped_at"]
+    META = ["id", "domain", "category", "action", "severity", "description", "emitter",
+            "retention_class", "high_volume", "pii_in_detail", "detail_passthrough_keys",
+            "declared_unused"]
+
+    @staticmethod
+    def _names(generated: str, pattern: str) -> list[str]:
+        return [m.group(1) for m in re.finditer(pattern, generated, re.M)]
+
+    def test_field_order_is_pinned(self) -> None:
+        go = r"^\t(\w+) "
+        rust = r"^    pub (\w+):"
+        cpp = r"^    \S+ (\w+)(?: = .*)?;$"
+        cases = [
+            (codegen.gen_go_row, go, [codegen.go_field(n) for n in self.ROW_GO_CPP]),
+            (codegen.gen_go_meta, go, [codegen.go_field(n) for n in self.META]),
+            (codegen.gen_go_core_meta, go, [codegen.go_field(n) for n in self.META]),
+            (codegen.gen_rust_row, rust, self.ROW_RUST),
+            (codegen.gen_rust_meta, rust, self.META),
+            (codegen.gen_cpp_row, cpp, self.ROW_GO_CPP),
+            (codegen.gen_cpp_meta, cpp, self.META),
+        ]
+        for gen, pattern, want in cases:
+            with self.subTest(gen=gen.__name__):
+                self.assertEqual(self._names(gen(self.spec), pattern), want)
+
+    def test_spec_order_does_not_move_fields(self) -> None:
+        spec = codegen.load_spec()
+        spec["properties"] = dict(reversed(list(spec["properties"].items())))
+        meta = spec["$defs"]["Meta"]
+        meta["properties"] = dict(reversed(list(meta["properties"].items())))
+        self.assertEqual(codegen.gen_cpp_meta(spec), codegen.gen_cpp_meta(self.spec))
+        self.assertEqual(codegen.gen_rust_row(spec), codegen.gen_rust_row(self.spec))
+        self.assertEqual(codegen.gen_go_row(spec), codegen.gen_go_row(self.spec))
+
+    def test_a_description_ending_in_a_backslash_fails(self) -> None:
+        for gen, key in ((codegen.gen_cpp_row, "target"), (codegen.gen_rust_row, "target"),
+                         (codegen.gen_go_row, "target")):
+            spec = codegen.load_spec()
+            spec["properties"][key]["description"] = "a path like C:\\"
+            with self.subTest(gen=gen.__name__), self.assertRaises(ValueError) as cm:
+                gen(spec)
+            self.assertIn("backslash", str(cm.exception))
+            self.assertIn(key, str(cm.exception))
+
+    def test_a_description_with_a_newline_fails(self) -> None:
+        for gen in (codegen.gen_cpp_meta, codegen.gen_rust_meta, codegen.gen_go_meta):
+            spec = codegen.load_spec()
+            spec["$defs"]["Meta"]["properties"]["emitter"]["description"] = "one\ntwo"
+            with self.subTest(gen=gen.__name__), self.assertRaises(ValueError) as cm:
+                gen(spec)
+            self.assertIn("newline", str(cm.exception))
+
+    def test_an_enum_value_doc_ending_in_a_backslash_fails(self) -> None:
+        spec = codegen.load_spec()
+        spec["properties"]["method"]["x-values"]["cli"] = "typed at a prompt \\"
+        with self.assertRaises(ValueError) as cm:
+            codegen.gen_cpp(spec)
+        self.assertIn("x-values.cli", str(cm.exception))
+
+    def test_a_backslash_inside_a_description_is_kept(self) -> None:
+        spec = codegen.load_spec()
+        spec["properties"]["target"]["description"] = "a\\b path"
+        self.assertIn("// a\\b path", codegen.gen_cpp_row(spec))
 
     def test_named_blocks_do_not_find_each_other(self) -> None:
         enums, row, meta = (codegen.Adapter("x", pathlib.Path("f"), "//", str, block=b)
