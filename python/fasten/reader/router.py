@@ -95,12 +95,12 @@ def _warn_no_auth_exposed(transport_of: Callable[[], Any]) -> Any:
         with lock:
             if warned:
                 return
-            _write_warning(transport_of(), "reader_no_auth_exposed", {
+            warned = True
+            _write_warning(transport_of, "reader_no_auth_exposed", {
                 "addr": addr,
                 "reason": "the router was mounted with dependencies=[] and serves a non-loopback "
                           "address; any caller that reaches it reads the audit trail",
             })
-            warned = True
 
     return check
 
@@ -119,32 +119,36 @@ def _warn_tenant_unscoped(transport_of: Callable[[], Any]) -> Callable[[str], No
         with lock:
             if warned:
                 return
-            _write_warning(transport_of(), "reader_tenant_unscoped", {
+            warned = True
+            _write_warning(transport_of, "reader_tenant_unscoped", {
                 "path": path,
                 "reason": "the router was built without tenant_scope and serves the tenant "
                           "?tenant_id= names",
             })
-            warned = True
 
     return warn
 
 
-def _write_warning(t: Any, event: str, fields: dict[str, Any]) -> None:
-    """A warn sys line through transport ``t``, or straight to stderr when
-    there is none."""
-    payload: dict[str, Any] = {
-        "level": "warn",
-        "event": event,
-        "request_id": current_request_id(),
-        "service_id": getattr(t, "_service_id", "") or None,
-        "timestamp": canonical_now(),
-        **fields,
-    }
-    if t is not None:
-        t.write_drainer_syslog(payload)
-    else:
-        sys.stderr.write(json.dumps({"shape": "sys", **payload}, default=str) + "\n")
-        sys.stderr.flush()
+def _write_warning(transport_of: Callable[[], Any], event: str, fields: dict[str, Any]) -> None:
+    """A warn sys line through the router's transport, or straight to stderr
+    when there is none. A failure to write it does not fail the request."""
+    try:
+        t = transport_of()
+        payload: dict[str, Any] = {
+            "level": "warn",
+            "event": event,
+            "request_id": current_request_id(),
+            "service_id": getattr(t, "_service_id", "") or None,
+            "timestamp": canonical_now(),
+            **fields,
+        }
+        if t is not None:
+            t.write_drainer_syslog(payload)
+        else:
+            sys.stderr.write(json.dumps({"shape": "sys", **payload}, default=str) + "\n")
+            sys.stderr.flush()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def router(
@@ -517,8 +521,6 @@ def router(
         tenant = _resolve_tenant(request)
         if tenant is not None:
             tenant_id = tenant
-        elif tenant_id:
-            warn_tenant_unscoped(request.url.path)
         s = _store()
         if s is None:
             return {
@@ -546,6 +548,8 @@ def router(
         rows = _scope_audit_rows(page, tenant)
         # len(rows) is no total: it is capped at limit.
         total = _audit_total(s, tenant, **filters)
+        if tenant is None and tenant_id:
+            warn_tenant_unscoped(request.url.path)
         return {
             "rows": [dataclasses.asdict(row) for row in rows],
             "total": total,
