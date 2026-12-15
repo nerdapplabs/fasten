@@ -93,6 +93,9 @@ class RingBuffer:
         return rows
 
     def query(self, *, limit: int = 100, **filters: Any) -> list[dict[str, Any]]:
+        """Up to ``limit`` matching rows, newest first; none for a limit of 0 or less."""
+        if limit <= 0:
+            return []
         return self._matching(**filters)[:limit]
 
     def count(self, **filters: Any) -> int:

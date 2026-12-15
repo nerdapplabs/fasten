@@ -5,6 +5,7 @@ import pytest
 from fasten.store import RowRejectedError
 from fasten.store.sqlite import SQLiteStore
 from fasten.store.stream import StreamStore
+from fasten.store.ring import RingBuffer
 from fasten.attrs import AuditRow
 from fasten.context import mint_id
 from ._sqlite_tool import sqlite_exec
@@ -192,20 +193,28 @@ def test_a_table_name_the_store_refuses_is_a_value_error(open_store):
 
 
 
-def test_a_read_with_limit_0_returns_no_rows(store):
-    # fasten-core reads limit 0 as no limit; the stores' limit=0 is no rows.
+@pytest.mark.parametrize("limit", [0, -1])
+def test_a_read_with_limit_0_or_less_returns_no_rows(store, limit):
+    # fasten-core reads limit 0 as no limit, and a negative limit as about
+    # 4 billion; spec persistent-streams §4 refuses both, so the stores, and
+    # the ring, return no rows, as Go's do.
     store.insert(make_row())
-    assert store.query(limit=0) == []
-    assert store.list_unshipped(limit=0) == []
-    assert store.list_unshipped(limit=0, service_id="svc", source_node_id="node-1") == []
-    assert store.search(q="a@b", since="1970-01-01T00:00:00.000000Z", limit=0) == []
-    assert store.chain_tail("node-1", 0) == []
+    assert store.query(limit=limit) == []
+    assert store.list_unshipped(limit=limit) == []
+    assert store.list_unshipped(limit=limit, service_id="svc", source_node_id="node-1") == []
+    assert store.search(q="a@b", since="1970-01-01T00:00:00.000000Z", limit=limit) == []
+    assert store.chain_tail("node-1", limit) == []
     assert len(store.query(limit=1)) == 1
     streams = StreamStore(":memory:", "api_log", stream="api")
     streams.insert({"timestamp": "2026-01-01T00:00:00.000000Z", "event": "e"})
-    assert streams.query(limit=0) == []
-    assert streams.search(q="e", since="1970-01-01T00:00:00.000000Z", limit=0) == []
+    assert streams.query(limit=limit) == []
+    assert streams.search(q="e", since="1970-01-01T00:00:00.000000Z", limit=limit) == []
     assert len(streams.query(limit=1)) == 1
+    ring = RingBuffer(maxlen=10)
+    ring.push({"event": "e"})
+    ring.push({"event": "e"})
+    assert ring.query(limit=limit) == []
+    assert len(ring.query(limit=1)) == 1
 
 
 def test_chain_tips_are_what_take_checkpoints_reads(store):
