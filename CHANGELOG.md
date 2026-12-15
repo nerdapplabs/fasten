@@ -6,6 +6,13 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed: Go logs `audit_chain_unavailable` again after a re-init
+
+- Go: an `Init` onto an audit store that does not seal logs
+  `audit_chain_unavailable` again, once per init as spec §8.2 asks. Before,
+  the event was logged once per process, so a re-init onto a second such
+  store logged nothing. `ResetForTests` clears the flag too.
+
 ### Fixed: a decimal written as a string is no longer read as a card number
 
 - fasten-core: the unbroken digits after a decimal point are a fraction, not

@@ -136,8 +136,6 @@ type unsealingStore struct{ AuditRepository }
 func TestOutput_SelfReportsStayOffTheOutput(t *testing.T) {
 	resetGlobals(t)
 	registerTestCodes(t)
-	// Said once per engine, so an earlier test may have used it up.
-	Default.unchainedStoreLogged.Store(false)
 	store := memSQLiteStore(t, "audit_output_self")
 	sink := &lineSink{}
 	if err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: unsealingStore{store},
@@ -156,6 +154,30 @@ func TestOutput_SelfReportsStayOffTheOutput(t *testing.T) {
 		if o["event"] == "audit_chain_unavailable" {
 			t.Errorf("self-report reached the output: %v", o)
 		}
+	}
+}
+
+// audit_chain_unavailable is logged once per init (spec §8.2), so a re-init
+// onto another store that does not seal logs it again.
+func TestOutput_ChainUnavailableIsLoggedOncePerInit(t *testing.T) {
+	resetGlobals(t)
+	registerTestCodes(t)
+	stderr := captureStderr(t, func() {
+		for _, table := range []string{"audit_unsealed_a", "audit_unsealed_b"} {
+			store := unsealingStore{memSQLiteStore(t, table)}
+			if err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: store,
+				AuditStoreFailureStrategy: "raise"}); err != nil {
+				t.Fatalf("Init: %v", err)
+			}
+			for range 2 {
+				if _, err := Emit(context.Background(), "USER_CREATED", Target("u")); err != nil {
+					t.Fatalf("Emit: %v", err)
+				}
+			}
+		}
+	})
+	if n := strings.Count(stderr, `"audit_chain_unavailable"`); n != 2 {
+		t.Fatalf("audit_chain_unavailable logged %d times, want 2:\n%s", n, stderr)
 	}
 }
 

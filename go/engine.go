@@ -236,6 +236,12 @@ func (e *Engine) Init(cfg Config) error {
 	e.hashMu.Lock()
 	e.prevHash = "genesis"
 	e.hashMu.Unlock()
+
+	// audit_chain_unavailable is logged once per init (spec §8.2), and the
+	// flags describe the store this init attached.
+	_, sealing := cfg.AuditStore.(allocator)
+	e.unchainedStoreLogged.Store(false)
+	e.auditChainUnavailable.Store(cfg.AuditStore != nil && !sealing)
 	x := NewTransport(2000)
 	// Sys and api rows are redacted before they are stored; see
 	// Transport.redactRow.
@@ -1130,6 +1136,8 @@ func (e *Engine) ResetForTests() {
 	e.hashMu.Lock()
 	e.prevHash = ""
 	e.hashMu.Unlock()
+	e.unchainedStoreLogged.Store(false)
+	e.auditChainUnavailable.Store(false)
 	e.redact.Store(nil)
 }
 
@@ -1234,18 +1242,20 @@ func (e *Engine) allocateAndStore(ctx context.Context, store AuditRepository, ou
 	return sealed, err
 }
 
+// allocator is an audit store that seals the rows it stores (spec §2.1).
+type allocator interface {
+	AllocateAndInsertOriginated(context.Context, Row, Sealer) (Row, error)
+}
+
 // storeUnwritten stores row as allocateAndStore does, and returns the
 // writes of its lines instead of making them. A queue settles the row's
 // insert before writing: an Output that emits must not wait on the slot
 // its own row still holds.
 //
 // Falls back to the plain Insert for adopter stores without the interface,
-// and says so once: their rows are unsealed, so none of them is covered by
+// and says so once per init: their rows are unsealed, so none of them is covered by
 // the chain.
 func (e *Engine) storeUnwritten(ctx context.Context, store AuditRepository, out sysOut, row Row) (Row, func(), error) {
-	type allocator interface {
-		AllocateAndInsertOriginated(context.Context, Row, Sealer) (Row, error)
-	}
 	a, ok := store.(allocator)
 	if !ok {
 		write := func() {}
@@ -1286,9 +1296,7 @@ func checkAllocator(store AuditRepository) error {
 	if !m.IsValid() {
 		return nil
 	}
-	if _, ok := store.(interface {
-		AllocateAndInsertOriginated(context.Context, Row, Sealer) (Row, error)
-	}); ok {
+	if _, ok := store.(allocator); ok {
 		return nil
 	}
 	return fmt.Errorf("fasten.Init: audit store %T has AllocateAndInsertOriginated as %s, "+
