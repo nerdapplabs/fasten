@@ -551,6 +551,9 @@ let res = reader.handle(&Request::new("GET", "/api/v1/logs/audit?limit=10")
   warning to the sys stream and stderr the first time it serves a request
   whose `local_addr` (the address the server received it on, set with
   `Request::with_local_addr`) is not loopback, naming the address.
+- A reader built without `tenant_scope` serves the tenant
+  `/audit?tenant_id=` names, and writes a `reader_tenant_unscoped` warning
+  the first time it does.
 
 `examples/reader.rs` runs the reader behind tiny_http.
 
