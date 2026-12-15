@@ -35,9 +35,9 @@
         "critical": "Severe failure, may impact availability"
       }
     },
-    "service_id":     { "type": "string", "description": "The service that emitted the row." },
-    "source_node_id": { "type": "string", "description": "The node that emitted the row; each node keeps a chain of its own." },
-    "tenant_id":      { "type": ["string", "null"], "description": "The tenant the row belongs to. Always present on the wire; null when unset." },
+    "service_id":     { "type": "string", "description": "The service that emitted the row (FASTEN_SERVICE_ID). See https://fasten.sh/docs/identity-model/." },
+    "source_node_id": { "type": "string", "description": "The node that emitted the row (FASTEN_NODE_ID); each node keeps a chain of its own. A node's site is in the node registry, not on the row." },
+    "tenant_id":      { "type": ["string", "null"], "description": "The tenant (customer) the row belongs to; a reader scoped to a tenant returns only its rows. Always present on the wire; null when unset." },
     "actor":          { "type": "string", "default": "system", "description": "Who acted: a user, service or agent id." },
     "actor_kind": {
       "type": "string",

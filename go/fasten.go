@@ -128,11 +128,14 @@ type Row struct {
 	Action string `json:"action"`
 	// Ascending severity level.
 	Severity Severity `json:"severity"`
-	// The service that emitted the row.
+	// The service that emitted the row (FASTEN_SERVICE_ID). See
+	// https://fasten.sh/docs/identity-model/.
 	ServiceID string `json:"service_id"`
-	// The node that emitted the row; each node keeps a chain of its own.
+	// The node that emitted the row (FASTEN_NODE_ID); each node keeps a chain of
+	// its own. A node's site is in the node registry, not on the row.
 	SourceNodeID string `json:"source_node_id"`
-	// The tenant the row belongs to. Always present on the wire; null when unset.
+	// The tenant (customer) the row belongs to; a reader scoped to a tenant
+	// returns only its rows. Always present on the wire; null when unset.
 	TenantID *string `json:"tenant_id"`
 	// Who acted: a user, service or agent id.
 	Actor string `json:"actor"`
