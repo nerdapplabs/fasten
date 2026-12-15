@@ -6,6 +6,18 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed: Go, Rust and C++ Row and Meta fields are generated from the spec
+
+- `spec/row-schema.json` declares `Meta` under `$defs`, and every row field
+  has a description. `spec/codegen.py` generates the fields of the Go,
+  Rust and C++ `Row` and `Meta` types, and Go's `coreMeta`, from it, with
+  the descriptions as comments. Each type keeps its field order, so a C++
+  `Meta` brace-initialised by position and the key order of a Go or Rust
+  row are unchanged. A field the spec adds fails codegen until each of
+  them has a type for it.
+- C++: a default `Row` has `severity` `"info"`, the spec's default, where
+  it was empty.
+
 ### Fixed: a decimal written as a string is no longer read as a card number
 
 - fasten-core: the unbroken digits after a decimal point are a fraction, not

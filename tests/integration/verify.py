@@ -69,7 +69,7 @@ def fail(msg: str, ctx: Any = None) -> None:
 # The keywords spec/row-schema.json uses. A schema that starts using another
 # one fails here, so a check is never skipped without notice.
 _CHECKED = {"type", "enum", "const", "pattern", "minLength"}
-_ANNOTATIONS = {"description", "default", "format", "x-values"}
+_ANNOTATIONS = {"description", "default", "format", "x-values", "x-fasten-wire-only"}
 _JSON_TYPES = {
     "string": lambda v: isinstance(v, str),
     "integer": lambda v: isinstance(v, int) and not isinstance(v, bool),

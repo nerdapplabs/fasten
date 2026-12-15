@@ -10,6 +10,13 @@ Usage:
 
 Covers the Python, Go, JS, Rust, C++ and Java SDKs.
 
+The fields of the Go, Rust and C++ Row and Meta types, and of Go's
+coreMeta, are generated from the row properties and $defs.Meta in
+spec/row-schema.json, in their own FASTEN GENERATED: Row / Meta / coreMeta
+blocks. The types and the field order per language are in GO_ROW,
+RUST_ROW, CPP_ROW and the Meta tables; a field in the spec with no type
+there fails.
+
 fasten-core's audit and stream tables are generated from
 spec/store-schema.json into fasten-core/src/store/schema.rs.
 
@@ -37,6 +44,7 @@ import json
 import pathlib
 import re
 import sys
+import textwrap
 import tokenize
 from typing import Callable
 
@@ -63,10 +71,22 @@ def enum_def(spec: dict, key: str) -> dict:
         return defs[key]
     raise KeyError(f"enum definition not found for {key!r}")
 
+def comment_text(text: str, where: str) -> str:
+    """text, checked to be safe in a generated line comment. A newline would
+    end the comment, and a trailing backslash would splice the next line
+    into a C++ comment."""
+    if "\n" in text or "\r" in text:
+        raise ValueError(f"{where}: a description written into a comment "
+                         f"cannot contain a newline: {text!r}")
+    if text.rstrip().endswith("\\"):
+        raise ValueError(f"{where}: a description written into a comment "
+                         f"cannot end in a backslash: {text!r}")
+    return text
+
 def vals(defn: dict) -> list[tuple[str, str]]:
     """Return [(wire_value, doc), ...] preserving spec order."""
     xv = defn.get("x-values", {})
-    return [(v, xv.get(v, "")) for v in defn["enum"]]
+    return [(v, comment_text(xv.get(v, ""), f"x-values.{v}")) for v in defn["enum"]]
 
 def redact(spec: dict) -> dict:
     return spec["x-fasten-redact"]
@@ -435,23 +455,271 @@ def gen_python_errors(spec: dict) -> str:
     return "\n".join(L)
 
 
+# ── Row and Meta field declarations ──────────────────────────────────────
+#
+# The fields of each SDK's row and Meta types: the row properties of
+# row-schema.json, without the wire-only ones, and $defs.Meta's. The types
+# and attributes per language are in the tables below, and each table's
+# order is the order the fields are written in, which is the order the SDK
+# had before the fields were generated. C++ callers brace-initialise Meta by
+# position, so a change of order can move a value into another field of a
+# compatible type; Rust and Go serialise a row in field order. A field the
+# spec has and a table does not, or the other way round, is an error, so a
+# new field cannot reach one SDK and not another. The methods and serde
+# helpers around the fields stay hand-written.
+
+def row_fields(spec: dict) -> list[tuple[str, dict]]:
+    return [(k, v) for k, v in spec["properties"].items()
+            if not v.get("x-fasten-wire-only")]
+
+
+def meta_fields(spec: dict) -> list[tuple[str, dict]]:
+    return list(spec["$defs"]["Meta"]["properties"].items())
+
+
+def _resolve(spec: dict, prop: dict) -> dict:
+    """prop with its $ref filled in; prop's own keys win."""
+    ref = prop.get("$ref")
+    if not ref:
+        return prop
+    node: dict = spec
+    for part in ref.removeprefix("#/").split("/"):
+        node = node[part]
+    return {**node, **{k: v for k, v in prop.items() if k != "$ref"}}
+
+
+def _table(spec_fields: list[tuple[str, dict]], table: dict,
+           what: str) -> list[tuple[str, dict]]:
+    """spec_fields in the table's order, once both have the same names."""
+    props = dict(spec_fields)
+    missing = [n for n in props if n not in table]
+    extra = [n for n in table if n not in props]
+    if missing or extra:
+        raise ValueError(f"{what}: the spec and the table differ; "
+                         f"no type for {missing}, not in the spec: {extra}")
+    return [(n, props[n]) for n in table]
+
+
+def _doc(text: str, prefix: str, where: str, width: int = 80) -> list[str]:
+    return [prefix + line for line in
+            textwrap.wrap(comment_text(text, where), width - len(prefix),
+                          break_on_hyphens=False)]
+
+
+def go_field(name: str) -> str:
+    return "".join("ID" if w == "id" else go_pascal(w) for w in name.split("_"))
+
+
+# Go: (type, extra json tag options). Meta has no tags: coreMeta carries
+# its JSON form.
+GO_ROW = {
+    "wire_version": ("string", ""), "id": ("string", ""), "origin_id": ("string", ""),
+    "monotonic_seq": ("int64", ""), "timestamp": ("time.Time", ""),
+    "code": ("Code", ""), "action": ("string", ""), "severity": ("Severity", ""),
+    "service_id": ("string", ""), "source_node_id": ("string", ""),
+    "tenant_id": ("*string", ""), "actor": ("string", ""), "actor_kind": ("string", ""),
+    "target": ("string", ""), "category": ("string", ""), "domain": ("Domain", ""),
+    "method": ("string", ""), "request_id": ("string", ""),
+    "detail": ("map[string]any", ""), "pii_in_detail": ("bool", ""),
+    "shipped_at": ("*time.Time", ",omitempty"), "canonical_form_id": ("string", ",omitempty"),
+    "prev_hash": ("string", ",omitempty"), "hash": ("string", ",omitempty"),
+    "detail_salt": ("string", ",omitempty"), "detail_commitment": ("string", ",omitempty"),
+}
+GO_META = {
+    "id": "Code", "domain": "Domain", "category": "string", "action": "string",
+    "severity": "Severity", "description": "string", "emitter": "string",
+    "retention_class": "RetentionClass", "high_volume": "bool",
+    "pii_in_detail": "bool", "detail_passthrough_keys": "[]string",
+    "declared_unused": "bool",
+}
+# coreMeta, Meta in the JSON form fasten-core's catalog reads: the json tag
+# options per field. Go converts one type to the other, which needs the
+# same fields in the same order, so both come from the spec.
+GO_CORE_META = {
+    "id": ",omitempty", "domain": "", "category": "", "action": "", "severity": "",
+    "description": "", "emitter": "", "retention_class": ",omitempty",
+    "high_volume": "", "pii_in_detail": "", "detail_passthrough_keys": ",omitempty",
+    "declared_unused": "",
+}
+
+# Rust: (type, serde attribute or "").
+RUST_ROW = {
+    "wire_version": ("String", ""), "id": ("String", ""), "origin_id": ("String", ""),
+    "monotonic_seq": ("u64", ""),
+    "timestamp": ("DateTime<Utc>", 'with = "canonical_ts_serde"'),
+    "code": ("String", ""), "action": ("String", ""),
+    "severity": ("Severity", 'with = "severity_wire"'),
+    "service_id": ("String", ""), "source_node_id": ("String", ""),
+    "tenant_id": ("Option<String>", ""), "actor": ("String", ""),
+    "actor_kind": ("String", ""), "target": ("String", ""), "category": ("String", ""),
+    "domain": ("Domain", ""), "method": ("String", ""), "request_id": ("String", ""),
+    "detail": ("HashMap<String, serde_json::Value>", ""),
+    "pii_in_detail": ("bool", "default"),
+    "prev_hash": ("String", "default"), "hash": ("String", "default"),
+    "canonical_form_id": ("String", 'default, skip_serializing_if = "String::is_empty"'),
+    "detail_salt": ("Option<String>", 'default, skip_serializing_if = "Option::is_none"'),
+    "detail_commitment": ("Option<String>", 'default, skip_serializing_if = "Option::is_none"'),
+    "shipped_at": ("Option<DateTime<Utc>>",
+                   'default, skip_serializing_if = "Option::is_none", with = "canonical_ts_serde::option"'),
+}
+RUST_META = {
+    "id": "String", "domain": "Domain", "category": "String", "action": "String",
+    "severity": "Severity", "description": "String", "emitter": "String",
+    "retention_class": "RetentionClass", "high_volume": "bool",
+    "pii_in_detail": "bool", "detail_passthrough_keys": "Vec<String>",
+    "declared_unused": "bool",
+}
+
+# C++: (type, initializer). None takes the spec's const or default for a
+# string, false for a bool and 0 for an integer.
+CPP_ROW = {
+    "wire_version": ("std::string", None), "id": ("std::string", None),
+    "origin_id": ("std::string", None), "monotonic_seq": ("int64_t", None),
+    "timestamp": ("std::string", None), "code": ("std::string", None),
+    "action": ("std::string", None), "severity": ("std::string", None),
+    "service_id": ("std::string", None), "source_node_id": ("std::string", None),
+    "tenant_id": ("std::string", None), "actor": ("std::string", None),
+    "actor_kind": ("std::string", None), "target": ("std::string", None),
+    "category": ("std::string", None), "domain": ("std::string", None),
+    "method": ("std::string", None), "request_id": ("std::string", None),
+    "detail": ("Fields", None), "pii_in_detail": ("bool", None),
+    "shipped_at": ("std::string", None), "canonical_form_id": ("std::string", None),
+    "prev_hash": ("std::string", None), "hash": ("std::string", None),
+    "detail_salt": ("std::string", None), "detail_commitment": ("std::string", None),
+}
+CPP_META = {
+    "id": ("std::string", None), "domain": ("Domain", None),
+    "category": ("std::string", None), "action": ("std::string", None),
+    "severity": ("Sev", "Sev::Info"), "description": ("std::string", None),
+    "emitter": ("std::string", None), "retention_class": ("Retention", "Retention::Medium"),
+    "high_volume": ("bool", None), "pii_in_detail": ("bool", None),
+    "detail_passthrough_keys": ("std::vector<std::string>", None),
+    "declared_unused": ("bool", None),
+}
+
+
+def _go_fields(spec: dict, fields: list[tuple[str, dict]], table: dict,
+               tags: bool) -> str:
+    L: list[str] = []
+    for name, prop in fields:
+        prop = _resolve(spec, prop)
+        if prop.get("description"):
+            L += _doc(prop["description"], "\t// ", name)
+        if tags:
+            typ, opts = table[name]
+            L.append(f'\t{go_field(name)} {typ} `json:"{name}{opts}"`')
+        else:
+            L.append(f"\t{go_field(name)} {table[name]}")
+    return "\n".join(L)
+
+
+def gen_go_row(spec: dict) -> str:
+    fields = _table(row_fields(spec), GO_ROW, "go Row")
+    return _go_fields(spec, fields, GO_ROW, tags=True)
+
+
+def gen_go_meta(spec: dict) -> str:
+    fields = _table(meta_fields(spec), GO_META, "go Meta")
+    return _go_fields(spec, fields, GO_META, tags=False)
+
+
+def gen_go_core_meta(spec: dict) -> str:
+    fields = _table(meta_fields(spec), GO_CORE_META, "go coreMeta")
+    names = [go_field(n) for n, _ in fields]
+    wn = max(map(len, names))
+    wt = max(len(GO_META[n]) for n, _ in fields)
+    return "\n".join(
+        f'\t{go_field(n).ljust(wn)} {GO_META[n].ljust(wt)} `json:"{n}{GO_CORE_META[n]}"`'
+        for n, _ in fields)
+
+
+def _rust_fields(spec: dict, fields: list[tuple[str, dict]], table: dict) -> str:
+    L: list[str] = []
+    for name, prop in fields:
+        prop = _resolve(spec, prop)
+        if prop.get("description"):
+            L += _doc(prop["description"], "    /// ", name)
+        typ, attr = table[name] if isinstance(table[name], tuple) else (table[name], "")
+        if attr:
+            L.append(f"    #[serde({attr})]")
+        L.append(f"    pub {name}: {typ},")
+    return "\n".join(L)
+
+
+def gen_rust_row(spec: dict) -> str:
+    fields = _table(row_fields(spec), RUST_ROW, "rust Row")
+    return _rust_fields(spec, fields, RUST_ROW)
+
+
+def gen_rust_meta(spec: dict) -> str:
+    fields = _table(meta_fields(spec), RUST_META, "rust Meta")
+    return _rust_fields(spec, fields, RUST_META)
+
+
+def _cpp_init(typ: str, init: str | None, prop: dict) -> str:
+    if init is not None:
+        return f" = {init}"
+    value = prop.get("const", prop.get("default"))
+    if typ == "std::string" and isinstance(value, str):
+        return f" = {dquote(value)}"
+    if typ == "bool":
+        return " = false"
+    if typ == "int64_t":
+        return " = 0"
+    return ""
+
+
+def _cpp_fields(spec: dict, fields: list[tuple[str, dict]], table: dict) -> str:
+    L: list[str] = []
+    for name, prop in fields:
+        prop = _resolve(spec, prop)
+        if prop.get("description"):
+            L += _doc(prop["description"], "    // ", name)
+        typ, init = table[name]
+        L.append(f"    {typ} {name}{_cpp_init(typ, init, prop)};")
+    return "\n".join(L)
+
+
+def gen_cpp_row(spec: dict) -> str:
+    fields = _table(row_fields(spec), CPP_ROW, "cpp Row")
+    return _cpp_fields(spec, fields, CPP_ROW)
+
+
+def gen_cpp_meta(spec: dict) -> str:
+    fields = _table(meta_fields(spec), CPP_META, "cpp Meta")
+    return _cpp_fields(spec, fields, CPP_META)
+
+
 class Adapter:
     def __init__(self, lang: str, path: pathlib.Path,
                  comment: str, generator: Callable[[dict], str],
-                 source: str = "spec/row-schema.json") -> None:
+                 source: str = "spec/row-schema.json",
+                 block: str = "", indent: str = "") -> None:
         self.lang      = lang
         self.path      = path
         self.comment   = comment
         self.generator = generator
         self.source    = source
+        # A file holds one block of each name; "" is the enum block.
+        self.block     = block
+        self.indent    = indent
+
+    def _name(self) -> str:
+        return f": {self.block}" if self.block else ""
+
+    def find_begin(self) -> str:
+        return f"{MARK_B}{self._name()} ─"
+
+    def find_end(self) -> str:
+        return f"{MARK_E}{self._name()} ─"
 
     def marker_begin(self) -> str:
-        return (f"{self.comment} ── FASTEN GENERATED"
+        return (f"{self.indent}{self.comment} ── FASTEN GENERATED{self._name()}"
                 f" ─ source: {self.source}"
                 f" ─ run: python spec/codegen.py ──")
 
     def marker_end(self) -> str:
-        return f"{self.comment} ── END FASTEN GENERATED {'─' * 50}"
+        return f"{self.indent}{self.comment} ── END FASTEN GENERATED{self._name()} {'─' * 50}"
 
 
 ADAPTERS = [
@@ -471,6 +739,14 @@ ADAPTERS = [
             "#", gen_python_errors, source="fasten-core/src/error.rs"),
     Adapter("fasten-core store schema", ROOT / "fasten-core" / "src" / "store" / "schema.rs",
             "//", gen_store_schema, source="spec/store-schema.json"),
+    Adapter("go Row",    ROOT / "go" / "fasten.go", "//", gen_go_row, block="Row", indent="\t"),
+    Adapter("go Meta",   ROOT / "go" / "fasten.go", "//", gen_go_meta, block="Meta", indent="\t"),
+    Adapter("go coreMeta", ROOT / "go" / "fasten.go", "//", gen_go_core_meta,
+            block="coreMeta", indent="\t"),
+    Adapter("rust Row",  ROOT / "rust" / "src" / "lib.rs", "//", gen_rust_row, block="Row", indent="    "),
+    Adapter("rust Meta", ROOT / "rust" / "src" / "lib.rs", "//", gen_rust_meta, block="Meta", indent="    "),
+    Adapter("cpp Row",   ROOT / "cpp" / "include" / "fasten.hpp", "//", gen_cpp_row, block="Row", indent="    "),
+    Adapter("cpp Meta",  ROOT / "cpp" / "include" / "fasten.hpp", "//", gen_cpp_meta, block="Meta", indent="    "),
 ]
 
 
@@ -495,11 +771,12 @@ def process(adapter: Adapter, spec: dict, check: bool) -> bool:
         return True
 
     text = adapter.path.read_text()
-    b_start, b_end = _find_marker(text, MARK_B)
-    e_start, e_end = _find_marker(text, MARK_E)
+    b_start, b_end = _find_marker(text, adapter.find_begin())
+    e_start, e_end = _find_marker(text, adapter.find_end())
 
     if b_start == -1 or e_start == -1:
-        print(f"  ? {adapter.lang}: markers not found — add {MARK_B!r} / {MARK_E!r} to {adapter.path.name}")
+        print(f"  ? {adapter.lang}: markers not found — add {adapter.find_begin()!r} / "
+              f"{adapter.find_end()!r} to {adapter.path.name}")
         return True
 
     generated = adapter.generator(spec)
