@@ -390,10 +390,18 @@ export function reader(opts = {}) {
 				new URLSearchParams(qs >= 0 ? rawUrl.slice(qs + 1) : ""),
 			);
 			const run = route(q);
-			if (route === routeAudit && !tenantWarned && q.get("tenant_id")) {
-				warnTenantUnscoped(path);
+			const ctx = context();
+			const body = await run(ctx, tenant);
+			if (
+				route === routeAudit &&
+				!tenantWarned &&
+				ctx.store &&
+				q.get("tenant_id")
+			) {
+				// originalUrl keeps the prefix Express takes off req.url.
+				warnTenantUnscoped((req.originalUrl ?? rawUrl).split("?")[0]);
 			}
-			return send(res, 200, await run(context(), tenant));
+			return send(res, 200, body);
 		} catch (err) {
 			if (err instanceof HttpError) {
 				return send(res, err.status, { detail: err.message });
