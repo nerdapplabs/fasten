@@ -713,7 +713,7 @@ impl CodeRegistry {
 
     /// Codes whose rows may carry personal data in `detail`: those with
     /// `pii_in_detail` or retention class `short`, sorted. The PII
-    /// retention purger deletes their rows first.
+    /// retention purger redacts their audit rows.
     pub fn pii_codes(&self) -> Vec<String> {
         let mut out: Vec<String> = self
             .store

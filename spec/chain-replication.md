@@ -218,7 +218,14 @@ stamp it at seal time.
   however many engine instances are running.
 - `monotonic_seq` is strictly increasing and **unique** within a
   `source_node_id`. Two originated rows on one node MUST NOT share a
-  `monotonic_seq`.
+  `monotonic_seq`. A table the store creates carries
+  `UNIQUE(source_node_id, monotonic_seq)`. A table created before that
+  constraint gets a non-unique index on the same columns when the store
+  upgrades it, since its rows may already repeat a seq. The store also
+  checks the seq inside the insert transaction (§2.1) on every table, so an
+  upgraded table refuses a repeat too. `verify_chain` breaks at a seq that
+  two sealed rows share; the reason it gives may be the repeated seq or a
+  broken link, depending on the order the rows come in.
 - `prev_hash` is the `hash` of the preceding sealed row in that sequence, or
   the literal `"genesis"` for the node's first sealed row (§2.1).
 - Rows with an empty `hash` (written before hash-chain support, or emitted in
@@ -289,6 +296,15 @@ drain/insert time, not at `emit()`**, and `emit()` returns an unsealed row. §8
 covers what the stdout stream carries until then.
 
 ### §2.3 Purge (normative)
+
+Audit rows are kept until a caller purges them. An SDK MUST NOT delete
+audit rows on its own schedule, and has no audit retention setting. A
+background purger MAY age out sys and api rows. On audit rows it MAY only
+redact (§7.1) and write the §7.2 event for each row it redacts, which keeps
+the chain whole.
+
+Note (non-normative): the Python, Go, JS and Rust SDKs run such a purger;
+past the PII retention it redacts the audit rows of PII codes.
 
 An age purge (`purge(before, respect_unshipped)`) MUST delete only a seq
 prefix of each node's rows. Per `source_node_id`, the rows it keeps are those
@@ -451,11 +467,13 @@ files and `go/xlang_form2.json`.
 
 ## §7 Redaction
 
-Retention differs by code. A row carrying personal data (`pii_in_detail`) may
-have to go after 30 days while operational history is kept for a year.
+Retention differs by code. A deployment may have to scrub the personal data
+in a row (`pii_in_detail`) after 30 days while it keeps the row itself.
 
 `DELETE` is **non-conformant**. It removes a row from the middle of the
 sequence, which is exactly what §3 step 3 detects as tampering. Redact instead.
+This is about deleting from the middle of a chain; the §2.3 prefix purge is
+the conformant delete.
 
 ### §7.1 The operation
 
