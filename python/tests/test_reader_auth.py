@@ -181,7 +181,23 @@ def test_served_on_reads_ipv6_and_unix_sockets():
 
 # reader_tenant_unscoped
 
-def _tenant_warnings(tenant_scope, requests: list[tuple[str, int]], *, store=True) -> list[dict]:
+class _FailingStore:
+    """An audit store whose query fails for request_id "boom"."""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def query(self, **kw):
+        if kw.get("request_id") == "boom":
+            raise RuntimeError("store down")
+        return self._inner.query(**kw)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def _tenant_warnings(tenant_scope, requests: list[tuple[str, int]], *, store=True,
+                     failing=False) -> list[dict]:
     from fastapi import Depends, FastAPI, Header, HTTPException
     from fastapi.testclient import TestClient
     from fasten.reader.router import router
@@ -197,9 +213,10 @@ def _tenant_warnings(tenant_scope, requests: list[tuple[str, int]], *, store=Tru
     else:
         tr = StdoutTransport(service_id="svc")
     app = FastAPI()
+    own = _FailingStore(fasten.audit_store()) if failing else None
     app.include_router(router(dependencies=[Depends(auth)], tenant_scope=tenant_scope,
-                              transport=tr), prefix="/logs")
-    client = TestClient(app)
+                              transport=tr, store=own), prefix="/logs")
+    client = TestClient(app, raise_server_exceptions=False)
     for target, status in requests:
         headers = {} if status == 401 else {"x-ok": "1"}
         assert client.get("/logs" + target, headers=headers).status_code == status, target
@@ -218,6 +235,15 @@ def test_unscoped_router_warns_once_on_a_request_naming_a_tenant():
     ])
     assert len(rows) == 1
     assert rows[0]["level"] == "warn" and rows[0]["path"] == "/logs/audit"
+
+
+def test_unscoped_router_does_not_warn_when_the_store_fails():
+    pytest.importorskip("fastapi")
+    assert _tenant_warnings(None, [("/audit?tenant_id=acme&request_id=boom", 500)], failing=True) == []
+    rows = _tenant_warnings(None, [
+        ("/audit?tenant_id=acme&request_id=boom", 500), ("/audit?tenant_id=acme", 200),
+    ], failing=True)
+    assert len(rows) == 1
 
 
 def test_unscoped_router_without_a_store_does_not_warn():
