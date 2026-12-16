@@ -57,11 +57,14 @@ public:
 
     // Called by start() with the server, so a test can serve a request on
     // a server it did not build.
-    static inline std::function<void(Server&)> on_start;
+    static std::function<void(Server&)> on_start;
 
     void start() {
         if (on_start) on_start(*this);
     }
 };
+
+template <class socket_type>
+std::function<void(Server<socket_type>&)> Server<socket_type>::on_start;
 
 }  // namespace SimpleWeb
