@@ -186,4 +186,40 @@ final class CrossSDKVectorTests: FastenTestCase {
         XCTAssertEqual(text(sealed, "hash"), "83308165fea44c3454672df0845679fb19d6d7878ad3ba71867dd9b2dd6e65f0")
         XCTAssertTrue(try verify([sealed]).ok)
     }
+
+    // The two spec §6 vectors, Python-sealed form "1" rows with the hashes
+    // the spec lists. Nothing seals form "1" now, so the hash is checked by
+    // fasten-core recomputing it on verify, for the row as Python wrote it
+    // and as the Swift SDK writes it back.
+    static let specBaseHash = "cbf5a1ee4bb7baeb0b433bedfa60434bdea42627b9671183895970bbff02f9ac"
+    static let specFloatHash = "512021c690ddfd2077192cb6d75921ea36d35b3270a12fdf91888d5ffabcf54b"
+
+    func testSpecVectors() throws {
+        let base = #"{"wire_version": "1", "id": "evt-abc123", "origin_id": "evt-abc123", "monotonic_seq": 1, "#
+            + #""timestamp": "2026-06-15T10:30:45.123456Z", "code": "ORDER_PLACED", "action": "create", "#
+            + #""severity": "info", "service_id": "gateway", "source_node_id": "node-1", "tenant_id": "tenant-x", "#
+            + #""actor": "alice", "actor_kind": "user", "target": "order/42", "category": "order", "#
+            + #""domain": "sales", "method": "http", "request_id": "req-xyz", "#
+            + #""detail": {"qty": 3, "sku": "WIDGET"}, "prev_hash": "genesis", "hash": ""#
+            + Self.specBaseHash + #""}"#
+        let float = #"{"id": "evt-float-vec", "origin_id": "evt-float-vec", "monotonic_seq": 1, "#
+            + #""timestamp": "2026-06-15T10:30:45+00:00", "code": "SETPOINT_WRITE", "action": "write", "#
+            + #""severity": "info", "service_id": "event-engine", "source_node_id": "node-1", "tenant_id": "acme", "#
+            + #""actor": "event-engine", "actor_kind": "service", "target": "connector-opcua-01/ns=2;s=Valve", "#
+            + #""category": "actuation", "domain": "control", "method": "sdk", "request_id": "req-float-1", "#
+            + #""detail": {"setpoint": 75.0, "tolerance": 12.5, "retries": 7}, "wire_version": "1", "#
+            + #""shipped_at": null, "canonical_form_id": "1", "prev_hash": "genesis", "hash": ""#
+            + Self.specFloatHash + #""}"#
+        for (label, row) in [("base", base), ("whole-number float", float)] {
+            for r in [row, try viaAuditRow(row)] {
+                let v = try verify([r])
+                XCTAssertTrue(v.ok && v.sealedRows == 1, "\(label): \(v.reason ?? "")")
+            }
+            try assertBreaks([with(row, "target", #""order/9999""#)], at: 1, "hash mismatch")
+            try assertBreaks([with(row, "detail", #"{"qty": 4, "sku": "WIDGET"}"#)], at: 1, "hash mismatch")
+        }
+        // 75 is another detail than 75.0.
+        try assertBreaks([with(float, "detail", #"{"setpoint": 75, "tolerance": 12.5, "retries": 7}"#)],
+                         at: 1, "hash mismatch")
+    }
 }
