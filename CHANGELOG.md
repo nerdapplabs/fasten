@@ -3264,14 +3264,14 @@ be replaced now.
   row's hash (`spec/chain-replication.md` §1.4). The columns are added to
   existing SQLite and Postgres tables; form `"1"` rows keep their hashes and
   still verify. `verify_chain` checks the commitment whenever `detail` is
-  present; a row with `detail` but no salt fails, and only a row with both
-  cleared (a redaction) skips the check.
+  present, and a row with `detail` but no salt fails. A row whose `detail` is
+  cleared skips the check.
 - PII retention: the codes that carry personal data are derived from the
   catalog (`pii_in_detail`, or retention class `short`). With a PII horizon
   set (`retention_pii` in Python, `RetentionPII` in Go, or
-  `FASTEN_RETENTION_PII` in either), the purger redacts those rows' `detail` once they pass it, before the
-  age purge runs, instead of deleting them. Without it, purging works by age
-  alone, as before.
+  `FASTEN_RETENTION_PII` in either), the purger redacts those rows' `detail`
+  once they pass it. It never deletes audit rows, and without a PII horizon
+  audit rows are not purged at all.
 - Each redaction writes an `AUDIT_ROW_REDACTED` row (spec §7.2), one per
   redacted row, through a path that raises: if that record cannot be
   stored, the row keeps its `detail` and is redacted on a later run.
@@ -3443,11 +3443,11 @@ be replaced now.
 ### Added: redaction conformance corpus
 
 - `spec/redact-conformance.json`: a 48-case cross-language test corpus
-  covering all 14 key patterns, 6 value-shape rules
-  (JWT/PEM/AWS/GH/OpenAI/CC-Luhn), priority ordering (key pattern wins over
-  value shape), nested dicts, arrays, and safe values passing through. Stripe
-  live keys are tested at run time in each SDK, since a literal key trips
-  GitHub push protection. Five SDKs ran it then, Rust not among them
+  covering 13 of the 14 key patterns (no key matches `cert[_-]?private`), 6
+  value-shape rules (JWT/PEM/AWS/GH/OpenAI/CC-Luhn), priority ordering (key
+  pattern wins over value shape), nested dicts, arrays, and safe values
+  passing through. Stripe live keys are tested at run time in each SDK,
+  since a literal key trips GitHub push protection. Five SDKs ran it then, Rust not among them
   (fasten-core runs it now): Python (`test_redact_conformance.py`), Go
   (`redact_conformance_test.go`), JS (`redact_conformance.test.mjs`), Swift
   (`RedactConformanceTests.swift`), C++ (`redact_conformance_smoke.cpp`).
