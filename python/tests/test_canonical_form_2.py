@@ -587,6 +587,51 @@ def test_rust_sealed_row_detail_tampering_is_caught_by_python():
         "Python accepted tampered detail on a Rust-sealed row"
 
 
+# Cross-SDK: Swift seals, Python verifies.
+#
+# spec/swift-sealed-form2.json is four rows the Swift SDK sealed through its
+# SQLite store: float, large-integer, non-ASCII, DEL and nested detail, and
+# one row redacted after sealing.
+
+SWIFT_VECTOR = GO_VECTOR.with_name("swift-sealed-form2.json")
+
+
+def _rows_from_swift_vector() -> list[AuditRow]:
+    return _rows_from_dicts(json.loads(SWIFT_VECTOR.read_text()))
+
+
+def test_python_verifies_a_swift_sealed_form_2_chain():
+    rows = _rows_from_swift_vector()
+    assert len(rows) == 4
+    assert all(r.canonical_form_id == "2" and r.hash for r in rows)
+    assert [r.monotonic_seq for r in rows] == [1, 2, 3, 4]
+    redacted = [r for r in rows if r.detail is None]
+    assert len(redacted) == 1
+    assert not redacted[0].detail_salt and redacted[0].detail_commitment
+    result = verify_chain(rows)
+    assert result.ok, f"Python rejects a Swift-sealed form-2 chain: {result.reason}"
+
+
+def test_swift_sealed_commitment_recomputes_under_python():
+    for row in _rows_from_swift_vector():
+        if row.detail is None:
+            continue
+        assert row.detail_salt is not None
+        assert detail_commitment(row.detail_salt, row.detail) == \
+            row.detail_commitment, \
+            f"commitment disagrees across SDKs for {row.id}"
+
+
+def test_swift_sealed_row_detail_tampering_is_caught_by_python():
+    rows = _rows_from_swift_vector()
+    assert rows[0].detail["setpoint"] == 75.0
+    attacked = [dataclasses.replace(
+        rows[0], detail={**rows[0].detail, "setpoint": 76.0})] + rows[1:]
+    result = verify_chain(attacked)
+    assert not result.ok and result.first_break_at == 1, \
+        "Python accepted tampered detail on a Swift-sealed row"
+
+
 def test_committed_cross_sdk_vector_matches_current_sealing():
     """spec/python-sealed-forms.json, which Go verifies, must match what
     Python seals today.
