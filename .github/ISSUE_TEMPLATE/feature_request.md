@@ -21,7 +21,7 @@ finished. -->
 
 ### Cross-language?
 
-<!-- If this is an API change, list the SDKs it affects. All six SDKs
+<!-- If this is an API change, list the SDKs it affects. All the SDKs
 share one spec/row-schema.json, so we work hard to keep them from drifting
 apart. -->
 

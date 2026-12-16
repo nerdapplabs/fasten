@@ -10,7 +10,7 @@ import java.util.Optional;
  *
  * <p>Not implemented yet. Every public method throws
  * {@link UnsupportedOperationException}, so callers find out at the first
- * call rather than at emit(). Use the Python, Go, JS, Rust or C++ SDK for
+ * call rather than at emit(). Use the Python, Go, JS, Rust, C++ or Swift SDK for
  * now; they share the wire format in {@code spec/row-schema.json}.
  *
  * <p>The types below ({@link Row}, {@link Meta}, {@link Filter},
@@ -23,7 +23,7 @@ public final class Fasten {
 
     private static final String NOT_IMPLEMENTED =
         "fasten-java is a v1.0-beta placeholder; runtime is not implemented. "
-        + "Use the Python, Go, JS, Rust, or C++ SDK in the meantime; their "
+        + "Use the Python, Go, JS, Rust, C++ or Swift SDK in the meantime; their "
         + "wire format is compatible (one shared spec/row-schema.json across "
         + "all SDKs). Track progress at https://github.com/nerdapplabs/fasten/issues.";
 

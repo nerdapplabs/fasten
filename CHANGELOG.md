@@ -3256,6 +3256,71 @@ be replaced now.
   re-arms neither threshold flag, which is what the drainer does; it said
   both.
 
+### Added: canonical form "2", PII retention by redaction, store-side sequencing in Go (#95, Python + Go)
+
+- Rows are sealed in canonical form `"2"`: the hash covers a salted
+  commitment to `detail` (`detail_salt`, `detail_commitment`) instead of
+  `detail` itself, so `detail` can be destroyed later without moving the
+  row's hash (`spec/chain-replication.md` §1.4). The columns are added to
+  existing SQLite and Postgres tables; form `"1"` rows keep their hashes and
+  still verify. `verify_chain` checks the commitment whenever `detail` is
+  present, and a row with `detail` but no salt fails. A row whose `detail` is
+  cleared skips the check.
+- PII retention: the codes that carry personal data are derived from the
+  catalog (`pii_in_detail`, or retention class `short`). With a PII horizon
+  set (`retention_pii` in Python, `RetentionPII` in Go, or
+  `FASTEN_RETENTION_PII` in either), the purger redacts those rows' `detail`
+  once they pass it. It never deletes audit rows, and without a PII horizon
+  audit rows are not purged at all.
+- Each redaction writes an `AUDIT_ROW_REDACTED` row (spec §7.2), one per
+  redacted row, through a path that raises: if that record cannot be
+  stored, the row keeps its `detail` and is redacted on a later run.
+- Go allocates `monotonic_seq` and `prev_hash` in the store's insert
+  transaction (SQLite `BEGIN IMMEDIATE`, Postgres an advisory lock on the
+  node), as Python does, and Go's SQLite and Postgres stores add
+  `UNIQUE(source_node_id, monotonic_seq)`, so two engines writing for one
+  node make one chain.
+- CI builds fasten-core with Rust 1.90, read from `rust-toolchain.toml` by
+  every job; a check keeps it equal to fasten-core's `rust-version`. The
+  Cargo lockfiles are committed and every `cargo` call uses `--locked`.
+
+### Fixed: reader tenant scope and auth, Postgres TLS, store-side sequencing in Python (#85, Python + Go + fasten-core)
+
+- Reader tenant scope: `router(tenant_scope=...)` (Python) and
+  `NewReader(WithTenantScope(...))` (Go) resolve the caller's tenant, ignore
+  any `?tenant_id=` and scope every route to it, `/correlate`, `/search`,
+  `/topology` and the `/audit/doctor` row count included. A scope that
+  resolves to no tenant, or to an empty one, is a 401.
+  `enforce_tenant_isolation=True` / `EnforceTenantIsolation()` refuses to
+  build a reader without the hook.
+- Reader auth: Python's `router()` requires `dependencies=` (`[]` mounts it
+  without auth); `require_bearer()` and Go's `RequireBearer()` check a
+  bearer token from an environment variable and fail at startup when it is
+  unset.
+- Size caps: a `detail` over `FASTEN_MAX_DETAIL_BYTES` (default 64 KiB) is
+  replaced by a truncation marker before it reaches the ring or the store;
+  `q=` is capped at 1024 characters; a `detail` too deeply nested to redact
+  is written as an `_redact_failed` marker instead of as sent.
+- fasten-core Postgres: built with TLS by default; with `sslmode=require`
+  it no longer falls back to plaintext, and a build without TLS refuses a
+  DSN that asks for it.
+- Python allocates `monotonic_seq` and `prev_hash` in the store's insert
+  transaction, so several engines on one node make one chain, and
+  `verify_chain` names a duplicate sequence number as a duplicate
+  allocation rather than tampering. A retried Postgres insert returns the
+  row that was stored; concurrent schema setup on one table is serialised.
+- Python hashes form `"1"` timestamps as `+00:00`, as Go does, so Go
+  verifies Python-sealed rows (#91).
+
+### Fixed: sys and api rows are redacted on every path (#84, Python + Go)
+
+- Rows pushed straight to the sys and api streams, Go's `LogSys`, the slog
+  handler's rows in fasten's ring, and the drainer's own sys events now go
+  through the redactor before they reach stdout, the ring or a store. The
+  slog handler still passes the original record to the handler it wraps.
+- When storing a row fails, the stderr line names the error type only, not
+  its message, which can quote the row.
+
 ### Added: unified correlation, search and stream persistence (gh #58, Python + Go)
 
 - **Stream persistence**: opt-in durable `api`/`sys` streams (SQLite +
@@ -3320,7 +3385,7 @@ be replaced now.
 ### Changed: ring filter semantics now match the store (gh #58, Python)
 
 - `python/fasten/store/ring.py` filter comparisons switched from lax to
-  strict to match the store (spec §4.2). This closes a real divergence
+  strict to match the store (`spec/persistent-streams.md` §4). This closes a real divergence
   between ring and store:
   - `level` is now case-sensitive (`level == "ERROR"` no longer matches `error`).
   - `method` is now case-sensitive (`method == "GET"` no longer matches `get`).
@@ -3377,14 +3442,17 @@ be replaced now.
 
 ### Added: redaction conformance corpus
 
-- `spec/redact-conformance.json`: a 50-case cross-language test corpus
-  covering all 14 key patterns, 7 value-shape rules
-  (JWT/PEM/AWS/GH/Stripe/OpenAI/CC-Luhn), priority ordering (key pattern
-  wins over value shape), nested dicts, arrays, and safe values passing
-  through. All five SDKs run it: Python (`test_redact_conformance.py`), Go
-  (`redact_conformance_test.go`), JS (`redact_conformance.test.mjs`), Swift
-  (`RedactConformanceTests.swift`), C++ (`redact_conformance_smoke.cpp`).
-- **JS `core_ffi.js`**: value-shape redaction added (it was key-pattern
+- `spec/redact-conformance.json`: a 48-case cross-language test corpus
+  covering 13 of the 14 key patterns (no key matches `cert[_-]?private`), 6
+  value-shape rules (JWT/PEM/AWS/GH/OpenAI/CC-Luhn), priority ordering (key
+  pattern wins over value shape), nested dicts, arrays, and safe values
+  passing through. Stripe live keys are tested at run time in each SDK,
+  since a literal key trips GitHub push protection. Five SDKs ran it then,
+  Rust not among them (fasten-core runs it now): Python
+  (`test_redact_conformance.py`), Go (`redact_conformance_test.go`), JS
+  (`redact_conformance.test.mjs`), Swift (`RedactConformanceTests.swift`),
+  C++ (`redact_conformance_smoke.cpp`).
+- **JS `core_ffi.js`** (renamed `core.js`; redaction has since moved into fasten-core): value-shape redaction added (it was key-pattern
   only): JWT, PEM private key, AWS AKIA/ASIA, GitHub ghp/gho/ghu/ghs/ghr
   tokens, Stripe live key, OpenAI legacy/proj keys, CC/Luhn. The patterns
   and Luhn algorithm match `fasten-core/src/redact.rs` exactly.

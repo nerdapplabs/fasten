@@ -12,7 +12,7 @@ Minimal FastAPI service wired to fasten.
 
 Run:
 
-    pip install ./python[fastapi] uvicorn
+    pip install './python[fastapi]' uvicorn
     export DEMO_READER_TOKEN="$(openssl rand -hex 16)"   # the reader's Bearer token
     FASTEN_SERVICE_ID=demo FASTEN_NODE_ID=host-01 \\
       FASTEN_AUDIT_DSN=sqlite:///./demo-audit.db \\

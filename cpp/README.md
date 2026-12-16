@@ -364,9 +364,12 @@ a tenant resolver as the fourth argument of `mount()` / `start()`.
 
 ## Tests
 
-The same steps CI runs (see
+Close to the steps CI runs (see
 [`fasten-cpp.yml`](../.github/workflows/fasten-cpp.yml)), from the repo
-root:
+root. CI also installs `libpq-dev`, configures with
+`-DFASTEN_REQUIRE_POSTGRES=ON` and runs the Postgres suite against a live
+server (`FASTEN_TEST_POSTGRES_DSN`); it does not install Boost, so
+`shim_boost_log_smoke` does not run there.
 
 ```bash
 (cd fasten-core && cargo build --release --locked --features all)
@@ -379,16 +382,18 @@ LD_LIBRARY_PATH=$PWD/../fasten-core/target/release \
   ctest --test-dir build --output-on-failure
 ```
 
-ctest suites: `pii_in_detail_smoke`, `queue_row_columns_smoke`,
+ctest suites (27): `pii_in_detail_smoke`, `queue_row_columns_smoke`,
 `drainer_conformance_smoke`, `queue_pump_smoke`, `row_fields_smoke`,
 `shutdown_order_smoke`,
 `reader_scope_smoke`, `reader_no_auth_smoke`, `reader_routes_smoke`,
-`redact_substring_smoke`, `redact_env_keys_smoke`,
-`redact_invalid_utf8_smoke`, `redact_conformance_smoke`,
-`shim_spdlog_smoke`, `shim_glog_smoke`, and, when their dependencies are
-found, `sqlite_store_smoke`, `pii_redaction_smoke`,
-`reader_store_errors_smoke`, `postgres_store_smoke`, `codes_yaml_smoke`
-and `shim_boost_log_smoke`.
+`redact_substring_smoke`, `redact_env_keys_smoke`, `ring_bytes_smoke`,
+`output_smoke`, `redact_invalid_utf8_smoke`, `redact_conformance_smoke`,
+`core_rows_smoke`, `chain_fields_smoke`, `cross_sdk_vectors_smoke`,
+`custom_store_smoke`, `shim_spdlog_smoke`, `shim_glog_smoke`, and, when
+their dependencies are found, `sqlite_store_smoke`, `pii_redaction_smoke`
+and `reader_store_errors_smoke` (SQLite3), `postgres_store_smoke`
+(PostgreSQL), `codes_yaml_smoke` (yaml-cpp) and `shim_boost_log_smoke`
+(Boost.Log).
 
 ## Docs and design
 
