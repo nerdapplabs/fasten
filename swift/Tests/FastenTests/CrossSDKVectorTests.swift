@@ -126,7 +126,8 @@ final class CrossSDKVectorTests: FastenTestCase {
 
     func testSealedForm2Files() throws {
         for (path, n) in [("spec/go-sealed-form2.json", 2), ("spec/go-sealed-numbers.json", 1),
-                          ("spec/rust-sealed-form2.json", 4), ("spec/js-sealed-form2.json", 6)] {
+                          ("spec/rust-sealed-form2.json", 4), ("spec/js-sealed-form2.json", 6),
+                          ("spec/swift-sealed-form2.json", 4)] {
             let rows = elements(try file(path))
             XCTAssertEqual(rows.count, n, path)
             for row in rows {
@@ -221,5 +222,97 @@ final class CrossSDKVectorTests: FastenTestCase {
         // 75 is another detail than 75.0.
         try assertBreaks([with(float, "detail", #"{"setpoint": 75, "tolerance": 12.5, "retries": 7}"#)],
                          at: 1, "hash mismatch")
+    }
+
+    // spec/swift-sealed-form2.json is what this SDK seals: four rows from
+    // the engine and SQLiteStore, the third redacted after sealing, as the
+    // store holds them. Python, Go, JS, Rust and C++ verify the same file.
+    // Write it again with
+    //   FASTEN_WRITE_SWIFT_SEALED_VECTOR=1 swift test --filter CrossSDKVectorTests
+    // The salts are random, so each run gives a new file; commit it and the
+    // tests that read it move together.
+    private static let swiftVector = "spec/swift-sealed-form2.json"
+
+    private final class Lines: @unchecked Sendable {
+        private let lock = Lock()
+        private var raw: [String] = []
+        func add(_ line: String) { lock.withLock { raw.append(line) } }
+        var all: [String] { lock.withLock { raw } }
+    }
+
+    /// The vector's rows, sealed now.
+    private func sealSwiftVector() throws -> [String] {
+        Fasten._resetForTests()
+        defer { Fasten._resetForTests() }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("fasten-vector-\(UUID())")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("audit.db").path
+        let store = try SQLiteStore(path: path)
+        defer { store.close() }
+
+        Fasten.register("vector", codes: ["VECTOR_EVENT": Meta(
+            id: "VECTOR_EVENT", domain: "vector", category: "sensor", action: "write",
+            description: "Vector", emitter: "vector")])
+        let lines = Lines()
+        try Fasten.configure(serviceID: "gateway", nodeID: "node-swift", tenantID: "ténant-\u{1F600}",
+                             store: store, strategy: .raise, output: { lines.add($0) })
+        let details: [[String: Any]] = [
+            ["setpoint": 75.0, "small": 1e-7, "e16": 1e16, "sum": 0.1 + 0.2, "neg0": -0.0,
+             "max": UInt64.max, "min": Int64.min],
+            ["name": "café ✓ 日本", "del": "a\u{7f}b", "\u{1F600}": 1, "html": "<&>"],
+            ["note": "to be redacted", "n": 1.25],
+            ["nested": ["list": [1, 2.5, ["x": 0.0001]], "none": NSNull(), "ok": true], "count": 7, "neg": -1.5],
+        ]
+        for (i, detail) in details.enumerated() {
+            try Fasten.emit("VECTOR_EVENT", target: "sensor/\(i)", actor: "opé\u{1F600}",
+                            actorKind: .service, detail: detail)
+        }
+
+        var rows = lines.all
+            .filter { $0.hasPrefix(#"{"shape":"audit","#) && (text($0, "hash") ?? "") != "" }
+            .map { "{" + $0.dropFirst(#"{"shape":"audit","#.count) }
+        XCTAssertEqual(rows.count, details.count)
+        let id = try XCTUnwrap(text(rows[2], "id"))
+        XCTAssertEqual(try store.redactRows(ids: [id]), [id])
+        rows[2] = with(with(rows[2], "detail", "null"), "detail_salt", "null")
+
+        // The rows are the ones the store holds.
+        let stored = elements(try CoreChain.chainRows(path: path))
+        XCTAssertEqual(stored.map { text($0, "hash") }, rows.map { text($0, "hash") })
+        XCTAssertEqual(stored.map { memberText("detail", in: $0) == "null" }, [false, false, true, false])
+        let v = try verify(rows)
+        XCTAssertTrue(v.ok && v.sealedRows == details.count, v.reason ?? "")
+        return rows
+    }
+
+    func testWritesTheSwiftSealedVector() throws {
+        guard ProcessInfo.processInfo.environment["FASTEN_WRITE_SWIFT_SEALED_VECTOR"] == "1" else { return }
+        let rows = try sealSwiftVector()
+        try Data(("[\n" + rows.joined(separator: ",\n") + "\n]\n").utf8)
+            .write(to: Self.root.appendingPathComponent(Self.swiftVector))
+    }
+
+    // Each committed row is what the SDK writes today for the same input:
+    // a row sealed now, given the committed row's ids, time and salt, seals
+    // to the committed hash and is the committed row.
+    func testSwiftSealedVectorIsThisSDKsOutput() throws {
+        let committed = elements(try file(Self.swiftVector))
+        let fresh = try sealSwiftVector()
+        XCTAssertEqual(committed.count, fresh.count)
+        for (c, f) in zip(committed, fresh) {
+            var row = f
+            for key in ["id", "origin_id", "timestamp", "request_id", "detail_salt"] {
+                row = with(row, key, try XCTUnwrap(memberText(key, in: c), key))
+            }
+            if memberText("detail", in: c) != "null" {
+                let again = try seal(prevHash: try XCTUnwrap(text(c, "prev_hash")), rowJSON: row)
+                XCTAssertEqual(text(again, "hash"), text(c, "hash"), text(c, "id") ?? "")
+            }
+            for key in ["prev_hash", "detail_commitment", "hash"] {
+                row = with(row, key, try XCTUnwrap(memberText(key, in: c), key))
+            }
+            XCTAssertEqual(row, c)
+        }
     }
 }
