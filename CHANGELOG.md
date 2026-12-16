@@ -6,14 +6,16 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ## [Unreleased]
 
-### Changed: C++ `start()` with `no_auth()` warns when it starts
+### Changed: C++ `start()` with `no_auth()` warns once it listens
 
 - C++: `fasten::reader::simplehttp::start(port, prefix, no_auth())` writes
-  the `reader_no_auth_exposed` warning when it starts, naming `[::]:port`,
-  since the server it starts binds every address. Before, it wrote it on
-  the first request. `mount()` still warns on the first request it serves
-  on a non-loopback address; Go, Python, JS and Rust readers are handlers
-  that do not see their bind address before a request, and warn then too.
+  the `reader_no_auth_exposed` warning once the server listens, naming
+  `*:port` with the port it got (the one assigned for port 0), since the
+  server it starts binds every address. A server that fails to start
+  writes none. Before, it wrote it on the first request. `mount()` still
+  warns on the first request it serves on a non-loopback address; Go,
+  Python, JS and Rust readers are handlers that do not see their bind
+  address before a request, and warn then too.
 
 ### Fixed: a decimal written as a string is no longer read as a card number
 

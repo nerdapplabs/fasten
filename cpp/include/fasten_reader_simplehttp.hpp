@@ -30,7 +30,8 @@
  * Routes mounted with no_auth() write a reader_no_auth_exposed warning to
  * the sys stream and stderr the first time they serve a request on a
  * non-loopback address (the connection's local address). start() binds
- * every address, so start() with no_auth() writes it when it starts.
+ * every address, so start() with no_auth() writes it once the server
+ * listens, naming *:port.
  *
  * Tenant isolation on a shared multi-tenant store: return the caller's
  * tenant from your auth ("" answers 401); rows are limited to that tenant:
@@ -105,18 +106,23 @@ inline std::pair<std::string, bool> served_on(std::string ip, unsigned short por
     return {addr, !loopback};
 }
 
+// Writes reader_no_auth_exposed naming `addr`, unless `warned` is set.
+inline void warn_no_auth_exposed(std::atomic<bool>& warned, const std::string& addr) {
+    if (warned.exchange(true)) return;
+    fasten::detail_::drainer_sys_log("warn", "reader_no_auth_exposed", {
+        {"addr", addr},
+        {"reason", "the routes were mounted with no_auth() and serve a non-loopback "
+                   "address; any caller that reaches them reads the audit trail"},
+    });
+}
+
 // Writes reader_no_auth_exposed the first time it is called with a
 // non-loopback address.
 inline void warn_no_auth_exposed(std::atomic<bool>& warned, const std::string& ip,
                                  unsigned short port) {
     if (warned.load()) return;
     const auto served = served_on(ip, port);
-    if (!served.second || warned.exchange(true)) return;
-    fasten::detail_::drainer_sys_log("warn", "reader_no_auth_exposed", {
-        {"addr", served.first},
-        {"reason", "the routes were mounted with no_auth() and serve a non-loopback "
-                   "address; any caller that reaches them reads the audit trail"},
-    });
+    if (served.second) warn_no_auth_exposed(warned, served.first);
 }
 
 } // namespace detail_
@@ -129,8 +135,8 @@ inline AuthFn no_auth() {
 
 namespace detail_ {
 
-// mount() with the warned flag of its caller: start() passes one already
-// set, after warning as it starts.
+// mount() with the warned flag of its caller, which start() shares with
+// the warning it writes once the server listens.
 inline void mount(HttpServer& server,
                   const std::string& prefix,
                   AuthFn auth,
@@ -219,8 +225,9 @@ inline void mount(HttpServer& server,
 
 // Start a dedicated HTTP server on `port` in a new thread, with the
 // routes mount() adds. `auth` is required, as in mount(). The server binds
-// every address, so with no_auth() the reader_no_auth_exposed warning goes
-// out here, naming [::]:port, and not again on a request.
+// every address, so with no_auth() it writes the reader_no_auth_exposed
+// warning once it listens, naming *:port with the port it got, and not
+// again on a request. A server that fails to start writes none.
 // Returns the thread; detach() it or join() it.
 inline std::thread start(unsigned short     port,
                           const std::string& prefix,
@@ -230,9 +237,14 @@ inline std::thread start(unsigned short     port,
     auto srv = std::make_shared<HttpServer>();
     srv->config.port = port;
     auto warned = detail_::no_auth_flag(auth);
-    if (warned) detail_::warn_no_auth_exposed(*warned, "::", port);
-    detail_::mount(*srv, prefix, std::move(auth), std::move(tenant), std::move(warned));
-    return std::thread([srv]() { srv->start(); });
+    detail_::mount(*srv, prefix, std::move(auth), std::move(tenant), warned);
+    return std::thread([srv, warned]() {
+        // Simple-Web-Server calls this with the bound port once it listens.
+        // It binds [::] or, without IPv6, 0.0.0.0, and does not say which.
+        srv->start([warned](unsigned short bound) {
+            if (warned) detail_::warn_no_auth_exposed(*warned, "*:" + std::to_string(bound));
+        });
+    });
 }
 
 } // namespace simplehttp
