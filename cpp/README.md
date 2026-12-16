@@ -345,7 +345,8 @@ mounted with `no_auth()` write a `reader_no_auth_exposed` warning to the sys
 stream and stderr the first time they serve a request on a non-loopback
 address (the connection's local address), naming the address. `start()`
 binds every address, so `start()` with `no_auth()` writes the warning when
-it starts, naming `[::]:port`, and not again on a request. With
+the server listens, naming `*:port` with the port it got, and not again
+on a request. A server that fails to start writes none. With
 another server, check the caller before calling the
 `fasten::reader::handle_*` functions.
 

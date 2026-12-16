@@ -59,12 +59,28 @@ public:
     // a server it did not build.
     static std::function<void(Server&)> on_start;
 
-    void start() {
+    // A port start() fails to bind; 0 for none.
+    static unsigned short port_in_use;
+
+    // The port start() binds for port 0.
+    static constexpr unsigned short assigned_port = 49152;
+
+    // As the real one: calls `callback` with the bound port once it listens.
+    // The real one throws when the bind fails; this one returns.
+    void start(const std::function<void(unsigned short)>& callback = nullptr) {
+        if (port_in_use != 0 && config.port == port_in_use) return;
+        if (callback) callback(config.port != 0 ? config.port : assigned_port);
         if (on_start) on_start(*this);
     }
 };
 
 template <class socket_type>
 std::function<void(Server<socket_type>&)> Server<socket_type>::on_start;
+
+template <class socket_type>
+unsigned short Server<socket_type>::port_in_use = 0;
+
+template <class socket_type>
+constexpr unsigned short Server<socket_type>::assigned_port;
 
 }  // namespace SimpleWeb
