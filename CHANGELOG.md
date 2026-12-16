@@ -3447,10 +3447,11 @@ be replaced now.
   value-shape rules (JWT/PEM/AWS/GH/OpenAI/CC-Luhn), priority ordering (key
   pattern wins over value shape), nested dicts, arrays, and safe values
   passing through. Stripe live keys are tested at run time in each SDK,
-  since a literal key trips GitHub push protection. Five SDKs ran it then, Rust not among them
-  (fasten-core runs it now): Python (`test_redact_conformance.py`), Go
-  (`redact_conformance_test.go`), JS (`redact_conformance.test.mjs`), Swift
-  (`RedactConformanceTests.swift`), C++ (`redact_conformance_smoke.cpp`).
+  since a literal key trips GitHub push protection. Five SDKs ran it then,
+  Rust not among them (fasten-core runs it now): Python
+  (`test_redact_conformance.py`), Go (`redact_conformance_test.go`), JS
+  (`redact_conformance.test.mjs`), Swift (`RedactConformanceTests.swift`),
+  C++ (`redact_conformance_smoke.cpp`).
 - **JS `core_ffi.js`** (renamed `core.js`; redaction has since moved into fasten-core): value-shape redaction added (it was key-pattern
   only): JWT, PEM private key, AWS AKIA/ASIA, GitHub ghp/gho/ghu/ghs/ghr
   tokens, Stripe live key, OpenAI legacy/proj keys, CC/Luhn. The patterns
