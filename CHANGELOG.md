@@ -22,7 +22,7 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   through `SQLiteStore`, one redacted after sealing. The Python, Go, JS,
   Rust, C++ and Swift suites verify it, and Swift checks the committed rows
   are what it seals today. `FASTEN_WRITE_SWIFT_SEALED_VECTOR=1 swift test
-  --filter CrossSDKVectorTests` writes it again.
+  --filter CrossSDKVectorTests/testWritesTheSwiftSealedVector` writes it again.
 - Swift: a test checks the spec §6 Base and whole-number float vectors
   verify with the hashes the spec lists, as read and as the SDK writes
   them back.

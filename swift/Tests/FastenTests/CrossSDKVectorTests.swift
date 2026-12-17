@@ -228,7 +228,7 @@ final class CrossSDKVectorTests: FastenTestCase {
     // the engine and SQLiteStore, the third redacted after sealing, as the
     // store holds them. Python, Go, JS, Rust and C++ verify the same file.
     // Write it again with
-    //   FASTEN_WRITE_SWIFT_SEALED_VECTOR=1 swift test --filter CrossSDKVectorTests
+    //   FASTEN_WRITE_SWIFT_SEALED_VECTOR=1 swift test --filter CrossSDKVectorTests/testWritesTheSwiftSealedVector
     // The salts are random, so each run gives a new file; commit it and the
     // tests that read it move together.
     private static let swiftVector = "spec/swift-sealed-form2.json"
