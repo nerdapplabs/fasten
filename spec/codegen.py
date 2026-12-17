@@ -501,19 +501,32 @@ def _table(spec_fields: list[tuple[str, dict]], table: dict,
 
 
 def _nullable(spec_fields: list[tuple[str, dict]], table: dict, what: str,
-              holds_null, empty_is_null: dict[str, str]) -> None:
+              holds_null, empty_is_null: dict[str, str],
+              reads_null=lambda entry: True) -> None:
     """Every field the spec lets be null has a type that holds null, or is
-    in empty_is_null with the reason the SDK reads null as its empty value."""
+    in empty_is_null with the reason the SDK reads null as its empty value.
+    reads_null says whether a field's entry in table can read null."""
+    nullable = set()
     for name, prop in spec_fields:
         types = prop.get("type")
         if not (isinstance(types, list) and "null" in types):
             continue
         entry = table[name]
         typ = entry[0] if isinstance(entry, tuple) else entry
-        if not holds_null(typ) and name not in empty_is_null:
+        if holds_null(typ):
+            continue
+        nullable.add(name)
+        if name not in empty_is_null:
             raise ValueError(f"{what}: the spec lets {name} be null, and {typ} "
                              f"cannot hold null; give it a type that can, or "
                              f"say why empty is null")
+        if not reads_null(entry):
+            raise ValueError(f"{what}: {name} reads null as empty, and nothing "
+                             f"in {entry} reads null")
+    stale = sorted(set(empty_is_null) - nullable)
+    if stale:
+        raise ValueError(f"{what}: {stale} read null as empty, and the spec does "
+                         f"not let them be null or their type holds null")
 
 
 def _doc(text: str, prefix: str, where: str, width: int = 80) -> list[str]:
@@ -585,7 +598,8 @@ RUST_ROW = {
                    'default, skip_serializing_if = "Option::is_none", with = "canonical_ts_serde::option"'),
 }
 RUST_EMPTY_IS_NULL = {
-    "detail": "detail_or_null reads a redacted row's null as empty",
+    "detail": "detail_or_null reads a redacted row's null as empty; Row's "
+              "Serialize writes it back as null",
 }
 
 RUST_META = {
@@ -685,8 +699,11 @@ def _rust_fields(spec: dict, fields: list[tuple[str, dict]], table: dict) -> str
 
 def gen_rust_row(spec: dict) -> str:
     fields = _table(row_fields(spec), RUST_ROW, "rust Row")
+    # serde fails on a null in a field that is not an Option, unless the
+    # field has a deserialize_with that reads it.
     _nullable(fields, RUST_ROW, "rust Row",
-              lambda t: t.startswith("Option<"), RUST_EMPTY_IS_NULL)
+              lambda t: t.startswith("Option<"), RUST_EMPTY_IS_NULL,
+              lambda entry: "deserialize_with" in entry[1])
     return _rust_fields(spec, fields, RUST_ROW)
 
 
