@@ -244,8 +244,8 @@ transaction as the insert**. An in-memory counter per engine instance is
 non-conformant. With two engine instances on one node (two services sharing a
 store, a forking supervisor, `uvicorn --workers`), each would count `seq` from
 1, producing two rows at `seq 1` that both claim `prev_hash = "genesis"`.
-`verify_chain` then reports a `prev_hash` break, which cannot be told apart from
-tampering.
+`verify_chain` then reports a duplicate `monotonic_seq` naming both rows (§3),
+whichever order they come in.
 
 A conformant allocation does the following atomically:
 
@@ -320,7 +320,11 @@ rows.
    capture holding both §8 lines). A sealed copy wins over an unsealed one.
    Two sealed copies MUST have the same `hash`, and each MUST pass step 2;
    otherwise the chain breaks at the lower `monotonic_seq` of the two copies.
-   Sort by `monotonic_seq`.
+   Sort each node's rows by `monotonic_seq`, then by `id`. Two sealed rows at
+   one `monotonic_seq` (two allocators, §2.1) break the chain at that seq,
+   with the reason `duplicate monotonic_seq <seq> on node '<source_node_id>':
+   rows <id> and <id>`. This is checked before steps 2 and 3 for any row at
+   that seq, so the reason does not depend on the rows' order.
 2. For each hash-bearing row, recompute the §1 hash for its `canonical_form_id`
    and compare it with the stored `hash`. A row with an empty `hash` at or above
    its node's first sealed seq is a break (§2). A node with rows but no sealed
