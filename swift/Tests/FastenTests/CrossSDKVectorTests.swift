@@ -224,9 +224,10 @@ final class CrossSDKVectorTests: FastenTestCase {
                          at: 1, "hash mismatch")
     }
 
-    // spec/swift-sealed-form2.json is what this SDK seals: four rows from
-    // the engine and SQLiteStore, the third redacted after sealing, as the
-    // store holds them. Python, Go, JS, Rust and C++ verify the same file.
+    // spec/swift-sealed-form2.json is what this SDK seals: the engine's
+    // sealed lines for four rows it wrote to SQLiteStore, the third with
+    // detail and salt null as the store holds it after redaction. Python,
+    // Go, JS, Rust and C++ verify the same file.
     // Write it again with
     //   FASTEN_WRITE_SWIFT_SEALED_VECTOR=1 swift test --filter CrossSDKVectorTests/testWritesTheSwiftSealedVector
     // The salts are random, so each run gives a new file; commit it and the
@@ -277,10 +278,22 @@ final class CrossSDKVectorTests: FastenTestCase {
         XCTAssertEqual(try store.redactRows(ids: [id]), [id])
         rows[2] = with(with(rows[2], "detail", "null"), "detail_salt", "null")
 
-        // The rows are the ones the store holds.
+        // The rows are the ones the store holds. pii_in_detail is on the
+        // line only; a redacted row has no salt in the store (spec §7.1).
         let stored = elements(try CoreChain.chainRows(path: path))
-        XCTAssertEqual(stored.map { text($0, "hash") }, rows.map { text($0, "hash") })
+        XCTAssertEqual(stored.count, rows.count)
+        for (s, r) in zip(stored, rows) {
+            let keys = Set(members(s).map(\.key!) + members(r).map(\.key!)).subtracting(["pii_in_detail"])
+            for key in keys {
+                let want = parseJSON(memberText(key, in: r) ?? "null") as? NSObject
+                let got = parseJSON(memberText(key, in: s) ?? "null") as? NSObject
+                XCTAssertEqual(got, want, "\(text(r, "id") ?? ""): \(key)")
+            }
+        }
         XCTAssertEqual(stored.map { memberText("detail", in: $0) == "null" }, [false, false, true, false])
+        XCTAssertEqual(memberText("detail_salt", in: stored[2]) ?? "null", "null")
+        XCTAssertEqual(text(stored[2], "detail_commitment")?.count, 64)
+        XCTAssertTrue(try verify(stored).ok)
         let v = try verify(rows)
         XCTAssertTrue(v.ok && v.sealedRows == details.count, v.reason ?? "")
         return rows
