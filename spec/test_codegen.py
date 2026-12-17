@@ -590,6 +590,25 @@ class RowAndMeta(unittest.TestCase):
                 gen(spec)
             self.assertIn("monotonic_seq", str(cm.exception))
 
+    def test_a_stale_empty_is_null_entry_fails(self) -> None:
+        # Go holds tenant_id as *string, which holds null: no entry needed.
+        spec = codegen.load_spec()
+        with mock.patch.dict(codegen.GO_EMPTY_IS_NULL, {"tenant_id": "stale"}), \
+                self.assertRaises(ValueError) as cm:
+            codegen.gen_go_row(spec)
+        self.assertIn("tenant_id", str(cm.exception))
+        spec["properties"]["detail_salt"]["type"] = "string"
+        with self.assertRaises(ValueError) as cm:
+            codegen.gen_cpp_row(spec)
+        self.assertIn("detail_salt", str(cm.exception))
+
+    def test_rust_detail_needs_its_null_reader(self) -> None:
+        with mock.patch.dict(codegen.RUST_ROW,
+                             {"detail": ("HashMap<String, serde_json::Value>", "")}), \
+                self.assertRaises(ValueError) as cm:
+            codegen.gen_rust_row(self.spec)
+        self.assertIn("detail", str(cm.exception))
+
     def test_every_empty_is_null_entry_is_a_nullable_field(self) -> None:
         nullable = {n for n, p in codegen.row_fields(self.spec)
                     if isinstance(p.get("type"), list) and "null" in p["type"]}
