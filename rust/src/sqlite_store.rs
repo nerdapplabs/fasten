@@ -366,12 +366,10 @@ mod tests {
         let mut chain = Vec::new();
         for line in &lines {
             let row = ChainRow::from_json(line).unwrap();
-            if row.detail != crate::Json::Null {
-                // The line is a Row: it parses as one and serialises back.
-                let parsed: crate::Row = serde_json::from_str(line).unwrap();
-                let written: serde_json::Value = serde_json::from_str(line).unwrap();
-                assert_eq!(serde_json::to_value(&parsed).unwrap(), written);
-            }
+            // The line is a Row: it parses as one and serialises back.
+            let parsed: crate::Row = serde_json::from_str(line).unwrap();
+            let written: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(serde_json::to_value(&parsed).unwrap(), written);
             chain.push(row);
         }
         let result = crate::verify_chain(&chain);
