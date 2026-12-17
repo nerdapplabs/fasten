@@ -11,28 +11,39 @@ final class WireJSONTests: FastenTestCase {
         return e
     }()
 
-    private func row(tenant: String?, detail: [String: AnyCodable]) -> AuditRow {
+    private func row(tenant: String?, detail: [String: AnyCodable],
+                     storedDetailJSON: String? = nil) -> AuditRow {
         AuditRow(wireVersion: "1", id: "evt-1", originID: "evt-1", monotonicSeq: 0,
                  timestamp: "2026-06-15T10:30:00.000000Z", code: "USER_CREATED",
                  action: "create", severity: "info", serviceID: "svc", sourceNodeID: "node",
                  tenantID: tenant, actor: "a", actorKind: "user", target: "t",
                  category: "account", domain: "user", method: "sdk", requestID: "req",
-                 detail: detail, shippedAt: nil, prevHash: "", hash: "")
+                 detail: detail, shippedAt: nil, prevHash: "", hash: "",
+                 storedDetailJSON: storedDetailJSON)
     }
 
     private func object(_ text: String) throws -> [String: Any] {
         try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
     }
 
-    func testANilTenantIsNullOnTheLine() throws {
-        // A "timestamp" key in the detail must not be taken for the row's.
-        let text = try wireJSON(row(tenant: nil, detail: ["timestamp": AnyCodable("x")]),
-                                encoder: encoder)
+    // A "timestamp" key in the detail must not be taken for the row's. "a"
+    // sorts before it, so the detail holds ,"timestamp": too.
+    private func assertNullTenant(_ text: String) throws {
         let obj = try object(text)
         XCTAssertTrue(obj["tenant_id"] is NSNull, text)
         XCTAssertEqual((obj["detail"] as? [String: Any])?["timestamp"] as? String, "x")
         XCTAssertEqual(obj["timestamp"] as? String, "2026-06-15T10:30:00.000000Z")
         XCTAssertEqual(text.components(separatedBy: "\"tenant_id\"").count, 2, text)
+    }
+
+    func testANilTenantIsNullOnTheLine() throws {
+        let detail = ["a": AnyCodable(1), "timestamp": AnyCodable("x")]
+        try assertNullTenant(try wireJSON(row(tenant: nil, detail: detail), encoder: encoder))
+    }
+
+    func testANilTenantIsNullBesideAStoredDetail() throws {
+        let stored = row(tenant: nil, detail: [:], storedDetailJSON: #"{"a":1,"timestamp":"x"}"#)
+        try assertNullTenant(try wireJSON(stored, encoder: encoder))
     }
 
     func testASetTenantIsWrittenOnce() throws {
