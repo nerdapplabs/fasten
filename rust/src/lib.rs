@@ -200,6 +200,7 @@ pub enum Anchor {
 /// `Row::default()` is an empty row at the Unix epoch, for struct-update
 /// syntax: `Row { id, code, ..Default::default() }`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Row {
     // ── FASTEN GENERATED: Row ─ source: spec/row-schema.json ─ run: python spec/codegen.py ──
     /// Schema version; readers MUST tolerate higher values on best-effort.
@@ -314,10 +315,38 @@ mod severity_wire {
     }
 }
 
-// A redacted row's detail is null on the wire (spec §7.1); a Row reads it as
-// empty, as Swift's AuditRow does.
+// A redacted row's detail is null on the wire (spec §7.1). A Row reads it
+// as empty and writes it back as null, as C++'s Row does.
 fn detail_or_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<HashMap<String, serde_json::Value>, D::Error> {
     Ok(Option::<HashMap<String, serde_json::Value>>::deserialize(d)?.unwrap_or_default())
+}
+
+impl Row {
+    // A sealed form "2" row keeps its salt until redaction clears it with
+    // the detail, so such a row with neither was redacted.
+    fn redacted(&self) -> bool {
+        self.detail.is_empty()
+            && !self.hash.is_empty()
+            && self.canonical_form_id == "2"
+            && self.detail_salt.as_deref().unwrap_or("").is_empty()
+    }
+}
+
+impl Serialize for Row {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        if !self.redacted() {
+            return Row::serialize(self, s);
+        }
+        let mut v = Row::serialize(self, serde_json::value::Serializer).map_err(serde::ser::Error::custom)?;
+        v["detail"] = serde_json::Value::Null;
+        v.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Row {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Row::deserialize(d)
+    }
 }
 
 mod canonical_ts_serde {
@@ -2429,6 +2458,51 @@ mod tests {
         assert!(serde_json::from_value::<Row>(v.clone()).unwrap().detail.is_empty());
         v["detail"] = serde_json::json!("not an object");
         assert!(serde_json::from_value::<Row>(v).is_err());
+    }
+
+    // Each sealed row of these files, read into a Row and written back,
+    // still verifies: the redacted one's detail goes back to null.
+    #[test]
+    fn sealed_rows_verify_after_a_row_round_trip() {
+        let read = |file: &str| -> serde_json::Value {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../spec").join(file);
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+        };
+        // Python's file holds one single-row chain per case.
+        let python = read("python-sealed-forms.json")["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| (c["label"].as_str().unwrap().to_string(), vec![c["row"].clone()]))
+            .collect::<Vec<_>>();
+        let files = ["rust-sealed-form2.json", "go-sealed-form2.json"]
+            .map(|f| (f.to_string(), read(f).as_array().unwrap().clone()));
+        for (file, rows) in files.into_iter().chain(python) {
+            let chain: Vec<ChainRow> = rows
+                .iter()
+                .map(|v| {
+                    let row: Row = serde_json::from_value(v.clone()).unwrap();
+                    let back = serde_json::to_value(&row).unwrap();
+                    assert_eq!(back["detail"].is_null(), v["detail"].is_null(), "{file}: {}", row.id);
+                    ChainRow::from_json(&back.to_string()).unwrap()
+                })
+                .collect();
+            let result = verify_chain(&chain);
+            assert!(result.ok && result.sealed_rows == rows.len(), "{file}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn an_empty_detail_with_a_salt_stays_an_object() {
+        let mut row = ts_row("2026-01-02T03:04:05Z", serde_json::Value::Null);
+        row.hash = "h".into();
+        row.canonical_form_id = "2".into();
+        row.detail_salt = Some("s".into());
+        assert_eq!(serde_json::to_value(&row).unwrap()["detail"], serde_json::json!({}));
+        row.detail_salt = None;
+        assert!(serde_json::to_value(&row).unwrap()["detail"].is_null());
+        row.hash.clear();
+        assert_eq!(serde_json::to_value(&row).unwrap()["detail"], serde_json::json!({}));
     }
 
     // Spec §4.3: six fractional digits on the wire, whole seconds included.
