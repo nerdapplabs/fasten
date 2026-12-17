@@ -12,7 +12,9 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   `verify_chain` gives the repeated seq as the reason in any input order.
   Before, if the other allocator's row came first (a newest-first query),
   the break was at the right seq but read as a `prev_hash` mismatch. Rows at
-  one seq are now ordered by `id`.
+  one seq are now ordered by `id`. Likewise a forged twin (one of the two
+  fails its own hash) now reads as the repeated seq, not `hash mismatch`,
+  when it came first; the break seq is the same.
 
 ### Fixed: a decimal written as a string is no longer read as a card number
 
