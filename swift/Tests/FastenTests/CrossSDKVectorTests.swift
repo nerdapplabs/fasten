@@ -89,7 +89,8 @@ final class CrossSDKVectorTests: FastenTestCase {
     }
 
     /// `row` read as an `AuditRow` and written back as the SDK writes a row
-    /// to a store, without the text it was read from.
+    /// to a store, without the text it was read from. The other fields go
+    /// through Swift's encoder; the detail text is kept as read.
     private func viaAuditRow(_ row: String) throws -> String {
         var r = try AuditRow.fromCore(row)
         r.rowJSON = nil
@@ -191,7 +192,8 @@ final class CrossSDKVectorTests: FastenTestCase {
     // The two spec §6 vectors, Python-sealed form "1" rows with the hashes
     // the spec lists. Nothing seals form "1" now, so the hash is checked by
     // fasten-core recomputing it on verify, for the row as Python wrote it
-    // and as the Swift SDK writes it back.
+    // and as the Swift SDK writes it back: its other fields re-encoded, its
+    // detail text as read.
     static let specBaseHash = "cbf5a1ee4bb7baeb0b433bedfa60434bdea42627b9671183895970bbff02f9ac"
     static let specFloatHash = "512021c690ddfd2077192cb6d75921ea36d35b3270a12fdf91888d5ffabcf54b"
 
@@ -212,13 +214,16 @@ final class CrossSDKVectorTests: FastenTestCase {
             + #""shipped_at": null, "canonical_form_id": "1", "prev_hash": "genesis", "hash": ""#
             + Self.specFloatHash + #""}"#
         for (label, row) in [("base", base), ("whole-number float", float)] {
-            for r in [row, try viaAuditRow(row)] {
+            let back = try viaAuditRow(row)
+            XCTAssertEqual(memberText("detail", in: back), memberText("detail", in: row), label)
+            for r in [row, back] {
                 let v = try verify([r])
                 XCTAssertTrue(v.ok && v.sealedRows == 1, "\(label): \(v.reason ?? "")")
             }
             try assertBreaks([with(row, "target", #""order/9999""#)], at: 1, "hash mismatch")
             try assertBreaks([with(row, "detail", #"{"qty": 4, "sku": "WIDGET"}"#)], at: 1, "hash mismatch")
         }
+        XCTAssertTrue(try viaAuditRow(float).contains(#""setpoint": 75.0,"#))
         // 75 is another detail than 75.0.
         try assertBreaks([with(float, "detail", #"{"setpoint": 75, "tolerance": 12.5, "retries": 7}"#)],
                          at: 1, "hash mismatch")

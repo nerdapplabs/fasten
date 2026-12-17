@@ -25,7 +25,7 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   --filter CrossSDKVectorTests/testWritesTheSwiftSealedVector` writes it again.
 - Swift: a test checks the spec §6 Base and whole-number float vectors
   verify with the hashes the spec lists, as read and as the SDK writes
-  them back.
+  them back (other fields re-encoded, the detail text kept as read).
 
 ### Added: fasten-core redaction settings, envelope and markers
 
