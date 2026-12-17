@@ -51,4 +51,28 @@ final class WireJSONTests: FastenTestCase {
         XCTAssertEqual(try object(text)["tenant_id"] as? String, "t-1")
         XCTAssertEqual(text.components(separatedBy: "\"tenant_id\"").count, 2, text)
     }
+
+    func testARedactedRowDecodesAndWritesItsDetailBackAsNull() throws {
+        let line = try wireJSON(row(tenant: nil, detail: [:]), encoder: encoder)
+            .replacingOccurrences(of: #""detail":{}"#, with: #""detail":null"#)
+        let decoded = try JSONDecoder().decode(AuditRow.self, from: Data(line.utf8))
+        XCTAssertTrue(decoded.detail.isEmpty)
+        let text = try wireJSON(decoded, encoder: encoder)
+        XCTAssertTrue(try object(text)["detail"] is NSNull, text)
+    }
+
+    func testADecodedDetailIsWrittenAsAnObject() throws {
+        let line = try wireJSON(row(tenant: "t-1", detail: [:]), encoder: encoder)
+        let decoded = try JSONDecoder().decode(AuditRow.self, from: Data(line.utf8))
+        XCTAssertEqual(decoded.tenantID, "t-1")
+        let text = try wireJSON(decoded, encoder: encoder)
+        XCTAssertEqual((try object(text)["detail"] as? [String: Any])?.count, 0, text)
+    }
+
+    func testARowWithoutDetailDoesNotDecode() throws {
+        var obj = try object(try wireJSON(row(tenant: nil, detail: [:]), encoder: encoder))
+        obj["detail"] = nil
+        let data = try JSONSerialization.data(withJSONObject: obj)
+        XCTAssertThrowsError(try JSONDecoder().decode(AuditRow.self, from: data))
+    }
 }

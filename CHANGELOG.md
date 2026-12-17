@@ -6,13 +6,17 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ## [Unreleased]
 
-### Fixed: rows read and written the same way in every SDK
+### Fixed: a null `tenant_id` and a redacted row's null `detail`
 
 - Swift writes `"tenant_id": null` on a row it encodes itself with no
   tenant, as every other SDK does. It left the key out before, on a row it
   sealed or copied.
-- Rust's `Row` reads a redacted row, whose `detail` is null, with an empty
-  detail, as Swift's `AuditRow` does. Deserializing one failed before.
+- A redacted row's `detail` is null (spec §7.1). Rust's `Row` and Swift's
+  `AuditRow` failed to deserialize one before. Both now read it as an empty
+  detail and write it back as null, so the row still verifies. Rust writes
+  null for a sealed form `"2"` row with an empty detail and no salt, as C++
+  does; Swift for a row it decoded with a null detail. Go, Python and JS
+  hold a null detail as null.
 - `spec/row-schema.json`: `monotonic_seq` has `minimum: 0`, which Rust's
   `u64` already holds it to, and `detail_salt` says empty, null and absent
   are the same, as fasten-core reads them.
