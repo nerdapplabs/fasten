@@ -527,10 +527,12 @@ pub const MAX_DETAIL_BYTES_DEFAULT: u64 = 64 * 1024;
 
 /// The fields a sys row keeps beside the truncation marker
 /// (spec/persistent-streams.md section 1.3).
-pub const SYS_ENVELOPE: &[&str] = &["timestamp", "level", "event", "service_id", "node_id", "request_id", "logger"];
+pub const SYS_ENVELOPE: &[&str] =
+    &["timestamp", "level", "event", "service_id", "node_id", "request_id", "logger", "tenant_id"];
 
 /// The fields an api row keeps beside the truncation marker.
-pub const API_ENVELOPE: &[&str] = &["timestamp", "method", "path", "status", "duration_ms", "request_id"];
+pub const API_ENVELOPE: &[&str] =
+    &["timestamp", "method", "path", "status", "duration_ms", "request_id", "tenant_id"];
 
 /// How many code points of an envelope text value are kept.
 pub const ENVELOPE_TEXT_MAX: usize = 256;

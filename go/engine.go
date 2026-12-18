@@ -243,6 +243,7 @@ func (e *Engine) Init(cfg Config) error {
 	// Stream rows without a request_id get this boot id until the first
 	// real request arrives.
 	x.serviceID = serviceID
+	x.tenantID = e.config().tenantID
 	x.bootRequestID = MintSentinel("boot", serviceID)
 	x.APIStore = cfg.APIStore
 	x.SyslogStore = cfg.SyslogStore
@@ -1100,6 +1101,7 @@ func (e *Engine) LogSys(ctx context.Context, level, event string, kv []any) {
 	// copy up front so the stdout NDJSON also sees the redacted form.
 	row = SyslogRow(e.redactLine(row, "sys"))
 	x := e.xport.Load()
+	x.stampTenant(row)
 	if x != nil {
 		x.PushSyslog(row)
 	}
@@ -1442,6 +1444,7 @@ func (e *Engine) sysLogTo(out sysOut, level, event string, fields map[string]any
 	// push AND the direct stderr write — PushSyslog would redact its
 	// own copy, but the stderr line uses this local `row`.
 	row = SyslogRow(e.redactLine(row, "sys"))
+	out.xport.stampTenant(row)
 	if out.xport != nil {
 		out.xport.PushSyslog(row)
 	}

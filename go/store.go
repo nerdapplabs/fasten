@@ -148,8 +148,8 @@ func (s *auditStore) IngestReplicatedFor(ctx context.Context, localNode string, 
 	return s.c.ingestReplicated(rows, localNode)
 }
 
-// Query returns rows newest first. Limit 0 is 100; AfterSeq pages by seq,
-// Offset by position. An empty TenantID is no tenant filter.
+// Query returns rows newest first. Limit 0 is 100, below 0 an error;
+// AfterSeq pages by seq, Offset by position. An empty TenantID is no tenant filter.
 func (s *auditStore) Query(ctx context.Context, f Filter) ([]Row, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -173,7 +173,7 @@ func (s *auditStore) Count(ctx context.Context) (int, error) {
 }
 
 // Search returns rows whose detail holds q, ignoring case, within [since,
-// until], newest first, up to limit (none for limit <= 0). "%", "_" and
+// until], newest first, up to limit (below 1 is an error). "%", "_" and
 // "\" in q match literally.
 func (s *auditStore) Search(ctx context.Context, q, since, until, tenantID string, limit int) ([]Row, error) {
 	if err := ctx.Err(); err != nil {

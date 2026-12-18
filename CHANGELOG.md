@@ -6,6 +6,42 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed: sys and api rows carry the configured tenant; a read with a limit below 1 is refused
+
+- Every SDK puts its configured `tenant_id` on the sys and api rows it
+  writes, on the stdout line, in the ring and in the store, as it does on
+  audit rows; the configured tenant wins over one the row carries, and an SDK
+  configured without one leaves a row's own `tenant_id` as it is
+  (`spec/persistent-streams.md` section 2.1). It goes on after redaction, so
+  the redactor never rewrites it and an oversized row keeps it whole.
+  Before, no SDK but C++ set it, so under a reader's tenant scope
+  `/logs/sys`, `/logs/api` and the sys and api parts of `/correlate` and
+  `/search` were always empty. (#135)
+- fasten-core: a sys or api row cut to its envelope for being over the size
+  cap keeps the `tenant_id` it carried, its first 256 characters as for the
+  other envelope text, so a row from an SDK with no tenant configured still
+  matches its tenant's scope (`spec/persistent-streams.md` section 1.3).
+  (#135)
+- These reads raise an error for a limit below 1, as
+  `spec/persistent-streams.md` section 4 requires, instead of returning
+  rows. go: stream `Query` and `Search`, audit `Search` and the ring (a
+  negative `Filter.Limit` too; 0 there still means 100). rust: stream
+  `query` and `search` refuse 0; `AuditQuery` and `AuditSearch` with limit
+  0 still return every row. js: the ring now throws the `RangeError` the
+  stores already did. cpp: the sys and api rings throw
+  `std::invalid_argument` for 0. python: the audit and stream stores'
+  `query` and `search`, and the in-memory ring, raise `ValueError`. Before,
+  the api and sys stores took `-1` as about four billion and returned every
+  row, the audit store's `query` and `search` failed with a fasten-core JSON
+  error, and the ring dropped only the oldest row. (#135)
+- cpp: the reader's `/sys` and `/api` answer a `limit` below 1, over 1000
+  or not an integer with 422, as the other routes and the other SDKs'
+  readers do. They clamped it into range before. (#135)
+- python: `/audit`, `/correlate` and `/search` return an audit row's
+  `timestamp` (and `shipped_at`) in the canonical form of section 4.3. A row
+  written on a whole second came back as `2026-08-01T12:00:00Z`, without the
+  six fraction digits, so it did not sort with the other rows as text. (#135)
+
 ### Fixed: a decimal written as a string is no longer read as a card number
 
 - fasten-core: the unbroken digits after a decimal point are a fraction, not

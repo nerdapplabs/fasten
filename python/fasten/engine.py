@@ -580,6 +580,7 @@ class Engine:
             api_store=self._api_store,
             syslog_store=self._syslog_store,
             service_id=cfg.service_id,
+            tenant_id=cfg.tenant_id,
             boot_request_id=self._boot_request_id,
             redactor=self._redactor,
             output=cfg.output,

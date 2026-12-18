@@ -1,12 +1,16 @@
 """SQLiteStore: insert, query, list_unshipped, mark_shipped, purge."""
 import threading
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timedelta, timezone
+
 import pytest
-from fasten.store import RowRejectedError
-from fasten.store.sqlite import SQLiteStore
-from fasten.store.stream import StreamStore
+
 from fasten.attrs import AuditRow
 from fasten.context import mint_id
+from fasten.store import RowRejectedError
+from fasten.store.ring import RingBuffer
+from fasten.store.sqlite import SQLiteStore
+from fasten.store.stream import StreamStore
+
 from ._sqlite_tool import sqlite_exec
 
 
@@ -192,20 +196,35 @@ def test_a_table_name_the_store_refuses_is_a_value_error(open_store):
 
 
 
-def test_a_read_with_limit_0_returns_no_rows(store):
-    # fasten-core reads limit 0 as no limit; the stores' limit=0 is no rows.
+@pytest.mark.parametrize("limit", [0, -1, 1.5, True])
+def test_a_read_with_a_limit_below_1_is_refused(store, limit):
+    # Spec persistent-streams §4: a limit of zero or less is refused. Left
+    # to fasten-core, 0 reads as no limit and -1 as about 4 billion.
     store.insert(make_row())
-    assert store.query(limit=0) == []
-    assert store.list_unshipped(limit=0) == []
-    assert store.list_unshipped(limit=0, service_id="svc", source_node_id="node-1") == []
-    assert store.search(q="a@b", since="1970-01-01T00:00:00.000000Z", limit=0) == []
-    assert store.chain_tail("node-1", 0) == []
-    assert len(store.query(limit=1)) == 1
+    since = "1970-01-01T00:00:00.000000Z"
     streams = StreamStore(":memory:", "api_log", stream="api")
     streams.insert({"timestamp": "2026-01-01T00:00:00.000000Z", "event": "e"})
-    assert streams.query(limit=0) == []
-    assert streams.search(q="e", since="1970-01-01T00:00:00.000000Z", limit=0) == []
+    ring = RingBuffer(maxlen=10)
+    ring.push({"event": "e"})
+    for read in (lambda: store.query(limit=limit),
+                 lambda: store.search(q="a@b", since=since, limit=limit),
+                 lambda: streams.query(limit=limit),
+                 lambda: streams.search(q="e", since=since, limit=limit),
+                 lambda: ring.query(limit=limit)):
+        with pytest.raises(ValueError, match="limit must be a whole number of 1 or more"):
+            read()
+    assert len(store.query(limit=1)) == 1
     assert len(streams.query(limit=1)) == 1
+    assert len(ring.query(limit=1)) == 1
+
+
+def test_internal_reads_with_a_limit_below_1_return_no_rows(store):
+    # The shipper's and the doctor's own reads, not reads the spec caps.
+    store.insert(make_row())
+    for limit in (0, -1):
+        assert store.list_unshipped(limit=limit) == []
+        assert store.list_unshipped(limit=limit, service_id="svc", source_node_id="node-1") == []
+        assert store.chain_tail("node-1", limit) == []
 
 
 def test_chain_tips_are_what_take_checkpoints_reads(store):

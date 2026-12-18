@@ -141,9 +141,9 @@ def test_the_envelope_fields_are_cores():
     from fasten.transport.stdout import API_ENVELOPE, SYS_ENVELOPE
 
     assert SYS_ENVELOPE == ("timestamp", "level", "event", "service_id", "node_id",
-                            "request_id", "logger")
+                            "request_id", "logger", "tenant_id")
     assert API_ENVELOPE == ("timestamp", "method", "path", "status", "duration_ms",
-                            "request_id")
+                            "request_id", "tenant_id")
 
 
 class _DataError(Exception):

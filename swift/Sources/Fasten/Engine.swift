@@ -269,10 +269,12 @@ final class Engine: @unchecked Sendable {
 
     func log(level: String, event: String, fields: [String: Any]) {
         let requestID = _currentRequestID()
-        let (serviceID, nodeID, redactor) = lock.withLock { (self.serviceID, self.nodeID, self.redactor) }
+        let (serviceID, nodeID, tenantID, redactor) =
+            lock.withLock { (self.serviceID, self.nodeID, self.tenantID, self.redactor) }
         transport.log(level: level, event: event,
                       serviceID: serviceID.isEmpty ? nil : serviceID,
                       nodeID: nodeID.isEmpty ? nil : nodeID,
+                      tenantID: tenantID?.isEmpty == false ? tenantID : nil,
                       requestID: requestID, fields: fields,
                       // The whole line, as Go and Python do: a secret can be in the event.
                       redact: redactor.redactLine)

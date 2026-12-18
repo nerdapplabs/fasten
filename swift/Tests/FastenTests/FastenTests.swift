@@ -529,6 +529,24 @@ final class ContextTests: FastenTestCase {
         XCTAssertEqual(sys["shape"] as? String, "sys")
     }
 
+    func testALogLineCarriesTheConfiguredTenant() throws {
+        // spec persistent-streams §2.1: the configured tenant wins over the
+        // caller's tenant_id; with none configured the caller's stays.
+        let (engine, rows) = try capturingEngine()
+        engine.log(level: "info", event: "own", fields: ["tenant_id": "t-own"])
+        try engine.configure(serviceID: "svc", nodeID: "node", tenantID: "acme")
+        engine.log(level: "info", event: "e", fields: ["tenant_id": "other"])
+        engine.log(level: "info", event: "bare", fields: [:])
+
+        let all = try rows()
+        let own = try XCTUnwrap(all.first { $0["event"] as? String == "own" })
+        XCTAssertEqual(own["tenant_id"] as? String, "t-own")
+        for event in ["e", "bare"] {
+            let sys = try XCTUnwrap(all.first { $0["event"] as? String == event })
+            XCTAssertEqual(sys["tenant_id"] as? String, "acme", event)
+        }
+    }
+
     func testAnOversizeLogLineKeepsItsEnvelope() throws {
         // Over the 64 KiB cap the fields become the truncation marker, but the
         // line keeps its timestamp, level, event and request_id.
