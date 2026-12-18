@@ -55,3 +55,30 @@ func TestStreamRowsWithoutAConfiguredTenantKeepTheirOwn(t *testing.T) {
 		}
 	}
 }
+
+// The tenant is stamped after redaction, so a tenant the redactor would
+// match is kept whole on the line, in the ring and in a scoped read.
+func TestATenantTheRedactorMatchesIsKeptWhole(t *testing.T) {
+	resetGlobals(t)
+	const tenant = "4111111111111111"
+	sink := &lineSink{}
+	if err := Init(Config{ServiceID: "svc", NodeID: "node", TenantID: tenant, Output: sink.write}); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	LogInfo(context.Background(), "worker.tick")
+	APILogger()(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})).
+		ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/x", nil))
+
+	for _, l := range sink.objects(t) {
+		if l["shape"] == "sys" && l["tenant_id"] != tenant {
+			t.Errorf("sys line tenant_id = %v, want %s", l["tenant_id"], tenant)
+		}
+	}
+	x := Default.xport.Load()
+	if sys, _ := x.QuerySyslog(10, StreamQuery{TenantID: tenant}); len(sys) != 1 {
+		t.Errorf("sys rows for the tenant = %d, want 1: %v", len(sys), x.Syslog.All())
+	}
+	if api, _ := x.QueryAPI(10, StreamQuery{TenantID: tenant}); len(api) != 1 {
+		t.Errorf("api rows for the tenant = %d, want 1: %v", len(api), x.API.All())
+	}
+}

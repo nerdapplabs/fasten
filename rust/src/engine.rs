@@ -763,8 +763,9 @@ impl Engine {
         if let Some(s) = &streams {
             s.stamp(&mut row);
         }
-        let row = redact_map(row, cfg.as_ref(), "api");
+        let mut row = redact_map(row, cfg.as_ref(), "api");
         if let Some(s) = &streams {
+            s.stamp_tenant(&mut row);
             s.api.push(row.clone());
         }
         let mut line = row;
@@ -1030,6 +1031,7 @@ fn write_sys(
     }
     let mut row = redact_map(row, cfg, "sys");
     if let Some(s) = streams {
+        s.stamp_tenant(&mut row);
         s.sys.push(row.clone());
     }
     row.insert("shape".into(), "sys".into());
