@@ -89,7 +89,8 @@ final class CrossSDKVectorTests: FastenTestCase {
     }
 
     /// `row` read as an `AuditRow` and written back as the SDK writes a row
-    /// to a store, without the text it was read from.
+    /// to a store, without the text it was read from. The other fields go
+    /// through Swift's encoder; the detail text is kept as read.
     private func viaAuditRow(_ row: String) throws -> String {
         var r = try AuditRow.fromCore(row)
         r.rowJSON = nil
@@ -126,7 +127,8 @@ final class CrossSDKVectorTests: FastenTestCase {
 
     func testSealedForm2Files() throws {
         for (path, n) in [("spec/go-sealed-form2.json", 2), ("spec/go-sealed-numbers.json", 1),
-                          ("spec/rust-sealed-form2.json", 4), ("spec/js-sealed-form2.json", 6)] {
+                          ("spec/rust-sealed-form2.json", 4), ("spec/js-sealed-form2.json", 6),
+                          ("spec/swift-sealed-form2.json", 4)] {
             let rows = elements(try file(path))
             XCTAssertEqual(rows.count, n, path)
             for row in rows {
@@ -185,5 +187,156 @@ final class CrossSDKVectorTests: FastenTestCase {
         let sealed = try seal(prevHash: "genesis", rowJSON: row)
         XCTAssertEqual(text(sealed, "hash"), "83308165fea44c3454672df0845679fb19d6d7878ad3ba71867dd9b2dd6e65f0")
         XCTAssertTrue(try verify([sealed]).ok)
+    }
+
+    // The two spec §6 vectors, Python-sealed form "1" rows with the hashes
+    // the spec lists. Nothing seals form "1" now, so the hash is checked by
+    // fasten-core recomputing it on verify, for the row as Python wrote it
+    // and as the Swift SDK writes it back: its other fields re-encoded, its
+    // detail text as read.
+    static let specBaseHash = "cbf5a1ee4bb7baeb0b433bedfa60434bdea42627b9671183895970bbff02f9ac"
+    static let specFloatHash = "512021c690ddfd2077192cb6d75921ea36d35b3270a12fdf91888d5ffabcf54b"
+
+    func testSpecVectors() throws {
+        let base = #"{"wire_version": "1", "id": "evt-abc123", "origin_id": "evt-abc123", "monotonic_seq": 1, "#
+            + #""timestamp": "2026-06-15T10:30:45.123456Z", "code": "ORDER_PLACED", "action": "create", "#
+            + #""severity": "info", "service_id": "gateway", "source_node_id": "node-1", "tenant_id": "tenant-x", "#
+            + #""actor": "alice", "actor_kind": "user", "target": "order/42", "category": "order", "#
+            + #""domain": "sales", "method": "http", "request_id": "req-xyz", "#
+            + #""detail": {"qty": 3, "sku": "WIDGET"}, "prev_hash": "genesis", "hash": ""#
+            + Self.specBaseHash + #""}"#
+        let float = #"{"id": "evt-float-vec", "origin_id": "evt-float-vec", "monotonic_seq": 1, "#
+            + #""timestamp": "2026-06-15T10:30:45+00:00", "code": "SETPOINT_WRITE", "action": "write", "#
+            + #""severity": "info", "service_id": "event-engine", "source_node_id": "node-1", "tenant_id": "acme", "#
+            + #""actor": "event-engine", "actor_kind": "service", "target": "connector-opcua-01/ns=2;s=Valve", "#
+            + #""category": "actuation", "domain": "control", "method": "sdk", "request_id": "req-float-1", "#
+            + #""detail": {"setpoint": 75.0, "tolerance": 12.5, "retries": 7}, "wire_version": "1", "#
+            + #""shipped_at": null, "canonical_form_id": "1", "prev_hash": "genesis", "hash": ""#
+            + Self.specFloatHash + #""}"#
+        for (label, row) in [("base", base), ("whole-number float", float)] {
+            let back = try viaAuditRow(row)
+            XCTAssertEqual(memberText("detail", in: back), memberText("detail", in: row), label)
+            for r in [row, back] {
+                let v = try verify([r])
+                XCTAssertTrue(v.ok && v.sealedRows == 1, "\(label): \(v.reason ?? "")")
+            }
+            try assertBreaks([with(row, "target", #""order/9999""#)], at: 1, "hash mismatch")
+            try assertBreaks([with(row, "detail", #"{"qty": 4, "sku": "WIDGET"}"#)], at: 1, "hash mismatch")
+        }
+        XCTAssertTrue(try viaAuditRow(float).contains(#""setpoint": 75.0,"#))
+        // 75 is another detail than 75.0.
+        try assertBreaks([with(float, "detail", #"{"setpoint": 75, "tolerance": 12.5, "retries": 7}"#)],
+                         at: 1, "hash mismatch")
+    }
+
+    // spec/swift-sealed-form2.json is what this SDK seals: the engine's
+    // sealed lines for four rows it wrote to SQLiteStore, the third with
+    // detail and salt null as the store holds it after redaction. Python,
+    // Go, JS, Rust and C++ verify the same file.
+    // Write it again with
+    //   FASTEN_WRITE_SWIFT_SEALED_VECTOR=1 swift test --filter CrossSDKVectorTests/testWritesTheSwiftSealedVector
+    // The salts are random, so each run gives a new file; commit it and the
+    // tests that read it move together.
+    private static let swiftVector = "spec/swift-sealed-form2.json"
+
+    private final class Lines: @unchecked Sendable {
+        private let lock = Lock()
+        private var raw: [String] = []
+        func add(_ line: String) { lock.withLock { raw.append(line) } }
+        var all: [String] { lock.withLock { raw } }
+    }
+
+    /// The vector's rows, sealed now.
+    private func sealSwiftVector() throws -> [String] {
+        Fasten._resetForTests()
+        defer { Fasten._resetForTests() }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("fasten-vector-\(UUID())")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("audit.db").path
+        let store = try SQLiteStore(path: path)
+        defer { store.close() }
+
+        Fasten.register("vector", codes: ["VECTOR_EVENT": Meta(
+            id: "VECTOR_EVENT", domain: "vector", category: "sensor", action: "write",
+            description: "Vector", emitter: "vector")])
+        let lines = Lines()
+        try Fasten.configure(serviceID: "gateway", nodeID: "node-swift", tenantID: "ténant-\u{1F600}",
+                             store: store, strategy: .raise, output: { lines.add($0) })
+        let details: [[String: Any]] = [
+            ["setpoint": 75.0, "small": 1e-7, "e16": 1e16, "sum": 0.1 + 0.2, "neg0": -0.0,
+             "max": UInt64.max, "min": Int64.min],
+            ["name": "café ✓ 日本", "del": "a\u{7f}b", "\u{1F600}": 1, "html": "<&>"],
+            ["note": "to be redacted", "n": 1.25],
+            ["nested": ["list": [1, 2.5, ["x": 0.0001]], "none": NSNull(), "ok": true], "count": 7, "neg": -1.5],
+        ]
+        for (i, detail) in details.enumerated() {
+            try Fasten.emit("VECTOR_EVENT", target: "sensor/\(i)", actor: "opé\u{1F600}",
+                            actorKind: .service, detail: detail)
+        }
+
+        var rows = lines.all
+            .filter { $0.hasPrefix(#"{"shape":"audit","#) && (text($0, "hash") ?? "") != "" }
+            .map { "{" + $0.dropFirst(#"{"shape":"audit","#.count) }
+        XCTAssertEqual(rows.count, details.count)
+        let id = try XCTUnwrap(text(rows[2], "id"))
+        XCTAssertEqual(try store.redactRows(ids: [id]), [id])
+        rows[2] = with(with(rows[2], "detail", "null"), "detail_salt", "null")
+
+        // The rows are the ones the store holds. pii_in_detail is on the
+        // line only; a redacted row has no salt in the store (spec §7.1).
+        let stored = elements(try CoreChain.chainRows(path: path))
+        XCTAssertEqual(stored.count, rows.count)
+        for (s, r) in zip(stored, rows) {
+            let keys = Set(members(s).map(\.key!) + members(r).map(\.key!)).subtracting(["pii_in_detail"])
+            for key in keys {
+                let want = parseJSON(memberText(key, in: r) ?? "null") as? NSObject
+                let got = parseJSON(memberText(key, in: s) ?? "null") as? NSObject
+                XCTAssertEqual(got, want, "\(text(r, "id") ?? ""): \(key)")
+            }
+        }
+        XCTAssertEqual(stored.map { memberText("detail", in: $0) == "null" }, [false, false, true, false])
+        XCTAssertEqual(memberText("detail_salt", in: stored[2]) ?? "null", "null")
+        XCTAssertEqual(text(stored[2], "detail_commitment")?.count, 64)
+        XCTAssertTrue(try verify(stored).ok)
+        let v = try verify(rows)
+        XCTAssertTrue(v.ok && v.sealedRows == details.count, v.reason ?? "")
+        return rows
+    }
+
+    func testWritesTheSwiftSealedVector() throws {
+        guard ProcessInfo.processInfo.environment["FASTEN_WRITE_SWIFT_SEALED_VECTOR"] == "1" else { return }
+        let rows = try sealSwiftVector()
+        try Data(("[\n" + rows.joined(separator: ",\n") + "\n]\n").utf8)
+            .write(to: Self.root.appendingPathComponent(Self.swiftVector))
+    }
+
+    // Each committed row is what the SDK writes today for the same input:
+    // a row sealed now, given the committed row's ids, time and salt, seals
+    // to the committed commitment and hash and is the committed row. The
+    // redacted row has no detail to seal again, so the committed chain is
+    // verified as a whole.
+    func testSwiftSealedVectorIsThisSDKsOutput() throws {
+        let committed = elements(try file(Self.swiftVector))
+        let v = try verify(committed)
+        XCTAssertTrue(v.ok && v.sealedRows == committed.count, v.reason ?? "")
+        let fresh = try sealSwiftVector()
+        XCTAssertEqual(committed.count, fresh.count)
+        for (c, f) in zip(committed, fresh) {
+            var row = f
+            for key in ["id", "origin_id", "timestamp", "request_id", "detail_salt"] {
+                row = with(row, key, try XCTUnwrap(memberText(key, in: c), key))
+            }
+            if memberText("detail", in: c) != "null" {
+                let again = try seal(prevHash: try XCTUnwrap(text(c, "prev_hash")), rowJSON: row)
+                for key in ["detail_commitment", "hash"] {
+                    XCTAssertEqual(text(again, key), text(c, key), "\(text(c, "id") ?? ""): \(key)")
+                }
+            }
+            for key in ["prev_hash", "detail_commitment", "hash"] {
+                row = with(row, key, try XCTUnwrap(memberText(key, in: c), key))
+            }
+            XCTAssertEqual(row, c)
+        }
     }
 }

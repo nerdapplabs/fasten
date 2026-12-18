@@ -16,6 +16,17 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
   still redacted. Every SDK gets the fix through fasten-core; nine cases in
   `spec/redact-conformance.json`.
 
+### Added: a Swift-sealed vector, and Swift pins the spec §6 hashes
+
+- `spec/swift-sealed-form2.json` holds four rows the Swift SDK sealed
+  through `SQLiteStore`, one redacted after sealing. The Python, Go, JS,
+  Rust, C++ and Swift suites verify it, and Swift checks the committed rows
+  are what it seals today. `FASTEN_WRITE_SWIFT_SEALED_VECTOR=1 swift test
+  --filter CrossSDKVectorTests/testWritesTheSwiftSealedVector` writes it again.
+- Swift: a test checks the spec §6 Base and whole-number float vectors
+  verify with the hashes the spec lists, as read and as the SDK writes
+  them back (other fields re-encoded, the detail text kept as read).
+
 ### Added: fasten-core redaction settings, envelope and markers
 
 - fasten-core: `fasten_redact_opts` takes `"max_bytes": "env"`, which reads

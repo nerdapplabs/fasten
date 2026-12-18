@@ -51,7 +51,7 @@ fn vector(file: &str) -> Vec<ReplicatedRow> {
 /// so each is a batch of its own.
 fn vector_batches() -> Vec<Vec<ReplicatedRow>> {
     let mut out: Vec<Vec<ReplicatedRow>> = vector("python-sealed-forms.json").into_iter().map(|r| vec![r]).collect();
-    for file in ["go-sealed-form2.json", "js-sealed-form2.json", "rust-sealed-form2.json"] {
+    for file in ["go-sealed-form2.json", "js-sealed-form2.json", "rust-sealed-form2.json", "swift-sealed-form2.json"] {
         out.push(vector(file));
     }
     out

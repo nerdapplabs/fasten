@@ -444,8 +444,11 @@ detail, numbers whose JS text differs from CPython's repr, and one row
 redacted after sealing; `spec/js-sealed-stdout.jsonl` is every audit line
 the engine wrote for them, two per row. Go's `encoding/json` reads an
 unpaired surrogate as U+FFFD, so Go verifies these files without the node
-whose detail holds one. The C++ and Swift suites verify each of these
-files and `go/xlang_form2.json`.
+whose detail holds one. `spec/swift-sealed-form2.json` (sealed by the
+Swift SDK through its SQLite store, verified by Python, Go, JS and Rust)
+holds four rows with the same kinds of detail, one redacted after sealing.
+The C++ and Swift suites verify each of these files and
+`go/xlang_form2.json`.
 
 ---
 
