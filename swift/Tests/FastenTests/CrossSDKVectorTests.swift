@@ -313,9 +313,13 @@ final class CrossSDKVectorTests: FastenTestCase {
 
     // Each committed row is what the SDK writes today for the same input:
     // a row sealed now, given the committed row's ids, time and salt, seals
-    // to the committed hash and is the committed row.
+    // to the committed commitment and hash and is the committed row. The
+    // redacted row has no detail to seal again, so the committed chain is
+    // verified as a whole.
     func testSwiftSealedVectorIsThisSDKsOutput() throws {
         let committed = elements(try file(Self.swiftVector))
+        let v = try verify(committed)
+        XCTAssertTrue(v.ok && v.sealedRows == committed.count, v.reason ?? "")
         let fresh = try sealSwiftVector()
         XCTAssertEqual(committed.count, fresh.count)
         for (c, f) in zip(committed, fresh) {
@@ -325,7 +329,9 @@ final class CrossSDKVectorTests: FastenTestCase {
             }
             if memberText("detail", in: c) != "null" {
                 let again = try seal(prevHash: try XCTUnwrap(text(c, "prev_hash")), rowJSON: row)
-                XCTAssertEqual(text(again, "hash"), text(c, "hash"), text(c, "id") ?? "")
+                for key in ["detail_commitment", "hash"] {
+                    XCTAssertEqual(text(again, key), text(c, key), "\(text(c, "id") ?? ""): \(key)")
+                }
             }
             for key in ["prev_hash", "detail_commitment", "hash"] {
                 row = with(row, key, try XCTUnwrap(memberText(key, in: c), key))
