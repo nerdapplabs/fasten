@@ -55,7 +55,8 @@ or diagnose the problem:
 - Stack trace / exception message (full, with file:line)
 - The {"shape":"audit"|"sys"|"api",...} stdout NDJSON line(s)
 - `fasten.queue_stats()` output (Python) / `GetQueueStats()` (Go) /
-  `queueStats()` (JS) / `fasten::queue_stats()` (Rust / C++)
+  `queueStats()` (JS) / `Fasten.queueStats()` (Swift) /
+  `fasten::queue_stats()` (Rust / C++)
 - `GET /logs/audit/doctor` JSON if the reader is mounted
 - `fasten doctor` CLI output (Python adopters)
 - Container / OS logs from the 5 seconds either side of the failure -->

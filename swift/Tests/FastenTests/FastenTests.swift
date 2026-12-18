@@ -7,7 +7,7 @@ final class CodesTests: FastenTestCase {
     override func setUp() { Fasten._resetForTests() }
 
     func testRegisterAndEmitKnownCode() throws {
-        Fasten.register("user", codes: [
+        try Fasten.register("user", codes: [
             "USER_CREATED": Meta(id: "USER_CREATED", domain: "user",
                                  category: "account", action: "create",
                                  severity: .info, description: "Test code",
@@ -23,8 +23,8 @@ final class CodesTests: FastenTestCase {
     }
 
     /// highVolume and declaredUnused reach fasten-core and come back from it.
-    func testMetaFlagsRoundTripThroughCore() {
-        Fasten.register("flag", codes: [
+    func testMetaFlagsRoundTripThroughCore() throws {
+        try Fasten.register("flag", codes: [
             "FLAG_UNUSED": Meta(id: "FLAG_UNUSED", domain: "flag", category: "c", action: "a",
                                 description: "d", emitter: "t", highVolume: true, declaredUnused: true),
             "FLAG_USED": Meta(id: "FLAG_USED", domain: "flag", category: "c", action: "a",
@@ -200,7 +200,7 @@ final class SQLiteStoreTests: FastenTestCase {
     }
 
     func testInsertAndCount() throws {
-        Fasten.register("user", codes: userCreated)
+        try Fasten.register("user", codes: userCreated)
         let store = try SQLiteStore(path: ":memory:")
         try Fasten.configure(serviceID: "svc", nodeID: "node",
                               store: store, strategy: .raise)
@@ -361,7 +361,7 @@ final class SQLiteStoreTests: FastenTestCase {
     }
 
     func testRaiseModeEmitThrowsWhenInsertFails() throws {
-        Fasten.register("user", codes: userCreated)
+        try Fasten.register("user", codes: userCreated)
         let path = tempDBPath(self)
         let store = try SQLiteStore(path: path)
         try Fasten.configure(serviceID: "svc", nodeID: "node", store: store, strategy: .raise)
@@ -370,7 +370,7 @@ final class SQLiteStoreTests: FastenTestCase {
     }
 
     func testQueueModeRetriesWhileTheDatabaseIsLocked() throws {
-        Fasten.register("user", codes: userCreated)
+        try Fasten.register("user", codes: userCreated)
         let path = tempDBPath(self)
         let store = try SQLiteStore(path: path)
         try Fasten.configure(serviceID: "svc", nodeID: "node", store: store, strategy: .queue)
@@ -401,7 +401,7 @@ final class SQLiteStoreTests: FastenTestCase {
     // The drainer's events leave the store's message out, so it goes to
     // stderr, redacted.
     func testQueuedInsertFailureReportsTheStoreMessageRedacted() throws {
-        Fasten.register("user", codes: userCreated)
+        try Fasten.register("user", codes: userCreated)
         let engine = Engine()
         engine.queueTuning["retry_initial_ms"] = 20
         engine.transport.write = { _ in }
@@ -464,6 +464,16 @@ final class ContextTests: FastenTestCase {
                 try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any])
             }
         })
+    }
+
+    /// A sys line's timestamp is the spec 4.3 form, so it sorts with the
+    /// other SDKs' lines and stream rows.
+    func testSysLineTimestampIsCanonical() throws {
+        let (engine, rows) = try capturingEngine()
+        engine.log(level: "info", event: "e", fields: [:])
+        let ts = try XCTUnwrap(rows().first?["timestamp"] as? String)
+        XCTAssertNotNil(ts.range(of: #"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$"#,
+                                 options: .regularExpression), ts)
     }
 
     func testStdoutLinesCarryShapeAndIDs() throws {
@@ -586,7 +596,7 @@ private func tempDBPath(_ test: XCTestCase) -> String {
 }
 
 private func testRow(_ id: String, seq: Int = 0, code: String = "TEST",
-                     timestamp: String = isoNow(), detail: [String: AnyCodable] = [:],
+                     timestamp: String = canonicalTS(Date()), detail: [String: AnyCodable] = [:],
                      hash: String = "", node: String = "node", target: String = "res") -> AuditRow {
     AuditRow(wireVersion: "1", id: id, originID: id, monotonicSeq: seq,
              timestamp: timestamp, code: code, action: "test", severity: "info",
@@ -650,7 +660,7 @@ final class ChainTests: FastenTestCase {
     override func setUp() { Fasten._resetForTests() }
 
     func testEmitHandsTheStoreAnUnsealedRowWithSeqZero() throws {
-        Fasten.register("user", codes: userCreated)
+        try Fasten.register("user", codes: userCreated)
         let store = CapturingStore()
         try Fasten.configure(serviceID: "svc", nodeID: "node", store: store, strategy: .raise)
         try Fasten.emit("USER_CREATED", target: "r1", actor: "a")
@@ -695,7 +705,7 @@ final class ChainTests: FastenTestCase {
 
     // #92: two engines, each with its own connection to one file, same node.
     func testTwoEnginesOnOneFileGetSeqsOneToN() throws {
-        Fasten.register("user", codes: userCreated)
+        try Fasten.register("user", codes: userCreated)
         let path = tempDBPath(self)
         let engines = try (0..<2).map { _ -> Engine in
             let e = Engine()
@@ -1004,8 +1014,8 @@ final class RedactionTests: FastenTestCase {
 
     private let day: TimeInterval = 86_400
 
-    private func registerCodes() {
-        Fasten.register("user", codes: [
+    private func registerCodes() throws {
+        try Fasten.register("user", codes: [
             "USER_EMAIL_SEEN": Meta(id: "USER_EMAIL_SEEN", domain: "user", category: "account",
                                     action: "read", description: "PII", emitter: "test",
                                     piiInDetail: true),
@@ -1015,8 +1025,8 @@ final class RedactionTests: FastenTestCase {
     }
 
     /// A piiInDetail code registers as short retention, as in the other SDKs.
-    func testPiiCodeRegistersAsShortRetention() {
-        Fasten.register("user", codes: [
+    func testPiiCodeRegistersAsShortRetention() throws {
+        try Fasten.register("user", codes: [
             "USER_PII_LONG": Meta(id: "USER_PII_LONG", domain: "user", category: "account", action: "read",
                                   description: "PII", emitter: "test", retentionClass: .long_, piiInDetail: true),
         ])
@@ -1035,7 +1045,7 @@ final class RedactionTests: FastenTestCase {
 
     /// emit() on a PII code stores the two markers and the passthrough keys.
     func testEmitReplacesDetailForPiiCodes() throws {
-        Fasten.register("user", codes: [
+        try Fasten.register("user", codes: [
             "USER_PII": Meta(id: "USER_PII", domain: "user", category: "account",
                              action: "read", description: "PII", emitter: "test",
                              piiInDetail: true, detailPassthroughKeys: ["tenant"]),
@@ -1058,9 +1068,9 @@ final class RedactionTests: FastenTestCase {
         XCTAssertEqual(rows[1].detail["email"]?.value as? String, "alice@example.com")
     }
 
-    func testPiiCodesFromRegistry() {
-        registerCodes()
-        Fasten.register("ops", codes: [
+    func testPiiCodesFromRegistry() throws {
+        try registerCodes()
+        try Fasten.register("ops", codes: [
             "OPS_SHORT": Meta(id: "OPS_SHORT", domain: "ops", category: "x", action: "y",
                               description: "", emitter: "test", retentionClass: .short_),
         ])
@@ -1068,7 +1078,7 @@ final class RedactionTests: FastenTestCase {
     }
 
     func testRedactExpiredOnSQLite() throws {
-        registerCodes()
+        try registerCodes()
         let path = tempDBPath(self)
         let store = try SQLiteStore(path: path)
         try Fasten.configure(serviceID: "svc", nodeID: "node", store: store, strategy: .raise)
@@ -1105,7 +1115,7 @@ final class RedactionTests: FastenTestCase {
 
     // Spec 7.1: a sealed form "1" row is refused and the refusal is reported.
     func testSealedFormOneRowIsRefusedAndReported() throws {
-        registerCodes()
+        try registerCodes()
         let path = tempDBPath(self)
         let store = try SQLiteStore(path: path)
         let engine = Engine()
@@ -1149,7 +1159,7 @@ final class RedactionTests: FastenTestCase {
     // Under form "2" the hash covers detail_commitment, not detail, so the
     // chain still verifies once detail is gone.
     func testSealedFormTwoRowIsRedactedAndTheChainStillVerifies() throws {
-        registerCodes()
+        try registerCodes()
         let path = tempDBPath(self)
         let store = try SQLiteStore(path: path)
         let engine = Engine()
@@ -1179,7 +1189,7 @@ final class RedactionTests: FastenTestCase {
 
     // The record is written before the detail is destroyed (spec 7.2).
     func testFailedRecordWriteDestroysNothing() throws {
-        registerCodes()
+        try registerCodes()
         let store = RecordFailingStore()
         try Fasten.configure(serviceID: "svc", nodeID: "node", store: store, strategy: .raise)
         let email: [String: AnyCodable] = ["email": AnyCodable("a@example.com")]
@@ -1191,7 +1201,7 @@ final class RedactionTests: FastenTestCase {
     }
 
     func testEmittedRowsCarryPiiInDetailIntoTheStore() throws {
-        registerCodes()
+        try registerCodes()
         let path = tempDBPath(self)
         let store = try SQLiteStore(path: path)
         for strategy in [FailureStrategy.raise, .queue] {
@@ -1205,7 +1215,7 @@ final class RedactionTests: FastenTestCase {
     }
 
     func testRedactExpiredOnMemoryStore() throws {
-        registerCodes()
+        try registerCodes()
         let store = MemoryStore()
         try Fasten.configure(serviceID: "svc", nodeID: "node", store: store, strategy: .raise)
         let old = isoString40DaysAgo()
@@ -1253,7 +1263,7 @@ final class RedactionTests: FastenTestCase {
     }
 
     func testStoreWithoutRedactionSupportThrows() throws {
-        registerCodes()
+        try registerCodes()
         try Fasten.configure(serviceID: "svc", nodeID: "node", store: CapturingStore(),
                              strategy: .raise)
         XCTAssertThrowsError(try Fasten.redactExpired(before: Date()))
@@ -1275,7 +1285,7 @@ final class QueueTests: FastenTestCase {
     override func setUp() { Fasten._resetForTests() }
 
     func testQueueModeFlushesRows() throws {
-        Fasten.register("user", codes: [
+        try Fasten.register("user", codes: [
             "USER_CREATED": Meta(id: "USER_CREATED", domain: "user",
                                  category: "account", action: "create",
                                  description: "Test", emitter: "test"),
@@ -1344,15 +1354,15 @@ final class OutputTests: FastenTestCase {
         }
     }
 
-    private func registerCode() {
-        Fasten.register("user", codes: [
+    private func registerCode() throws {
+        try Fasten.register("user", codes: [
             "USER_CREATED": Meta(id: "USER_CREATED", domain: "user", category: "account",
                                  action: "create", description: "Test", emitter: "test"),
         ])
     }
 
     func testAuditLogAndOwnEventsGoToTheOutputNotStdout() throws {
-        registerCode()
+        try registerCode()
         let sink = Sink()
         let printed = Sink()
         _defaultEngine.transport.write = { printed.add($0) }
@@ -1387,7 +1397,7 @@ final class OutputTests: FastenTestCase {
     }
 
     func testThreadsEmittingAtOnceEachGetTheirLines() throws {
-        registerCode()
+        try registerCode()
         let sink = Sink()
         try Fasten.configure(serviceID: "svc", nodeID: "node", store: MemoryStore(),
                              strategy: .raise, output: { sink.add($0) })
@@ -1588,8 +1598,11 @@ final class CoreRowTests: FastenTestCase {
         }
         let kept = parseJSON(CodeRegistry.shared.metaJSON("USER_OK") ?? "") as? [String: Any]
         XCTAssertEqual(kept?["pii_in_detail"] as? Bool, false)
-        // The public register reports it and keeps nothing of the batch.
-        Fasten.register("user", codes: ["USER_NEW": meta("USER_NEW"), "USER_OK": meta("USER_OK")])
+        // The public register throws and keeps nothing of the batch.
+        XCTAssertThrowsError(try Fasten.register("user", codes: ["USER_NEW": meta("USER_NEW"), "USER_OK": meta("USER_OK")])) {
+            XCTAssertTrue($0 is FastenError, "\($0)")
+            XCTAssertTrue("\($0)".contains("USER_OK"), "\($0)")
+        }
         XCTAssertNil(CodeRegistry.shared.metaJSON("USER_NEW"))
     }
 

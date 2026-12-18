@@ -88,7 +88,7 @@ Verified to build and run as-is on Linux (Swift 5.10):
 ```swift
 import Fasten
 
-Fasten.register("user", codes: [
+try Fasten.register("user", codes: [
     "USER_CREATED": Meta(id: "USER_CREATED", domain: "user",
                          category: "account", action: "create",
                          description: "New user", emitter: "auth-svc"),
@@ -123,6 +123,10 @@ called for an event.
 ```swift
 try Fasten.configure(serviceID: "api", nodeID: "node-1", output: { shipper.send($0) })
 ```
+
+`Fasten.queueStats()` returns the audit queue's depth, peak, rows stored,
+retries and dead letters, or nil in raise mode, with no store, or after
+`close()`. It throws when the queue's snapshot cannot be read.
 
 ## Tests
 

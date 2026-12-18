@@ -50,6 +50,7 @@ final class Engine: @unchecked Sendable {
                 },
                 onStored: { [weak self] row in self?.writeSealed(row) },
                 onInsertError: { [weak self] row, error in self?.reportInsertError(row, error) },
+                onStoredLineError: { [weak self] id, error in self?.reportStoredLineError(id, error) },
                 onFlushError: { [weak self] error in self?.reportFlushError(error) },
                 onPumpError: { [weak self] error in self?.reportPumpError(error) }
             )
@@ -164,6 +165,12 @@ final class Engine: @unchecked Sendable {
         transport.warn("fasten: audit row \(row.id) not stored: \(redactor.redactText(describeError(error)))")
     }
 
+    private func reportStoredLineError(_ id: String, _ error: Error) {
+        let redactor = lock.withLock { self.redactor }
+        transport.warn("fasten: audit row \(id) stored, but its sealed line was not written: "
+                       + redactor.redactText(describeError(error)))
+    }
+
     /// The sealed row as stored, written again (spec 8 phase 2). A row the
     /// store did not seal has no second line.
     func writeSealed(_ stored: AuditRow) {
@@ -276,6 +283,12 @@ final class Engine: @unchecked Sendable {
                       requestID: requestID, fields: fields,
                       // The whole line, as Go and Python do: a secret can be in the event.
                       redact: redactor.redactLine)
+    }
+
+    /// The queue's stats; nil in raise mode, with no store, or once closed.
+    func queueStats() throws -> QueueStats? {
+        guard let d = lock.withLock({ drainer }) else { return nil }
+        return try d.stats()
     }
 
     /// Also waits for old queues a concurrent re-init is still stopping.

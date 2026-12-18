@@ -56,7 +56,7 @@ final class StdoutTransport: @unchecked Sendable {
              requestID: String?, fields: [String: Any],
              redact: ([String: Any]) -> [String: Any] = { $0 }) {
         var obj: [String: Any] = [
-            "timestamp": isoNow(),
+            "timestamp": canonicalTS(Date()),
             "level": level,
             "event": event,
         ]
@@ -85,12 +85,8 @@ final class StdoutTransport: @unchecked Sendable {
     }
 }
 
-func isoNow() -> String {
-    ISO8601DateFormatter().string(from: Date())
-}
-
-/// Spec 4.3 canonical form, e.g. 2026-08-21T10:00:00.500000Z. Used for
-/// cutoffs so they compare correctly against rows from the other SDKs.
+/// Spec 4.3 canonical form, e.g. 2026-08-21T10:00:00.500000Z. Used for sys
+/// lines and cutoffs so they sort correctly against rows from the other SDKs.
 func canonicalTS(_ date: Date) -> String {
     let t = date.timeIntervalSince1970
     let secs = t.rounded(.down)

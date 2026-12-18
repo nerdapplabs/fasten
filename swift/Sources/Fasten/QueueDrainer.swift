@@ -51,7 +51,9 @@ final class QueueDrainer: @unchecked Sendable {
     /// fasten-core's queue settings, for tests; unset ones take its defaults.
     /// Throws when fasten-core cannot open the queue. A flush that fasten-core
     /// fails goes to `onFlushError`, and a failed take to `onPumpError`, at
-    /// most once every 10 s; `coreFlush` and `coreNext` stand in for
+    /// most once every 10 s. A stored row whose sealed line cannot be written
+    /// goes to `onStoredLineError` with its id, every time. `coreFlush` and
+    /// `coreNext` stand in for
     /// fasten_queue_flush and fasten_queue_next in tests.
     init(
         store:          any AuditStore,
@@ -61,6 +63,9 @@ final class QueueDrainer: @unchecked Sendable {
         sysLog: @escaping (String, String, [String: Any]) -> Void = { _, _, _ in },
         onStored: @escaping (AuditRow) -> Void = { _ in },
         onInsertError: @escaping (AuditRow, Error) -> Void = { _, _ in },
+        onStoredLineError: @escaping (String, Error) -> Void = { id, e in
+            fputs("fasten: audit row \(id) stored, but its sealed line was not written: \(type(of: e))\n", stderr)
+        },
         onFlushError: @escaping (Error) -> Void = { fputs("fasten: audit queue flush failed: \(describeError($0))\n", stderr) },
         // The code only: the message can quote a row.
         onPumpError: @escaping (Error) -> Void = { e in
@@ -83,7 +88,7 @@ final class QueueDrainer: @unchecked Sendable {
             throw FastenError("the audit queue did not start: \(error.localizedDescription)")
         }
         pump = Pump(id: id, store: store, sysLog: sysLog, onStored: onStored, onInsertError: onInsertError,
-                    onPumpError: onPumpError, coreNext: coreNext)
+                    onStoredLineError: onStoredLineError, onPumpError: onPumpError, coreNext: coreNext)
         if let old {
             old.lock.withLock { old.replaced = true }
             retiring = [old]
@@ -175,6 +180,13 @@ final class QueueDrainer: @unchecked Sendable {
         }
     }
 
+    /// fasten-core's snapshot; throws when it cannot be read, so a live queue never reads
+    /// as no queue.
+    func stats() throws -> QueueStats {
+        let text = try coreText { out, err in fasten_queue_stats_json(pump.id, out, err) }
+        return try JSONDecoder().decode(QueueStats.self, from: Data(text.utf8))
+    }
+
     /// fasten-core's queue stats, "null" once the queue is gone.
     var statsJSON: String {
         (try? coreText { out, err in fasten_queue_stats_json(pump.id, out, err) }) ?? "null"
@@ -229,6 +241,7 @@ private final class Pump: @unchecked Sendable {
     private let sysLog: (String, String, [String: Any]) -> Void
     private let onStored: (AuditRow) -> Void
     private let onInsertError: (AuditRow, Error) -> Void
+    private let onStoredLineError: (String, Error) -> Void
     private let onPumpError: (Error) -> Void
     private let coreNext: QueueDrainer.CoreNext
     private var lastReport: Date?
@@ -247,6 +260,7 @@ private final class Pump: @unchecked Sendable {
          sysLog: @escaping (String, String, [String: Any]) -> Void,
          onStored: @escaping (AuditRow) -> Void,
          onInsertError: @escaping (AuditRow, Error) -> Void,
+         onStoredLineError: @escaping (String, Error) -> Void,
          onPumpError: @escaping (Error) -> Void,
          coreNext: @escaping QueueDrainer.CoreNext) {
         self.id = id
@@ -254,6 +268,7 @@ private final class Pump: @unchecked Sendable {
         self.sysLog = sysLog
         self.onStored = onStored
         self.onInsertError = onInsertError
+        self.onStoredLineError = onStoredLineError
         self.onPumpError = onPumpError
         self.coreNext = coreNext
     }
@@ -382,7 +397,13 @@ private final class Pump: @unchecked Sendable {
             if event == "audit_drain_dead_letter" { guarded { deadLetters += 1 } }
             sysLog(level, event, fields)
         case .stored(let text):
-            if let row = try? AuditRow.fromCore(text) { onStored(row) }
+            do {
+                onStored(try AuditRow.fromCore(text))
+            } catch {
+                // The row is stored; only its sealed line is missing.
+                let id = (parseJSON(text) as? [String: Any])?["id"] as? String ?? "(unknown id)"
+                onStoredLineError(id, error)
+            }
         case .timeout, .failed:
             break
         case .closed:

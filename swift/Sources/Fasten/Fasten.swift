@@ -7,7 +7,7 @@ import CFastenCore
 /// import Fasten
 ///
 /// // 1. Register codes (once, at app start)
-/// Fasten.register("user", codes: [
+/// try Fasten.register("user", codes: [
 ///     "USER_CREATED": Meta(id: "USER_CREATED", domain: "user",
 ///                          category: "account", action: "create",
 ///                          description: "New user", emitter: "auth-svc"),
@@ -38,13 +38,9 @@ public enum Fasten {
     /// fasten-core checks the batch: keys are UPPER_SNAKE_CASE and not
     /// already registered, `Meta.id` matches the key (or is empty) and
     /// `Meta.domain` is `domain`. A batch with any code refused registers
-    /// none, and the reason goes to stderr.
-    public static func register(_ domain: String, codes: [Code: Meta]) {
-        do {
-            try CodeRegistry.shared.register(domain, codes)
-        } catch {
-            fputs("fasten: \(error.localizedDescription)\n", stderr)
-        }
+    /// none and throws `FastenError` with the reason, as the other SDKs do.
+    public static func register(_ domain: String, codes: [Code: Meta]) throws {
+        try CodeRegistry.shared.register(domain, codes)
     }
 
     /// Extra redact keys from FASTEN_REDACT_KEYS (comma-separated), or [] if
@@ -214,6 +210,14 @@ public enum Fasten {
 
     /// Mint a new unique request_id.
     public static func mintID() -> String { _mintID() }
+
+    /// A snapshot of the audit queue: depth, peak, rows stored, retries and
+    /// dead letters (spec drainer-conformance §5). nil in raise mode, with
+    /// no store, and after `close()`, when there is no queue; throws when
+    /// the queue's snapshot cannot be read.
+    public static func queueStats() throws -> QueueStats? {
+        try _defaultEngine.queueStats()
+    }
 
     /// Block until all queued rows are drained (or timeout elapses).
     /// Returns true iff fully drained.
