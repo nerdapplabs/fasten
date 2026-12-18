@@ -231,6 +231,7 @@ final class DrainerConformanceTests: FastenTestCase {
         XCTAssertEqual(s.capacity, 64)
         XCTAssertEqual(s.depth, 0)
         XCTAssertEqual(s.drainedTotal, 3)
+        XCTAssertEqual(s.finishedTotal, 3)
         XCTAssertGreaterThanOrEqual(s.highWater, 1)
         XCTAssertEqual(s.deadLetteredTotal, 0)
         XCTAssertEqual(s.retryCountActive, 0)
