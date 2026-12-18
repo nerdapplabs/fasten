@@ -20,23 +20,53 @@ export type ActorKind = "user" | "service" | "schedule" | "agent";
 
 // --- Catalog -------------------------------------------------------------
 
+/** Per-code metadata; the fields are generated from spec/row-schema.json. */
 export interface Meta {
+	// ── FASTEN GENERATED: Meta ─ source: spec/row-schema.json ─ run: python spec/codegen.py ──
+	/**
+	 * The code's key. Registering fills it from the catalog key and refuses a
+	 * value that differs from it.
+	 */
 	id: string;
+	/** Adopter-defined domain the code belongs to. */
 	domain: Domain;
+	/** Groups codes within the domain. */
 	category: string;
+	/** What the code records being done. */
 	action: string;
+	/** Ascending severity level. */
 	severity: Severity;
+	/** What the event means, for people reading the catalog. */
 	description: string;
+	/** The component that emits the code. */
 	emitter: string;
+	/**
+	 * How long rows of this code are kept. Registering makes it short for a code
+	 * whose detail holds personal data.
+	 */
 	retentionClass?: RetentionClass;
+	/**
+	 * Declared in the catalog; fasten keeps it with the code and does not act on
+	 * it.
+	 */
 	highVolume?: boolean;
+	/**
+	 * The detail holds personal data: emit keeps only the passthrough keys,
+	 * registering makes the retention short, and the row is marked so retention
+	 * redacts its detail.
+	 */
 	piiInDetail?: boolean;
 	/**
-	 * Detail keys that survive force-redact when piiInDetail=true.
-	 * Each surviving value still passes through the secret-key redactor.
+	 * For a code whose detail holds personal data, the detail keys emit keeps.
+	 * Their values still pass through the redactor.
 	 */
 	detailPassthroughKeys?: string[];
+	/**
+	 * Declared in the catalog; fasten keeps it with the code and does not act on
+	 * it.
+	 */
 	declaredUnused?: boolean;
+	// ── END FASTEN GENERATED: Meta ──────────────────────────────────────────────────
 }
 
 /**
@@ -55,42 +85,104 @@ export function dump(): string;
 
 // --- Row -----------------------------------------------------------------
 
-// The row as emitted on stdout and stored.
+/**
+ * The row as emitted on stdout and stored; the fields are generated from
+ * spec/row-schema.json. emit() returns empty prev_hash and hash. An integer
+ * in detail that a number cannot hold exactly is a BigInt, in what emit()
+ * returns and in rows a store's query() reads; JSON.stringify throws on a
+ * BigInt unless given a replacer.
+ */
 export interface Row {
-	wire_version: string; // "1"
-	id: string; // evt-<20 hex chars>
-	origin_id: string; // dedup key for replication
-	monotonic_seq: number;
-	timestamp: string; // ISO-8601 UTC, microseconds
-	code: string;
-	action: string;
-	severity: Severity;
-	service_id: string;
-	source_node_id: string;
-	tenant_id: string | null;
-	actor: string;
-	actor_kind: ActorKind;
-	target: string;
-	category: string;
-	domain: Domain;
-	method: Method;
-	request_id: string; // 12-char hex
+	// ── FASTEN GENERATED: Row ─ source: spec/row-schema.json ─ run: python spec/codegen.py ──
+	/** Schema version; readers MUST tolerate higher values on best-effort. */
+	wire_version: string;
+	/** `evt-<20 hex chars>` */
+	id: string;
+	/** Dedup key for replication; equals id on first emission. */
+	origin_id: string;
 	/**
-	 * null once redacted. An integer a number cannot hold exactly is a
-	 * BigInt, in what emit() returns and in rows PostgresStore.query()
-	 * reads; JSON.stringify throws on a BigInt unless given a replacer.
+	 * Per-node counter, allocated by the audit store; orders rows whose
+	 * timestamps tie. 0 on a row no store has allocated.
+	 */
+	monotonic_seq: number;
+	/**
+	 * UTC ISO-8601 with a Z suffix and microsecond precision, e.g.
+	 * 2026-06-15T10:30:45.123456Z.
+	 */
+	timestamp: string;
+	/** SCREAMING_SNAKE registered code. */
+	code: string;
+	/** Denormalised from code.Meta. */
+	action: string;
+	/** Ascending severity level. */
+	severity: Severity;
+	/** The service that emitted the row. */
+	service_id: string;
+	/** The node that emitted the row; each node keeps a chain of its own. */
+	source_node_id: string;
+	/** The tenant the row belongs to; null when unset. */
+	tenant_id: string | null;
+	/** Who acted: a user, service or agent id. */
+	actor: string;
+	/** WHO anchor — who initiated the action. */
+	actor_kind: ActorKind;
+	/** WHOM anchor: what the action was done to. */
+	target: string;
+	/** Denormalised from code.Meta. */
+	category: string;
+	/** Adopter-defined domain, e.g. node, user, billing. */
+	domain: Domain;
+	/** HOW anchor — how the event was triggered. */
+	method: Method;
+	/**
+	 * Correlation id, never empty. Most SDKs mint 12 hex characters. An HTTP
+	 * shim keeps a caller's X-Request-ID when it is 1 to 128 characters of
+	 * letters, digits, '.', '_' and '-'. Background work gets
+	 * `<kind>-<service_id>-<12 hex>`, and a caller can set any id in code, so
+	 * the schema sets no pattern.
+	 */
+	request_id: string;
+	/**
+	 * Arbitrary key-value pairs; secret keys are redacted. On the wire, null
+	 * once retention has redacted the row (spec §7.1).
 	 */
 	detail: Record<string, unknown> | null;
+	/**
+	 * True when the row's code is registered with pii_in_detail, so retention
+	 * redacts its detail.
+	 */
 	pii_in_detail?: boolean;
+	/** Set once the row has been relayed upstream; null or absent until then. */
 	shipped_at?: string | null;
-	// emit() returns empty prev_hash and hash. Set when a store sealed the
-	// row (spec §1.4): "2", the previous row's hash or "genesis", the row
-	// hash, and the detail salt and commitment.
+	/**
+	 * Which canonical form the hash was computed over (spec §1.4). Absent means
+	 * "1".
+	 */
 	canonical_form_id?: string;
+	/**
+	 * On a sealed row, the hash of the node's last sealed row before it in the
+	 * source_node_id chain (spec §2.1), or the sentinel 'genesis' when there is
+	 * none.
+	 */
 	prev_hash?: string;
+	/**
+	 * Hex SHA-256 of canonical JSON of this row with the 'hash' key excluded.
+	 * Empty string on unsealed rows (written before hash-chain support, or
+	 * allocated without sealing, spec §8.2).
+	 */
 	hash?: string;
+	/**
+	 * Form "2": the salt of detail_commitment. Stored, not hashed; empty once
+	 * the row is redacted. null or absent on a row that is not sealed yet.
+	 */
 	detail_salt?: string | null;
+	/**
+	 * Form "2": hex SHA-256 over detail_salt and the canonical JSON of detail.
+	 * The row hash covers this in place of detail, so detail can be redacted
+	 * without breaking the chain.
+	 */
 	detail_commitment?: string | null;
+	// ── END FASTEN GENERATED: Row ──────────────────────────────────────────────────
 }
 
 // --- Correlation ---------------------------------------------------------

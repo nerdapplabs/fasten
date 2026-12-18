@@ -226,8 +226,7 @@ pub struct Row {
     pub service_id: String,
     /// The node that emitted the row; each node keeps a chain of its own.
     pub source_node_id: String,
-    /// The tenant the row belongs to. Always present on the wire; null when
-    /// unset.
+    /// The tenant the row belongs to; null when unset.
     pub tenant_id: Option<String>,
     /// Who acted: a user, service or agent id.
     pub actor: String,
@@ -247,8 +246,8 @@ pub struct Row {
     /// `<kind>-<service_id>-<12 hex>`, and a caller can set any id in code, so
     /// the schema sets no pattern.
     pub request_id: String,
-    /// Arbitrary key-value pairs; secret keys are redacted. null once retention
-    /// has redacted the row (spec §7.1).
+    /// Arbitrary key-value pairs; secret keys are redacted. On the wire, null
+    /// once retention has redacted the row (spec §7.1).
     pub detail: HashMap<String, serde_json::Value>,
     /// True when the row's code is registered with pii_in_detail, so retention
     /// redacts its detail.
@@ -347,7 +346,7 @@ mod canonical_ts_serde {
 #[derive(Debug, Clone, Default)]
 pub struct Meta {
     // ── FASTEN GENERATED: Meta ─ source: spec/row-schema.json ─ run: python spec/codegen.py ──
-    /// The code's key. register fills it from the catalog key and refuses a
+    /// The code's key. Registering fills it from the catalog key and refuses a
     /// value that differs from it.
     pub id: String,
     /// Adopter-defined domain the code belongs to.
@@ -362,19 +361,21 @@ pub struct Meta {
     pub description: String,
     /// The component that emits the code.
     pub emitter: String,
-    /// How long rows of this code are kept. register makes a pii_in_detail code
-    /// short.
+    /// How long rows of this code are kept. Registering makes it short for a
+    /// code whose detail holds personal data.
     pub retention_class: RetentionClass,
-    /// The catalog's high_volume flag, held with the code.
+    /// Declared in the catalog; fasten keeps it with the code and does not act
+    /// on it.
     pub high_volume: bool,
-    /// The detail holds personal data: emit keeps only detail_passthrough_keys,
-    /// register makes the code short retention, and the row carries
-    /// pii_in_detail so retention redacts its detail.
+    /// The detail holds personal data: emit keeps only the passthrough keys,
+    /// registering makes the retention short, and the row is marked so
+    /// retention redacts its detail.
     pub pii_in_detail: bool,
-    /// With pii_in_detail, the detail keys emit keeps. Their values still pass
-    /// through the redactor.
+    /// For a code whose detail holds personal data, the detail keys emit keeps.
+    /// Their values still pass through the redactor.
     pub detail_passthrough_keys: Vec<String>,
-    /// The catalog's declared_unused flag, held with the code.
+    /// Declared in the catalog; fasten keeps it with the code and does not act
+    /// on it.
     pub declared_unused: bool,
     // ── END FASTEN GENERATED: Meta ──────────────────────────────────────────────────
 }

@@ -69,18 +69,39 @@ _REDACT_REPLACEMENT = '***'
 class Meta:
     """Per-code metadata declared alongside every audit code."""
 
+    # ── FASTEN GENERATED: Meta ─ source: spec/row-schema.json ─ run: python spec/codegen.py ──
+    # Adopter-defined domain the code belongs to.
     domain: str
+    # Groups codes within the domain.
     category: str
+    # What the code records being done.
     action: str
+    # Ascending severity level.
     severity: Severity
+    # What the event means, for people reading the catalog.
     description: str
+    # The component that emits the code.
     emitter: str
+    # The code's key. Registering fills it from the catalog key and refuses a
+    # value that differs from it.
     id: str = ""
+    # How long rows of this code are kept. Registering makes it short for a code
+    # whose detail holds personal data.
     retention_class: RetentionClass = RetentionClass.MEDIUM
+    # Declared in the catalog; fasten keeps it with the code and does not act on
+    # it.
     high_volume: bool = False
+    # The detail holds personal data: emit keeps only the passthrough keys,
+    # registering makes the retention short, and the row is marked so retention
+    # redacts its detail.
     pii_in_detail: bool = False
+    # Declared in the catalog; fasten keeps it with the code and does not act on
+    # it.
     declared_unused: bool = False
+    # For a code whose detail holds personal data, the detail keys emit keeps.
+    # Their values still pass through the redactor.
     detail_passthrough_keys: tuple[str, ...] = ()
+    # ── END FASTEN GENERATED: Meta ──────────────────────────────────────────────────
 
 
 class AuditCatalogError(Exception):

@@ -348,8 +348,6 @@ LOGIC_ALLOWLIST = [
      "is_core_marker_/field_json_value_: Fields hold strings, so core's marker is typed back"),
     ("cpp/include/fasten.hpp", "_redact_failed", 2,
      "is_core_marker_/field_json_value_: Fields hold strings, so core's marker is typed back"),
-    ("python/fasten/codes.py", "retention_class: RetentionClass = RetentionClass.MEDIUM", 1,
-     "public Meta dataclass default; core applies the catalog rules on register"),
     ("swift/Sources/Fasten/Codes.swift", "retentionClass: RetentionClass = .medium", 1,
      "public Meta init default; core applies the catalog rules on register"),
     ("cpp/include/fasten.hpp", "retention_class = Retention::Long", 1,
@@ -551,7 +549,11 @@ class StoreSchema(unittest.TestCase):
 class RowAndMeta(unittest.TestCase):
     GENERATORS = [codegen.gen_go_row, codegen.gen_go_meta, codegen.gen_go_core_meta,
                   codegen.gen_rust_row, codegen.gen_rust_meta,
-                  codegen.gen_cpp_row, codegen.gen_cpp_meta]
+                  codegen.gen_cpp_row, codegen.gen_cpp_meta,
+                  codegen.gen_python_row, codegen.gen_python_meta,
+                  codegen.gen_ts_row, codegen.gen_ts_meta,
+                  codegen.gen_swift_row, codegen.gen_swift_coding_keys,
+                  codegen.gen_swift_meta, codegen.gen_java_row, codegen.gen_java_meta]
 
     def setUp(self) -> None:
         self.spec = codegen.load_spec()
@@ -595,9 +597,36 @@ class RowAndMeta(unittest.TestCase):
         self.assertIn("bool pii_in_detail = false;", row)
         self.assertIn("std::string tenant_id;", row)
 
+    def test_python_lists_fields_without_a_default_first(self) -> None:
+        fields = [ln.split(":")[0].strip() for ln in codegen.gen_python_row(self.spec).splitlines()
+                  if not ln.strip().startswith("#")]
+        required = [n for n in fields if codegen.PY_ROW[n][1] is None]
+        self.assertEqual(fields[:len(required)], required)
+        self.assertEqual(required[0], "id")
+        self.assertEqual(fields[len(required)], "tenant_id")
+
+    def test_swift_coding_keys_name_every_row_field(self) -> None:
+        keys = codegen.gen_swift_coding_keys(self.spec)
+        self.assertIn('case originID = "origin_id"', keys)
+        self.assertIn("        case hash", keys.splitlines())
+        self.assertEqual(len(keys.splitlines()), len(codegen.row_fields(self.spec)))
+
+    def test_swift_enums_follow_the_spec(self) -> None:
+        enums = codegen.gen_swift_enums(self.spec)
+        self.assertIn("case critical", enums)
+        self.assertIn('case agentTool = "agent_tool"', enums)
+        self.assertIn('case short_ = "short"', enums)
+        self.assertNotIn("case system", enums)
+
+    def test_java_components_end_without_a_comma(self) -> None:
+        last = codegen.gen_java_row(self.spec).splitlines()[-1]
+        self.assertEqual(last.strip(), "Optional<String> detailCommitment")
+
     # The field order each SDK had before its fields were generated. C++
-    # callers brace-initialise Meta by position, and Rust and Go serialise a
-    # row in field order, so the order must not change with the spec's.
+    # brace-initialisation, Java records and Python dataclasses take fields by
+    # position, and Rust and Go serialise a row in field order, so the order
+    # must not change with the spec's. Java keeps its components' places and
+    # adds the ones it lacked after them.
     ROW_HEAD = ["wire_version", "id", "origin_id", "monotonic_seq", "timestamp",
                 "code", "action", "severity", "service_id", "source_node_id",
                 "tenant_id", "actor", "actor_kind", "target", "category", "domain",
@@ -609,6 +638,15 @@ class RowAndMeta(unittest.TestCase):
     META = ["id", "domain", "category", "action", "severity", "description", "emitter",
             "retention_class", "high_volume", "pii_in_detail", "detail_passthrough_keys",
             "declared_unused"]
+    META_DECLARED_FIRST = META[:-2] + ["declared_unused", "detail_passthrough_keys"]
+    ROW_PYTHON = ROW_HEAD[1:-1] + ["wire_version", "shipped_at", "canonical_form_id",
+                                   "prev_hash", "hash", "detail_salt",
+                                   "detail_commitment", "pii_in_detail"]
+    META_PYTHON = META_DECLARED_FIRST[1:7] + ["id"] + META_DECLARED_FIRST[7:]
+    ROW_SWIFT = ROW_HEAD[:-1] + ["shipped_at", "prev_hash", "hash", "canonical_form_id",
+                                 "detail_salt", "detail_commitment", "pii_in_detail"]
+    ROW_JAVA = ROW_HEAD[1:] + ["shipped_at", "wire_version", "prev_hash", "hash",
+                               "canonical_form_id", "detail_salt", "detail_commitment"]
 
     @staticmethod
     def _names(generated: str, pattern: str) -> list[str]:
@@ -618,6 +656,11 @@ class RowAndMeta(unittest.TestCase):
         go = r"^\t(\w+) "
         rust = r"^    pub (\w+):"
         cpp = r"^    \S+ (\w+)(?: = .*)?;$"
+        python = r"^    (\w+): "
+        ts = r"^\t(\w+)\??: "
+        swift = r"^    public (?:let|internal\(set\) var) (\w+):"
+        java = r"^ {12}[\w<>, ]+ (\w+),?$"
+        sw, ja = codegen.swift_name, codegen.camel
         cases = [
             (codegen.gen_go_row, go, [codegen.go_field(n) for n in self.ROW_GO_CPP]),
             (codegen.gen_go_meta, go, [codegen.go_field(n) for n in self.META]),
@@ -626,6 +669,15 @@ class RowAndMeta(unittest.TestCase):
             (codegen.gen_rust_meta, rust, self.META),
             (codegen.gen_cpp_row, cpp, self.ROW_GO_CPP),
             (codegen.gen_cpp_meta, cpp, self.META),
+            (codegen.gen_python_row, python, self.ROW_PYTHON),
+            (codegen.gen_python_meta, python, self.META_PYTHON),
+            (codegen.gen_ts_row, ts, self.ROW_GO_CPP),
+            (codegen.gen_ts_meta, ts, [codegen.camel(n) for n in self.META]),
+            (codegen.gen_swift_row, swift, [sw(n) for n in self.ROW_SWIFT]),
+            (codegen.gen_swift_coding_keys, r"^        case (\w+)", [sw(n) for n in self.ROW_SWIFT]),
+            (codegen.gen_swift_meta, swift, [sw(n) for n in self.META_DECLARED_FIRST]),
+            (codegen.gen_java_row, java, [ja(n) for n in self.ROW_JAVA]),
+            (codegen.gen_java_meta, java, [ja(n) for n in self.META_DECLARED_FIRST]),
         ]
         for gen, pattern, want in cases:
             with self.subTest(gen=gen.__name__):
@@ -639,10 +691,14 @@ class RowAndMeta(unittest.TestCase):
         self.assertEqual(codegen.gen_cpp_meta(spec), codegen.gen_cpp_meta(self.spec))
         self.assertEqual(codegen.gen_rust_row(spec), codegen.gen_rust_row(self.spec))
         self.assertEqual(codegen.gen_go_row(spec), codegen.gen_go_row(self.spec))
+        self.assertEqual(codegen.gen_java_row(spec), codegen.gen_java_row(self.spec))
+        self.assertEqual(codegen.gen_python_meta(spec), codegen.gen_python_meta(self.spec))
 
     def test_a_description_ending_in_a_backslash_fails(self) -> None:
-        for gen, key in ((codegen.gen_cpp_row, "target"), (codegen.gen_rust_row, "target"),
-                         (codegen.gen_go_row, "target")):
+        for gen in (codegen.gen_cpp_row, codegen.gen_rust_row, codegen.gen_go_row,
+                    codegen.gen_python_row, codegen.gen_ts_row, codegen.gen_swift_row,
+                    codegen.gen_java_row):
+            key = "target"
             spec = codegen.load_spec()
             spec["properties"][key]["description"] = "a path like C:\\"
             with self.subTest(gen=gen.__name__), self.assertRaises(ValueError) as cm:
@@ -651,12 +707,25 @@ class RowAndMeta(unittest.TestCase):
             self.assertIn(key, str(cm.exception))
 
     def test_a_description_with_a_newline_fails(self) -> None:
-        for gen in (codegen.gen_cpp_meta, codegen.gen_rust_meta, codegen.gen_go_meta):
+        for gen in (codegen.gen_cpp_meta, codegen.gen_rust_meta, codegen.gen_go_meta,
+                    codegen.gen_python_meta, codegen.gen_ts_meta, codegen.gen_swift_meta,
+                    codegen.gen_java_meta):
             spec = codegen.load_spec()
             spec["$defs"]["Meta"]["properties"]["emitter"]["description"] = "one\ntwo"
             with self.subTest(gen=gen.__name__), self.assertRaises(ValueError) as cm:
                 gen(spec)
             self.assertIn("newline", str(cm.exception))
+
+    def test_a_description_that_would_break_a_doc_comment_fails(self) -> None:
+        for text, needle in (("logs/*/app", "*/"), ("C:\\users\\audit", "\\u")):
+            for gen in (codegen.gen_ts_row, codegen.gen_java_row):
+                spec = codegen.load_spec()
+                spec["properties"]["target"]["description"] = text
+                with self.subTest(gen=gen.__name__, text=text), \
+                        self.assertRaises(ValueError) as cm:
+                    gen(spec)
+                self.assertIn(needle, str(cm.exception))
+                self.assertIn("target", str(cm.exception))
 
     def test_an_enum_value_doc_ending_in_a_backslash_fails(self) -> None:
         spec = codegen.load_spec()

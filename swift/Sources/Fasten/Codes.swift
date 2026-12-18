@@ -3,47 +3,79 @@ import CFastenCore
 
 public typealias Code = String
 
+// ── FASTEN GENERATED ─ source: spec/row-schema.json ─ run: python spec/codegen.py ──
 public enum Severity: String, Codable, Sendable {
-    case debug, info, warn, error
+    case debug  // Low-level diagnostic, filtered in production
+    case info  // Normal operational event
+    case warn  // Potentially problematic, not yet an error
+    case error  // Operation failed, requires attention
+    case critical  // Severe failure, may impact availability
 }
 
 public enum RetentionClass: String, Codable, Sendable {
-    case short_  = "short"
-    case medium  = "medium"
-    case long_   = "long"
+    case short_ = "short"  // Default 30 days
+    case medium  // Default 180 days
+    case long_ = "long"  // Default 1095 days (3 years)
 }
 
 public enum ActorKind: String, Codable, Sendable {
-    case user, service, system, device
+    case user  // Human user (browser, mobile, CLI on behalf of a user)
+    case service  // Internal service or daemon
+    case schedule  // Cron job or task scheduler
+    case agent  // AI agent
 }
 
 public enum Method: String, Codable, Sendable {
-    case sdk, http, mqtt, scheduler, cli, grpc, amqp, kafka
+    case http  // HTTP/HTTPS request (REST, GraphQL, gRPC-web, webhook)
+    case mqtt  // MQTT message (IoT telemetry, device command)
+    case cli  // CLI command typed by a human
+    case scheduler  // Automated cron or task scheduler
+    case ui  // Web or desktop UI action, human-initiated
+    case agentTool = "agent_tool"  // AI agent tool call
+    case sdk  // Direct SDK call, no transport shim active. Default.
 }
+// ── END FASTEN GENERATED ──────────────────────────────────────────────────
 
+/// Per-code metadata; the fields are generated from spec/row-schema.json.
+///
+/// With `piiInDetail`, `emit` replaces the detail with
+/// `{"_redacted": "***", "_pii_in_detail": true}` plus the keys in
+/// `detailPassthroughKeys`, and `register` warns on stderr when such a code
+/// declares a class other than short.
 public struct Meta: Sendable {
-    public let id:             Code
-    public let domain:         String
-    public let category:       String
-    public let action:         String
-    public let severity:       Severity
-    public let description:    String
-    public let emitter:        String
+    // ── FASTEN GENERATED: Meta ─ source: spec/row-schema.json ─ run: python spec/codegen.py ──
+    /// The code's key. Registering fills it from the catalog key and refuses a
+    /// value that differs from it.
+    public let id: Code
+    /// Adopter-defined domain the code belongs to.
+    public let domain: String
+    /// Groups codes within the domain.
+    public let category: String
+    /// What the code records being done.
+    public let action: String
+    /// Ascending severity level.
+    public let severity: Severity
+    /// What the event means, for people reading the catalog.
+    public let description: String
+    /// The component that emits the code.
+    public let emitter: String
+    /// How long rows of this code are kept. Registering makes it short for a
+    /// code whose detail holds personal data.
     public let retentionClass: RetentionClass
-    /// The catalog's `high_volume` flag, held with the code as in the other
-    /// SDKs.
-    public let highVolume:     Bool
-    /// The row's detail holds personal data. `emit` replaces it with
-    /// `{"_redacted": "***", "_pii_in_detail": true}` plus the keys in
-    /// `detailPassthroughKeys`, and `Fasten.redactExpired` redacts stored rows.
-    /// `register` makes such a code short retention, with a warning on
-    /// stderr when another class was given.
-    public let piiInDetail:    Bool
-    /// The catalog's `declared_unused` flag, held with the code as in the
-    /// other SDKs.
+    /// Declared in the catalog; fasten keeps it with the code and does not act
+    /// on it.
+    public let highVolume: Bool
+    /// The detail holds personal data: emit keeps only the passthrough keys,
+    /// registering makes the retention short, and the row is marked so
+    /// retention redacts its detail.
+    public let piiInDetail: Bool
+    /// Declared in the catalog; fasten keeps it with the code and does not act
+    /// on it.
     public let declaredUnused: Bool
-    /// Detail keys kept when `piiInDetail` is set.
+    /// For a code whose detail holds personal data, the detail keys emit keeps.
+    /// Their values still pass through the redactor.
     public let detailPassthroughKeys: [String]
+    // ── END FASTEN GENERATED: Meta ──────────────────────────────────────────────────
 
     public init(
         id:             Code,
