@@ -72,15 +72,22 @@ def enum_def(spec: dict, key: str) -> dict:
     raise KeyError(f"enum definition not found for {key!r}")
 
 def comment_text(text: str, where: str) -> str:
-    """text, checked to be safe in a generated line comment. A newline would
-    end the comment, and a trailing backslash would splice the next line
-    into a C++ comment."""
+    """text, checked to be safe in a generated comment. A newline would end
+    a line comment, a trailing backslash would splice the next line into a
+    C++ comment, `*/` would close a JSDoc or Java doc comment, and `\\u`
+    starts a unicode escape Java reads even inside a comment."""
     if "\n" in text or "\r" in text:
         raise ValueError(f"{where}: a description written into a comment "
                          f"cannot contain a newline: {text!r}")
     if text.rstrip().endswith("\\"):
         raise ValueError(f"{where}: a description written into a comment "
                          f"cannot end in a backslash: {text!r}")
+    if "*/" in text:
+        raise ValueError(f"{where}: a description written into a comment "
+                         f"cannot contain */: {text!r}")
+    if "\\u" in text:
+        raise ValueError(f"{where}: a description written into a comment "
+                         f"cannot contain \\u: {text!r}")
     return text
 
 def vals(defn: dict) -> list[tuple[str, str]]:
