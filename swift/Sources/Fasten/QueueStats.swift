@@ -27,6 +27,8 @@ public struct QueueStats: Decodable, Sendable, Equatable {
     public let unstoredTotal: Int
     /// Sys events the queue dropped while none were taken.
     public let eventsDropped: Int
+    /// Rows stored, dead-lettered or lost at stop whose events have gone out.
+    public let finishedTotal: Int
 
     enum CodingKeys: String, CodingKey {
         case depth, capacity
@@ -41,5 +43,6 @@ public struct QueueStats: Decodable, Sendable, Equatable {
         case lostTotal = "lost_total"
         case unstoredTotal = "unstored_total"
         case eventsDropped = "events_dropped"
+        case finishedTotal = "finished_total"
     }
 }

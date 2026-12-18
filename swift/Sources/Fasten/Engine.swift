@@ -50,6 +50,7 @@ final class Engine: @unchecked Sendable {
                 },
                 onStored: { [weak self] row in self?.writeSealed(row) },
                 onInsertError: { [weak self] row, error in self?.reportInsertError(row, error) },
+                onStoredLineError: { [weak self] id, error in self?.reportStoredLineError(id, error) },
                 onFlushError: { [weak self] error in self?.reportFlushError(error) },
                 onPumpError: { [weak self] error in self?.reportPumpError(error) }
             )
@@ -162,6 +163,12 @@ final class Engine: @unchecked Sendable {
     private func reportInsertError(_ row: AuditRow, _ error: Error) {
         let redactor = lock.withLock { self.redactor }
         transport.warn("fasten: audit row \(row.id) not stored: \(redactor.redactText(describeError(error)))")
+    }
+
+    private func reportStoredLineError(_ id: String, _ error: Error) {
+        let redactor = lock.withLock { self.redactor }
+        transport.warn("fasten: audit row \(id) stored, but its sealed line was not written: "
+                       + redactor.redactText(describeError(error)))
     }
 
     /// The sealed row as stored, written again (spec 8 phase 2). A row the
