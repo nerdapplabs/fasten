@@ -102,21 +102,6 @@ class Unsealing:
         pass
 
 
-class GatedUnsealing(Unsealing):
-    """Unsealing, with the first insert waiting for ``gate``."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.waiting = threading.Event()
-        self.gate = threading.Event()
-
-    def insert(self, row) -> None:
-        if not self.waiting.is_set():
-            self.waiting.set()
-            assert self.gate.wait(5)
-        super().insert(row)
-
-
 def _chain_unavailable_stores(err: str) -> list[str]:
     out = []
     for line in err.splitlines():
@@ -129,71 +114,17 @@ def _chain_unavailable_stores(err: str) -> list[str]:
     return out
 
 
-def test_chain_unavailable_is_logged_once_per_init(capsys):
-    for _ in range(2):
-        fasten.init(service_id="svc", node_id="n", audit_store=Unsealing(),
+def test_chain_unavailable_is_logged_at_each_init(capsys, mem_store):
+    """At each init onto a store that does not seal (spec 8.1, 8.2), with
+    or without a row written, and never for a store that seals or a row."""
+    a, b = Unsealing(), Unsealing()
+    for store, emits, want in ((a, 0, ["Unsealing"]), (b, 0, ["Unsealing"]),
+                               (b, 2, ["Unsealing"]), (mem_store, 2, [])):
+        fasten.init(service_id="svc", node_id="n", audit_store=store,
                     audit_store_failure_strategy="raise")
-        fasten.emit(code="USER_CREATED", target="u-1")
-        fasten.emit(code="USER_CREATED", target="u-2")
-        assert _chain_unavailable_stores(capsys.readouterr().err) == ["Unsealing"]
-
-
-def test_the_old_queue_does_not_take_the_new_inits_chain_unavailable(capsys, monkeypatch):
-    from fasten.emitter import _default as engine
-
-    old = GatedUnsealing()
-    fasten.init(service_id="svc", node_id="n", audit_store=old,
-                audit_store_failure_strategy="queue")
-    fasten.emit(code="USER_CREATED", target="u-1")  # holds the store
-    fasten.emit(code="USER_CREATED", target="u-2")  # waits in the queue
-    assert old.waiting.wait(5)
-    # The old queue stores its rows while the second init waits for it.
-    retire = engine._retire
-
-    def open_gate_then_retire(*args, **kwargs):
-        old.gate.set()
-        retire(*args, **kwargs)
-
-    monkeypatch.setattr(engine, "_retire", open_gate_then_retire)
-    fasten.init(service_id="svc", node_id="n", audit_store=Unsealing(),
-                audit_store_failure_strategy="queue")
-    assert len(old.rows) == 2
-    assert fasten.flush(5)
-    fasten.emit(code="USER_CREATED", target="u-3")
-    fasten.emit(code="USER_CREATED", target="u-4")
-    assert fasten.flush(5)
-    assert _chain_unavailable_stores(capsys.readouterr().err) == [
-        "GatedUnsealing", "Unsealing"]
-
-
-class OldUnsealing(Unsealing):
-    """Unsealing, under another name."""
-
-
-def test_a_store_replaced_before_its_first_insert_still_logs_once(capsys, monkeypatch):
-    from fasten.emitter import _default as engine
-
-    old = OldUnsealing()
-    fasten.init(service_id="svc", node_id="n", audit_store=old,
-                audit_store_failure_strategy="queue")
-    q = engine._queue
-    q.insert_lock.acquire()  # the pump takes the row but cannot insert it
-    fasten.emit(code="USER_CREATED", target="u-1")
-    retire = engine._retire
-
-    def release_then_retire(retired, *args, **kwargs):
-        if retired is q:
-            q.insert_lock.release()
-        retire(retired, *args, **kwargs)
-
-    monkeypatch.setattr(engine, "_retire", release_then_retire)
-    fasten.init(service_id="svc", node_id="n", audit_store=Unsealing(),
-                audit_store_failure_strategy="queue")
-    assert len(old.rows) == 1
-    fasten.emit(code="USER_CREATED", target="u-2")
-    assert fasten.flush(5)
-    assert _chain_unavailable_stores(capsys.readouterr().err) == [
-        "OldUnsealing", "Unsealing"]
+        for i in range(emits):
+            fasten.emit(code="USER_CREATED", target=f"u-{i}")
+        assert _chain_unavailable_stores(capsys.readouterr().err) == want
 
 
 def test_self_reports_do_not_reach_the_output(capsys):
