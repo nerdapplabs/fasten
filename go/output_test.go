@@ -136,15 +136,13 @@ type unsealingStore struct{ AuditRepository }
 func TestOutput_SelfReportsStayOffTheOutput(t *testing.T) {
 	resetGlobals(t)
 	registerTestCodes(t)
-	// Said once per engine, so an earlier test may have used it up.
-	Default.unchainedStoreLogged.Store(false)
 	store := memSQLiteStore(t, "audit_output_self")
 	sink := &lineSink{}
-	if err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: unsealingStore{store},
-		AuditStoreFailureStrategy: "raise", Output: sink.write}); err != nil {
-		t.Fatalf("Init: %v", err)
-	}
 	stderr := captureStderr(t, func() {
+		if err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: unsealingStore{store},
+			AuditStoreFailureStrategy: "raise", Output: sink.write}); err != nil {
+			t.Fatalf("Init: %v", err)
+		}
 		if _, err := Emit(context.Background(), "USER_CREATED", Target("u")); err != nil {
 			t.Fatalf("Emit: %v", err)
 		}
@@ -155,6 +153,42 @@ func TestOutput_SelfReportsStayOffTheOutput(t *testing.T) {
 	for _, o := range sink.objects(t) {
 		if o["event"] == "audit_chain_unavailable" {
 			t.Errorf("self-report reached the output: %v", o)
+		}
+	}
+}
+
+// audit_chain_unavailable is logged at each Init onto a store that does not
+// seal (spec §8.1, §8.2), with or without a row written, and never for a
+// store that seals or for a row.
+func TestOutput_ChainUnavailableIsLoggedAtEachInit(t *testing.T) {
+	resetGlobals(t)
+	registerTestCodes(t)
+	a := unsealingStore{memSQLiteStore(t, "audit_unsealed_a")}
+	b := unsealingStore{memSQLiteStore(t, "audit_unsealed_b")}
+	for _, c := range []struct {
+		name  string
+		store AuditRepository
+		emits int
+		want  int
+	}{
+		{"a", a, 0, 1},
+		{"b", b, 0, 1},
+		{"b again", b, 2, 1},
+		{"sealing", memSQLiteStore(t, "audit_sealing"), 2, 0},
+	} {
+		stderr := captureStderr(t, func() {
+			if err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: c.store,
+				AuditStoreFailureStrategy: "raise"}); err != nil {
+				t.Fatalf("Init: %v", err)
+			}
+			for range c.emits {
+				if _, err := Emit(context.Background(), "USER_CREATED", Target("u")); err != nil {
+					t.Fatalf("Emit: %v", err)
+				}
+			}
+		})
+		if n := strings.Count(stderr, `"audit_chain_unavailable"`); n != c.want {
+			t.Fatalf("%s: audit_chain_unavailable logged %d times, want %d:\n%s", c.name, n, c.want, stderr)
 		}
 	}
 }

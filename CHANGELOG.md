@@ -6,6 +6,22 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed: `audit_chain_unavailable` is logged once per init
+
+- Go and Python: `Init` onto an audit store that does not seal logs
+  `audit_chain_unavailable`, once per init as spec §8.1 and §8.2 ask and
+  as JS, Rust, C++ and Swift do. Before, the first row written to the store
+  logged it, once per process in Go, so a re-init onto a second such store,
+  or an init with no row written, logged nothing.
+- Go: `/audit/doctor`'s chain block has `chain_unavailable`, as Python, JS
+  and Rust's do. With a store that does not seal, `verified` is false and
+  `breaks` is null.
+- Go: `Init` no longer calls `MaxMonotonicSeq` on a custom store that has
+  it. The store allocates `monotonic_seq` (spec §2.1); `SeqSeeder` stays.
+- `spec/python-sealed-forms.json` has 15 cases: one-microsecond timestamps
+  in forms "1" and "2", and a form-"1" row with a tenant and the
+  commitment fields set.
+
 ### Fixed: a decimal written as a string is no longer read as a card number
 
 - fasten-core: the unbroken digits after a decimal point are a fraction, not

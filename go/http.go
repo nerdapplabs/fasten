@@ -1149,10 +1149,15 @@ func (e *Engine) handleAuditDoctor(w http.ResponseWriter, r *http.Request) {
 	// clean, 1+ when broken. Never report 0 for "we didn't check" — a
 	// status page colouring on this field would read green (parity with
 	// Python's /audit/doctor, PR #59 finding 10).
+	// A store without AllocateAndInsertOriginated writes rows unsealed
+	// (spec §8.2), so its chain can never verify.
+	_, sealing := store.(allocator)
+	chainUnavailable := store != nil && !sealing
 	chainBlock := map[string]any{
-		"verified":         nil,
-		"breaks":           nil,
-		"last_verified_at": nil,
+		"verified":          nil,
+		"breaks":            nil,
+		"last_verified_at":  nil,
+		"chain_unavailable": chainUnavailable,
 	}
 	if store != nil {
 		var recent []Row
@@ -1175,16 +1180,20 @@ func (e *Engine) handleAuditDoctor(w http.ResponseWriter, r *http.Request) {
 			chainBlock["reason"] = e.doctorError(r, "chain", fmt.Sprintf("%T", err))
 		case len(recent) > 0:
 			res := VerifyChain(recent)
-			breaks := 0
+			var breaks any = 0
 			if !res.OK {
 				breaks = 1
 			}
+			if chainUnavailable {
+				breaks = nil
+			}
 			chainBlock = map[string]any{
-				"verified":         res.OK,
-				"breaks":           breaks,
-				"first_break_at":   res.FirstBreakAt,
-				"reason":           res.Reason,
-				"last_verified_at": canonicalNow(),
+				"verified":          res.OK && !chainUnavailable,
+				"breaks":            breaks,
+				"first_break_at":    res.FirstBreakAt,
+				"reason":            res.Reason,
+				"last_verified_at":  canonicalNow(),
+				"chain_unavailable": chainUnavailable,
 			}
 			// The sample is this node's chain, which can hold other tenants'
 			// rows. A scoped caller gets the verdict but not the row it

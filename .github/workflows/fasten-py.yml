@@ -8,12 +8,14 @@ on:
       - 'fasten-core/**'
       - '.github/workflows/fasten-py.yml'
       - 'spec/**'
+      - 'scripts/gen_cross_sdk_vectors.py'
   pull_request:
     paths:
       - 'python/**'
       - 'fasten-core/**'
       - '.github/workflows/fasten-py.yml'
       - 'spec/**'
+      - 'scripts/gen_cross_sdk_vectors.py'
   workflow_call:
 
 permissions:

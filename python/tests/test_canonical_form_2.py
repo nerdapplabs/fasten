@@ -604,15 +604,16 @@ def test_committed_cross_sdk_vector_matches_current_sealing():
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_cross_sdk_vector_covers_both_forms_and_both_timestamp_shapes():
+def test_cross_sdk_vector_covers_both_forms_and_three_timestamp_shapes():
     """Whole-second instants diverge under both halves of the #91 defect at
     once, so a vector without them passes a suffix-only fix."""
     labels = {c["label"] for c in
               json.loads((Path(__file__).resolve().parents[2] /
                           "spec" / "python-sealed-forms.json").read_text())["cases"]}
-    for required in ("form1_micros", "form1_whole_second",
+    for required in ("form1_micros", "form1_whole_second", "form1_one_micro",
+                     "form1_with_commitment_fields",
                      "form1_legacy_Z_micros", "form1_legacy_Z_whole",
-                     "form2_micros", "form2_whole_second",
+                     "form2_micros", "form2_whole_second", "form2_one_micro",
                      "form1_shipped", "form1_legacy_Z_shipped",
                      "form2_shipped"):
         assert required in labels, f"vector lost coverage: {required}"
