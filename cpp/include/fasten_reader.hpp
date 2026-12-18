@@ -168,16 +168,6 @@ inline std::string param(const Params& p, const std::string& key,
     return it != p.end() ? it->second : def;
 }
 
-inline int param_int(const Params& p, const std::string& key, int def = 100) {
-    auto s = param(p, key);
-    if (s.empty()) return def;
-    try { return std::stoi(s); } catch (...) { return def; }
-}
-
-inline int clamp(int v, int lo, int hi) {
-    return v < lo ? lo : v > hi ? hi : v;
-}
-
 inline std::string json_array(const std::vector<std::string>& items) {
     std::string js = "[";
     for (size_t i = 0; i < items.size(); ++i) {
@@ -526,7 +516,10 @@ inline Response sys_rows(const Params& p, const std::string* tenant) {
     if (!param(p, "q").empty()) return sys_search(p);
     auto level = param(p, "level");
     auto rid   = param(p, "request_id");
-    auto limit = static_cast<size_t>(clamp(param_int(p, "limit", 100), 1, 1000));
+    int n = 0;
+    std::string err;
+    if (!parse_limit(p, 100, 1000, n, err)) return error_response(422, err);
+    auto limit = static_cast<size_t>(n);
     auto rows  = fasten::query_syslog(tenant ? SIZE_MAX : limit, level, rid);
     if (tenant) {
         rows = scope_rows(std::move(rows), *tenant);
@@ -543,7 +536,10 @@ inline Response api_rows(const Params& p, const std::string* tenant) {
     auto meth  = param(p, "method");
     auto path  = param(p, "path");
     auto rid   = param(p, "request_id");
-    auto limit = static_cast<size_t>(clamp(param_int(p, "limit", 100), 1, 1000));
+    int n = 0;
+    std::string err;
+    if (!parse_limit(p, 100, 1000, n, err)) return error_response(422, err);
+    auto limit = static_cast<size_t>(n);
     auto rows  = fasten::query_api(tenant ? SIZE_MAX : limit, rid, meth, path);
     if (tenant) {
         rows = scope_rows(std::move(rows), *tenant);
