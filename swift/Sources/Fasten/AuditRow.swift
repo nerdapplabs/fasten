@@ -60,6 +60,81 @@ public struct AuditRow: Codable, Sendable {
 }
 
 extension AuditRow {
+    /// A redacted row's detail is null (spec §7.1). It reads as empty, and
+    /// the row's wire JSON writes it back as null.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let detail = try c.decodeIfPresent([String: AnyCodable].self, forKey: .detail)
+        guard detail != nil || c.contains(.detail) else {
+            throw DecodingError.keyNotFound(CodingKeys.detail, DecodingError.Context(
+                codingPath: c.codingPath, debugDescription: "No value for detail"))
+        }
+        self.init(
+            wireVersion: try c.decode(String.self, forKey: .wireVersion),
+            id: try c.decode(String.self, forKey: .id),
+            originID: try c.decode(String.self, forKey: .originID),
+            monotonicSeq: try c.decode(Int.self, forKey: .monotonicSeq),
+            timestamp: try c.decode(String.self, forKey: .timestamp),
+            code: try c.decode(String.self, forKey: .code),
+            action: try c.decode(String.self, forKey: .action),
+            severity: try c.decode(String.self, forKey: .severity),
+            serviceID: try c.decode(String.self, forKey: .serviceID),
+            sourceNodeID: try c.decode(String.self, forKey: .sourceNodeID),
+            tenantID: try c.decodeIfPresent(String.self, forKey: .tenantID),
+            actor: try c.decode(String.self, forKey: .actor),
+            actorKind: try c.decode(String.self, forKey: .actorKind),
+            target: try c.decode(String.self, forKey: .target),
+            category: try c.decode(String.self, forKey: .category),
+            domain: try c.decode(String.self, forKey: .domain),
+            method: try c.decode(String.self, forKey: .method),
+            requestID: try c.decode(String.self, forKey: .requestID),
+            detail: detail ?? [:],
+            shippedAt: try c.decodeIfPresent(String.self, forKey: .shippedAt),
+            prevHash: try c.decode(String.self, forKey: .prevHash),
+            hash: try c.decode(String.self, forKey: .hash),
+            canonicalFormID: try c.decodeIfPresent(String.self, forKey: .canonicalFormID),
+            detailSalt: try c.decodeIfPresent(String.self, forKey: .detailSalt),
+            detailCommitment: try c.decodeIfPresent(String.self, forKey: .detailCommitment),
+            piiInDetail: try c.decodeIfPresent(Bool.self, forKey: .piiInDetail),
+            storedDetailJSON: detail == nil ? "null" : nil)
+    }
+
+    /// Writes `tenant_id` null when unset and a redacted row's detail as
+    /// null, as every SDK writes them.
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(wireVersion, forKey: .wireVersion)
+        try c.encode(id, forKey: .id)
+        try c.encode(originID, forKey: .originID)
+        try c.encode(monotonicSeq, forKey: .monotonicSeq)
+        try c.encode(timestamp, forKey: .timestamp)
+        try c.encode(code, forKey: .code)
+        try c.encode(action, forKey: .action)
+        try c.encode(severity, forKey: .severity)
+        try c.encode(serviceID, forKey: .serviceID)
+        try c.encode(sourceNodeID, forKey: .sourceNodeID)
+        try c.encode(tenantID, forKey: .tenantID)
+        try c.encode(actor, forKey: .actor)
+        try c.encode(actorKind, forKey: .actorKind)
+        try c.encode(target, forKey: .target)
+        try c.encode(category, forKey: .category)
+        try c.encode(domain, forKey: .domain)
+        try c.encode(method, forKey: .method)
+        try c.encode(requestID, forKey: .requestID)
+        if storedDetailJSON == "null" {
+            try c.encodeNil(forKey: .detail)
+        } else {
+            try c.encode(detail, forKey: .detail)
+        }
+        try c.encodeIfPresent(shippedAt, forKey: .shippedAt)
+        try c.encode(prevHash, forKey: .prevHash)
+        try c.encode(hash, forKey: .hash)
+        try c.encodeIfPresent(canonicalFormID, forKey: .canonicalFormID)
+        try c.encodeIfPresent(detailSalt, forKey: .detailSalt)
+        try c.encodeIfPresent(detailCommitment, forKey: .detailCommitment)
+        try c.encodeIfPresent(piiInDetail, forKey: .piiInDetail)
+    }
+
     /// This row with `seq` as its `monotonic_seq`, for a custom store's
     /// `insert` to return the row as stored when it assigned the seq.
     public func withMonotonicSeq(_ seq: Int) -> AuditRow {
@@ -133,13 +208,14 @@ func wireJSON(_ row: AuditRow, encoder: JSONEncoder) throws -> String {
     guard let stored = row.storedDetailJSON else {
         return String(decoding: try encoder.encode(row), as: UTF8.self)
     }
-    // Keys are sorted and every key before "detail" holds a string, so the
-    // first match is the row's own detail.
-    let body = String(decoding: try encoder.encode(row.withDetail([:])), as: UTF8.self)
+    // Keys are sorted and every key before "detail" holds a string or
+    // null, so the first match is the row's own detail.
+    var body = String(decoding: try encoder.encode(row.withDetail([:])), as: UTF8.self)
     guard let r = body.range(of: #""detail":{}"#) else {
         throw FastenError("no detail in the encoded row")
     }
-    return body.replacingCharacters(in: r, with: "\"detail\":" + stored)
+    body.replaceSubrange(r, with: "\"detail\":" + stored)
+    return body
 }
 
 /// A structured log line from Fasten.log.

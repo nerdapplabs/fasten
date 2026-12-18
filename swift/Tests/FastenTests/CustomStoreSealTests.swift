@@ -87,6 +87,32 @@ final class CustomStoreSealTests: FastenTestCase {
         XCTAssertEqual(try CoreChain.verify(lines: lines.sealed)["ok"] as? Bool, true)
     }
 
+    // A sealed row read back as an AuditRow and written with JSONEncoder
+    // verifies, the redacted one with its detail null and no salt.
+    func testRowsReadBackAndEncodedVerify() throws {
+        let store = SealingStore()
+        let lines = try configure(store, .raise)
+        for i in 0..<3 {
+            try Fasten.emit("USER_CREATED", target: "u-\(i)", actor: "a", detail: ["n": i, "s": "x"])
+        }
+        var sealed = lines.sealed
+        XCTAssertEqual(sealed.count, 3)
+        let salt = try XCTUnwrap(memberText("detail_salt", in: sealed[1]))
+        let detail = try XCTUnwrap(memberText("detail", in: sealed[1]))
+        sealed[1] = sealed[1]
+            .replacingOccurrences(of: #""detail":"# + detail, with: #""detail":null"#)
+            .replacingOccurrences(of: #""detail_salt":"# + salt, with: #""detail_salt":null"#)
+        let encoded = try sealed.map { line -> String in
+            let row = try JSONDecoder().decode(AuditRow.self, from: Data(line.utf8))
+            return String(decoding: try JSONEncoder().encode(row), as: UTF8.self)
+        }
+        XCTAssertEqual(memberText("detail", in: encoded[1]), "null", encoded[1])
+        XCTAssertEqual(memberText("tenant_id", in: encoded[0]), "null", encoded[0])
+        let v = try CoreChain.verify(lines: encoded)
+        XCTAssertEqual(v["ok"] as? Bool, true, "\(v)")
+        XCTAssertEqual(v["sealed_rows"] as? Int, 3)
+    }
+
     func testAChangeBeforeSealIsNotSealed() throws {
         let store = SealingStore(edit: { row in
             row.withDetail(["n": AnyCodable(99), "nested": AnyCodable(["l": [AnyCodable(0)]])])
