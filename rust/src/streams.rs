@@ -466,14 +466,19 @@ impl Streams {
         }
     }
 
-    /// Give `row` a request id when it has none (spec §7): the boot id until
-    /// the first row with a real id, an orphan id after. The configured
-    /// tenant goes on every row, over one the row carries (§2.1); with none
-    /// configured the row keeps its own.
-    pub(crate) fn stamp(&self, row: &mut StreamRow) {
+    /// The configured tenant on `row`, over one the row carries (§2.1); with
+    /// none configured the row keeps its own. Done after redaction, so the
+    /// redactor never rewrites the tenant and a row cut to its envelope
+    /// keeps it whole.
+    pub(crate) fn stamp_tenant(&self, row: &mut StreamRow) {
         if let Some(t) = &self.tenant_id {
             row.insert("tenant_id".into(), serde_json::Value::String(t.clone()));
         }
+    }
+
+    /// Give `row` a request id when it has none (spec §7): the boot id until
+    /// the first row with a real id, an orphan id after.
+    pub(crate) fn stamp(&self, row: &mut StreamRow) {
         if let Some(rid) = row.get("request_id").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()) {
             if !is_sentinel(rid) {
                 self.boot_over.store(true, Ordering::Relaxed);

@@ -239,9 +239,10 @@ func (t *Transport) stampRequestID(row map[string]any) {
 
 // stampTenant puts the configured tenant on a stream row, over a tenant_id
 // the row carries, as on audit rows (spec persistent-streams §2.1). With none
-// configured the row keeps its own.
+// configured the row keeps its own. Done after redaction, so the redactor
+// never rewrites the tenant and a row cut to its envelope keeps it whole.
 func (t *Transport) stampTenant(row map[string]any) {
-	if t.tenantID != "" {
+	if t != nil && t.tenantID != "" {
 		row["tenant_id"] = t.tenantID
 	}
 }
@@ -263,8 +264,8 @@ func (t *Transport) PushSyslog(row SyslogRow) {
 		defer t.pushes.Done()
 	}
 	t.stampRequestID(row)
-	t.stampTenant(row)
 	row = SyslogRow(t.redactRow(row, "sys"))
+	t.stampTenant(row)
 	t.Syslog.Push(row)
 	if current && t.SyslogStore != nil {
 		if err := t.SyslogStore.Insert(row); err != nil {
@@ -289,8 +290,8 @@ func (t *Transport) PushAPI(row APIRow) {
 		defer t.pushes.Done()
 	}
 	t.stampRequestID(row)
-	t.stampTenant(row)
 	row = APIRow(t.redactRow(row, "api"))
+	t.stampTenant(row)
 	t.API.Push(row)
 	if current && t.APIStore != nil {
 		if err := t.APIStore.Insert(row); err != nil {

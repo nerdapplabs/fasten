@@ -3227,6 +3227,37 @@ mod tests {
         e.reset_for_tests();
     }
 
+    // The tenant is stamped after redaction, so a tenant the redactor would
+    // match is kept whole on the line, in the ring and in a scoped read.
+    #[test]
+    fn a_tenant_the_redactor_matches_is_kept_whole() {
+        output_code();
+        let tenant = "4111111111111111";
+        let (lines, output) = line_sink();
+        let e = Engine::new();
+        let store = Arc::new(SealingStore::default());
+        e.init(Config {
+            output: Some(output),
+            tenant_id: Some(tenant.into()),
+            ..chain_config("svc-tenant-cc", store, "raise")
+        })
+        .unwrap();
+        e.log_sys("info", "worker_tick", serde_json::json!({}));
+        e.log_api(serde_json::json!({"method": "GET", "path": "/x", "status": 200}));
+        let got = parsed(&lines);
+        let sys = got.iter().find(|l| l["event"] == "worker_tick").expect("sys line");
+        let api = got.iter().find(|l| l["shape"] == "api").expect("api line");
+        assert_eq!((&sys["tenant_id"], &api["tenant_id"]), (&tenant.into(), &tenant.into()));
+        let streams = e.reader_state().streams.unwrap();
+        let scoped = crate::streams::StreamFilter {
+            tenant_id: Some(tenant.into()),
+            ..Default::default()
+        };
+        assert_eq!(streams.sys.query(&scoped, 10).unwrap().len(), 1);
+        assert_eq!(streams.api.query(&scoped, 10).unwrap().len(), 1);
+        e.reset_for_tests();
+    }
+
     // With no tenant configured a row keeps its own tenant_id and gets none
     // otherwise.
     #[test]
