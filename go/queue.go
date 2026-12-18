@@ -29,9 +29,8 @@ type auditQueue struct {
 	store  AuditRepository
 	// Captured at open: the queue's rows and events keep the config they
 	// were emitted under, and Init can change the engine's meanwhile.
-	out    sysOut
-	gen    int64
-	notice *chainNotice // audit_chain_unavailable, for the Init that attached store
+	out sysOut
+	gen int64
 
 	// ctx is the context the pump's inserts run under; close cancels it
 	// once its deadline has passed.
@@ -106,13 +105,12 @@ func errKind(err error) string {
 	return fmt.Sprintf("%T", err)
 }
 
-func openQueue(e *Engine, store AuditRepository, gen int64, notice *chainNotice, config map[string]any, old *auditQueue) (*auditQueue, error) {
+func openQueue(e *Engine, store AuditRepository, gen int64, config map[string]any, old *auditQueue) (*auditQueue, error) {
 	q := &auditQueue{
 		engine: e,
 		store:  store,
 		out:    e.out(),
 		gen:    gen,
-		notice: notice,
 		done:   make(chan struct{}),
 		sealed: make(chan struct{}),
 	}
@@ -289,7 +287,7 @@ func (q *auditQueue) insert(token C.uint64_t, rowJSON []byte, prev, mine chan st
 	err := json.Unmarshal(rowJSON, &row)
 	write := func() {}
 	if err == nil {
-		_, write, err = q.engine.storeSettling(q.ctx, q.store, q.notice, q.out, row)
+		_, write, err = q.engine.storeSettling(q.ctx, q.store, q.out, row)
 	}
 	q.settle(token, err)
 	q.storing.Add(-1)

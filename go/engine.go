@@ -50,11 +50,6 @@ type Engine struct {
 	// variable, so a re-init with the same DSN keeps them.
 	envStores map[string]*envStore
 
-	// unchained is the audit_chain_unavailable notice of the last Init,
-	// for the store it attached. Written under storeMu.
-	unchained             *chainNotice
-	auditChainUnavailable atomic.Bool
-
 	drainerMu sync.Mutex
 	drainer   *auditQueue
 	retired   <-chan struct{} // closed once the last queue taken out has been retired
@@ -217,12 +212,6 @@ func (e *Engine) Init(cfg Config) error {
 		e.storeGen.Add(1)
 		e.auditWriteSwallowed.Store(false)
 	}
-	// audit_chain_unavailable is logged once per init (spec §8.2), on the
-	// first row written to the store this init attached.
-	_, sealing := cfg.AuditStore.(allocator)
-	notice := &chainNotice{}
-	e.unchained = notice
-	e.auditChainUnavailable.Store(cfg.AuditStore != nil && !sealing)
 	attached, attachedGen := e.auditStore, e.storeGen.Load()
 	e.storeMu.Unlock()
 	if testHookStoreSwitched != nil {
@@ -250,13 +239,22 @@ func (e *Engine) Init(cfg Config) error {
 
 	e.redact.Store(redact)
 
+	// A store that does not seal writes rows the chain does not cover; said
+	// once per init (spec §8.2).
+	if _, sealing := cfg.AuditStore.(allocator); cfg.AuditStore != nil && !sealing {
+		e.drainerSysLog("error", "audit_chain_unavailable", map[string]any{
+			"store":  fmt.Sprintf("%T", cfg.AuditStore),
+			"reason": "store has no AllocateAndInsertOriginated (spec 2.1); rows written unsealed",
+		})
+	}
+
 	// A new queue replaces the old one in fasten-core, which flushes and
 	// closes it on a thread of its own while the new one takes rows; with
 	// no new queue the old one is retired here.
 	old := e.activeDrainer()
 	var nextQueue *auditQueue
 	if strategy == "queue" && attached != nil {
-		nextQueue = e.newDrainer(attached, attachedGen, notice, queueConfig(cfg), old)
+		nextQueue = e.newDrainer(attached, attachedGen, queueConfig(cfg), old)
 	}
 	e.swapDrainer(nextQueue, nextQueue == nil)
 	e.closed.Store(false)
@@ -686,14 +684,14 @@ func detailForCore(d map[string]any, m Meta) (text string, ok bool) {
 
 // storeAudit stores an emitted row in the audit store, if there is one.
 func (e *Engine) storeAudit(ctx context.Context, strategy string, row Row, durable bool) (Row, error) {
-	store, gen, notice, done := e.useAuditStore()
+	store, gen, done := e.useAuditStore()
 	if store == nil {
 		return row, nil
 	}
 	defer done()
 	if strategy != "queue" {
 		// "raise": the error is returned.
-		sealed, err := e.allocateAndStore(ctx, store, notice, e.out(), row)
+		sealed, err := e.allocateAndStore(ctx, store, e.out(), row)
 		if err != nil {
 			return row, &AuditStoreError{Err: err}
 		}
@@ -711,7 +709,7 @@ func (e *Engine) storeAudit(ctx context.Context, strategy string, row Row, durab
 		// After Close, rows are stored inline.
 	case q == nil:
 		// No queue to take the row, or to report it (spec §7 V-12).
-		return e.storeRefused(ctx, store, gen, notice, row, "no_drainer")
+		return e.storeRefused(ctx, store, gen, row, "no_drainer")
 	default:
 		if testHookEnqueue != nil {
 			testHookEnqueue()
@@ -720,12 +718,12 @@ func (e *Engine) storeAudit(ctx context.Context, strategy string, row Row, durab
 		switch {
 		case err != nil:
 			// The queue is gone, so it reported nothing.
-			return e.storeRefused(ctx, store, gen, notice, row, "enqueue_refused")
+			return e.storeRefused(ctx, store, gen, row, "enqueue_refused")
 		case res.Queued:
 			return row, nil
 		case res.InsertToken != nil:
 			// The queue refused the row and its event follows the settle.
-			sealed, write, ferr := e.storeSettling(ctx, store, notice, e.out(), row)
+			sealed, write, ferr := e.storeSettling(ctx, store, e.out(), row)
 			q.settle(*res.InsertToken, ferr)
 			write()
 			if ferr != nil {
@@ -746,7 +744,7 @@ func (e *Engine) storeAudit(ctx context.Context, strategy string, row Row, durab
 			return row, nil
 		}
 	}
-	sealed, ferr := e.allocateAndStore(ctx, store, notice, e.out(), row)
+	sealed, ferr := e.allocateAndStore(ctx, store, e.out(), row)
 	if ferr == nil {
 		return sealed, nil
 	}
@@ -760,9 +758,9 @@ func (e *Engine) storeAudit(ctx context.Context, strategy string, row Row, durab
 // storeRefused stores a row no queue took inline. There is no fasten-core
 // queue to report it through, so the engine sends the events a queue's
 // refusal sends (spec drainer-conformance §4, §7 V-9 and V-12).
-func (e *Engine) storeRefused(ctx context.Context, store AuditRepository, gen int64, notice *chainNotice, row Row, reason string) (Row, error) {
+func (e *Engine) storeRefused(ctx context.Context, store AuditRepository, gen int64, row Row, reason string) (Row, error) {
 	e.drainerSysLog("error", "audit_drain_abandoned", map[string]any{"reason": reason, "row_id": row.ID})
-	sealed, err := e.allocateAndStore(ctx, store, notice, e.out(), row)
+	sealed, err := e.allocateAndStore(ctx, store, e.out(), row)
 	if err != nil {
 		e.storeFailed(store, gen, row, err)
 		return row, nil
@@ -785,14 +783,14 @@ func (e *Engine) storeFailed(store AuditRepository, gen int64, row Row, err erro
 // useAuditStore returns the audit store and its generation, and counts an
 // insert on the store until done is called; the store is not closed before
 // then. The store is nil when there is none.
-func (e *Engine) useAuditStore() (store AuditRepository, gen int64, notice *chainNotice, done func()) {
+func (e *Engine) useAuditStore() (store AuditRepository, gen int64, done func()) {
 	e.storeMu.RLock()
 	defer e.storeMu.RUnlock()
 	if e.auditStore == nil {
-		return nil, 0, nil, nil
+		return nil, 0, nil
 	}
 	e.auditInserts.Add(1)
-	return e.auditStore, e.storeGen.Load(), e.unchained, e.auditInserts.Done
+	return e.auditStore, e.storeGen.Load(), e.auditInserts.Done
 }
 
 // currentAuditStore returns the audit store, or nil.
@@ -1115,8 +1113,6 @@ func (e *Engine) ResetForTests() {
 	e.apiStore = nil
 	e.syslogStore = nil
 	e.persistedStreams = nil
-	e.unchained = nil
-	e.auditChainUnavailable.Store(false)
 	e.storeMu.Unlock()
 	e.swapTransport(nil)
 	e.closed.Store(false)
@@ -1137,11 +1133,10 @@ func isTruthy(s string) bool {
 }
 
 // newDrainer opens a queue for store, replacing old if set, with the
-// engine's current transport and service id, and the store generation and
-// audit_chain_unavailable notice Init attached store with. Nil if it could
-// not open.
-func (e *Engine) newDrainer(store AuditRepository, gen int64, notice *chainNotice, config map[string]any, old *auditQueue) *auditQueue {
-	q, err := openQueue(e, store, gen, notice, config, old)
+// engine's current transport and service id, and the store generation Init
+// attached store with. Nil if it could not open.
+func (e *Engine) newDrainer(store AuditRepository, gen int64, config map[string]any, old *auditQueue) *auditQueue {
+	q, err := openQueue(e, store, gen, config, old)
 	if err != nil {
 		e.drainerSysLog("error", "audit_drainer_install_failed",
 			map[string]any{"error_type": fmt.Sprintf("%T", err)})
@@ -1220,17 +1215,10 @@ func (e *Engine) activeDrainer() *auditQueue {
 // allocateAndStore inserts the row through the store's
 // AllocateAndInsertOriginated (spec §2.1) and writes the sealed row to
 // stdout (spec §8).
-func (e *Engine) allocateAndStore(ctx context.Context, store AuditRepository, notice *chainNotice, out sysOut, row Row) (Row, error) {
-	sealed, write, err := e.storeUnwritten(ctx, store, notice, out, row)
+func (e *Engine) allocateAndStore(ctx context.Context, store AuditRepository, out sysOut, row Row) (Row, error) {
+	sealed, write, err := e.storeUnwritten(ctx, store, out, row)
 	write()
 	return sealed, err
-}
-
-// chainNotice is whether audit_chain_unavailable was logged for the store
-// one Init attached. Rows carry the notice of the Init their store was read
-// with.
-type chainNotice struct {
-	logged atomic.Bool
 }
 
 // allocator is an audit store that seals the rows it stores (spec §2.1).
@@ -1243,22 +1231,12 @@ type allocator interface {
 // insert before writing: an Output that emits must not wait on the slot
 // its own row still holds.
 //
-// Falls back to the plain Insert for adopter stores without the interface,
-// and says so once per init: their rows are unsealed, so none of them is
-// covered by the chain. notice is that of the Init that attached store.
-func (e *Engine) storeUnwritten(ctx context.Context, store AuditRepository, notice *chainNotice, out sysOut, row Row) (Row, func(), error) {
+// Falls back to the plain Insert for adopter stores without the interface:
+// their rows are unsealed, which Init has logged.
+func (e *Engine) storeUnwritten(ctx context.Context, store AuditRepository, out sysOut, row Row) (Row, func(), error) {
 	a, ok := store.(allocator)
 	if !ok {
-		write := func() {}
-		if notice != nil && notice.logged.CompareAndSwap(false, true) {
-			write = func() {
-				e.sysLogTo(out, "error", "audit_chain_unavailable", map[string]any{
-					"store":  fmt.Sprintf("%T", store),
-					"reason": "store has no AllocateAndInsertOriginated (spec 2.1); rows written unsealed",
-				})
-			}
-		}
-		return row, write, store.Insert(ctx, row)
+		return row, func() {}, store.Insert(ctx, row)
 	}
 	// A copy taken before the store sees the row, so a store that changes
 	// it, its Detail included, cannot have the change sealed.
@@ -1355,14 +1333,14 @@ func cloneValue(v reflect.Value) reflect.Value {
 // storeSettling is storeUnwritten for a row whose insert token is settled
 // with the outcome: a panicking store is a failed insert, so the token is
 // settled and the queue can still close.
-func (e *Engine) storeSettling(ctx context.Context, store AuditRepository, notice *chainNotice, out sysOut, row Row) (sealed Row, write func(), err error) {
+func (e *Engine) storeSettling(ctx context.Context, store AuditRepository, out sysOut, row Row) (sealed Row, write func(), err error) {
 	sealed, write = row, func() {}
 	defer func() {
 		if r := recover(); r != nil {
 			sealed, write, err = row, func() {}, fmt.Errorf("store panicked: %v", r)
 		}
 	}()
-	return e.storeUnwritten(ctx, store, notice, out, row)
+	return e.storeUnwritten(ctx, store, out, row)
 }
 
 // writeSealed writes a row the store sealed to stdout (spec §8).

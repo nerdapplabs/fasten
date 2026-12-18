@@ -3,12 +3,10 @@ package fasten
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
-	"time"
 )
 
 // lineSink collects the lines Config.Output receives.
@@ -140,11 +138,11 @@ func TestOutput_SelfReportsStayOffTheOutput(t *testing.T) {
 	registerTestCodes(t)
 	store := memSQLiteStore(t, "audit_output_self")
 	sink := &lineSink{}
-	if err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: unsealingStore{store},
-		AuditStoreFailureStrategy: "raise", Output: sink.write}); err != nil {
-		t.Fatalf("Init: %v", err)
-	}
 	stderr := captureStderr(t, func() {
+		if err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: unsealingStore{store},
+			AuditStoreFailureStrategy: "raise", Output: sink.write}); err != nil {
+			t.Fatalf("Init: %v", err)
+		}
 		if _, err := Emit(context.Background(), "USER_CREATED", Target("u")); err != nil {
 			t.Fatalf("Emit: %v", err)
 		}
@@ -159,129 +157,39 @@ func TestOutput_SelfReportsStayOffTheOutput(t *testing.T) {
 	}
 }
 
-// audit_chain_unavailable is logged once per init (spec §8.2), so a re-init
-// onto another store that does not seal logs it again.
-func TestOutput_ChainUnavailableIsLoggedOncePerInit(t *testing.T) {
+// audit_chain_unavailable is logged at each Init onto a store that does not
+// seal (spec §8.1, §8.2), with or without a row written, and never for a
+// store that seals or for a row.
+func TestOutput_ChainUnavailableIsLoggedAtEachInit(t *testing.T) {
 	resetGlobals(t)
 	registerTestCodes(t)
-	for _, table := range []string{"audit_unsealed_a", "audit_unsealed_b"} {
+	a := unsealingStore{memSQLiteStore(t, "audit_unsealed_a")}
+	b := unsealingStore{memSQLiteStore(t, "audit_unsealed_b")}
+	for _, c := range []struct {
+		name  string
+		store AuditRepository
+		emits int
+		want  int
+	}{
+		{"a", a, 0, 1},
+		{"b", b, 0, 1},
+		{"b again", b, 2, 1},
+		{"sealing", memSQLiteStore(t, "audit_sealing"), 2, 0},
+	} {
 		stderr := captureStderr(t, func() {
-			store := unsealingStore{memSQLiteStore(t, table)}
-			if err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: store,
+			if err := Init(Config{ServiceID: "svc", NodeID: "node", AuditStore: c.store,
 				AuditStoreFailureStrategy: "raise"}); err != nil {
 				t.Fatalf("Init: %v", err)
 			}
-			for range 2 {
+			for range c.emits {
 				if _, err := Emit(context.Background(), "USER_CREATED", Target("u")); err != nil {
 					t.Fatalf("Emit: %v", err)
 				}
 			}
 		})
-		if n := strings.Count(stderr, `"audit_chain_unavailable"`); n != 1 {
-			t.Fatalf("%s: audit_chain_unavailable logged %d times, want 1:\n%s", table, n, stderr)
+		if n := strings.Count(stderr, `"audit_chain_unavailable"`); n != c.want {
+			t.Fatalf("%s: audit_chain_unavailable logged %d times, want %d:\n%s", c.name, n, c.want, stderr)
 		}
-	}
-}
-
-// gatedUnsealingStore does not seal, and its first Insert waits for gate.
-type gatedUnsealingStore struct {
-	AuditRepository
-	gate    chan struct{}
-	waiting chan struct{}
-	once    sync.Once
-}
-
-func (s *gatedUnsealingStore) Insert(ctx context.Context, row Row) error {
-	s.once.Do(func() {
-		close(s.waiting)
-		<-s.gate
-	})
-	return s.AuditRepository.Insert(ctx, row)
-}
-
-// A row the previous queue stores on the old store after a re-init belongs
-// to the old init: it must not use up, or make, the new init's
-// audit_chain_unavailable.
-func TestOutput_ChainUnavailableIsNotTakenByTheOldQueue(t *testing.T) {
-	resetGlobals(t)
-	registerTestCodes(t)
-	a := &gatedUnsealingStore{AuditRepository: memSQLiteStore(t, "audit_unsealed_old"),
-		gate: make(chan struct{}), waiting: make(chan struct{})}
-	stderr := captureStderr(t, func() {
-		initQueue(t, a, Config{})
-		emitN(t, 2) // the first row holds the store, the second waits in the queue
-		<-a.waiting
-		initQueue(t, unsealingStore{memSQLiteStore(t, "audit_unsealed_new")}, Config{})
-		close(a.gate)
-		if !Flush(5 * time.Second) {
-			t.Fatal("Flush timed out")
-		}
-		emitN(t, 2)
-		if !Flush(5 * time.Second) {
-			t.Fatal("Flush timed out")
-		}
-	})
-	var stores []string
-	for _, line := range strings.Split(stderr, "\n") {
-		var o map[string]any
-		if json.Unmarshal([]byte(line), &o) == nil && o["event"] == "audit_chain_unavailable" {
-			stores = append(stores, fmt.Sprint(o["store"]))
-		}
-	}
-	want := []string{"*fasten.gatedUnsealingStore", "fasten.unsealingStore"}
-	if fmt.Sprint(stores) != fmt.Sprint(want) {
-		t.Fatalf("audit_chain_unavailable stores = %v, want %v:\n%s", stores, want, stderr)
-	}
-}
-
-// oldUnsealingStore is unsealingStore under another type name.
-type oldUnsealingStore struct{ AuditRepository }
-
-// A row bound to a store before a re-init, and written to it after, logs
-// audit_chain_unavailable for the init that attached that store, even when
-// it is the store's first row.
-func TestOutput_ChainUnavailableForAStoreReplacedBeforeItsFirstRow(t *testing.T) {
-	resetGlobals(t)
-	registerTestCodes(t)
-	switched := make(chan struct{})
-	initErr := make(chan error, 1)
-	stderr := captureStderr(t, func() {
-		initQueue(t, oldUnsealingStore{memSQLiteStore(t, "audit_unsealed_first_old")}, Config{})
-		testHookStoreSwitched = func() { close(switched) }
-		testHookEnqueue = func() {
-			// The emit holds the old store; Init switches to the new one.
-			testHookEnqueue = nil
-			go func() {
-				initErr <- Init(Config{ServiceID: "svc", NodeID: "node",
-					AuditStore:                unsealingStore{memSQLiteStore(t, "audit_unsealed_first_new")},
-					AuditStoreFailureStrategy: "queue", DisableQueueJitter: true})
-			}()
-			<-switched
-		}
-		t.Cleanup(func() { testHookStoreSwitched, testHookEnqueue = nil, nil })
-		emitN(t, 1)
-		if err := <-initErr; err != nil {
-			t.Fatalf("Init: %v", err)
-		}
-		testHookStoreSwitched = nil
-		if !Flush(5 * time.Second) {
-			t.Fatal("Flush timed out")
-		}
-		emitN(t, 1)
-		if !Flush(5 * time.Second) {
-			t.Fatal("Flush timed out")
-		}
-	})
-	var stores []string
-	for _, line := range strings.Split(stderr, "\n") {
-		var o map[string]any
-		if json.Unmarshal([]byte(line), &o) == nil && o["event"] == "audit_chain_unavailable" {
-			stores = append(stores, fmt.Sprint(o["store"]))
-		}
-	}
-	want := []string{"fasten.oldUnsealingStore", "fasten.unsealingStore"}
-	if fmt.Sprint(stores) != fmt.Sprint(want) {
-		t.Fatalf("audit_chain_unavailable stores = %v, want %v:\n%s", stores, want, stderr)
 	}
 }
 
