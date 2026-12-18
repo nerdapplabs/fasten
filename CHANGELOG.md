@@ -8,13 +8,14 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 
 ### Fixed: `audit_chain_unavailable` is logged once per init
 
-- Go: after an `Init` onto an audit store that does not seal, the first row
-  written to it logs `audit_chain_unavailable`, once per init as spec §8.2
-  asks. Before, the event was logged once per process, so a re-init onto a
-  second such store logged nothing. `ResetForTests` clears it too.
-- Go and Python: a row the previous queue still writes to the old store
-  after a re-init no longer logs the event in place of the new init's
-  store, or keeps the new store from logging it.
+- Go and Python: `Init` onto an audit store that does not seal logs
+  `audit_chain_unavailable`, once per init as spec §8.1 and §8.2 ask and
+  as JS, Rust, C++ and Swift do. Before, the first row written to the store
+  logged it, once per process in Go, so a re-init onto a second such store,
+  or an init with no row written, logged nothing.
+- Go: `/audit/doctor`'s chain block has `chain_unavailable`, as Python, JS
+  and Rust's do. With a store that does not seal, `verified` is false and
+  `breaks` is null.
 - Go: `Init` no longer calls `MaxMonotonicSeq` on a custom store that has
   it. The store allocates `monotonic_seq` (spec §2.1); `SeqSeeder` stays.
 - `spec/python-sealed-forms.json` has 15 cases: one-microsecond timestamps
