@@ -11,18 +11,22 @@ Versioning: [Semantic Versioning 2.0](https://semver.org/).
 - `spec/codegen.py` generates the fields of Python's `AuditRow` and
   `Meta`, the `Row` and `Meta` interfaces in `js/src/index.d.ts`, Swift's
   `AuditRow` (with its `CodingKeys`) and `Meta`, and Java's `Row` and `Meta`
-  records, from `spec/row-schema.json`. Each type keeps its field order,
-  so a Python dataclass, Swift memberwise init or Java record built by
-  position, and Python's `to_dict()` key order, are unchanged.
-- Swift: `Severity`, `RetentionClass`, `ActorKind` and `Method` are
-  generated from the spec. `Severity` gains `critical`. `ActorKind` is
-  `user`, `service`, `schedule` and `agent`, and loses `system` and
-  `device`. `Method` gains `ui` and `agentTool` (`"agent_tool"`) and loses
-  `grpc`, `amqp` and `kafka`, none of which the spec allows on a row.
-- Java: `Row` gains `wireVersion` and the chain fields (`prevHash`,
-  `hash`, `canonicalFormId`, `detailSalt`, `detailCommitment`) after
-  `shippedAt`; `Meta` gains `detailPassthroughKeys` after `declaredUnused`.
-  The components it had keep their positions.
+  records, from `spec/row-schema.json`. Python and Swift keep their field
+  order, so a Python dataclass or Swift memberwise init built by position,
+  and Python's `to_dict()` key order, are unchanged.
+- **Breaking:** Swift: `Severity`, `RetentionClass`, `ActorKind` and
+  `Method` are generated from the spec. `Severity` gains `critical`, so a
+  `switch` over every case stops compiling. `ActorKind` is `user`,
+  `service`, `schedule` and `agent`, and loses `system` and `device`.
+  `Method` gains `ui` and `agentTool` (`"agent_tool"`) and loses `grpc`,
+  `amqp` and `kafka`, none of which the spec allows on a row. Code that
+  names a removed case stops compiling.
+- **Breaking:** Java: `Row` gains `wireVersion` and the chain fields
+  (`prevHash`, `hash`, `canonicalFormId`, `detailSalt`,
+  `detailCommitment`) after `shippedAt`; `Meta` gains
+  `detailPassthroughKeys` after `declaredUnused`. The components it had
+  keep their positions, but a `new Fasten.Row(...)` or `new Fasten.Meta(...)`
+  call must pass the new components.
 
 ### Changed: Go, Rust and C++ Row and Meta fields are generated from the spec
 
