@@ -716,6 +716,17 @@ class RowAndMeta(unittest.TestCase):
                 gen(spec)
             self.assertIn("newline", str(cm.exception))
 
+    def test_a_description_that_would_break_a_doc_comment_fails(self) -> None:
+        for text, needle in (("logs/*/app", "*/"), ("C:\\users\\audit", "\\u")):
+            for gen in (codegen.gen_ts_row, codegen.gen_java_row):
+                spec = codegen.load_spec()
+                spec["properties"]["target"]["description"] = text
+                with self.subTest(gen=gen.__name__, text=text), \
+                        self.assertRaises(ValueError) as cm:
+                    gen(spec)
+                self.assertIn(needle, str(cm.exception))
+                self.assertIn("target", str(cm.exception))
+
     def test_an_enum_value_doc_ending_in_a_backslash_fails(self) -> None:
         spec = codegen.load_spec()
         spec["properties"]["method"]["x-values"]["cli"] = "typed at a prompt \\"
