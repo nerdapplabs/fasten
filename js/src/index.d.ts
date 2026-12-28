@@ -9,13 +9,7 @@ export type Domain = string;
 export type Severity = "debug" | "info" | "warn" | "error" | "critical";
 export type RetentionClass = "short" | "medium" | "long";
 export type Method =
-	| "http"
-	| "mqtt"
-	| "cli"
-	| "scheduler"
-	| "ui"
-	| "agent_tool"
-	| "sdk";
+	"http" | "mqtt" | "cli" | "scheduler" | "ui" | "agent_tool" | "sdk";
 export type ActorKind = "user" | "service" | "schedule" | "agent";
 
 // --- Catalog -------------------------------------------------------------

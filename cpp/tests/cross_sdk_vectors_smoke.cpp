@@ -100,6 +100,7 @@ void sealed_form2_files_verify() {
     const std::pair<const char*, size_t> files[] = {
         {"go-sealed-form2.json", 2}, {"go-sealed-numbers.json", 1},
         {"rust-sealed-form2.json", 4}, {"js-sealed-form2.json", 6},
+        {"swift-sealed-form2.json", 4},
     };
     for (const auto& f : files) {
         const auto rows = json_array_objects_(spec(f.first));

@@ -597,7 +597,7 @@ pub(crate) fn vector(file: &str) -> Vec<ReplicatedRow> {
 #[test]
 fn rows_every_sdk_sealed_are_ingested_as_they_were_sealed() {
     let mut batches: Vec<Vec<ReplicatedRow>> = vector("python-sealed-forms.json").into_iter().map(|r| vec![r]).collect();
-    for file in ["go-sealed-form2.json", "js-sealed-form2.json", "rust-sealed-form2.json"] {
+    for file in ["go-sealed-form2.json", "js-sealed-form2.json", "rust-sealed-form2.json", "swift-sealed-form2.json"] {
         batches.push(vector(file));
     }
     for batch in &batches {
@@ -623,7 +623,7 @@ fn rows_every_sdk_sealed_are_ingested_as_they_were_sealed() {
 #[test]
 fn postgres_stores_the_detail_text_as_sent() {
     let Some(dsn) = pg::dsn() else { return };
-    for file in ["go-sealed-form2.json", "js-sealed-form2.json", "rust-sealed-form2.json"] {
+    for file in ["go-sealed-form2.json", "js-sealed-form2.json", "rust-sealed-form2.json", "swift-sealed-form2.json"] {
         let table = pg::table("vector");
         let _drop = pg::DropTable(dsn.clone(), table.clone());
         let store = crate::PostgresStore::new(&dsn, table.clone()).unwrap();
