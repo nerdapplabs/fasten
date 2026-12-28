@@ -548,17 +548,17 @@ inline Response api_rows(const Params& p, const std::string* tenant) {
     return {200, "{\"rows\":" + fields_array(rows) + ",\"completeness\":{\"api\":\"ring\"}}"};
 }
 
+// Whether /audit has rows to read: a query function or a fasten store.
+inline bool has_audit_source() {
+    return scoped_audit_query_fn() || audit_query_fn() || engine_store();
+}
+
 // Audit rows from the query callback when one is set, else from the
 // engine's store, with Go's filters, paging and body. The tenant read is
 // the caller's scope, else ?tenant_id=; rows of other tenants are dropped
 // even if a callback returned them. A callback cannot count, skip or page,
 // so its total and next_after are null and it refuses the filters it
 // cannot take.
-// Whether /audit has rows to read: a query function or a fasten store.
-inline bool has_audit_source() {
-    return scoped_audit_query_fn() || audit_query_fn() || engine_store();
-}
-
 inline Response audit_rows(const Params& p, const std::string* tenant) {
     auto& scoped = scoped_audit_query_fn();
     auto& plain  = audit_query_fn();
