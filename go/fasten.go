@@ -42,9 +42,9 @@ const (
 type RetentionClass string
 
 const (
-	RetShort  RetentionClass = "short"  // Default 30 days
-	RetMedium RetentionClass = "medium" // Default 180 days (default)
-	RetLong   RetentionClass = "long"   // Default 1095 days (3 years)
+	RetShort  RetentionClass = "short"  // Redacted past the PII retention, never deleted; forced for pii_in_detail
+	RetMedium RetentionClass = "medium" // Kept until a caller purges them; no deletion age (default)
+	RetLong   RetentionClass = "long"   // Kept until a caller purges them; no deletion age
 )
 
 type ActorKind string
