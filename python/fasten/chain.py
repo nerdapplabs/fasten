@@ -119,7 +119,7 @@ def _verify_node(name: Any, rows: "list[AuditRow]", cps_text: Optional[str],
         result: dict[str, Any] = json.loads(
             _call(core_ffi.chain_verify, "cannot verify", text, cps_text, partial))
         return result
-    # Stable, so rows sharing a seq keep their order, as a batch verify sorts.
+    # By seq only: core sorts each page by (seq, id), and a page never splits a seq.
     ordered = sorted(rows, key=lambda r: r.monotonic_seq if isinstance(r.monotonic_seq, int) else 0)
     with _call(core_ffi.ChainVerifier, "cannot verify", name, cps_text, partial) as v:
         page: list[AuditRow] = []
