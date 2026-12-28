@@ -331,7 +331,9 @@ class Engine:
         self._lost_lines_unreported = 0
         self._lost_line_reported_at: Optional[float] = None
 
-        self._unchained_store_logged: bool = False
+        # The audit store and its generation change together, under
+        # _store_lock.
+        self._store_lock = threading.Lock()
         self._audit_chain_unavailable: bool = False
         self._queue: Optional[_Queue] = None
         # Every queue whose pump has not been handed "closed": the installed
@@ -553,18 +555,18 @@ class Engine:
         self._service_id = cfg.service_id
         self._node_id    = cfg.node_id
         self._tenant_id  = cfg.tenant_id
-        prev_store, self._audit_store = self._audit_store, cfg.audit_store
         self._api_store   = cfg.api_store
         self._syslog_store = cfg.syslog_store
-        # A gap in the previous store's history says nothing about another
-        # store, so only re-init on a different store clears the flag.
-        if _store_key(cfg.audit_store) != _store_key(prev_store):
-            self._store_gen += 1
-            self._audit_write_swallowed = False
-        # The unchained-store flags describe the old store. A store without
-        # allocate_and_insert_originated can't be verified, so /audit/doctor
-        # says so from init, before the first emit logs it.
-        self._unchained_store_logged = False
+        with self._store_lock:
+            prev_store, self._audit_store = self._audit_store, cfg.audit_store
+            # A gap in the previous store's history says nothing about another
+            # store, so only re-init on a different store clears the flag.
+            if _store_key(cfg.audit_store) != _store_key(prev_store):
+                self._store_gen += 1
+                self._audit_write_swallowed = False
+            gen = self._store_gen
+        # A store without allocate_and_insert_originated can't be verified,
+        # so /audit/doctor says so.
         self._audit_chain_unavailable = cfg.audit_store is not None and not callable(
             getattr(cfg.audit_store, "allocate_and_insert_originated", None)
         )
@@ -587,6 +589,14 @@ class Engine:
         self._failure_strategy = cfg.audit_store_failure_strategy
         self._search_enabled = cfg.search_enabled
         self._closed = False
+        if self._audit_chain_unavailable:
+            # Rows go in unsealed: no seq, no hash, and none of them is
+            # covered by the chain. Said once per init (spec 8.1, 8.2).
+            self._drainer_sys_log("error", "audit_chain_unavailable", {
+                "store": type(cfg.audit_store).__name__,
+                "reason": "store has no allocate_and_insert_originated "
+                          "(spec 2.1); rows are written unsealed",
+            })
 
         # Swap in the new queue, which retires the old one: emits keep being
         # queued while it drains, and its rows and events keep its own config.
@@ -594,7 +604,7 @@ class Engine:
         replaced = cfg.audit_store_failure_strategy == "queue" and cfg.audit_store is not None
         if replaced:
             old = self._open_queue(
-                store=cfg.audit_store,
+                store=cfg.audit_store, gen=gen,
                 capacity=cfg.queue_capacity,
                 retry_initial_ms=cfg.queue_retry_initial_ms,
                 retry_max_ms=cfg.queue_retry_max_ms,
@@ -772,7 +782,8 @@ class Engine:
                 # The queue retries the insert; the store seals the row when
                 # it lands (spec §2.1, §8). A durable emit must not return
                 # before the row is persisted, so it takes the synchronous path.
-                store, gen = self._audit_store, self._store_gen
+                with self._store_lock:
+                    store, gen = self._audit_store, self._store_gen
                 with self._queue_lock:
                     q = self._queue
                 if _durable:
@@ -784,8 +795,10 @@ class Engine:
                 else:
                     row = self._submit(q, row)
             else:
+                with self._store_lock:
+                    store = self._audit_store
                 try:
-                    row = self._allocate_and_store(row, self._audit_store, self._stdout)
+                    row = self._allocate_and_store(row, store, self._stdout)
                 except Exception as e:  # noqa: BLE001
                     raise AuditStoreError(f"{type(e).__name__}: {e}") from e
         return row
@@ -1067,7 +1080,9 @@ class Engine:
         self._service_id    = ""
         self._node_id       = ""
         self._tenant_id     = None
-        self._audit_store   = None
+        with self._store_lock:
+            self._audit_store = None
+        self._audit_chain_unavailable = False
         self._api_store     = None
         self._syslog_store  = None
         self._stdout        = None
@@ -1158,20 +1173,11 @@ class Engine:
         """Insert through the store's allocating method, handing it a seal
         callable bound to ``row``, and write the sealed row to stdout.
         Stores without allocate_and_insert_originated get a plain insert,
-        unsealed."""
+        unsealed, which init has logged."""
         allocate = getattr(store, "allocate_and_insert_originated", None)
         if not callable(allocate):
-            # This store does not allocate (spec §2.1), so rows go in
-            # unsealed: no seq, no hash, and none of them is covered by the
-            # chain. Say it once, loudly, and set the degrade flag.
-            if not self._unchained_store_logged:
-                self._unchained_store_logged = True
-                self._audit_chain_unavailable = True
-                self._drainer_sys_log("error", "audit_chain_unavailable", {
-                    "store": type(store).__name__,
-                    "reason": "store has no allocate_and_insert_originated "
-                              "(spec 2.1); rows are written unsealed",
-                })
+            # This store does not allocate (spec §2.1), so the row goes in
+            # unsealed; init has said so.
             store.insert(row)
             return row
         # A copy taken before the store sees the row, so a store that changes
@@ -1251,6 +1257,7 @@ class Engine:
         retry_max_ms: int,
         retry_jitter: bool,
         max_attempts: int,
+        gen: int,
     ) -> Optional[_Queue]:
         """Open a queue over ``store`` that replaces the installed one, and
         return that one for the caller to wait on."""
@@ -1267,7 +1274,7 @@ class Engine:
             old = self._queue
             qid = _ffi.queue_open_pull(config, old.id if old is not None else 0)
             q = _Queue(qid, store, self._stdout, self._service_id, self._redactor,
-                       self._store_gen, install)
+                       gen, install)
             q.pump = threading.Thread(target=self._pump, args=(q,), name="fasten-queue",
                                       daemon=True)
             try:
@@ -1476,12 +1483,13 @@ class Engine:
         open a fresh one."""
         # Another thread may have held these at the fork.
         self._queue_lock = threading.Lock()
+        self._store_lock = threading.Lock()
         self._fork_locks = {}
         self._queues = []       # their threads are the parent's
         old, self._queue = self._queue, None
         if old is not None:
             try:
-                self._open_queue(**old.install)
+                self._open_queue(**old.install, gen=old.gen)
             except Exception as e:  # noqa: BLE001  # emits then store inline (no queue)
                 self._stdlib_logger.error("audit queue reopen after fork failed: %s",
                                           describe_error(e, self._redactor))

@@ -596,9 +596,8 @@ func rowToMap(r Row) map[string]any {
 }
 
 // SeqSeeder is an optional AuditRepository extension returning the highest
-// stored monotonic_seq for (serviceID, sourceNodeID). Init still calls it,
-// but the store allocates seq on insert (spec §2.1), so the result is not
-// used.
+// stored monotonic_seq for (serviceID, sourceNodeID). The SDK does not call
+// it: the store allocates seq on insert (spec §2.1).
 type SeqSeeder interface {
 	MaxMonotonicSeq(ctx context.Context, serviceID, sourceNodeID string) (int64, error)
 }

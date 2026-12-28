@@ -105,12 +105,12 @@ func errKind(err error) string {
 	return fmt.Sprintf("%T", err)
 }
 
-func openQueue(e *Engine, store AuditRepository, config map[string]any, old *auditQueue) (*auditQueue, error) {
+func openQueue(e *Engine, store AuditRepository, gen int64, config map[string]any, old *auditQueue) (*auditQueue, error) {
 	q := &auditQueue{
 		engine: e,
 		store:  store,
 		out:    e.out(),
-		gen:    e.storeGen.Load(),
+		gen:    gen,
 		done:   make(chan struct{}),
 		sealed: make(chan struct{}),
 	}

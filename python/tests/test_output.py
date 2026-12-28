@@ -89,17 +89,45 @@ def test_an_output_that_raises_costs_only_the_line(mem_store, capsys, caplog):
     assert captured.err.count("fasten: output write failed (OSError)") == 1
 
 
+class Unsealing:
+    """An audit store without allocate_and_insert_originated."""
+
+    def __init__(self) -> None:
+        self.rows: list = []
+
+    def insert(self, row) -> None:
+        self.rows.append(row)
+
+    def ping(self) -> None:
+        pass
+
+
+def _chain_unavailable_stores(err: str) -> list[str]:
+    out = []
+    for line in err.splitlines():
+        try:
+            o = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(o, dict) and o.get("event") == "audit_chain_unavailable":
+            out.append(o["store"])
+    return out
+
+
+def test_chain_unavailable_is_logged_at_each_init(capsys, mem_store):
+    """At each init onto a store that does not seal (spec 8.1, 8.2), with
+    or without a row written, and never for a store that seals or a row."""
+    a, b = Unsealing(), Unsealing()
+    for store, emits, want in ((a, 0, ["Unsealing"]), (b, 0, ["Unsealing"]),
+                               (b, 2, ["Unsealing"]), (mem_store, 2, [])):
+        fasten.init(service_id="svc", node_id="n", audit_store=store,
+                    audit_store_failure_strategy="raise")
+        for i in range(emits):
+            fasten.emit(code="USER_CREATED", target=f"u-{i}")
+        assert _chain_unavailable_stores(capsys.readouterr().err) == want
+
+
 def test_self_reports_do_not_reach_the_output(capsys):
-    class Unsealing:
-        def __init__(self) -> None:
-            self.rows: list = []
-
-        def insert(self, row) -> None:
-            self.rows.append(row)
-
-        def ping(self) -> None:
-            pass
-
     lines: list[str] = []
     store = Unsealing()
     fasten.init(service_id="svc", node_id="n", audit_store=store,

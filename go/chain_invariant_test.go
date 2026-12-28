@@ -12,9 +12,9 @@ import (
 // per-node counter (see README and python/fasten/attrs.py). Replication must
 // preserve each origin's sub-chain. These tests check that:
 //
-//   - MaxMonotonicSeq is scoped to the engine's own identity, so a restart
-//     after ingesting a foreign origin's rows does not seed seq from that
-//     foreign sub-chain.
+//   - the store allocates seq from the engine's own node, so a restart after
+//     ingesting a foreign origin's rows does not continue that foreign
+//     sub-chain. MaxMonotonicSeq is scoped the same way.
 //   - ListUnshippedOriginated returns only rows this node originated.
 //   - a row sealed by Emit is accepted by VerifyChain (the seal and the
 //     verifier agree on one canonical hash form).
@@ -87,7 +87,7 @@ func TestChain_GoEmitSealedRowVerifies(t *testing.T) {
 	}
 }
 
-func TestChain_RestartSeedsSeqScopedToOwnIdentity(t *testing.T) {
+func TestChain_RestartAllocatesSeqFromOwnNode(t *testing.T) {
 	store := memSQLiteStore(t, "audit_fix1")
 	ctx := context.Background()
 	const hubSvc, hubNode = "hub-svc", "hub-node"
@@ -125,7 +125,7 @@ func TestChain_RestartSeedsSeqScopedToOwnIdentity(t *testing.T) {
 		t.Fatalf("hub-scoped MaxMonotonicSeq = %d, want 1", mx)
 	}
 
-	// Session 2: restart. A fresh Engine re-seeds seq from the store.
+	// Session 2: restart. A fresh Engine keeps no seq; the store allocates it.
 	hub2 := &Engine{}
 	if err := hub2.Init(Config{
 		ServiceID: hubSvc, NodeID: hubNode,
@@ -138,15 +138,15 @@ func TestChain_RestartSeedsSeqScopedToOwnIdentity(t *testing.T) {
 		t.Fatalf("hub2.Emit: %v", err)
 	}
 
-	// The hub's next row is seq=2, not 101: seq seeds from the hub's own
-	// sub-chain max (1), not the global max (100, from node A's rows).
+	// The hub's next row is seq=2, not 101: the store allocates from the
+	// hub's own sub-chain (max 1), not the global max (100, from node A's
+	// rows), and links it to the hub's last sealed row.
 	if r2.MonotonicSeq != 2 {
-		t.Fatalf("hub seq after restart = %d, want 2 (unscoped seed leaked node A's sub-chain)", r2.MonotonicSeq)
+		t.Fatalf("hub seq after restart = %d, want 2 (allocated from node A's sub-chain)", r2.MonotonicSeq)
 	}
-	_ = r1 // r1 is the session-1 row; its hash continuity across restart is a
-	// separate concern: the Go engine does not yet reseed prevHash from the
-	// store on Init (no HashSeeder), so r2.PrevHash is "genesis" after restart.
-	// That gap is out of scope for Fix 1, which is purely about seq scoping.
+	if r2.PrevHash != r1.Hash {
+		t.Fatalf("hub prev_hash after restart = %q, want the first row's hash %q", r2.PrevHash, r1.Hash)
+	}
 
 	// Each stored hub row self-verifies (its recomputed hash matches the seal).
 	hubRows, err := store.Query(ctx, Filter{SourceNodeID: hubNode, Limit: 1000})

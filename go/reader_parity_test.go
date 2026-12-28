@@ -96,6 +96,9 @@ func TestAuditDoctor_HasParityBlocks(t *testing.T) {
 	if chain["verified"] != true {
 		t.Errorf("chain block not verified: %v", chain)
 	}
+	if chain["chain_unavailable"] != false {
+		t.Errorf("a sealing store must report chain_unavailable false: %v", chain)
+	}
 	if chain["breaks"] != float64(0) {
 		t.Errorf("verified chain must report breaks:0 not %v", chain["breaks"])
 	}
@@ -138,8 +141,9 @@ func TestAuditDoctor_NoStoreReportsBreaksNull(t *testing.T) {
 	}
 }
 
-// Rows with no sealed row among them are not covered by the chain, so the
-// doctor reports them as a break rather than as verified.
+// A store that does not seal has rows the chain does not cover, so the
+// doctor reports them as not verified and the chain as unavailable, with no
+// break count, as Python, JS and Rust do.
 func TestAuditDoctor_UnsealedRowsAreNotVerified(t *testing.T) {
 	resetGlobals(t)
 	registerTestCodes(t)
@@ -151,8 +155,8 @@ func TestAuditDoctor_UnsealedRowsAreNotVerified(t *testing.T) {
 	}
 	body, _ := getJSON(t, NewReader(WithoutAuth()), "/audit/doctor")
 	got, _ := body["chain"].(map[string]any)
-	if got["verified"] != false || got["breaks"] != float64(1) {
-		t.Fatalf("want verified false with one break, got %v", got)
+	if got["verified"] != false || got["breaks"] != nil || got["chain_unavailable"] != true {
+		t.Fatalf("want verified false, no breaks and chain_unavailable, got %v", got)
 	}
 	if reason, _ := got["reason"].(string); !strings.Contains(reason, "no sealed row") {
 		t.Fatalf("want the no sealed row reason, got %v", got)

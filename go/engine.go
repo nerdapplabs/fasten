@@ -32,7 +32,6 @@ type Engine struct {
 	xport       atomic.Pointer[Transport]
 	apiStore    StreamRepository // nil = in memory only; written under storeMu
 	syslogStore StreamRepository // nil = in memory only; written under storeMu
-	seq         int64            // accessed via atomic ops
 
 	// persistedStreams holds the streams that have a store ("audit", "api",
 	// "sys"); the reader reports completeness from it. Nil (before Init)
@@ -50,14 +49,6 @@ type Engine struct {
 	// envStores holds the stores Init opened from FASTEN_*_DSN, by
 	// variable, so a re-init with the same DSN keeps them.
 	envStores map[string]*envStore
-
-	unchainedStoreLogged  atomic.Bool
-	auditChainUnavailable atomic.Bool
-
-	// prevHash is reset by Init and ResetForTests but never used: the store
-	// allocates seq and prev_hash (spec §2.1).
-	hashMu   sync.Mutex
-	prevHash string
 
 	drainerMu sync.Mutex
 	drainer   *auditQueue
@@ -221,21 +212,12 @@ func (e *Engine) Init(cfg Config) error {
 		e.storeGen.Add(1)
 		e.auditWriteSwallowed.Store(false)
 	}
+	attached, attachedGen := e.auditStore, e.storeGen.Load()
 	e.storeMu.Unlock()
 	if testHookStoreSwitched != nil {
 		testHookStoreSwitched()
 	}
 
-	// e.seq is no longer read; the store allocates seq (spec §2.1).
-	if seeder, ok := cfg.AuditStore.(SeqSeeder); ok {
-		if max, err := seeder.MaxMonotonicSeq(context.Background(), serviceID, nodeID); err == nil {
-			atomic.StoreInt64(&e.seq, max)
-		}
-	}
-
-	e.hashMu.Lock()
-	e.prevHash = "genesis"
-	e.hashMu.Unlock()
 	x := NewTransport(2000)
 	// Sys and api rows are redacted before they are stored; see
 	// Transport.redactRow.
@@ -257,13 +239,22 @@ func (e *Engine) Init(cfg Config) error {
 
 	e.redact.Store(redact)
 
+	// A store that does not seal writes rows the chain does not cover; said
+	// once per init (spec §8.2).
+	if _, sealing := cfg.AuditStore.(allocator); cfg.AuditStore != nil && !sealing {
+		e.drainerSysLog("error", "audit_chain_unavailable", map[string]any{
+			"store":  fmt.Sprintf("%T", cfg.AuditStore),
+			"reason": "store has no AllocateAndInsertOriginated (spec 2.1); rows written unsealed",
+		})
+	}
+
 	// A new queue replaces the old one in fasten-core, which flushes and
 	// closes it on a thread of its own while the new one takes rows; with
 	// no new queue the old one is retired here.
 	old := e.activeDrainer()
 	var nextQueue *auditQueue
-	if strategy == "queue" && e.auditStore != nil {
-		nextQueue = e.newDrainer(e.auditStore, queueConfig(cfg), old)
+	if strategy == "queue" && attached != nil {
+		nextQueue = e.newDrainer(attached, attachedGen, queueConfig(cfg), old)
 	}
 	e.swapDrainer(nextQueue, nextQueue == nil)
 	e.closed.Store(false)
@@ -1124,12 +1115,8 @@ func (e *Engine) ResetForTests() {
 	e.persistedStreams = nil
 	e.storeMu.Unlock()
 	e.swapTransport(nil)
-	atomic.StoreInt64(&e.seq, 0)
 	e.closed.Store(false)
 	e.auditWriteSwallowed.Store(false)
-	e.hashMu.Lock()
-	e.prevHash = ""
-	e.hashMu.Unlock()
 	e.redact.Store(nil)
 }
 
@@ -1146,10 +1133,10 @@ func isTruthy(s string) bool {
 }
 
 // newDrainer opens a queue for store, replacing old if set, with the
-// engine's current transport, service id and store generation. Nil if it
-// could not open.
-func (e *Engine) newDrainer(store AuditRepository, config map[string]any, old *auditQueue) *auditQueue {
-	q, err := openQueue(e, store, config, old)
+// engine's current transport and service id, and the store generation Init
+// attached store with. Nil if it could not open.
+func (e *Engine) newDrainer(store AuditRepository, gen int64, config map[string]any, old *auditQueue) *auditQueue {
+	q, err := openQueue(e, store, gen, config, old)
 	if err != nil {
 		e.drainerSysLog("error", "audit_drainer_install_failed",
 			map[string]any{"error_type": fmt.Sprintf("%T", err)})
@@ -1234,31 +1221,22 @@ func (e *Engine) allocateAndStore(ctx context.Context, store AuditRepository, ou
 	return sealed, err
 }
 
+// allocator is an audit store that seals the rows it stores (spec §2.1).
+type allocator interface {
+	AllocateAndInsertOriginated(context.Context, Row, Sealer) (Row, error)
+}
+
 // storeUnwritten stores row as allocateAndStore does, and returns the
 // writes of its lines instead of making them. A queue settles the row's
 // insert before writing: an Output that emits must not wait on the slot
 // its own row still holds.
 //
-// Falls back to the plain Insert for adopter stores without the interface,
-// and says so once: their rows are unsealed, so none of them is covered by
-// the chain.
+// Falls back to the plain Insert for adopter stores without the interface:
+// their rows are unsealed, which Init has logged.
 func (e *Engine) storeUnwritten(ctx context.Context, store AuditRepository, out sysOut, row Row) (Row, func(), error) {
-	type allocator interface {
-		AllocateAndInsertOriginated(context.Context, Row, Sealer) (Row, error)
-	}
 	a, ok := store.(allocator)
 	if !ok {
-		write := func() {}
-		if e.unchainedStoreLogged.CompareAndSwap(false, true) {
-			e.auditChainUnavailable.Store(true)
-			write = func() {
-				e.sysLogTo(out, "error", "audit_chain_unavailable", map[string]any{
-					"store":  fmt.Sprintf("%T", store),
-					"reason": "store has no AllocateAndInsertOriginated (spec 2.1); rows written unsealed",
-				})
-			}
-		}
-		return row, write, store.Insert(ctx, row)
+		return row, func() {}, store.Insert(ctx, row)
 	}
 	// A copy taken before the store sees the row, so a store that changes
 	// it, its Detail included, cannot have the change sealed.
@@ -1286,9 +1264,7 @@ func checkAllocator(store AuditRepository) error {
 	if !m.IsValid() {
 		return nil
 	}
-	if _, ok := store.(interface {
-		AllocateAndInsertOriginated(context.Context, Row, Sealer) (Row, error)
-	}); ok {
+	if _, ok := store.(allocator); ok {
 		return nil
 	}
 	return fmt.Errorf("fasten.Init: audit store %T has AllocateAndInsertOriginated as %s, "+
