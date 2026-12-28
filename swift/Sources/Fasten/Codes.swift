@@ -13,9 +13,9 @@ public enum Severity: String, Codable, Sendable {
 }
 
 public enum RetentionClass: String, Codable, Sendable {
-    case short_ = "short"  // Default 30 days
-    case medium  // Default 180 days
-    case long_ = "long"  // Default 1095 days (3 years)
+    case short_ = "short"  // Redacted past the PII retention, never deleted; forced for pii_in_detail
+    case medium  // Kept until a caller purges them; no deletion age
+    case long_ = "long"  // Kept until a caller purges them; no deletion age
 }
 
 public enum ActorKind: String, Codable, Sendable {
