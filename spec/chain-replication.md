@@ -339,8 +339,10 @@ rows.
    Sort each node's rows by `monotonic_seq`, then by `id`. Two sealed rows at
    one `monotonic_seq` (two allocators, §2.1) break the chain at that seq,
    with the reason `duplicate monotonic_seq <seq> on node '<source_node_id>':
-   rows <id> and <id>`. This is checked before steps 2 and 3 for any row at
-   that seq, so the reason does not depend on the rows' order.
+   rows <id> and <id>. Two engines allocated independently (spec §2.1).`,
+   naming the two lowest sealed ids at that seq, in id order. This is checked
+   before steps 2 and 3 for any row at that seq, so the reason does not
+   depend on the rows' order.
 2. For each hash-bearing row, recompute the §1 hash for its `canonical_form_id`
    and compare it with the stored `hash`. A row with an empty `hash` at or above
    its node's first sealed seq is a break (§2). A node with rows but no sealed
