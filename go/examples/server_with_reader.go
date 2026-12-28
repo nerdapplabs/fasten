@@ -5,7 +5,8 @@
 // Run:
 //
 //	cd go/examples
-//	FASTEN_SERVICE_ID=demo FASTEN_NODE_ID=host-01 FASTEN_READER_TOKEN=s3cret \
+//	CGO_ENABLED=1 LD_LIBRARY_PATH=$PWD/../../fasten-core/target/release \
+//	  FASTEN_SERVICE_ID=demo FASTEN_NODE_ID=host-01 FASTEN_READER_TOKEN=s3cret \
 //	  go run server_with_reader.go
 //
 //	curl -i http://localhost:8080/api/v1/logs/audit                          # 401

@@ -13,8 +13,9 @@
 // Run:
 //
 //	cd go/examples/reader
-//	FASTEN_SERVICE_ID=demo FASTEN_NODE_ID=host-01 \
-//	FASTEN_READER_TOKEN=s3cret \
+//	CGO_ENABLED=1 LD_LIBRARY_PATH=$PWD/../../../fasten-core/target/release \
+//	  FASTEN_SERVICE_ID=demo FASTEN_NODE_ID=host-01 \
+//	  FASTEN_READER_TOKEN=s3cret \
 //	  go run server.go
 //
 //	# unauthenticated: 401

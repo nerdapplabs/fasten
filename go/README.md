@@ -109,6 +109,7 @@ request: see [`examples/server.go`](examples/server.go).
 
 ```bash
 cd go/examples
+CGO_ENABLED=1 LD_LIBRARY_PATH=$PWD/../../fasten-core/target/release \
 FASTEN_SERVICE_ID=demo FASTEN_NODE_ID=host-01 go run server.go
 # in another shell
 curl -X POST http://localhost:8080/users -d '{"email":"alice@example.com"}'
