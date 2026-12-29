@@ -103,7 +103,12 @@ class FastenTest {
             "abc123def456",
             Map.of(),
             false,                  // piiInDetail
-            Optional.empty()        // shippedAt
+            Optional.empty(),       // shippedAt
+            "1",                    // wireVersion
+            "", "",                 // prevHash, hash
+            Optional.empty(),       // canonicalFormId
+            Optional.empty(),       // detailSalt
+            Optional.empty()        // detailCommitment
         );
         assertTrue(r.originId().equals(r.id()));
         assertTrue(r.tenantId().isEmpty());

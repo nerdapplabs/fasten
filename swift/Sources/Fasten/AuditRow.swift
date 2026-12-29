@@ -1,36 +1,81 @@
 import Foundation
 
 /// Audit row as written to stdout and the store (spec/row-schema.json, wire_version "1").
+///
+/// The fields are generated from the spec. `canonicalFormID`, `detailSalt`
+/// and `detailCommitment` are nil, and left off the line, until a store seals
+/// the row. `piiInDetail` is nil on a row fasten did not build or read.
 public struct AuditRow: Codable, Sendable {
-    public let wireVersion:    String
-    public let id:             String
-    public let originID:       String
-    public let monotonicSeq:   Int
-    public let timestamp:      String      // ISO-8601 UTC
-    public let code:           String
-    public let action:         String
-    public let severity:       String
-    public let serviceID:      String
-    public let sourceNodeID:   String
-    public let tenantID:       String?
-    public let actor:          String
-    public let actorKind:      String
-    public let target:         String
-    public let category:       String
-    public let domain:         String
-    public let method:         String
-    public let requestID:      String
-    public let detail:         [String: AnyCodable]
-    public let shippedAt:      String?
-    public let prevHash:       String
-    public let hash:           String
-    // Set on a row a store sealed (form "2"); nil, and left off the line, before.
-    public internal(set) var canonicalFormID:  String? = nil
-    public internal(set) var detailSalt:       String? = nil
+    // ── FASTEN GENERATED: AuditRow ─ source: spec/row-schema.json ─ run: python spec/codegen.py ──
+    /// Schema version; readers MUST tolerate higher values on best-effort.
+    public let wireVersion: String
+    /// `evt-<20 hex chars>`
+    public let id: String
+    /// Dedup key for replication; equals id on first emission.
+    public let originID: String
+    /// Per-node counter, allocated by the audit store; orders rows whose
+    /// timestamps tie. 0 on a row no store has allocated.
+    public let monotonicSeq: Int
+    /// UTC ISO-8601 with a Z suffix and microsecond precision, e.g.
+    /// 2026-06-15T10:30:45.123456Z.
+    public let timestamp: String
+    /// SCREAMING_SNAKE registered code.
+    public let code: String
+    /// Denormalised from code.Meta.
+    public let action: String
+    /// Ascending severity level.
+    public let severity: String
+    /// The service that emitted the row.
+    public let serviceID: String
+    /// The node that emitted the row; each node keeps a chain of its own.
+    public let sourceNodeID: String
+    /// The tenant the row belongs to; null when unset.
+    public let tenantID: String?
+    /// Who acted: a user, service or agent id.
+    public let actor: String
+    /// WHO anchor — who initiated the action.
+    public let actorKind: String
+    /// WHOM anchor: what the action was done to.
+    public let target: String
+    /// Denormalised from code.Meta.
+    public let category: String
+    /// Adopter-defined domain, e.g. node, user, billing.
+    public let domain: String
+    /// HOW anchor — how the event was triggered.
+    public let method: String
+    /// Correlation id, never empty. Most SDKs mint 12 hex characters. An HTTP
+    /// shim keeps a caller's X-Request-ID when it is 1 to 128 characters of
+    /// letters, digits, '.', '_' and '-'. Background work gets
+    /// `<kind>-<service_id>-<12 hex>`, and a caller can set any id in code, so
+    /// the schema sets no pattern.
+    public let requestID: String
+    /// Arbitrary key-value pairs; secret keys are redacted. On the wire, null
+    /// once retention has redacted the row (spec §7.1).
+    public let detail: [String: AnyCodable]
+    /// Set once the row has been relayed upstream; null or absent until then.
+    public let shippedAt: String?
+    /// On a sealed row, the hash of the node's last sealed row before it in the
+    /// source_node_id chain (spec §2.1), or the sentinel 'genesis' when there
+    /// is none.
+    public let prevHash: String
+    /// Hex SHA-256 of canonical JSON of this row with the 'hash' key excluded.
+    /// Empty string on unsealed rows (written before hash-chain support, or
+    /// allocated without sealing, spec §8.2).
+    public let hash: String
+    /// Which canonical form the hash was computed over (spec §1.4). Absent
+    /// means "1".
+    public internal(set) var canonicalFormID: String? = nil
+    /// Form "2": the salt of detail_commitment. Stored, not hashed; empty once
+    /// the row is redacted. null or absent on a row that is not sealed yet.
+    public internal(set) var detailSalt: String? = nil
+    /// Form "2": hex SHA-256 over detail_salt and the canonical JSON of detail.
+    /// The row hash covers this in place of detail, so detail can be redacted
+    /// without breaking the chain.
     public internal(set) var detailCommitment: String? = nil
-    /// The row's code is registered with `piiInDetail`, so retention
-    /// redacts its detail. Nil on a row fasten did not build or read.
+    /// True when the row's code is registered with pii_in_detail, so retention
+    /// redacts its detail.
     public internal(set) var piiInDetail: Bool? = nil
+    // ── END FASTEN GENERATED: AuditRow ──────────────────────────────────────────────────
     // The detail as built or stored, JSON text, null for a redacted row.
     // Lines and stores carry it as is: the commitment covers its number
     // tokens, and decoding to `detail` loses them (1e+16 comes back an Int).
@@ -39,23 +84,34 @@ public struct AuditRow: Codable, Sendable {
     var rowJSON: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case wireVersion   = "wire_version"
-        case id, originID  = "origin_id"
-        case monotonicSeq  = "monotonic_seq"
-        case timestamp, code, action, severity
-        case serviceID     = "service_id"
-        case sourceNodeID  = "source_node_id"
-        case tenantID      = "tenant_id"
-        case actor, actorKind = "actor_kind"
-        case target, category, domain, method
-        case requestID     = "request_id"
-        case detail, shippedAt = "shipped_at"
-        case prevHash      = "prev_hash"
+        // ── FASTEN GENERATED: CodingKeys ─ source: spec/row-schema.json ─ run: python spec/codegen.py ──
+        case wireVersion = "wire_version"
+        case id
+        case originID = "origin_id"
+        case monotonicSeq = "monotonic_seq"
+        case timestamp
+        case code
+        case action
+        case severity
+        case serviceID = "service_id"
+        case sourceNodeID = "source_node_id"
+        case tenantID = "tenant_id"
+        case actor
+        case actorKind = "actor_kind"
+        case target
+        case category
+        case domain
+        case method
+        case requestID = "request_id"
+        case detail
+        case shippedAt = "shipped_at"
+        case prevHash = "prev_hash"
         case hash
-        case canonicalFormID  = "canonical_form_id"
-        case detailSalt       = "detail_salt"
+        case canonicalFormID = "canonical_form_id"
+        case detailSalt = "detail_salt"
         case detailCommitment = "detail_commitment"
-        case piiInDetail      = "pii_in_detail"
+        case piiInDetail = "pii_in_detail"
+        // ── END FASTEN GENERATED: CodingKeys ──────────────────────────────────────────────────
     }
 }
 
@@ -78,10 +134,10 @@ extension AuditRow {
                  sourceNodeID: sourceNodeID, tenantID: tenantID, actor: actor,
                  actorKind: actorKind, target: target, category: category,
                  domain: domain, method: method, requestID: requestID,
-                 detail: detail, shippedAt: shippedAt, prevHash: prevHash, hash: hash,
-                 canonicalFormID: canonicalFormID, detailSalt: detailSalt,
-                 detailCommitment: detailCommitment, piiInDetail: piiInDetail,
-                 storedDetailJSON: storedDetailJSON)
+                 detail: detail, shippedAt: shippedAt,
+                 prevHash: prevHash, hash: hash, canonicalFormID: canonicalFormID,
+                 detailSalt: detailSalt, detailCommitment: detailCommitment,
+                 piiInDetail: piiInDetail, storedDetailJSON: storedDetailJSON)
     }
 
     /// A row as fasten-core writes it; unsealed chain fields may be null.

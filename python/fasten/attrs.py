@@ -28,68 +28,82 @@ class Anchor(str, Enum):
 class AuditRow:
     """An audit row, as written by emit() and returned by every
     AuditRepository. Construction fails without code, request_id,
-    service_id and source_node_id."""
+    service_id and source_node_id.
 
-    # ordering / identity
-    id: str            # "evt-" and 20 hex digits
-    origin_id: str     # origin service row id; dedup key when rows replicate upstream
-    monotonic_seq: int # per-node counter; resolves same-ms ties
+    The fields are generated from spec/row-schema.json. to_dict() leaves
+    out an empty canonical_form_id, since the wire reads an absent form as
+    "1"; see fasten.chain."""
 
-    # WHEN
-    timestamp: datetime  # UTC, microsecond precision
-
-    # WHAT
-    code: str      # SCREAMING_SNAKE
-    action: str    # denormalised from code.Meta
-    severity: str  # debug | info | warn | error | critical
-
-    # WHERE
+    # ── FASTEN GENERATED: AuditRow ─ source: spec/row-schema.json ─ run: python spec/codegen.py ──
+    # `evt-<20 hex chars>`
+    id: str
+    # Dedup key for replication; equals id on first emission.
+    origin_id: str
+    # Per-node counter, allocated by the audit store; orders rows whose
+    # timestamps tie. 0 on a row no store has allocated.
+    monotonic_seq: int
+    # UTC ISO-8601 with a Z suffix and microsecond precision, e.g.
+    # 2026-06-15T10:30:45.123456Z.
+    timestamp: datetime
+    # SCREAMING_SNAKE registered code.
+    code: str
+    # Denormalised from code.Meta.
+    action: str
+    # Ascending severity level.
+    severity: str
+    # The service that emitted the row.
     service_id: str
+    # The node that emitted the row; each node keeps a chain of its own.
     source_node_id: str
+    # The tenant the row belongs to; null when unset.
     tenant_id: Optional[str] = None
-
-    # WHO
+    # Who acted: a user, service or agent id.
     actor: str = "system"
-    actor_kind: str = "service"  # user | service | schedule | agent
-
-    # WHOM / OBJECT
+    # WHO anchor — who initiated the action.
+    actor_kind: str = "service"
+    # WHOM anchor: what the action was done to.
     target: str = ""
-    category: str = ""  # denormalised
-    domain: str = ""    # denormalised
-
-    # HOW
-    method: str = "sdk"   # http | mqtt | cli | scheduler | ui | agent_tool | sdk
-
-    # CORRELATION
+    # Denormalised from code.Meta.
+    category: str = ""
+    # Adopter-defined domain, e.g. node, user, billing.
+    domain: str = ""
+    # HOW anchor — how the event was triggered.
+    method: str = "sdk"
+    # Correlation id, never empty. Most SDKs mint 12 hex characters. An HTTP
+    # shim keeps a caller's X-Request-ID when it is 1 to 128 characters of
+    # letters, digits, '.', '_' and '-'. Background work gets
+    # `<kind>-<service_id>-<12 hex>`, and a caller can set any id in code, so
+    # the schema sets no pattern.
     request_id: str = ""
-
-    # None after redaction (spec 7.1).
+    # Arbitrary key-value pairs; secret keys are redacted. On the wire, null
+    # once retention has redacted the row (spec §7.1).
     detail: Optional[dict[str, Any]] = field(default_factory=dict)
-
-    # Readers should accept higher versions on a best-effort basis.
+    # Schema version; readers MUST tolerate higher values on best-effort.
     wire_version: str = "1"
-
-    # replication marker (edge only)
+    # Set once the row has been relayed upstream; null or absent until then.
     shipped_at: Optional[datetime] = None
-
-    # Hash form this row was sealed with. seal() stamps the current form
-    # ("2"); empty on an unsealed row, and then left out of to_dict(), since
-    # the wire reads an absent form as "1". See fasten.chain.
+    # Which canonical form the hash was computed over (spec §1.4). Absent means
+    # "1".
     canonical_form_id: str = ""
-
-    # prev_hash: hash of the previous row from the same source_node_id, or
-    # "genesis" for the first. hash: sha256 of this row in its canonical form.
-    # Both empty on an unsealed row.
+    # On a sealed row, the hash of the node's last sealed row before it in the
+    # source_node_id chain (spec §2.1), or the sentinel 'genesis' when there is
+    # none.
     prev_hash: str = ""
+    # Hex SHA-256 of canonical JSON of this row with the 'hash' key excluded.
+    # Empty string on unsealed rows (written before hash-chain support, or
+    # allocated without sealing, spec §8.2).
     hash: str = ""
-
-    # Form "2" hashes detail_commitment instead of detail (spec 1.4).
-    # detail_salt is cleared on redaction; both are None on form "1" rows.
+    # Form "2": the salt of detail_commitment. Stored, not hashed; empty once
+    # the row is redacted. null or absent on a row that is not sealed yet.
     detail_salt: Optional[str] = None
+    # Form "2": hex SHA-256 over detail_salt and the canonical JSON of detail.
+    # The row hash covers this in place of detail, so detail can be redacted
+    # without breaking the chain.
     detail_commitment: Optional[str] = None
-
-    # The code's pii_in_detail, so retention finds the row. Never hashed.
+    # True when the row's code is registered with pii_in_detail, so retention
+    # redacts its detail.
     pii_in_detail: bool = False
+    # ── END FASTEN GENERATED: AuditRow ──────────────────────────────────────────────────
 
     def __post_init__(self) -> None:
         if not self.code:
