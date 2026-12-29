@@ -225,6 +225,14 @@ void audit_filters_and_paging() {
         r = get(server, "/audit", {{c.first, c.second}});
         assert(r.status == 422 && has(r.body, "{\"error\":\"" + c.first + " must be"));
     }
+    for (const char* route : {"/sys", "/api"}) {
+        for (const char* bad : {"0", "-1", "1001", "x"}) {
+            r = get(server, route, {{"limit", bad}});
+            assert(r.status == 422 && has(r.body, "{\"error\":\"limit must be"));
+        }
+        assert(get(server, route, {{"limit", "50"}}).status == 200);
+        assert(get(server, route, {}).status == 200);
+    }
     assert(has(get(server, "/audit", {{"offset", "-1"}}).body, "offset must be non-negative"));
     assert(has(get(server, "/audit", {{"offset", "x"}}).body,
                "offset must be a non-negative integer"));

@@ -188,7 +188,7 @@ func (s *streamStore) WriteFailures() int64 { return s.writeFailures.Load() }
 // stream "store-degraded".
 func (s *streamStore) Degraded() bool { return s.writeFailures.Load() > 0 }
 
-// Query returns up to limit rows (none for limit <= 0) newest-first: each
+// Query returns up to limit rows (below 1 is an error) newest-first: each
 // key of eq must equal its value ("" is no filter), within [since, until].
 // A key that is not an indexed field of the store's stream, or is
 // timestamp, is an error.
@@ -256,7 +256,7 @@ func UpgradeTenantColumn(dsn, table string, stream Stream) (TenantUpgrade, error
 }
 
 // Search returns rows whose stored JSON holds q, ignoring case, within
-// [since, until], newest first, up to limit (none for limit <= 0). "%", "_"
+// [since, until], newest first, up to limit (below 1 is an error). "%", "_"
 // and "\" in q match literally.
 func (s *streamStore) Search(q, since, until string, limit int) ([]map[string]any, error) {
 	return s.c.search(q, since, until, limit)

@@ -86,6 +86,7 @@ class StdoutTransport:
         api_store: StreamStore | None = None,
         syslog_store: StreamStore | None = None,
         service_id: str = "",
+        tenant_id: str | None = None,
         boot_request_id: str | None = None,
         redactor: Redactor | None = None,
         output: Optional[Callable[[str], None]] = None,
@@ -98,6 +99,7 @@ class StdoutTransport:
         self._api_store = api_store
         self._syslog_store = syslog_store
         self._service_id = service_id
+        self._tenant_id = tenant_id or None
         # The engine passes its configured Redactor.
         self._redactor = redactor if redactor is not None else Redactor()
         # Rows without a request_id get the boot id until the first real
@@ -168,10 +170,18 @@ class StdoutTransport:
             # either and becomes the unredactable marker, id and all.
             pass
 
+    def _stamp_tenant(self, row: dict[str, Any]) -> dict[str, Any]:
+        """The configured tenant on the row, over one the row carries; with
+        none configured the row keeps its own (persistent-streams 2.1). Done
+        after redaction, so a row cut to its envelope keeps it too."""
+        if self._tenant_id is not None:
+            row["tenant_id"] = self._tenant_id
+        return row
+
     def write_syslog(self, row: dict[str, Any]) -> None:
         """Redact, buffer, store if configured, and write to stdout."""
         self._stamp_request_id(row)
-        row = self._redact(row, "sys")
+        row = self._stamp_tenant(self._redact(row, "sys"))
         self._syslog.push(row)
         self._persist(self._syslog_store, row, "syslog")
         _write_line(self._output, json.dumps({"shape": "sys", **row}, default=str))
@@ -179,7 +189,7 @@ class StdoutTransport:
     def push_syslog(self, row: dict[str, Any]) -> None:
         """Like write_syslog() but without the stdout line."""
         self._stamp_request_id(row)
-        row = self._redact(row, "sys")
+        row = self._stamp_tenant(self._redact(row, "sys"))
         self._syslog.push(row)
         self._persist(self._syslog_store, row, "syslog")
 
@@ -198,7 +208,7 @@ class StdoutTransport:
         instead.
         """
         self._stamp_request_id(row)
-        row = self._redact(row, "sys")
+        row = self._stamp_tenant(self._redact(row, "sys"))
         self._syslog.push(row)
         sys.stderr.write(json.dumps({"shape": "sys", **row}, default=str) + "\n")
         sys.stderr.flush()
@@ -254,7 +264,7 @@ class StdoutTransport:
     def write_api(self, row: dict[str, Any]) -> None:
         """Redact, buffer, store if configured, and write to stdout."""
         self._stamp_request_id(row)
-        row = self._redact(row, "api")
+        row = self._stamp_tenant(self._redact(row, "api"))
         self._api.push(row)
         self._persist(self._api_store, row, "api")
         _write_line(self._output, json.dumps({"shape": "api", **row}, default=str))
@@ -262,7 +272,7 @@ class StdoutTransport:
     def push_api(self, row: dict[str, Any]) -> None:
         """Like write_api() but without the stdout line."""
         self._stamp_request_id(row)
-        row = self._redact(row, "api")
+        row = self._stamp_tenant(self._redact(row, "api"))
         self._api.push(row)
         self._persist(self._api_store, row, "api")
 

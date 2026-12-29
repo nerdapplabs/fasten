@@ -489,9 +489,10 @@ fasten::log::api(serde_json::json!({ "method": "GET", "path": "/orders", "status
   SDK's close does. Until the next `init`, log lines and api rows go to
   stdout only; an audit row is stored inline only when the config holds the
   store itself, and otherwise goes to stdout unsealed.
-- A `limit` of 0 means no limit in every read: `StreamStore::query` and
-  `search`, `AuditQuery`, `AuditSearch` and `list_unshipped`. The reader
-  never passes 0; its routes use their own defaults and bounds.
+- A `limit` of 0 passed to `StreamStore::query` or `search` is refused with
+  an error (spec persistent-streams §4). In `AuditQuery`, `AuditSearch` and
+  `list_unshipped`, where 0 is the unset default, it still means no limit.
+  The reader never passes 0; its routes use their own defaults and bounds.
 
 ## HTTP reader
 

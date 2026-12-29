@@ -3,7 +3,7 @@
 import { errorType } from "./audit_queue.js";
 import { bigintReplacer, bigintReviver } from "./chain.js";
 import { mintSentinelId, ringMaxBytes } from "./core.js";
-import { countsByTenant } from "./store/core.js";
+import { countsByTenant, readLimit } from "./store/core.js";
 
 export const SENTINEL_KINDS = Object.freeze([
 	"boot",
@@ -142,7 +142,7 @@ export class Ring {
 	}
 
 	query({ limit = 100, ...filters } = {}) {
-		return this._matching(filters).slice(0, limit);
+		return this._matching(filters).slice(0, readLimit(limit));
 	}
 
 	countMatching(filters = {}) {

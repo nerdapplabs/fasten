@@ -84,6 +84,7 @@ impl<S: CoreStore + 'static, R: Runner> CoreStream<S, R> {
     }
 
     pub(crate) fn query(&self, filter: &StreamFilter, limit: u32) -> Result<Vec<StreamRow>, Error> {
+        crate::streams::read_limit(limit)?;
         self.call(|s| s.query(filter, limit))
     }
 
@@ -92,6 +93,7 @@ impl<S: CoreStore + 'static, R: Runner> CoreStream<S, R> {
     }
 
     pub(crate) fn search(&self, q: &str, since: &str, until: Option<&str>, limit: u32) -> Result<Vec<StreamRow>, Error> {
+        crate::streams::read_limit(limit)?;
         self.call(|s| s.search(q, since, until, limit))
     }
 

@@ -509,7 +509,19 @@ func queryJSON(f Filter, paging bool) string {
 	return string(b)
 }
 
+// readLimit refuses a read limit below 1 (spec persistent-streams §4).
+func readLimit(limit int) error {
+	if limit < 1 {
+		return fmt.Errorf("fasten: limit must be a whole number of 1 or more (got %d)", limit)
+	}
+	return nil
+}
+
 func (c *coreAudit) read(f Filter) ([]Row, error) {
+	// A zero Limit is the default, 100; a negative one is refused.
+	if f.Limit < 0 {
+		return nil, readLimit(f.Limit)
+	}
 	p, err := c.acquire()
 	if err != nil {
 		return nil, err
@@ -547,9 +559,12 @@ func (c *coreAudit) search(q, since, until, tenantID string, limit int) ([]Row, 
 		return nil, err
 	}
 	defer c.mu.RUnlock()
+	if err := readLimit(limit); err != nil {
+		return nil, err
+	}
 	// fasten-core's match stops at a NUL in q, which would match every
 	// row; a stored row is JSON, which escapes NUL, so none holds q.
-	if limit <= 0 || strings.IndexByte(q, 0) >= 0 {
+	if strings.IndexByte(q, 0) >= 0 {
 		return []Row{}, nil
 	}
 	s := map[string]any{"q": q, "since": since, "limit": limit}
@@ -819,7 +834,10 @@ func (c *coreStream) query(limit int, eq map[string]string, since, until string)
 	if err != nil {
 		return nil, err
 	}
-	if !match || limit <= 0 {
+	if err := readLimit(limit); err != nil {
+		return nil, err
+	}
+	if !match {
 		return []map[string]any{}, nil
 	}
 	var cs cstrings
@@ -859,8 +877,11 @@ func (c *coreStream) search(q, since, until string, limit int) ([]map[string]any
 		return nil, err
 	}
 	defer c.mu.RUnlock()
+	if err := readLimit(limit); err != nil {
+		return nil, err
+	}
 	// As in coreAudit.search: C would cut q at the NUL.
-	if limit <= 0 || strings.IndexByte(q, 0) >= 0 {
+	if strings.IndexByte(q, 0) >= 0 {
 		return []map[string]any{}, nil
 	}
 	if err := noNUL("the time bound", since, until); err != nil {

@@ -942,8 +942,11 @@ fn audit_completeness_follows_dead_lettered_rows_of_the_engines_store() {
 }
 
 // A limit of 0 means no limit, on every audit and stream read.
+// Spec persistent-streams §4: a stream read refuses a limit of 0, store and
+// ring alike. AuditQuery and AuditSearch keep 0 as their unset default, no
+// limit.
 #[test]
-fn a_limit_of_zero_means_no_limit() {
+fn a_limit_of_zero_is_refused_on_stream_reads() {
     for b in backends() {
         let env = setup(&b, None);
         let rid = uniq("r-zero");
@@ -958,15 +961,17 @@ fn a_limit_of_zero_means_no_limit() {
         assert_eq!(env.store.search(&s).unwrap().len(), 3, "{}", b.label());
         let f = StreamFilter { request_id: Some(rid.clone()), ..Default::default() };
         for stream in [&env.api, &env.sys] {
-            assert_eq!(stream.query(&f, 0).unwrap().len(), 3, "{}", b.label());
-            assert_eq!(stream.search(&rid, "2000-01-01T00:00:00.000000Z", None, 0).unwrap().len(), 3, "{}", b.label());
+            assert!(stream.query(&f, 0).is_err(), "{}", b.label());
+            assert!(stream.search(&rid, "2000-01-01T00:00:00.000000Z", None, 0).is_err(), "{}", b.label());
+            assert_eq!(stream.query(&f, 2).unwrap().len(), 2, "{}", b.label());
         }
     }
     let ring = crate::streams::Stream::new("api", None);
     for i in 0..3 {
         ring.push(serde_json::from_value(json!({ "n": i })).unwrap());
     }
-    assert_eq!(ring.query(&StreamFilter::default(), 0).unwrap().len(), 3);
+    let err = ring.query(&StreamFilter::default(), 0).unwrap_err();
+    assert!(err.to_string().contains("limit must be a whole number of 1 or more (got 0)"), "{err}");
     assert_eq!(ring.query(&StreamFilter::default(), 2).unwrap().len(), 2);
 }
 
@@ -985,7 +990,7 @@ fn search_ignores_case_beyond_ascii() {
         for text in ["ÜBER", "über"] {
             env.sys.insert(&serde_json::from_value(json!({ "request_id": rid, "note": text })).unwrap()).unwrap();
         }
-        assert_eq!(env.sys.search("Über", "", None, 0).unwrap().len(), 2, "{}", b.label());
+        assert_eq!(env.sys.search("Über", "", None, 10).unwrap().len(), 2, "{}", b.label());
     }
 }
 

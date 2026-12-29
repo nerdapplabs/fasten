@@ -27,7 +27,6 @@ The store and transport come from the default Engine at request time unless
 from __future__ import annotations
 
 import contextlib
-import dataclasses
 import ipaddress
 import json
 import os
@@ -510,7 +509,7 @@ def router(
         # len(rows) is no total: it is capped at limit.
         total = _audit_total(s, tenant, **filters)
         return {
-            "rows": [dataclasses.asdict(row) for row in rows],
+            "rows": [row.to_dict() for row in rows],
             "total": total,
             "limit": limit,
             "offset": offset,
@@ -539,7 +538,7 @@ def router(
         s = _store()
         t = _transport()
         audit = (
-            [dataclasses.asdict(row) for row in _scope_audit_rows(
+            [row.to_dict() for row in _scope_audit_rows(
                 s.query(limit=limit, request_id=request_id, tenant_id=tenant), tenant)]
             if s is not None else []
         )
@@ -693,7 +692,7 @@ def router(
                         "request_id": row.request_id,
                         "ts": canonical_ts(row.timestamp) if row.timestamp else None,
                         "summary": row.code,
-                        "row": dataclasses.asdict(row),
+                        "row": row.to_dict(),
                     })
 
         resp: dict[str, Any] = {

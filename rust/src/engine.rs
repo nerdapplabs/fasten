@@ -466,7 +466,12 @@ impl Engine {
             *self.audit_swallowed.lock_or_recover() = None;
         }
 
-        let streams = Arc::new(Streams::new(&cfg_stored.service_id, api_store.clone(), syslog_store.clone()));
+        let streams = Arc::new(Streams::new(
+            &cfg_stored.service_id,
+            cfg_stored.tenant_id.as_deref(),
+            api_store.clone(),
+            syslog_store.clone(),
+        ));
         let old_streams = self.streams().lock_or_recover().replace(streams);
         if let Some(old) = old_streams {
             old.close(std::time::Instant::now() + STREAM_RETIRE_TIMEOUT);
@@ -758,8 +763,9 @@ impl Engine {
         if let Some(s) = &streams {
             s.stamp(&mut row);
         }
-        let row = redact_map(row, cfg.as_ref(), "api");
+        let mut row = redact_map(row, cfg.as_ref(), "api");
         if let Some(s) = &streams {
+            s.stamp_tenant(&mut row);
             s.api.push(row.clone());
         }
         let mut line = row;
@@ -1025,6 +1031,7 @@ fn write_sys(
     }
     let mut row = redact_map(row, cfg, "sys");
     if let Some(s) = streams {
+        s.stamp_tenant(&mut row);
         s.sys.push(row.clone());
     }
     row.insert("shape".into(), "sys".into());

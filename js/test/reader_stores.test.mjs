@@ -264,7 +264,9 @@ function readerSuite(label, { skip: skipIt = false, backend }) {
             assert.ok(!err.some((l) => l.includes('reader_query_failed')), JSON.stringify(err));
         });
 
-        // Last: it adds another tenant's rows to the tables.
+        // Last: it adds another tenant's rows to the tables. Engine A's earlier
+        // sys and api rows carry its configured tenant, so they are the
+        // caller's too.
         test('a scoped caller sees exactly its own rows beside another tenant', async () => {
             const b = new Engine();
             await captureLines(async () => {
@@ -291,19 +293,21 @@ function readerSuite(label, { skip: skipIt = false, backend }) {
                     assert.equal(a.body.total, rows.length);
                     assert.deepEqual(a.body.rows.map((r) => r.id).sort(), rows.map((r) => r.id).sort());
                     const c = await get('/correlate?request_id=req-pg');
-                    assert.deepEqual(c.body.counts, { audit: rows.length, api: 1, sys: 1 });
-                    assert.deepEqual(c.body.totals, { audit: rows.length, api: 1, sys: 1 });
+                    assert.deepEqual(c.body.counts, { audit: rows.length, api: 2, sys: 2 });
+                    assert.deepEqual(c.body.totals, { audit: rows.length, api: 2, sys: 2 });
                     assert.deepEqual(c.body.truncated, { audit: false, api: false, sys: false });
-                    assert.equal(c.body.sys[0].event, 'a_sys_event');
-                    assert.equal(c.body.api[0].path, '/a');
+                    assert.deepEqual(c.body.sys.map((r) => r.event).sort(), ['a_sys_event', 'pg_sys_event']);
+                    assert.deepEqual(c.body.api.map((r) => r.path).sort(), ['/a', '/x']);
                     const t = await get('/topology');
                     assert.deepEqual(t.body.sources.map((x) => [x.source_node_id, x.tenant_id, x.rows]),
                         [['node-pg', 'tenant-a', rows.length]]);
                     const s = await get('/search?q=needle&since=2026-01-01T00:00:00Z&streams=sys,api,audit');
-                    assert.deepEqual(s.body.counts, { sys: 1, api: 1, audit: 0 });
+                    assert.deepEqual(s.body.counts, { sys: 2, api: 1, audit: 0 });
                     assert.ok(s.body.matches.every((m) => m.row.tenant_id === 'tenant-a'));
-                    assert.deepEqual((await get('/sys')).body.rows.map((r) => r.event), ['a_sys_event']);
-                    assert.deepEqual((await get('/api')).body.rows.map((r) => r.path), ['/a']);
+                    const sysEvents = (await get('/sys')).body.rows.map((r) => r.event);
+                    assert.ok(sysEvents.includes('a_sys_event') && sysEvents.includes('pg_sys_event'));
+                    assert.ok(!sysEvents.includes('b_sys_event'));
+                    assert.deepEqual((await get('/api')).body.rows.map((r) => r.path).sort(), ['/a', '/x']);
                     assert.equal((await get('/audit/doctor')).body.store.rows, rows.length);
                 });
                 await serve(reader({ auth: 'none', engine, tenantScope: () => 'tenant-b' }), async (get) => {

@@ -141,6 +141,18 @@ fn envelope_output_text() {
     assert!(out.starts_with(r#"{"path":"/x","_truncated":true,"#), "{out}");
 }
 
+/// A cut sys or api row keeps its tenant_id, so it still matches its
+/// tenant's scope.
+#[test]
+fn envelope_keeps_the_tenant() {
+    let _env = env_lock();
+    let row = format!(r#"{{"blob":"{}","event":"e","tenant_id":"t-1"}}"#, "x".repeat(200));
+    for envelope in ["sys", "api"] {
+        let (_, out, _) = redact_marked(&row, &format!(r#"{{"max_bytes":100,"envelope":"{envelope}"}}"#));
+        assert!(out.contains(r#""tenant_id":"t-1","_truncated":true"#), "{envelope}: {out}");
+    }
+}
+
 /// A row with none of the envelope fields, under the cap, or not an
 /// object is what it is without the option.
 #[test]
@@ -230,7 +242,7 @@ fn config_from_the_process_environment() {
     let (_, options) = config(Some(r#"{"replacement":"[x]","check_numbers":false,"envelope":"sys"}"#));
     assert_eq!(
         options,
-        r#"{"extra_keys":["acct","pin"],"replacement":"[x]","extra_value_patterns":[],"check_numbers":false,"max_bytes":"env","unredactable_marker":true,"envelope":["timestamp","level","event","service_id","node_id","request_id","logger"]}"#
+        r#"{"extra_keys":["acct","pin"],"replacement":"[x]","extra_value_patterns":[],"check_numbers":false,"max_bytes":"env","unredactable_marker":true,"envelope":["timestamp","level","event","service_id","node_id","request_id","logger","tenant_id"]}"#
     );
 }
 
