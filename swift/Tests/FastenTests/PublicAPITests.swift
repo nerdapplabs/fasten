@@ -96,7 +96,7 @@ final class PublicAPITests: FastenTestCase {
     // The enum values generated from spec/row-schema.json reach the line as
     // the spec spells them, and fasten-core accepts the row.
     func testGeneratedEnumValuesReachTheRow() throws {
-        Fasten.register("agent", codes: [
+        try Fasten.register("agent", codes: [
             "AGENT_TOOL_CALLED": Meta(id: "AGENT_TOOL_CALLED", domain: "agent", category: "tool",
                                       action: "call", severity: .critical, description: "Test",
                                       emitter: "test"),
