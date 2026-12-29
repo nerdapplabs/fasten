@@ -56,7 +56,7 @@ final class PublicAPITests: FastenTestCase {
     // spec/drainer-conformance.md 3: a custom store's refusal is dead-lettered
     // on the first attempt, not retried up to max attempts.
     func testCustomStoreThrowingRowRejectedErrorIsDeadLetteredAtOnce() throws {
-        Fasten.register("user", codes: [
+        try Fasten.register("user", codes: [
             "USER_CREATED": Meta(id: "USER_CREATED", domain: "user", category: "account",
                                  action: "create", description: "Test", emitter: "test"),
         ])
@@ -76,7 +76,7 @@ final class PublicAPITests: FastenTestCase {
     }
 
     func testACustomStoreSealsThroughTheSealer() throws {
-        Fasten.register("user", codes: [
+        try Fasten.register("user", codes: [
             "USER_CREATED": Meta(id: "USER_CREATED", domain: "user", category: "account",
                                  action: "create", description: "Test", emitter: "test"),
         ])

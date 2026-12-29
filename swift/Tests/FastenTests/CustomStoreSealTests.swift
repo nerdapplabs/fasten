@@ -54,7 +54,7 @@ final class CustomStoreSealTests: FastenTestCase {
     }
 
     private func configure(_ store: SealingStore, _ strategy: FailureStrategy) throws -> Lines {
-        Fasten.register("user", codes: ["USER_CREATED": Meta(
+        try Fasten.register("user", codes: ["USER_CREATED": Meta(
             id: "USER_CREATED", domain: "user", category: "account", action: "create",
             description: "Test", emitter: "test")])
         let lines = Lines()

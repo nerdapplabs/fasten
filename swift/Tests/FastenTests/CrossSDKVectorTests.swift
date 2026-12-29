@@ -257,7 +257,7 @@ final class CrossSDKVectorTests: FastenTestCase {
         let store = try SQLiteStore(path: path)
         defer { store.close() }
 
-        Fasten.register("vector", codes: ["VECTOR_EVENT": Meta(
+        try Fasten.register("vector", codes: ["VECTOR_EVENT": Meta(
             id: "VECTOR_EVENT", domain: "vector", category: "sensor", action: "write",
             description: "Vector", emitter: "vector")])
         let lines = Lines()

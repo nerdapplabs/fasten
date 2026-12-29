@@ -28,7 +28,7 @@ final class SQLiteFileModeTests: FastenTestCase {
         defer { store.close() }
         try store.insert(AuditRow(
             wireVersion: "1", id: "evt-mode", originID: "evt-mode", monotonicSeq: 0,
-            timestamp: isoNow(), code: "TEST", action: "test", severity: "info",
+            timestamp: canonicalTS(Date()), code: "TEST", action: "test", severity: "info",
             serviceID: "svc", sourceNodeID: "node", tenantID: nil, actor: "svc",
             actorKind: "service", target: "res", category: "test", domain: "test",
             method: "sdk", requestID: "req", detail: [:], shippedAt: nil,
