@@ -118,6 +118,15 @@ if(FASTEN_BUILD_TESTS)
     endif()
     add_test(NAME reader_no_auth_smoke COMMAND reader_no_auth_smoke)
 
+    add_executable(reader_tenant_unscoped_smoke tests/reader_tenant_unscoped_smoke.cpp)
+    target_include_directories(reader_tenant_unscoped_smoke BEFORE PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/shim_stubs/simpleweb)
+    target_link_libraries(reader_tenant_unscoped_smoke PRIVATE fasten)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(reader_tenant_unscoped_smoke PRIVATE pthread)
+    endif()
+    add_test(NAME reader_tenant_unscoped_smoke COMMAND reader_tenant_unscoped_smoke)
+
     add_executable(reader_routes_smoke tests/reader_routes_smoke.cpp)
     target_include_directories(reader_routes_smoke BEFORE PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/shim_stubs/simpleweb)

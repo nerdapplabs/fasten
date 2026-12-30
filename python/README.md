@@ -124,6 +124,9 @@ curl -X POST http://localhost:8000/users -H 'content-type: application/json' \
 curl -H "authorization: Bearer $DEMO_READER_TOKEN" http://localhost:8000/logs/audit
 ```
 
+A reader built without `tenant_scope` serves the tenant `/audit?tenant_id=`
+names, and writes a `reader_tenant_unscoped` warning the first time it does.
+
 ## Bundled CLI and TUI
 
 Console scripts installed by `pip install`:

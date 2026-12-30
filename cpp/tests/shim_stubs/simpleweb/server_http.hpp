@@ -41,6 +41,7 @@ public:
 
     class Request {
     public:
+        std::string path;
         CaseInsensitiveMultimap header;
         CaseInsensitiveMultimap query;
         Endpoint local;

@@ -324,6 +324,27 @@ export function reader(opts = {}) {
 		}
 	};
 
+	// reader_tenant_unscoped goes out once, the first time a reader built
+	// without tenantScope serves a request whose ?tenant_id= names a tenant.
+	let tenantWarned = tenantScope !== null;
+	const warnTenantUnscoped = (req) => {
+		tenantWarned = true;
+		try {
+			// originalUrl keeps the prefix Express takes off req.url.
+			const url =
+				typeof req.originalUrl === "string"
+					? req.originalUrl
+					: (req.url ?? "/");
+			engine._drainerSysLog("warn", "reader_tenant_unscoped", {
+				path: url.split("?")[0],
+				reason:
+					"the reader was built without tenantScope and serves the tenant ?tenant_id= names",
+			});
+		} catch {
+			// Logging must not turn a response into a crash.
+		}
+	};
+
 	const routes = {
 		"/sys": routeSys,
 		"/api": routeApi,
@@ -374,7 +395,17 @@ export function reader(opts = {}) {
 				new URLSearchParams(qs >= 0 ? rawUrl.slice(qs + 1) : ""),
 			);
 			const run = route(q);
-			return send(res, 200, await run(context(), tenant));
+			const ctx = context();
+			const body = await run(ctx, tenant);
+			if (
+				route === routeAudit &&
+				!tenantWarned &&
+				ctx.store &&
+				q.get("tenant_id")
+			) {
+				warnTenantUnscoped(req);
+			}
+			return send(res, 200, body);
 		} catch (err) {
 			if (err instanceof HttpError) {
 				return send(res, err.status, { detail: err.message });
